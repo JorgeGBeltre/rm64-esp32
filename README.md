@@ -79,9 +79,9 @@ To set clear expectations, the architecture explicitly defines the following bou
 
 ## 2. Project Status — Milestone Breakdown
 
-### 2.1 Milestone Summary (M0–M10)
+### 2.1 Milestone Summary (M0–M14)
 
-The canonical milestone roadmap spans from **M0 to M10**. The current status of initial milestone M0 is **Partial**, as the core build infrastructure, CI test suites, and hardware bring-up are complete, while the reference input trace recordings are being finalized.
+The canonical milestone roadmap spans from **M0 to M14** (Phase 1: Graphics engine/base physics M0-M10; Phase 2: Full game ingestion 120 stars M11-M14). The current status of initial milestone M0 is **Partial**, as the core build infrastructure, CI test suites, and hardware bring-up are complete, while the reference input trace recordings are being finalized.
 
 | Milestone | Name | Status | Key Deliverables |
 | :---: | :--- | :---: | :--- |
@@ -95,7 +95,11 @@ The canonical milestone roadmap spans from **M0 to M10**. The current status of 
 | **M7** | Bob-omb Battlefield | Pending | Level loading, surface types, objects (Star, Goombas, Coins, platforms). |
 | **M8** | Playable Mario on ESP32 | Pending | Fixed 30 Hz timestep, dual-core pipeline with SPSC queue, bit-exact UART verification. |
 | **M9** | PIE SIMD Optimization | Pending | Inner loop spans in `asm!`, horizontal SIMD unpack, LOD/frustum tuning. |
-| **M10** | Public Release | Pending | Documentation, hardware schematics, public asset extractor (no blobs committed). |
+| **M10** | Core Engine Release | Pending | Documentation, hardware schematics, playable MVP engine release. |
+| **M11** | Behavior Compiler & Camera | Pending | Build-time `bhv_*.inc` static compiler (`tools/asset-extract`), 18 camera modes. |
+| **M12** | Menus, HUD & NVS Save | Pending | Star HUD, pause/file selection menus, NVS flash save state connector. |
+| **M13** | 15 Courses & 120 Stars | Pending | Zero-copy XIP asset extraction & PSRAM texture atlas management for all 15 levels. |
+| **M14** | I2S Audio & Full Release | Pending | `no_std` audio synthesizer over I2S DMA, full 120-star release v1.0. |
 
 ---
 
