@@ -1,0 +1,87 @@
+//! Extractor de spawns de objetos de nivel (M4 / M14).
+//!
+//! Parsea los macros `OBJECT` y `OBJECT_WITH_ACTS` de las definiciones de nivel.
+
+#![allow(dead_code)]
+
+/// Registro de objeto a instanciar en un nivel.
+#[derive(Clone, Debug)]
+pub struct LevelObjectSpawn {
+    /// Nombre o ID del modelo 3D.
+    pub model_id: String,
+    /// Coordenada X inicial.
+    pub x: f32,
+    /// Coordenada Y inicial.
+    pub y: f32,
+    /// Coordenada Z inicial.
+    pub z: f32,
+    /// Ángulo Yaw inicial (en grados o u16).
+    pub yaw: i16,
+    /// Script de comportamiento (ej. `bhvGoomba`, `bhvStar`, `bhvCoin`).
+    pub bhv_name: String,
+    /// Máscara de actos en los que aparece este objeto (1..6).
+    pub acts: u8,
+}
+
+/// Extractor de scripts de nivel.
+pub struct LevelCompiler;
+
+impl LevelCompiler {
+    /// Parsea el contenido textual de una definición de nivel.
+    pub fn parse_content(content: &str) -> Result<Vec<LevelObjectSpawn>, std::io::Error> {
+        let mut spawns = Vec::new();
+
+        for line in content.lines() {
+            let line = line.trim();
+
+            if line.starts_with("OBJECT(") || line.starts_with("OBJECT_WITH_ACTS(") {
+                let _is_acts = line.starts_with("OBJECT_WITH_ACTS(");
+                if let Some(start) = line.find('(') {
+                    if let Some(end) = line.rfind(')') {
+                        let inner = &line[start + 1..end];
+                        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+
+                        if parts.len() >= 9 {
+                            let model_id = parts[0].to_string();
+                            let x = parts[1].parse::<f32>().unwrap_or(0.0);
+                            let y = parts[2].parse::<f32>().unwrap_or(0.0);
+                            let z = parts[3].parse::<f32>().unwrap_or(0.0);
+                            let yaw = parts[5].parse::<i16>().unwrap_or(0);
+                            let bhv_name = parts[8].to_string();
+
+                            let acts = 0x3F; // Todos los actos por defecto
+
+                            spawns.push(LevelObjectSpawn {
+                                model_id,
+                                x,
+                                y,
+                                z,
+                                yaw,
+                                bhv_name,
+                                acts,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(spawns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_dummy_object_spawn() {
+        let dummy = r#"
+            OBJECT(MODEL_BOB_CHAIN_CHOMP_GATE, 1456, 768, 446, 0, 326, 0, 0, bhvChainChompGate),
+            OBJECT_WITH_ACTS(MODEL_KING_BOBOMB, 1636, 4242, -5567, 0, -147, 0, 0, bhvKingBobomb, ACT_1),
+        "#;
+
+        let spawns = LevelCompiler::parse_content(dummy).unwrap();
+        assert_eq!(spawns.len(), 2);
+    }
+}

@@ -1,12 +1,9 @@
 //! Compilador / Transpilador de scripts de comportamiento de objetos (ADR-023).
 //!
-//! Parsea los scripts `bhv_*.inc` / `behavior_data.c` de la referencia y emite
+//! Parsea los scripts de comportamiento de la referencia y emite
 //! comandos de comportamiento compactos para `rm64-core::objects`.
 
 #![allow(dead_code)]
-
-use std::fs;
-use std::path::Path;
 
 /// Comandos bytecode de comportamientos de N64.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,9 +51,8 @@ pub struct BehaviorScript {
 pub struct BehaviorCompiler;
 
 impl BehaviorCompiler {
-    /// Parsea un archivo `behavior_data.c` y extrae los scripts de comportamiento definidos.
-    pub fn parse_file(path: &Path) -> std::io::Result<Vec<BehaviorScript>> {
-        let content = fs::read_to_string(path)?;
+    /// Parsea el contenido textual de una definición de comportamientos.
+    pub fn parse_content(content: &str) -> Result<Vec<BehaviorScript>, std::io::Error> {
         let mut scripts = Vec::new();
 
         let mut current_name: Option<String> = None;
@@ -119,27 +115,9 @@ const BehaviorScript bhvGoomba[] = {
 };
         "#;
 
-        let mut current_name: Option<String> = None;
-        let mut cmds = Vec::new();
-
-        for line in dummy.lines() {
-            let line = line.trim();
-            if line.starts_with("const BehaviorScript") {
-                current_name = Some("bhvGoomba".to_string());
-            } else if current_name.is_some() {
-                if line.contains("BEGIN(") {
-                    cmds.push(BehaviorCommand::Begin { obj_list: 0 });
-                } else if line.contains("BEGIN_LOOP()") {
-                    cmds.push(BehaviorCommand::BeginLoop);
-                } else if line.contains("BREAK()") {
-                    cmds.push(BehaviorCommand::Break);
-                } else if line.contains("END_LOOP()") {
-                    cmds.push(BehaviorCommand::EndLoop);
-                }
-            }
-        }
-
-        assert_eq!(current_name.unwrap(), "bhvGoomba");
-        assert_eq!(cmds.len(), 4);
+        let scripts = BehaviorCompiler::parse_content(dummy).unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].name, "bhvGoomba");
+        assert_eq!(scripts[0].commands.len(), 4);
     }
 }

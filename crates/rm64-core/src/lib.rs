@@ -44,9 +44,11 @@ pub mod level;
 pub mod mario;
 pub mod objects;
 pub mod save;
+pub mod star;
+pub mod state_machine;
 pub mod trace;
 
-pub use audio::{AudioEngine, AudioSample, SoundEffect};
+pub use audio::{AudioEngine, AudioSample, MusicTrack, SoundEffect};
 pub use camera::{Camera, CameraMode};
 pub use draw::FrameDrawListBuilder;
 pub use hud::HudState;
@@ -54,6 +56,8 @@ pub use level::{ActiveLevel, CourseId};
 pub use mario::{actions, MarioState};
 pub use objects::{GameObject, ObjectPool};
 pub use save::SaveFile;
+pub use star::{ActiveStar, StarType};
+pub use state_machine::{GameState, GameStateMachine};
 pub use trace::{TraceFrame, TRACE_FIELD_COUNT};
 
 /// Botones del mando, con la semántica del N64.
