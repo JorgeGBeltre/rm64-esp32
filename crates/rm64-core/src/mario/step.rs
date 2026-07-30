@@ -89,19 +89,19 @@ const UPPER_WALL_RADIUS: f32 = 50.0;
 ///
 /// Anclado al suelo y **no a la Y de Mario**, que es lo contraintuitivo: `vec3f_find_ceil`
 /// sondea en `floorHeight + 80`. Anclarlo a Mario daría otro techo al saltar.
-const CEIL_PROBE_ABOVE_FLOOR: f32 = 80.0;
+pub const CEIL_PROBE_ABOVE_FLOOR: f32 = 80.0;
 
 /// Por encima de esta altura sobre el suelo, Mario deja el suelo.
 const AIRBORNE_THRESHOLD: f32 = 100.0;
 
 /// Hueco vertical que Mario necesita para caber.
-const MARIO_CLEARANCE: f32 = 160.0;
+pub const MARIO_CLEARANCE: f32 = 160.0;
 
 /// Altura devuelta cuando no hay suelo.
-const FLOOR_LOWER_LIMIT: f32 = -11000.0;
+pub const FLOOR_LOWER_LIMIT: f32 = -11000.0;
 
 /// Altura devuelta cuando no hay techo.
-const CELL_HEIGHT_LIMIT: f32 = 20000.0;
+pub const CELL_HEIGHT_LIMIT: f32 = 20000.0;
 
 /// Ventana angular en la que una pared se considera roce tangencial y no golpe.
 ///
@@ -565,6 +565,11 @@ pub struct StepState {
     pub ceil: Option<SurfaceRef>,
     /// Altura del techo.
     pub ceil_height: f32,
+    /// Si el techo actual es agarrable.
+    ///
+    /// En la referencia es una comprobación del tipo de superficie del techo. Aquí va aparte
+    /// porque `SurfaceType` todavía no tiene esa variante; cuando la tenga, se deriva.
+    pub ceil_hangable: bool,
 }
 
 /// Ejecuta un cuarto de paso de tierra hacia `next_pos`.
