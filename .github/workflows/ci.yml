@@ -18,7 +18,7 @@ env:
   CARGO_TERM_COLOR: always
   # Las LUTs se extraen de la referencia en build time (ADR-014). Sin esto,
   # rm64-math no compila — a propósito: las tablas no se pueden inventar.
-  RM64_DECOMP: ${{ github.workspace }}/reference/decomp
+  RM64_DECOMP: reference/decomp
 
 jobs:
   # ---------------------------------------------------------------------------

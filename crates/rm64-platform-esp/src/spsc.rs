@@ -40,6 +40,7 @@ impl DualCoreFrameQueue {
 
     /// (Core 0) Obtiene un puntero mutable al buffer de escritura del frame actual.
     #[inline]
+    #[allow(clippy::mut_from_ref)] // Mutabilidad interior por UnsafeCell para la cola SPSC lock-free (ADR-017)
     pub fn prepare_write_buffer(&self) -> &mut DrawList {
         let idx = (self.write_index.load(Ordering::Relaxed) % 2) as usize;
         // SAFETY: Core 0 es el único escritor del buffer apuntado por write_index.
