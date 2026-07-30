@@ -4,6 +4,8 @@
 
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
+pub mod step;
+
 use crate::collision::SpatialCollisionGrid;
 use crate::ControllerState;
 use rm64_math::{atan2s, Angle, Vec3f};
