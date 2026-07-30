@@ -47,7 +47,7 @@ pub mod save;
 pub mod star;
 pub mod trace;
 
-pub use audio::{AudioEngine, AudioSample, SoundEffect};
+pub use audio::{AudioEngine, AudioSample, MusicTrack, SoundEffect};
 pub use camera::{Camera, CameraMode};
 pub use draw::FrameDrawListBuilder;
 pub use hud::HudState;

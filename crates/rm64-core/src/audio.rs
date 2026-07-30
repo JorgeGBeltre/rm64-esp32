@@ -26,6 +26,30 @@ pub enum SoundEffect {
     Star,
     /// Daño / Golpe recibido
     MarioDamage,
+    /// Rugido de Bowser
+    BowserRoar,
+    /// Hongo 1UP
+    OneUp,
+    /// Conseguir gorra de poder
+    PowerUp,
+}
+
+/// Temas musicales de fondo por nivel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MusicTrack {
+    /// Sin música
+    #[default]
+    None,
+    /// Tema principal de campo (Main Theme)
+    MainTheme,
+    /// Tema de agua / bahía (Water Theme)
+    WaterTheme,
+    /// Tema de cueva / subterráneo (Cave Theme)
+    CaveTheme,
+    /// Tema de batalla de Bowser (Bowser Theme)
+    BowserTheme,
+    /// Tema de invencibilidad / estrella (Star Theme)
+    StarTheme,
 }
 
 /// Capacidad del buffer de audio por frame (512 muestras estéreo = ~23 ms a 22.05 kHz).
@@ -41,6 +65,10 @@ pub struct AudioEngine {
     active_sfx: Option<SoundEffect>,
     /// Contador de posición dentro del SFX.
     sfx_phase: u32,
+    /// Tema musical de fondo activo.
+    pub current_track: MusicTrack,
+    /// Fase de sintetizador de música.
+    track_phase: u32,
 }
 
 impl Default for AudioEngine {
@@ -50,6 +78,8 @@ impl Default for AudioEngine {
             sample_rate: 22050,
             active_sfx: None,
             sfx_phase: 0,
+            current_track: MusicTrack::None,
+            track_phase: 0,
         }
     }
 }
@@ -65,6 +95,12 @@ impl AudioEngine {
     pub fn play_sfx(&mut self, sfx: SoundEffect) {
         self.active_sfx = Some(sfx);
         self.sfx_phase = 0;
+    }
+
+    /// Cambia el tema musical de fondo del nivel.
+    pub fn play_music(&mut self, track: MusicTrack) {
+        self.current_track = track;
+        self.track_phase = 0;
     }
 
     /// Sintetiza un bloque de 512 muestras de audio para el buffer I2S DMA.
