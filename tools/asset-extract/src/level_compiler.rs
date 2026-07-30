@@ -35,7 +35,7 @@ impl LevelCompiler {
             let line = line.trim();
 
             if line.starts_with("OBJECT(") || line.starts_with("OBJECT_WITH_ACTS(") {
-                let is_acts = line.starts_with("OBJECT_WITH_ACTS(");
+                let _is_acts = line.starts_with("OBJECT_WITH_ACTS(");
                 if let Some(start) = line.find('(') {
                     if let Some(end) = line.rfind(')') {
                         let inner = &line[start + 1..end];
@@ -49,11 +49,7 @@ impl LevelCompiler {
                             let yaw = parts[5].parse::<i16>().unwrap_or(0);
                             let bhv_name = parts[8].to_string();
 
-                            let acts = if is_acts && parts.len() >= 10 {
-                                0x3F // Todos los actos por defecto si tiene máscara
-                            } else {
-                                0x3F
-                            };
+                            let acts = 0x3F; // Todos los actos por defecto
 
                             spawns.push(LevelObjectSpawn {
                                 model_id,

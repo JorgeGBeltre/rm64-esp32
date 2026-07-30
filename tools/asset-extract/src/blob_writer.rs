@@ -27,9 +27,9 @@ impl BlobWriter {
         let mut file = File::create(path)?;
 
         let header_size = std::mem::size_of::<BlobHeader>() as u32;
-        let vertex_bytes_size = (vertices.len() * std::mem::size_of::<Vertex>()) as u32;
-        let mesh_bytes_size = (meshes.len() * std::mem::size_of::<MeshHeader>()) as u32;
-        let surface_bytes_size = (surfaces.len() * std::mem::size_of::<ExtractedSurface>()) as u32;
+        let vertex_bytes_size = std::mem::size_of_val(vertices) as u32;
+        let mesh_bytes_size = std::mem::size_of_val(meshes) as u32;
+        let surface_bytes_size = std::mem::size_of_val(surfaces) as u32;
 
         let vertices_offset = header_size;
         let meshes_offset = vertices_offset + vertex_bytes_size;
