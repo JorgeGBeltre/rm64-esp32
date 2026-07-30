@@ -110,6 +110,94 @@ pub struct MeshRef(pub u16);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Pod, Zeroable)]
 pub struct MaterialRef(pub u16);
 
+/// Firma mágica del binario de assets: "RM64BLOB".
+pub const BLOB_MAGIC: [u8; 8] = *b"RM64BLOB";
+
+/// Cabecera principal del blob binario de assets (alineado a 4 bytes).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct BlobHeader {
+    /// Mágica: "RM64BLOB".
+    pub magic: [u8; 8],
+    /// Versión del formato.
+    pub version: u32,
+    /// Offset del slice de vértices.
+    pub vertices_offset: u32,
+    /// Número de vértices.
+    pub vertices_count: u32,
+    /// Offset de las mallas.
+    pub meshes_offset: u32,
+    /// Número de mallas.
+    pub meshes_count: u32,
+    /// Offset del área de colisión.
+    pub collision_offset: u32,
+    /// Número de triángulos de colisión.
+    pub collision_count: u32,
+    /// Offset del atlas de texturas.
+    pub textures_offset: u32,
+    /// Tamaño en bytes del atlas de texturas.
+    pub textures_size: u32,
+}
+
+/// Cabecera de una malla en el blob.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct MeshHeader {
+    /// ID de la malla.
+    pub mesh_id: u16,
+    /// Relleno de alineación.
+    pub _pad: u16,
+    /// Offset al primer vértice en el slice global de vértices.
+    pub vertex_start: u32,
+    /// Cantidad de vértices de la malla.
+    pub vertex_count: u32,
+}
+
+/// Acceso zero-copy al contenido del blob mapeado en memoria (XIP / mmap).
+pub struct AssetArchive<'a> {
+    header: &'a BlobHeader,
+    bytes: &'a [u8],
+}
+
+impl<'a> AssetArchive<'a> {
+    /// Analiza un slice de bytes mapeados y valida la cabecera mágica.
+    #[must_use]
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() < core::mem::size_of::<BlobHeader>() {
+            return None;
+        }
+
+        let (header_bytes, _) = bytes.split_at(core::mem::size_of::<BlobHeader>());
+        let header: &'a BlobHeader = bytemuck::try_from_bytes(header_bytes).ok()?;
+
+        if header.magic != BLOB_MAGIC {
+            return None;
+        }
+
+        Some(Self { header, bytes })
+    }
+
+    /// Devuelve la cabecera principal.
+    #[must_use]
+    pub fn header(&self) -> &BlobHeader {
+        self.header
+    }
+
+    /// Devuelve el slice de vértices sin deserialización ni copia en RAM.
+    #[must_use]
+    pub fn vertices(&self) -> Option<&'a [Vertex]> {
+        let start = self.header.vertices_offset as usize;
+        let count = self.header.vertices_count as usize;
+        let end = start + count * core::mem::size_of::<Vertex>();
+
+        if end <= self.bytes.len() {
+            bytemuck::try_cast_slice(&self.bytes[start..end]).ok()
+        } else {
+            None
+        }
+    }
+}
+
 /// Capa de render, que determina el orden de dibujo.
 ///
 /// Los ocho valores y su orden numérico son los de la referencia
@@ -339,5 +427,30 @@ mod tests {
         l.clear();
         assert_eq!(l.cmds().len(), 0);
         assert_eq!(l.dropped(), 0);
+    }
+
+    #[test]
+    fn parse_blob_con_magica_invalida_falla() {
+        let dummy_bytes = [0u8; 128];
+        assert!(AssetArchive::parse(&dummy_bytes).is_none());
+    }
+
+    #[test]
+    fn parse_blob_zero_copy_valido() {
+        let mut header = BlobHeader {
+            magic: BLOB_MAGIC,
+            version: 1,
+            vertices_offset: core::mem::size_of::<BlobHeader>() as u32,
+            vertices_count: 2,
+            ..BlobHeader::default()
+        };
+
+        let mut buffer = [0u8; 128];
+        let header_bytes = bytemuck::bytes_of(&header);
+        buffer[..header_bytes.len()].copy_from_slice(header_bytes);
+
+        let archive = AssetArchive::parse(&buffer).unwrap();
+        assert_eq!(archive.header().version, 1);
+        assert_eq!(archive.vertices().unwrap().len(), 2);
     }
 }
