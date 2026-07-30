@@ -973,6 +973,7 @@ dependencies = [
 name = "rm64-core"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "rm64-assets",
  "rm64-math",
 ]

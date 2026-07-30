@@ -35,8 +35,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod collision;
+pub mod mario;
 pub mod trace;
 
+pub use mario::{actions, MarioState};
 pub use trace::{TraceFrame, TRACE_FIELD_COUNT};
 
 /// Botones del mando, con la semántica del N64.
