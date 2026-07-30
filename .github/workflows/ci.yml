@@ -189,6 +189,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: stable
+      RM64_DECOMP: /project/reference/decomp
     steps:
       - uses: actions/checkout@v4
       - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
@@ -263,3 +264,29 @@ jobs:
           BIN=../../target/xtensa-esp32s3-none-elf/release/hello_dual_core
           (xtensa-esp32s3-elf-objdump -d "$BIN" || xtensa-esp-elf-objdump -d "$BIN") > /dev/null
           echo "objdump operativo sobre $BIN"
+
+  # ---------------------------------------------------------------------------
+  # Auto-merge a main cuando todos los jobs de CI pasan en develop.
+  # ---------------------------------------------------------------------------
+  automerge:
+    name: Auto-Merge to main
+    needs: [dependency-graph, test, conformance-aarch64, build-esp32s3]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge develop into main and push
+        if: github.event_name == 'push' && github.ref_name == 'develop'
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout main
+          git merge --no-ff develop -m "Auto-merge develop to main"
+          git push origin main
+
