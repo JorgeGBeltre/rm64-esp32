@@ -38,8 +38,10 @@
 
 #![warn(missing_docs)]
 
+pub mod replay;
 pub mod runner;
 pub mod trace;
 
-pub use runner::HostRunner;
+pub use replay::{ReplayError, ReplayInput};
+pub use runner::{HostRunner, FRAME_RATE_HZ};
 pub use trace::{trace_to_bytes, TraceWriter};

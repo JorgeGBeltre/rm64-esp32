@@ -1,0 +1,22 @@
+# water — natación.
+#
+# Requiere volumen de agua y el modo BEHIND_MARIO de cámara. Hoy no existen; la secuencia
+# se reproduce en seco y el trace lo refleja sin fingir nada.
+0 0 0000 x30
+0 80 0000 x60       # entrar al agua
+0 0 0001 x4         # A: brazada
+0 0 0000 x26
+0 0 0001 x4
+0 0 0000 x26
+0 60 0001 x4        # brazada dirigida
+0 60 0000 x60
+0 -80 0000 x90      # subir a la superficie
+0 0 0000 x240
+# Segunda inmersión: brazadas encadenadas y salida por el borde.
+0 80 0000 x60
+0 0 0001 x4
+0 0 0000 x26
+0 0 0001 x4
+0 0 0000 x26
+0 80 0001 x4
+0 80 0000 x60

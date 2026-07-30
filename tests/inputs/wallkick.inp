@@ -1,0 +1,18 @@
+# wallkick — salto de pared.
+#
+# Requiere que la colisión de paredes exista. Hoy la simulación no la tiene, así que esta
+# secuencia se reproduce sin producir el rebote: eso es correcto y esperado, y el trace lo
+# refleja. Cuando la mecánica llegue, el fichero no cambia.
+0 0 0000 x30
+0 80 0000 x90       # correr hacia la pared
+0 80 0001 x4        # saltar contra ella
+0 80 0000 x10
+0 -80 0001 x4       # A + stick atrás: la patada
+0 -80 0000 x60
+0 0 0000 x300
+# Segundo intento con distinto ángulo de aproximación.
+0 80 0000 x60
+40 60 0001 x4       # entrar en diagonal
+0 0 0000 x10
+-40 -60 0001 x4
+0 0 0000 x120

@@ -1,0 +1,25 @@
+# jumps — salto simple, doble y triple.
+#
+# El triple salto depende de que los tres saltos encadenen dentro de la ventana de
+# `doubleJumpTimer`. Un frame de más entre saltos y el tercero sale simple: es un caso
+# donde un off-by-one en un contador se ve a simple vista en el trace.
+0 0 0000 x30
+0 80 0000 x60       # coger carrerilla
+0 80 0001 x4        # A: salto 1
+0 80 0000 x18
+0 80 0001 x4        # A: salto 2 (doble)
+0 80 0000 x18
+0 80 0001 x4        # A: salto 3 (triple)
+0 80 0000 x60
+0 0 0000 x120
+0 0 0001 x4         # salto parado
+0 0 0000 x180
+# Segunda tanda: la ventana del triple salto se pierde a propósito.
+# Si el trace no distingue esta tanda de la de arriba, el contador de doble salto no
+# se está reseteando y el bug pasaría inadvertido en una secuencia más corta.
+0 80 0000 x40
+0 80 0001 x4
+0 80 0000 x40       # pausa larga: rompe el encadenado
+0 80 0001 x4
+0 80 0000 x40
+0 0 0000 x60

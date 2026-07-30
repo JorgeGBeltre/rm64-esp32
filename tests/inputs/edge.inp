@@ -1,0 +1,14 @@
+# edge — bordes y agarres.
+#
+# El caso límite que más bugs de colisión destapa: caminar hasta el borde exacto de una
+# superficie. Un error de un solo bit en `find_floor` se manifiesta aquí como caerse
+# cuando no debía, o quedarse flotando cuando sí.
+0 0 0000 x30
+0 80 0000 x150      # caminar al borde
+0 20 0000 x60       # aproximarse despacio
+0 0 0000 x60        # parar justo encima
+0 80 0000 x10       # asomarse
+0 -80 0000 x60      # retroceder
+0 0 0000 x60
+0 80 0000 x30       # y ahora sí, caer
+0 0 0000 x240
