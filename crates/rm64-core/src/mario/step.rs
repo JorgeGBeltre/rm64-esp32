@@ -9,13 +9,12 @@
 //! de resultado, el modelo de gravedad con sus ocho ramas, y la composición de velocidad
 //! desde los ángulos.
 //!
-//! Los cuartos de paso (`perform_ground_step` / `perform_air_step`) llegan aparte: dependen
-//! de más estado de `MarioState` del que existe hoy — referencias a pared y techo, flags de
-//! acción — y de la máquina de acciones.
+//! El paso de tierra completo está implementado. El de aire llega aparte.
 
 #![allow(clippy::float_arithmetic)] // Coma flotante deliberada (CODING_GUIDELINES §12)
 
-use rm64_math::{coss, sins, Vec3f};
+use crate::collision::{SpatialCollisionGrid, SurfaceRef};
+use rm64_math::{atan2s, coss, sins, Vec3f};
 
 /// Resultado de un paso de tierra.
 ///
@@ -68,6 +67,49 @@ pub mod air_step_flags {
     /// Comprobar si Mario puede colgarse del techo.
     pub const CHECK_HANG: u32 = 0x0000_0002;
 }
+
+/// Cuartos de paso por frame.
+///
+/// El movimiento del frame se subdivide en cuatro sondeos de colisión. Es un
+/// anti-tunneling barato: sin él, a velocidad alta Mario atravesaría paredes finas.
+pub const QUARTER_STEPS: usize = 4;
+
+/// Sondeo de pared bajo: altura y radio.
+///
+/// Dos sondeos a alturas distintas modelan el cuerpo de Mario: el bajo atrapa obstáculos a
+/// la altura de las piernas, el alto los del torso.
+const LOWER_WALL_OFFSET: f32 = 30.0;
+const LOWER_WALL_RADIUS: f32 = 24.0;
+
+/// Sondeo de pared alto.
+const UPPER_WALL_OFFSET: f32 = 60.0;
+const UPPER_WALL_RADIUS: f32 = 50.0;
+
+/// A qué altura sobre el SUELO se busca el techo.
+///
+/// Anclado al suelo y **no a la Y de Mario**, que es lo contraintuitivo: `vec3f_find_ceil`
+/// sondea en `floorHeight + 80`. Anclarlo a Mario daría otro techo al saltar.
+const CEIL_PROBE_ABOVE_FLOOR: f32 = 80.0;
+
+/// Por encima de esta altura sobre el suelo, Mario deja el suelo.
+const AIRBORNE_THRESHOLD: f32 = 100.0;
+
+/// Hueco vertical que Mario necesita para caber.
+const MARIO_CLEARANCE: f32 = 160.0;
+
+/// Altura devuelta cuando no hay suelo.
+const FLOOR_LOWER_LIMIT: f32 = -11000.0;
+
+/// Altura devuelta cuando no hay techo.
+const CELL_HEIGHT_LIMIT: f32 = 20000.0;
+
+/// Ventana angular en la que una pared se considera roce tangencial y no golpe.
+///
+/// Si la normal de la pared forma entre ~60 y ~120 grados con el rumbo de Mario, el empuje
+/// ya lo deslizó y no se reporta golpe. Los valores son `s16` de ángulo: `0x2AAA` ≈ 60°,
+/// `0x5555` ≈ 120°.
+const WALL_TANGENT_MIN: i32 = 0x2AAA;
+const WALL_TANGENT_MAX: i32 = 0x5555;
 
 /// Velocidad vertical terminal general, en unidades por frame.
 ///
@@ -495,5 +537,306 @@ mod tests {
             6,
             "el 5 no existe en el original"
         );
+    }
+}
+
+/// Estado que el paso de tierra lee y escribe.
+///
+/// Un struct propio y no `&mut MarioState` completo: el paso toca exactamente estos campos,
+/// y acotarlo hace evidente qué puede cambiar. El llamante lo rellena desde `MarioState` y
+/// vuelca el resultado.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepState {
+    /// Posición de Mario.
+    pub pos: Vec3f,
+    /// Velocidad del frame completo. El paso divide entre cuatro internamente.
+    pub vel: Vec3f,
+    /// Ángulo facial (yaw).
+    pub face_yaw: i16,
+    /// Altura del suelo actual.
+    pub floor_height: f32,
+    /// Normal Y del suelo actual. Escala el avance horizontal en pendientes.
+    pub floor_normal_y: f32,
+    /// Suelo bajo Mario.
+    pub floor: Option<SurfaceRef>,
+    /// Última pared alta tocada. Puede quedar en `None`.
+    pub wall: Option<SurfaceRef>,
+    /// Techo sobre Mario.
+    pub ceil: Option<SurfaceRef>,
+    /// Altura del techo.
+    pub ceil_height: f32,
+}
+
+/// Ejecuta un cuarto de paso de tierra hacia `next_pos`.
+///
+/// Equivalente a `perform_ground_quarter_step`. **`next_pos` se muta**: los dos empujes de
+/// pared se acumulan sobre él antes de consultar el suelo.
+///
+/// # El orden es rígido y no es intercambiable
+///
+/// 1. Empuje de pared **bajo** (altura 30, radio 24).
+/// 2. Empuje de pared **alto** (altura 60, radio 50), sobre la posición **ya empujada**.
+///    Los empujes son acumulativos y secuenciales.
+/// 3. Suelo en el XZ final. El origen vertical de búsqueda es la Y de `next_pos`, que los
+///    empujes **no** tocan — solo escriben X y Z.
+/// 4. Techo anclado al **suelo** (`floor_height + 80`), no a Mario.
+///
+/// Consultar el suelo antes de empujar daría el suelo del sitio equivocado.
+fn perform_ground_quarter_step(
+    st: &mut StepState,
+    grid: &SpatialCollisionGrid,
+    next_pos: &mut Vec3f,
+) -> GroundStep {
+    // El valor devuelto por el sondeo bajo no se usa, pero su EMPUJE sí. La referencia marca
+    // la variable como no usada y aun así llama: es el empuje lo que importa.
+    let lower = grid.find_wall_collisions(*next_pos, LOWER_WALL_OFFSET, LOWER_WALL_RADIUS);
+    next_pos.x = lower.pos.x;
+    next_pos.z = lower.pos.z;
+
+    let upper = grid.find_wall_collisions(*next_pos, UPPER_WALL_OFFSET, UPPER_WALL_RADIUS);
+    next_pos.x = upper.pos.x;
+    next_pos.z = upper.pos.z;
+
+    // La última pared registrada, no la primera.
+    let upper_wall = if upper.num_collisions != 0 {
+        upper.walls[upper.num_walls.saturating_sub(1)]
+    } else {
+        None
+    };
+
+    let floor_hit = grid.find_floor(*next_pos);
+    let (floor_height, floor_ref, floor_normal_y) = match floor_hit {
+        Some(h) => (h.height, Some(h.surface), h.normal.y),
+        None => (FLOOR_LOWER_LIMIT, None, 0.0f32),
+    };
+
+    let ceil_probe = Vec3f::new(
+        next_pos.x,
+        floor_height + CEIL_PROBE_ABOVE_FLOOR,
+        next_pos.z,
+    );
+    let ceil_hit = grid.find_ceil(ceil_probe);
+    let (ceil_height, ceil_ref) = match ceil_hit {
+        Some(h) => (h.height, Some(h.surface)),
+        None => (CELL_HEIGHT_LIMIT, None),
+    };
+
+    // Incondicional y ANTES de cualquier salida temprana: puede dejar `wall` en `None` y
+    // borrar la pared del cuarto anterior. Moverlo detrás de los `return` cambiaría qué
+    // pared ve el llamante al rebotar.
+    st.wall = upper_wall;
+
+    if floor_ref.is_none() {
+        // Sin suelo no se escribe posición: Mario se queda donde estaba.
+        return GroundStep::HitWallStopQsteps;
+    }
+
+    // Mario despegó del suelo.
+    if next_pos.y > floor_height + AIRBORNE_THRESHOLD {
+        if next_pos.y + MARIO_CLEARANCE >= ceil_height {
+            return GroundStep::HitWallStopQsteps;
+        }
+        // La Y se conserva: NO se pega al suelo.
+        st.pos = *next_pos;
+        st.floor = floor_ref;
+        st.floor_height = floor_height;
+        st.floor_normal_y = floor_normal_y;
+        st.ceil = ceil_ref;
+        st.ceil_height = ceil_height;
+        return GroundStep::LeftGround;
+    }
+
+    // No cabe de pie entre suelo y techo.
+    if floor_height + MARIO_CLEARANCE >= ceil_height {
+        return GroundStep::HitWallStopQsteps;
+    }
+
+    // En suelo: la Y se PEGA a la altura del suelo.
+    st.pos = Vec3f::new(next_pos.x, floor_height, next_pos.z);
+    st.floor = floor_ref;
+    st.floor_height = floor_height;
+    st.floor_normal_y = floor_normal_y;
+    st.ceil = ceil_ref;
+    st.ceil_height = ceil_height;
+
+    if let Some(w) = upper_wall {
+        let normal = grid.surfaces()[w.0 as usize].normal;
+        let wall_dyaw = i32::from(atan2s(normal.z, normal.x).wrapping_sub(st.face_yaw));
+
+        // Roce tangencial: el empuje ya deslizó a Mario, no se reporta golpe.
+        if (WALL_TANGENT_MIN..=WALL_TANGENT_MAX).contains(&wall_dyaw) {
+            return GroundStep::None;
+        }
+        if (-WALL_TANGENT_MAX..=-WALL_TANGENT_MIN).contains(&wall_dyaw) {
+            return GroundStep::None;
+        }
+
+        return GroundStep::HitWallContinueQsteps;
+    }
+
+    GroundStep::None
+}
+
+/// Avanza a Mario por el suelo durante un frame completo.
+///
+/// Equivalente a `perform_ground_step`. Cuatro cuartos de paso, recalculando el destino
+/// desde el estado actual en cada uno — el cuarto anterior pudo cambiar posición, velocidad
+/// **y suelo**, y con él `floor_normal_y`.
+///
+/// # Solo sobrevive el resultado del último cuarto ejecutado
+///
+/// Es un quirk del original con consecuencia observable: si el cuarto 1 devuelve
+/// `HitWallContinueQsteps` y el 2 devuelve `None`, la función devuelve `None` y **el golpe
+/// de pared se pierde** — no hay rebote. Replicarlo es obligatorio.
+///
+/// `HitWallContinueQsteps` nunca escapa: se convierte en `HitWallStopQsteps` al salir, que
+/// es el mismo valor que `GROUND_STEP_HIT_WALL` en el original.
+pub fn perform_ground_step(st: &mut StepState, grid: &SpatialCollisionGrid) -> GroundStep {
+    let mut result = GroundStep::None;
+
+    for _ in 0..QUARTER_STEPS {
+        // El orden es división, luego producto, luego suma. No reasociar.
+        let mut next_pos = Vec3f::new(
+            st.pos.x + st.floor_normal_y * (st.vel.x / 4.0f32),
+            st.pos.y,
+            st.pos.z + st.floor_normal_y * (st.vel.z / 4.0f32),
+        );
+
+        result = perform_ground_quarter_step(st, grid, &mut next_pos);
+
+        if result == GroundStep::LeftGround || result == GroundStep::HitWallStopQsteps {
+            break;
+        }
+    }
+
+    if result == GroundStep::HitWallContinueQsteps {
+        GroundStep::HitWallStopQsteps
+    } else {
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests_ground {
+    use super::*;
+    use crate::collision::{Surface, SurfaceType};
+
+    fn suelo() -> Surface {
+        Surface::new(
+            [-2000, 0, -2000],
+            [0, 0, 2000],
+            [2000, 0, -2000],
+            SurfaceType::Default,
+        )
+    }
+
+    fn en_suelo(vel: Vec3f) -> StepState {
+        StepState {
+            pos: Vec3f::new(0.0f32, 0.0f32, 0.0f32),
+            vel,
+            floor_normal_y: 1.0f32,
+            floor: Some(SurfaceRef(0)),
+            ceil_height: CELL_HEIGHT_LIMIT,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn un_paso_sin_obstaculos_avanza_y_no_reporta_nada() {
+        let s = [suelo()];
+        let g = SpatialCollisionGrid::new(&s);
+        let mut st = en_suelo(Vec3f::new(0.0f32, 0.0f32, 40.0f32));
+
+        assert_eq!(perform_ground_step(&mut st, &g), GroundStep::None);
+        assert!(st.pos.z > 0.0f32, "Mario no avanzó");
+    }
+
+    /// La Y se **pega** al suelo en la rama de tierra, no se conserva.
+    #[test]
+    fn la_altura_se_pega_al_suelo() {
+        let s = [suelo()];
+        let g = SpatialCollisionGrid::new(&s);
+        let mut st = en_suelo(Vec3f::new(0.0f32, 0.0f32, 40.0f32));
+        st.pos.y = 30.0f32; // por debajo del umbral de despegue
+
+        perform_ground_step(&mut st, &g);
+        assert_eq!(
+            st.pos.y, 0.0f32,
+            "la Y debería pegarse a la altura del suelo"
+        );
+    }
+
+    /// Por encima del umbral de 100 unidades sobre el suelo, Mario deja el suelo y la Y
+    /// **se conserva** en vez de pegarse.
+    #[test]
+    fn por_encima_del_umbral_deja_el_suelo_conservando_la_altura() {
+        let s = [suelo()];
+        let g = SpatialCollisionGrid::new(&s);
+        let mut st = en_suelo(Vec3f::new(0.0f32, 0.0f32, 40.0f32));
+        st.pos.y = 150.0f32;
+
+        assert_eq!(perform_ground_step(&mut st, &g), GroundStep::LeftGround);
+        assert_eq!(st.pos.y, 150.0f32, "la Y no debe pegarse al dejar el suelo");
+    }
+
+    /// El avance escala con la normal Y del suelo: en una pendiente, Mario avanza menos.
+    #[test]
+    fn la_pendiente_reduce_el_avance_horizontal() {
+        let s = [suelo()];
+        let g = SpatialCollisionGrid::new(&s);
+
+        let mut plano = en_suelo(Vec3f::new(0.0f32, 0.0f32, 40.0f32));
+        perform_ground_step(&mut plano, &g);
+
+        let mut inclinado = en_suelo(Vec3f::new(0.0f32, 0.0f32, 40.0f32));
+        inclinado.floor_normal_y = 0.5f32;
+        perform_ground_step(&mut inclinado, &g);
+
+        assert!(
+            inclinado.pos.z < plano.pos.z,
+            "con normal.y menor el avance debe ser menor"
+        );
+    }
+
+    /// Sin suelo bajo los pies, el paso se aborta sin mover a Mario.
+    #[test]
+    fn sin_suelo_no_se_mueve() {
+        let s: [Surface; 0] = [];
+        let g = SpatialCollisionGrid::new(&s);
+        let mut st = en_suelo(Vec3f::new(0.0f32, 0.0f32, 40.0f32));
+        let antes = st.pos;
+
+        assert_eq!(
+            perform_ground_step(&mut st, &g),
+            GroundStep::HitWallStopQsteps
+        );
+        assert_eq!(st.pos, antes, "sin suelo no debe escribirse la posición");
+    }
+
+    /// El resultado `HitWallContinueQsteps` nunca escapa de `perform_ground_step`.
+    #[test]
+    fn continue_qsteps_nunca_escapa() {
+        let s = [suelo()];
+        let g = SpatialCollisionGrid::new(&s);
+        let mut st = en_suelo(Vec3f::new(0.0f32, 0.0f32, 40.0f32));
+
+        let r = perform_ground_step(&mut st, &g);
+        assert_ne!(
+            r,
+            GroundStep::HitWallContinueQsteps,
+            "el 3 debe convertirse en 2 antes de salir"
+        );
+    }
+
+    /// Velocidad cero: Mario no se mueve pero el paso sigue siendo válido.
+    #[test]
+    fn velocidad_cero_no_mueve_pero_no_falla() {
+        let s = [suelo()];
+        let g = SpatialCollisionGrid::new(&s);
+        let mut st = en_suelo(Vec3f::ZERO);
+
+        assert_eq!(perform_ground_step(&mut st, &g), GroundStep::None);
+        assert_eq!(st.pos.x, 0.0f32);
+        assert_eq!(st.pos.z, 0.0f32);
     }
 }
