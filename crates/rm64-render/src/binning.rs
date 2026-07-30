@@ -1,0 +1,104 @@
+//! Clasificación por tiles (Binning) para el rasterizador sort-middle.
+//!
+//! Asigna triángulos a las 12 bin lists (12 tiles de 80x40) según su bounding box.
+
+use crate::budget::BIN_CAPACITY;
+use crate::geometry::{HEIGHT, TILE_COUNT, TILE_HEIGHT, TILE_WIDTH, WIDTH};
+
+/// Triángulo proyectado en pantalla en espacio de pantalla 2D.
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenTriangle {
+    /// Vértice 0 (x, y, z en coordenadas de pantalla).
+    pub v0: [f32; 3],
+    /// Vértice 1.
+    pub v1: [f32; 3],
+    /// Vértice 2.
+    pub v2: [f32; 3],
+    /// Color RGB565 del triángulo.
+    pub color: u16,
+}
+
+/// Contenedor de listas de binning para los 12 tiles (6 KB en SRAM interna).
+pub struct TileBinning {
+    /// Índices de triángulos asignados a cada uno de los 12 tiles.
+    bins: [[u16; BIN_CAPACITY]; TILE_COUNT],
+    /// Cantidad de triángulos asignados a cada tile.
+    counts: [usize; TILE_COUNT],
+}
+
+impl Default for TileBinning {
+    fn default() -> Self {
+        Self {
+            bins: [[0u16; BIN_CAPACITY]; TILE_COUNT],
+            counts: [0usize; TILE_COUNT],
+        }
+    }
+}
+
+impl TileBinning {
+    /// Limpia todas las listas de binning antes de procesar el frame.
+    pub fn clear(&mut self) {
+        self.counts.fill(0);
+    }
+
+    /// Asigna un triángulo a los tiles que solapa su bounding box 2D.
+    pub fn add_triangle(&mut self, tri_idx: u16, tri: &ScreenTriangle) {
+        let min_x = tri.v0[0].min(tri.v1[0]).min(tri.v2[0]);
+        let max_x = tri.v0[0].max(tri.v1[0]).max(tri.v2[0]);
+        let min_y = tri.v0[1].min(tri.v1[1]).min(tri.v2[1]);
+        let max_y = tri.v0[1].max(tri.v1[1]).max(tri.v2[1]);
+
+        // Culling básico fuera de pantalla
+        if max_x < 0.0 || min_x >= WIDTH as f32 || max_y < 0.0 || min_y >= HEIGHT as f32 {
+            return;
+        }
+
+        let tile_min_x = ((min_x.max(0.0) as usize) / TILE_WIDTH).min(2);
+        let tile_max_x = ((max_x.max(0.0) as usize) / TILE_WIDTH).min(2);
+        let tile_min_y = ((min_y.max(0.0) as usize) / TILE_HEIGHT).min(3);
+        let tile_max_y = ((max_y.max(0.0) as usize) / TILE_HEIGHT).min(3);
+
+        for ty in tile_min_y..=tile_max_y {
+            for tx in tile_min_x..=tile_max_x {
+                let tile_idx = ty * 3 + tx;
+                let count = self.counts[tile_idx];
+                if count < BIN_CAPACITY {
+                    self.bins[tile_idx][count] = tri_idx;
+                    self.counts[tile_idx] += 1;
+                }
+            }
+        }
+    }
+
+    /// Obtiene la lista de índices de triángulos asignados a un tile concreto.
+    #[must_use]
+    pub fn get_tile_triangles(&self, tile_idx: usize) -> &[u16] {
+        if tile_idx < TILE_COUNT {
+            &self.bins[tile_idx][..self.counts[tile_idx]]
+        } else {
+            &[]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_binning_asigna_triangulo_al_tile_correcto() {
+        let mut binning = TileBinning::default();
+        let tri = ScreenTriangle {
+            v0: [10.0, 10.0, 100.0],
+            v1: [50.0, 10.0, 100.0],
+            v2: [30.0, 30.0, 100.0],
+            color: 0xFFFF,
+        };
+
+        binning.add_triangle(0, &tri);
+
+        // El triángulo cae entero dentro del Tile 0 (0..80, 0..40)
+        assert_eq!(binning.get_tile_triangles(0), &[0]);
+        assert_eq!(binning.get_tile_triangles(1), &[]);
+    }
+}

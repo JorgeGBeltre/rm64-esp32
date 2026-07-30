@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn parse_blob_zero_copy_valido() {
-        let mut header = BlobHeader {
+        let header = BlobHeader {
             magic: BLOB_MAGIC,
             version: 1,
             vertices_offset: core::mem::size_of::<BlobHeader>() as u32,
