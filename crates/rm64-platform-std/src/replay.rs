@@ -161,6 +161,18 @@ impl ReplayInput {
         Ok(Self { frames, next: 0 })
     }
 
+    /// Los frames de la secuencia, ya expandidos y con los flancos derivados.
+    ///
+    /// Lo usa `inp-to-c` para generar la tabla que se empotra en la ROM de la referencia.
+    /// Que los dos lados —RM64 y la descompilación instrumentada— salgan del **mismo
+    /// parser** no es comodidad: si cada uno interpretara el `.inp` por su cuenta, una
+    /// discrepancia en la derivación de `buttons_pressed` o en la expansión de `xN` haría
+    /// divergir todos los traces por una causa que no es la física.
+    #[must_use]
+    pub fn frames(&self) -> &[ControllerState] {
+        &self.frames
+    }
+
     /// Frames que contiene la secuencia.
     #[must_use]
     pub fn len(&self) -> usize {

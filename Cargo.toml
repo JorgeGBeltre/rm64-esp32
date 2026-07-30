@@ -20,6 +20,7 @@ members = [
     "crates/rm64-platform-std",
     "tools/lut-extract",
     "tools/trace-diff",
+    "tools/inp-to-c",
     "tools/asset-extract",
 ]
 default-members = [
@@ -30,6 +31,7 @@ default-members = [
     "crates/rm64-platform-std",
     "tools/lut-extract",
     "tools/trace-diff",
+    "tools/inp-to-c",
     "tools/asset-extract",
 ]
 

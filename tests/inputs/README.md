@@ -23,6 +23,25 @@ Una línea por frame: `stick_x stick_y buttons [xN]`
 `buttons_pressed` NO se escribe: es un flanco y lo deriva el parser de la secuencia
 completa, para que un fichero escrito a mano no pueda declarar un flanco imposible.
 
+## Estado por secuencia
+
+Con `level_surfaces: [Surface; 1]` — un unico triangulo de suelo plano — solo tres de las
+siete ejercitan lo que su nombre promete. Las otras cuatro **corren pero no significan
+nada todavia**, y hay que regrabarlas cuando `AssetSource` traiga geometria real (M4).
+
+| Secuencia | Frames | Estado |
+|---|---|---|
+| `idle` | 600 | significativa |
+| `walk` | 600 | significativa |
+| `jumps` | 690 | significativa |
+| `slide` | 750 | **PENDIENTE DE REGRABACION** — no hay pendiente en el nivel de prueba |
+| `edge` | 640 | **PENDIENTE DE REGRABACION** — no hay borde |
+| `wallkick` | 696 | **PENDIENTE DE REGRABACION** — no hay pared |
+| `water` | 728 | **PENDIENTE DE REGRABACION** — no hay volumen de agua |
+
+Compararlas contra la referencia antes de tener geometria divergiria por falta de nivel,
+no por infidelidad de la fisica. Empezar por las tres significativas.
+
 ## Estado
 
 Las secuencias están escritas y son reproducibles. Lo que **falta** para cerrar M0 son los
