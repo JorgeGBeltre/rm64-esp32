@@ -1,11 +1,8 @@
 //! Extractor y compilador de superficies de colisión 3D (ADR-009 / M4).
 //!
-//! Parsea archivos `collision.inc.c` de los cursos de la referencia y extrae los triángulos `Surface`.
+//! Parsea definiciones de superficies de la referencia y extrae los triángulos `Surface`.
 
 #![allow(dead_code)]
-
-use std::fs;
-use std::path::Path;
 
 /// Triángulo 3D extraído del archivo de colisiones de la referencia.
 #[derive(Clone, Copy, Debug)]
@@ -24,9 +21,8 @@ pub struct ExtractedSurface {
 pub struct CollisionCompiler;
 
 impl CollisionCompiler {
-    /// Parsea un archivo `collision.inc.c` y extrae todos los triángulos de colisión.
-    pub fn parse_file(path: &Path) -> std::io::Result<Vec<ExtractedSurface>> {
-        let content = fs::read_to_string(path)?;
+    /// Parsea el contenido textual de una definición de colisiones.
+    pub fn parse_content(content: &str) -> Result<Vec<ExtractedSurface>, std::io::Error> {
         let mut vertices: Vec<[f32; 3]> = Vec::new();
         let mut surfaces = Vec::new();
 
@@ -103,23 +99,7 @@ mod tests {
             COL_TRI(0, 1, 2)
         "#;
 
-        let mut vertices: Vec<[f32; 3]> = Vec::new();
-        let mut surfaces = Vec::new();
-
-        for line in dummy.lines() {
-            let line = line.trim();
-            if line.starts_with("COL_VERTEX(") {
-                vertices.push([-100.0, 0.0, -100.0]);
-            } else if line.starts_with("COL_TRI(") {
-                surfaces.push(ExtractedSurface {
-                    v0: vertices[0],
-                    v1: vertices[0],
-                    v2: vertices[0],
-                    surface_type: 0,
-                });
-            }
-        }
-
+        let surfaces = CollisionCompiler::parse_content(dummy).unwrap();
         assert_eq!(surfaces.len(), 1);
     }
 }

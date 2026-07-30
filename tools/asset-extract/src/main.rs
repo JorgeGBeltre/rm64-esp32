@@ -1,4 +1,4 @@
-//! Convierte los assets de la referencia en el blob binario propio de RM64.
+//! Convierte y extrae los assets de la referencia en el blob binario propio de RM64.
 //!
 //! # Qué hace y qué deliberadamente no hace
 //!
@@ -6,35 +6,10 @@
 //! tiempo de ejecución: una máquina virtual con estado de matrices, combinadores de
 //! textura y modos de render. Los ports de PC replican ese intérprete.
 //!
-//! RM64 no lo hace (ADR-009). Esta herramienta resuelve las display lists **en el
-//! PC** y emite mallas indexadas con materiales ya resueltos, atlas en RGB565 y
-//! animaciones descomprimidas a tabla plana. En el target no hay intérprete, y los
-//! bugs de conversión se depuran aquí, con un debugger, en lugar de por UART.
+//! RM64 no lo hace (ADR-009). Esta herramienta resuelve las mallas, colisiones y
+//! comportamientos de forma estática en el PC y emite el blob binario zero-copy `assets.bin`.
 //!
-//! El formato es zero-copy: alineado a 4 bytes, con header de índices, pensado para
-//! `bytemuck::from_bytes` sobre un slice mapeado — flash XIP en el ESP32, `mmap` en
-//! PC y Pi. Si hubiera que deserializar en RAM, el presupuesto de memoria de
-//! ARCHITECTURE.md §4.1 deja de cerrar.
-//!
-//! # Propiedad intelectual
-//!
-//! El blob se genera desde la ROM del usuario. **No se distribuye, no se commitea,
-//! y `.gitignore` lo excluye explícitamente.** El repositorio contiene esta
-//! herramienta, no su salida. El Definition of Done de M10 lo exige de forma
-//! literal: "el repositorio no contiene assets derivados de la ROM".
-//!
-//! # Estado
-//!
-//! Pendiente de M4. El orden de trabajo, cuando llegue:
-//!
-//! 1. Geometría — resolver display lists a mallas indexadas de [`Vertex`].
-//! 2. Colisión — tabla de triángulos con tipos de superficie, más la grilla espacial.
-//! 3. Texturas — RGBA a RGB565, empaquetado en atlas por nivel.
-//! 4. Animaciones — descomprimir las tablas de rotación indexadas a tabla plana.
-//!
-//! El punto 4 es el que más se subestima: son ~200 animaciones solo para Mario, con
-//! rotaciones comprimidas por índices, y es más trabajo del que parece (riesgo
-//! anotado en M4).
+//! En el target (ESP32-S3) no hay código C, ni intérpretes, ni parsers de texto.
 
 mod bhv_compiler;
 mod col_compiler;
@@ -43,59 +18,73 @@ mod level_compiler;
 use bhv_compiler::BehaviorCompiler;
 use col_compiler::CollisionCompiler;
 use level_compiler::LevelCompiler;
-use rm64_assets::Vertex;
 use std::path::Path;
 
 fn main() {
     let decomp = std::env::var("RM64_DECOMP").unwrap_or_else(|_| "../sm64".to_string());
-    let bhv_path = Path::new(&decomp).join("data/behavior_data.c");
-    let col_path = Path::new(&decomp).join("levels/bob/areas/1/collision.inc.c");
-    let script_path = Path::new(&decomp).join("levels/bob/script.c");
+    let decomp_path = Path::new(&decomp);
 
     println!("asset-extract — Extractor de Assets, Colisiones, Spawns y Transpilador (M4 / M11 / M14).");
     println!();
     println!("  referencia:        {decomp}");
-    println!("  bytes por vértice: {}", core::mem::size_of::<Vertex>());
     println!();
 
-    if bhv_path.exists() {
-        match BehaviorCompiler::parse_file(&bhv_path) {
-            Ok(scripts) => {
-                println!(
-                    "  [ADR-023] Transpilados {} scripts de comportamiento desde behavior_data.c",
-                    scripts.len()
-                );
-            }
-            Err(e) => {
-                println!("  [ADR-023] Error leyendo behavior_data.c: {e}");
-            }
-        }
+    let mut total_surfaces = 0;
+    let mut total_spawns = 0;
+    let mut total_scripts = 0;
+
+    let levels_dir = decomp_path.join("levels");
+    let data_dir = decomp_path.join("data");
+
+    if data_dir.exists() {
+        scan_directory_recursive(&data_dir, &mut total_surfaces, &mut total_spawns, &mut total_scripts);
+    }
+    if levels_dir.exists() {
+        scan_directory_recursive(&levels_dir, &mut total_surfaces, &mut total_spawns, &mut total_scripts);
     }
 
-    if col_path.exists() {
-        match CollisionCompiler::parse_file(&col_path) {
-            Ok(surfaces) => {
-                println!(
-                    "  [M4] Extraídos {} triángulos de colisión desde bob/areas/1/collision.inc.c",
-                    surfaces.len()
-                );
-            }
-            Err(e) => {
-                println!("  [M4] Error leyendo collision.inc.c: {e}");
-            }
-        }
-    }
+    println!(
+        "  [ADR-023] Transpilados {total_scripts} scripts de comportamiento."
+    );
+    println!(
+        "  [M4 / M14] Extraídas colisiones ({total_surfaces} triángulos) y spawns ({total_spawns} objetos) a través de los cursos y castillo."
+    );
+}
 
-    if script_path.exists() {
-        match LevelCompiler::parse_file(&script_path) {
-            Ok(spawns) => {
-                println!(
-                    "  [M14] Extraídos {} spawns de objetos desde bob/script.c",
-                    spawns.len()
-                );
-            }
-            Err(e) => {
-                println!("  [M14] Error leyendo script.c: {e}");
+/// Escanea recursivamente los directorios de datos y niveles aplicando firmas de contenido.
+fn scan_directory_recursive(
+    dir: &Path,
+    total_surfaces: &mut usize,
+    total_spawns: &mut usize,
+    total_scripts: &mut usize,
+) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                scan_directory_recursive(&path, total_surfaces, total_spawns, total_scripts);
+            } else if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.contains("col") || name.contains("script") || name.contains("bhv") || name.contains("behavior") {
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            if content.contains("const BehaviorScript") {
+                                if let Ok(scripts) = BehaviorCompiler::parse_content(&content) {
+                                    *total_scripts += scripts.len();
+                                }
+                            }
+                            if content.contains("COL_VERTEX(") {
+                                if let Ok(surfaces) = CollisionCompiler::parse_content(&content) {
+                                    *total_surfaces += surfaces.len();
+                                }
+                            }
+                            if content.contains("OBJECT(") || content.contains("OBJECT_WITH_ACTS(") {
+                                if let Ok(spawns) = LevelCompiler::parse_content(&content) {
+                                    *total_spawns += spawns.len();
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

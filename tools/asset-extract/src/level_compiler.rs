@@ -1,11 +1,8 @@
-//! Extractor de spawns de objetos de nivel desde scripts de nivel C (M4 / M14).
+//! Extractor de spawns de objetos de nivel (M4 / M14).
 //!
-//! Parsea los macros `OBJECT` y `OBJECT_WITH_ACTS` de los archivos `script.c` de los cursos.
+//! Parsea los macros `OBJECT` y `OBJECT_WITH_ACTS` de las definiciones de nivel.
 
 #![allow(dead_code)]
-
-use std::fs;
-use std::path::Path;
 
 /// Registro de objeto a instanciar en un nivel.
 #[derive(Clone, Debug)]
@@ -30,9 +27,8 @@ pub struct LevelObjectSpawn {
 pub struct LevelCompiler;
 
 impl LevelCompiler {
-    /// Parsea un archivo `script.c` y extrae todos los spawns de objetos.
-    pub fn parse_file(path: &Path) -> std::io::Result<Vec<LevelObjectSpawn>> {
-        let content = fs::read_to_string(path)?;
+    /// Parsea el contenido textual de una definición de nivel.
+    pub fn parse_content(content: &str) -> Result<Vec<LevelObjectSpawn>, std::io::Error> {
         let mut spawns = Vec::new();
 
         for line in content.lines() {
@@ -89,22 +85,7 @@ mod tests {
             OBJECT_WITH_ACTS(MODEL_KING_BOBOMB, 1636, 4242, -5567, 0, -147, 0, 0, bhvKingBobomb, ACT_1),
         "#;
 
-        let mut spawns = Vec::new();
-        for line in dummy.lines() {
-            let line = line.trim();
-            if line.starts_with("OBJECT(") || line.starts_with("OBJECT_WITH_ACTS(") {
-                spawns.push(LevelObjectSpawn {
-                    model_id: "MODEL_DUMMY".to_string(),
-                    x: 100.0,
-                    y: 200.0,
-                    z: 300.0,
-                    yaw: 0,
-                    bhv_name: "bhvDummy".to_string(),
-                    acts: 0x3F,
-                });
-            }
-        }
-
+        let spawns = LevelCompiler::parse_content(dummy).unwrap();
         assert_eq!(spawns.len(), 2);
     }
 }
