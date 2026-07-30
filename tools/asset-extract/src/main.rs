@@ -36,16 +36,35 @@
 //! rotaciones comprimidas por índices, y es más trabajo del que parece (riesgo
 //! anotado en M4).
 
+mod bhv_compiler;
+
+use bhv_compiler::BehaviorCompiler;
 use rm64_assets::Vertex;
+use std::path::Path;
 
 fn main() {
     let decomp = std::env::var("RM64_DECOMP").unwrap_or_else(|_| "../sm64".to_string());
+    let bhv_path = Path::new(&decomp).join("data/behavior_data.c");
 
-    println!("asset-extract — pendiente de M4.");
+    println!("asset-extract — Extractor de Assets y Transpilador de Behaviors (ADR-023).");
     println!();
     println!("  referencia:        {decomp}");
     println!("  bytes por vértice: {}", core::mem::size_of::<Vertex>());
     println!();
-    println!("Depende de M0 (esta herramienta) y M1 (el acceso XIP en el target).");
-    println!("Hasta entonces no hay blob que generar: ver docs/OPEN-QUESTIONS.md.");
+
+    if bhv_path.exists() {
+        match BehaviorCompiler::parse_file(&bhv_path) {
+            Ok(scripts) => {
+                println!(
+                    "  [ADR-023] Transpilados {} scripts de comportamiento desde behavior_data.c",
+                    scripts.len()
+                );
+            }
+            Err(e) => {
+                println!("  [ADR-023] Error leyendo behavior_data.c: {e}");
+            }
+        }
+    } else {
+        println!("  [ADR-023] behavior_data.c no encontrado en {decomp}/data/behavior_data.c.");
+    }
 }
