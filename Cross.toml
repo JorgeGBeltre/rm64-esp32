@@ -1,0 +1,9 @@
+# Configuración de `cross` para cross-compilación (aarch64).
+#
+# Transmite la variable `RM64_DECOMP` al contenedor de Docker de cross,
+# donde la raíz del repositorio está montada en `/project`.
+
+[build.env]
+passthrough = [
+    "RM64_DECOMP",
+]

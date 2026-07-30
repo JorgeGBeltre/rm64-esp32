@@ -189,7 +189,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: stable
-      CROSS_CONTAINER_ENV_RM64_DECOMP: /project/reference/decomp
+      RM64_DECOMP: /project/reference/decomp
     steps:
       - uses: actions/checkout@v4
       - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
