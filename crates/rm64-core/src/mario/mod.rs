@@ -6,6 +6,7 @@
 
 pub mod air;
 pub mod airborne;
+pub mod jumps;
 pub mod physics;
 pub mod step;
 
