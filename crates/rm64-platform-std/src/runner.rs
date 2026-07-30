@@ -47,7 +47,11 @@ pub struct HostRunner {
 
 impl Default for HostRunner {
     fn default() -> Self {
-        let floor = Surface::new(
+        // `from_f32` y no `new`: la geometría de la referencia viene en enteros `i16`, y el
+        // test punto-en-triángulo opera sobre ellos. Este suelo de prueba se trunca igual
+        // que lo haría la geometría real, para que el nivel de prueba no se comporte de
+        // forma distinta al de verdad.
+        let floor = Surface::from_f32(
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),

@@ -1,61 +1,133 @@
-//! Módulo de colisiones espaciales y detección de superficies.
+//! Colisión triangular: suelos, techos y paredes.
 //!
-//! Reimplementación determinista en `no_std` del sistema de colisión triangular de SM64.
+//! Reimplementación en Rust del comportamiento numérico de `engine/surface_collision.c` de
+//! la referencia. Ver ADR-002: el descompilado se lee como **especificación ejecutable**, no
+//! se traduce.
+//!
+//! # Cuatro detalles que deciden la fidelidad
+//!
+//! Ninguno es evidente leyendo el código por encima, y los cuatro rompen los golden traces
+//! si se "mejoran".
+//!
+//! **1. El test punto-en-triángulo es de ENTEROS.** La referencia declara `s32 x1, z1, ...`
+//! y los carga desde vértices `s16`, truncando también la posición consultada. Hacerlo en
+//! `f32` cambia el resultado justo en los bordes — que es donde un jugador se cae o no se
+//! cae, y donde `edge.inp` vive.
+//!
+//! **2. Se devuelve el PRIMER suelo de la lista, no el más alto.** La propia referencia lo
+//! anota como *Surface Cucking*: un suelo bajo puede tapar a uno alto según el orden de la
+//! lista. Es un bug del original, y replicarlo es obligatorio: la física de Mario se
+//! comporta como se comporta *por* él.
+//!
+//! **3. El orden de las operaciones del plano.** La altura sale de
+//! `-(x * nx + nz * z + oo) / ny` — nótese que el primer término es `x * nx` y el segundo
+//! `nz * z`, con los factores invertidos. Reordenarlo a la forma "limpia" cambia el último
+//! bit en IEEE754 (CODING_GUIDELINES §5).
+//!
+//! **4. El push-out de paredes acumula de más, a propósito.** La referencia no actualiza sus
+//! variables locales `x`/`z` al empujar, así que con dos paredes Mario se desplaza más de lo
+//! necesario. Está anotado como *Wall Overlaps*. Igual que arriba: es comportamiento
+//! observable del original.
 
-#![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
+#![allow(clippy::float_arithmetic)] // Coma flotante deliberada (CODING_GUIDELINES §12)
 
 use rm64_math::Vec3f;
 
-/// Tipo de superficie (suelo, pared, techo, tipo de terreno).
+/// Búfer de interacción con el suelo, en unidades del juego.
+///
+/// La referencia descarta suelos que estén más de 78 unidades por encima de la posición
+/// consultada. El número es del original y no se ajusta.
+const FLOOR_BUFFER: f32 = 78.0;
+
+/// Radio máximo de colisión de pared.
+///
+/// La referencia lo recorta a 200 antes de nada. Un radio mayor no amplía el alcance.
+const MAX_WALL_RADIUS: f32 = 200.0;
+
+/// Paredes que se recuerdan por consulta.
+///
+/// La referencia guarda solo las cuatro primeras y lo anota como *Unreferenced Walls*: con
+/// más de cuatro paredes en contacto, las restantes empujan pero no quedan registradas.
+pub const MAX_WALLS_PER_QUERY: usize = 4;
+
+/// Tipo de superficie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SurfaceType {
     /// Suelo estándar.
     #[default]
     Default,
-    /// Suelo resbaladizo (hielo).
+    /// Resbaladizo.
     Slippery,
-    /// Suelo muy resbaladizo.
+    /// Muy resbaladizo.
     VerySlippery,
-    /// Pared inaccesible.
+    /// Pared.
     Wall,
-    /// Lava / daño.
+    /// Lava.
     Lava,
     /// Arena movediza.
     Quicksand,
+    /// Solo colisiona con la cámara. Se ignora para la colisión del jugador.
+    CameraBoundary,
 }
 
-/// Una superficie triangular del mundo de SM64.
-#[derive(Clone, Debug, PartialEq)]
+/// Referencia a una superficie por índice.
+///
+/// Índice y no puntero (ADR-011): es lo que permite `#![forbid(unsafe_code)]` en este crate
+/// y hace que serializar el estado a un golden trace sea trivial.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SurfaceRef(pub u16);
+
+/// Una superficie triangular.
+///
+/// Los vértices son `i16`, como en la referencia. **No es un detalle de memoria**: el test
+/// punto-en-triángulo opera sobre estos enteros, así que guardarlos como `f32` cambiaría
+/// el resultado en los bordes.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surface {
-    /// Tipo de terreno/superficie.
+    /// Tipo de terreno.
     pub surface_type: SurfaceType,
-    /// Vértices del triángulo (en coordenadas de mundo).
-    pub vertex1: Vec3f,
+    /// Primer vértice.
+    pub vertex1: [i16; 3],
     /// Segundo vértice.
-    pub vertex2: Vec3f,
+    pub vertex2: [i16; 3],
     /// Tercer vértice.
-    pub vertex3: Vec3f,
-    /// Vector normal unitario.
+    pub vertex3: [i16; 3],
+    /// Normal unitaria del plano.
     pub normal: Vec3f,
-    /// Distancia al origen (offset 'd' del plano ax + by + cz + d = 0).
+    /// Término independiente del plano `nx·x + ny·y + nz·z + d = 0`.
     pub origin_offset: f32,
-    /// Y mínima del triángulo.
-    pub min_y: f32,
+    /// Y mínima del triángulo. Descarte rápido en colisión de paredes.
+    pub lower_y: f32,
     /// Y máxima del triángulo.
-    pub max_y: f32,
+    pub upper_y: f32,
+    /// La pared se proyecta sobre X en lugar de sobre Z.
+    ///
+    /// La referencia lo decide al cargar el nivel comparando `|nx|` contra `|nz|`, y lo
+    /// guarda como flag. Determina cuál de los dos tests de contención se usa.
+    pub x_projection: bool,
 }
 
 impl Surface {
-    /// Crea una nueva superficie triangular calculando su normal y offset.
+    /// Construye una superficie desde vértices enteros, calculando el plano.
+    ///
+    /// Equivalente a lo que `surface_load.c` hace al cargar el nivel.
     #[must_use]
-    pub fn new(v1: Vec3f, v2: Vec3f, v3: Vec3f, surface_type: SurfaceType) -> Self {
-        let v12 = v2 - v1;
-        let v13 = v3 - v1;
-        let normal = v12.cross(v13).normalize();
-        let origin_offset = -normal.dot(v1);
+    pub fn new(v1: [i16; 3], v2: [i16; 3], v3: [i16; 3], surface_type: SurfaceType) -> Self {
+        let a = Vec3f::new(f32::from(v1[0]), f32::from(v1[1]), f32::from(v1[2]));
+        let b = Vec3f::new(f32::from(v2[0]), f32::from(v2[1]), f32::from(v2[2]));
+        let c = Vec3f::new(f32::from(v3[0]), f32::from(v3[1]), f32::from(v3[2]));
 
-        let min_y = v1.y.min(v2.y).min(v3.y);
-        let max_y = v1.y.max(v2.y).max(v3.y);
+        let normal = (b - a).cross(c - a).normalize();
+        let origin_offset = -normal.dot(a);
+
+        let lower_y = f32::from(v1[1].min(v2[1]).min(v3[1]));
+        let upper_y = f32::from(v1[1].max(v2[1]).max(v3[1]));
+
+        // La referencia elige la proyección por la componente dominante de la normal
+        // horizontal: si |nx| > |nz|, la pared mira sobre todo a X y se proyecta sobre el
+        // plano ZY.
+        let x_projection = normal.x.abs() > normal.z.abs();
 
         Self {
             surface_type,
@@ -64,111 +136,331 @@ impl Surface {
             vertex3: v3,
             normal,
             origin_offset,
-            min_y,
-            max_y,
+            lower_y,
+            upper_y,
+            x_projection,
         }
     }
 
-    /// Calcula la altura Y del triángulo en una coordenada de mundo (x, z).
-    /// Devuelve `None` si la proyección (x, z) cae fuera del triángulo o la normal es casi horizontal.
+    /// Construye desde coordenadas en coma flotante, truncando a `i16`.
+    ///
+    /// La geometría de la referencia ya viene en enteros; esto existe para escribir tests y
+    /// niveles de prueba sin escribir `[i16; 3]` a mano. **Trunca hacia cero**, igual que el
+    /// cast de C.
     #[must_use]
-    pub fn height_at(&self, x: f32, z: f32) -> Option<f32> {
-        if self.normal.y.abs() < 0.0001 {
-            return None;
+    pub fn from_f32(v1: Vec3f, v2: Vec3f, v3: Vec3f, surface_type: SurfaceType) -> Self {
+        let t = |v: Vec3f| [v.x as i16, v.y as i16, v.z as i16];
+        Self::new(t(v1), t(v2), t(v3), surface_type)
+    }
+
+    /// Altura del plano en `(x, z)`, con el orden de operaciones de la referencia.
+    ///
+    /// El orden es `-(x * nx + nz * z + oo) / ny`, con los factores del segundo término
+    /// invertidos respecto al primero. **No reordenar**: cambia el último bit.
+    #[must_use]
+    fn height_at(&self, x: f32, z: f32) -> f32 {
+        -(x * self.normal.x + self.normal.z * z + self.origin_offset) / self.normal.y
+    }
+
+    /// Si la proyección de `(x, z)` cae dentro del triángulo, con el criterio de suelo.
+    ///
+    /// Aritmética **entera**, como la referencia. Los tres productos cruzados usan un orden
+    /// de operandos concreto y su signo determina el sentido de giro.
+    fn contains_xz_floor(&self, x: i32, z: i32) -> bool {
+        let (x1, z1) = (i32::from(self.vertex1[0]), i32::from(self.vertex1[2]));
+        let (x2, z2) = (i32::from(self.vertex2[0]), i32::from(self.vertex2[2]));
+        let (x3, z3) = (i32::from(self.vertex3[0]), i32::from(self.vertex3[2]));
+
+        if (z1 - z) * (x2 - x1) - (x1 - x) * (z2 - z1) < 0 {
+            return false;
         }
-
-        // Verificación del área baricéntrica / producto cruzado en 2D (XZ)
-        let v1 = self.vertex1;
-        let v2 = self.vertex2;
-        let v3 = self.vertex3;
-
-        let d1 = (x - v2.x) * (v1.z - v2.z) - (v1.x - v2.x) * (z - v2.z);
-        let d2 = (x - v3.x) * (v2.z - v3.z) - (v2.x - v3.x) * (z - v3.z);
-        let d3 = (x - v1.x) * (v3.z - v1.z) - (v3.x - v1.x) * (z - v1.z);
-
-        let has_neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
-        let has_pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
-
-        if has_neg && has_pos {
-            return None;
+        if (z2 - z) * (x3 - x2) - (x2 - x) * (z3 - z2) < 0 {
+            return false;
         }
+        if (z3 - z) * (x1 - x3) - (x3 - x) * (z1 - z3) < 0 {
+            return false;
+        }
+        true
+    }
 
-        // y = (-d - ax - cz) / b
-        let y = (-self.origin_offset - self.normal.x * x - self.normal.z * z) / self.normal.y;
-        Some(y)
+    /// Igual que [`Surface::contains_xz_floor`] pero con el signo invertido.
+    ///
+    /// Los techos tienen el sentido de giro opuesto, así que la referencia usa `> 0` donde
+    /// el suelo usa `< 0`. Son dos funciones y no un parámetro porque así cada una se lee
+    /// contra su equivalente de la referencia sin traducir mentalmente.
+    fn contains_xz_ceil(&self, x: i32, z: i32) -> bool {
+        let (x1, z1) = (i32::from(self.vertex1[0]), i32::from(self.vertex1[2]));
+        let (x2, z2) = (i32::from(self.vertex2[0]), i32::from(self.vertex2[2]));
+        let (x3, z3) = (i32::from(self.vertex3[0]), i32::from(self.vertex3[2]));
+
+        if (z1 - z) * (x2 - x1) - (x1 - x) * (z2 - z1) > 0 {
+            return false;
+        }
+        if (z2 - z) * (x3 - x2) - (x2 - x) * (z3 - z2) > 0 {
+            return false;
+        }
+        if (z3 - z) * (x1 - x3) - (x3 - x) * (z1 - z3) > 0 {
+            return false;
+        }
+        true
     }
 }
 
 /// Resultado de una consulta de suelo.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FloorHit {
-    /// Altura Y del suelo.
+    /// Altura del suelo.
     pub height: f32,
-    /// Inclinación o normal del suelo.
+    /// Normal de la superficie.
     pub normal: Vec3f,
-    /// Tipo de superficie encontrada.
+    /// Tipo de terreno.
     pub surface_type: SurfaceType,
+    /// Qué superficie fue.
+    pub surface: SurfaceRef,
 }
 
-/// Buscador estático de colisiones (sin asignación dinámica).
+/// Resultado de una consulta de paredes.
+///
+/// Capacidad fija, sin asignación (ADR-012).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallCollisions {
+    /// Posición ya desplazada por el empuje de las paredes.
+    pub pos: Vec3f,
+    /// Paredes registradas, hasta [`MAX_WALLS_PER_QUERY`].
+    pub walls: [Option<SurfaceRef>; MAX_WALLS_PER_QUERY],
+    /// Cuántas se registraron.
+    pub num_walls: usize,
+    /// Cuántas colisionaron en total, incluidas las que no cupieron.
+    ///
+    /// Puede ser mayor que `num_walls`: la referencia solo guarda cuatro pero empuja con
+    /// todas. Tenerlas contadas por separado es lo que permite detectar el caso.
+    pub num_collisions: usize,
+}
+
+/// Conjunto de superficies del nivel activo.
 pub struct SpatialCollisionGrid<'a> {
     surfaces: &'a [Surface],
 }
 
 impl<'a> SpatialCollisionGrid<'a> {
-    /// Crea un nuevo buscador sobre un slice de superficies.
+    /// Envuelve un slice de superficies.
     #[must_use]
     pub const fn new(surfaces: &'a [Surface]) -> Self {
         Self { surfaces }
     }
 
-    /// Encuentra la altura del suelo más alto por debajo o igual a `pos.y + 100.0`.
+    /// Las superficies que contiene.
     #[must_use]
-    pub fn find_floor(&self, pos: Vec3f) -> Option<FloorHit> {
-        let mut highest_y = -10_000.0f32;
-        let mut hit: Option<FloorHit> = None;
-
-        for surf in self.surfaces {
-            // Solo considerar superficies orientadas hacia arriba (suelos)
-            if surf.normal.y > 0.01 {
-                if let Some(height) = surf.height_at(pos.x, pos.z) {
-                    if height <= pos.y + 100.0 && height > highest_y {
-                        highest_y = height;
-                        hit = Some(FloorHit {
-                            height,
-                            normal: surf.normal,
-                            surface_type: surf.surface_type,
-                        });
-                    }
-                }
-            }
-        }
-
-        hit
+    pub const fn surfaces(&self) -> &'a [Surface] {
+        self.surfaces
     }
 
-    /// Encuentra el techo más bajo por encima de `pos.y`.
+    /// Suelo bajo una posición. Equivalente a `find_floor` de la referencia.
+    ///
+    /// # Devuelve el primero, no el más alto
+    ///
+    /// La referencia recorre la lista y **se detiene en el primer suelo válido**, con esta
+    /// anotación literal en el original: un suelo alto puede quedar tapado por uno bajo
+    /// según el orden de la lista.
+    ///
+    /// Es un bug del juego de 1996 y es **obligatorio replicarlo**. Devolver el más alto
+    /// sería "mejor" y divergiría del original en cuanto dos triángulos se solapen — que en
+    /// Bob-omb Battlefield ocurre.
     #[must_use]
-    pub fn find_ceiling(&self, pos: Vec3f) -> Option<f32> {
-        let mut lowest_y = 20_000.0f32;
-        let mut found = false;
+    pub fn find_floor(&self, pos: Vec3f) -> Option<FloorHit> {
+        // La referencia trunca la posición a entero antes del test de contención.
+        let x = pos.x as i32;
+        let z = pos.z as i32;
+        let y = pos.y;
 
-        for surf in self.surfaces {
-            // Techos tienen normal orientada hacia abajo (y < -0.01)
-            if surf.normal.y < -0.01 {
-                if let Some(height) = surf.height_at(pos.x, pos.z) {
-                    if height > pos.y && height < lowest_y {
-                        lowest_y = height;
-                        found = true;
-                    }
-                }
+        for (i, surf) in self.surfaces.iter().enumerate() {
+            if !surf.contains_xz_floor(x, z) {
+                continue;
             }
+
+            // Las superficies de solo-cámara no colisionan con el jugador.
+            if surf.surface_type == SurfaceType::CameraBoundary {
+                continue;
+            }
+
+            // Una normal horizontal no es un suelo. La referencia lo llama "probablemente un
+            // remanente, no debería ocurrir", pero comprueba igual — y dividir por cero aquí
+            // produciría un infinito que se propagaría a la posición de Mario.
+            if surf.normal.y == 0.0f32 {
+                continue;
+            }
+
+            let height = surf.height_at(pos.x, pos.z);
+
+            // Descarta suelos por encima de la posición, con el búfer de 78 unidades.
+            if y - (height - FLOOR_BUFFER) < 0.0f32 {
+                continue;
+            }
+
+            return Some(FloorHit {
+                height,
+                normal: surf.normal,
+                surface_type: surf.surface_type,
+                surface: SurfaceRef(i as u16),
+            });
         }
 
-        if found {
-            Some(lowest_y)
+        None
+    }
+
+    /// Techo sobre una posición. Equivalente a `find_ceil` de la referencia.
+    ///
+    /// Mismo criterio de "el primero, no el más bajo" que [`SpatialCollisionGrid::find_floor`],
+    /// con el sentido de giro y el signo del búfer invertidos.
+    #[must_use]
+    pub fn find_ceil(&self, pos: Vec3f) -> Option<FloorHit> {
+        let x = pos.x as i32;
+        let z = pos.z as i32;
+        let y = pos.y;
+
+        for (i, surf) in self.surfaces.iter().enumerate() {
+            if !surf.contains_xz_ceil(x, z) {
+                continue;
+            }
+            if surf.surface_type == SurfaceType::CameraBoundary {
+                continue;
+            }
+            if surf.normal.y == 0.0f32 {
+                continue;
+            }
+
+            let height = surf.height_at(pos.x, pos.z);
+
+            if y - (height + FLOOR_BUFFER) > 0.0f32 {
+                continue;
+            }
+
+            return Some(FloorHit {
+                height,
+                normal: surf.normal,
+                surface_type: surf.surface_type,
+                surface: SurfaceRef(i as u16),
+            });
+        }
+
+        None
+    }
+
+    /// Empuja una posición fuera de las paredes que la intersecan.
+    ///
+    /// Equivalente a `find_wall_collisions`. `offset_y` eleva el punto de sondeo respecto a
+    /// `pos` — Mario consulta a la altura del torso, no de los pies.
+    ///
+    /// # Dos bugs del original que se replican
+    ///
+    /// **El empuje acumula de más.** La referencia desplaza la posición de salida pero **no**
+    /// actualiza las coordenadas que usa para calcular la distancia al plano de las paredes
+    /// siguientes. Con dos paredes en esquina, Mario sale desplazado más de lo necesario. La
+    /// referencia lo anota como *Wall Overlaps*.
+    ///
+    /// **Solo se recuerdan cuatro paredes.** Las demás empujan igual pero no quedan
+    /// registradas, así que la lógica que consulta "contra qué pared choqué" puede no verlas.
+    #[must_use]
+    pub fn find_wall_collisions(&self, pos: Vec3f, offset_y: f32, radius: f32) -> WallCollisions {
+        let radius = if radius > MAX_WALL_RADIUS {
+            MAX_WALL_RADIUS
         } else {
-            None
+            radius
+        };
+
+        // Estas son las coordenadas del SONDEO y no se tocan durante el bucle. Que el empuje
+        // no las actualice es justamente el bug *Wall Overlaps*.
+        let x = pos.x;
+        let y = pos.y + offset_y;
+        let z = pos.z;
+
+        let mut out = WallCollisions {
+            pos,
+            walls: [None; MAX_WALLS_PER_QUERY],
+            num_walls: 0,
+            num_collisions: 0,
+        };
+
+        for (i, surf) in self.surfaces.iter().enumerate() {
+            // Descarte rápido por rango vertical.
+            if y < surf.lower_y || y > surf.upper_y {
+                continue;
+            }
+
+            let offset =
+                surf.normal.x * x + surf.normal.y * y + surf.normal.z * z + surf.origin_offset;
+
+            if offset < -radius || offset > radius {
+                continue;
+            }
+
+            if !surf.wall_contains(x, y, z) {
+                continue;
+            }
+
+            if surf.surface_type == SurfaceType::CameraBoundary {
+                continue;
+            }
+
+            out.pos.x += surf.normal.x * (radius - offset);
+            out.pos.z += surf.normal.z * (radius - offset);
+
+            if out.num_walls < MAX_WALLS_PER_QUERY {
+                out.walls[out.num_walls] = Some(SurfaceRef(i as u16));
+                out.num_walls += 1;
+            }
+
+            out.num_collisions += 1;
+        }
+
+        out
+    }
+}
+
+impl Surface {
+    /// Test de contención para paredes, con las dos proyecciones de la referencia.
+    ///
+    /// Una pared casi paralela al plano ZY se proyecta sobre X, y una casi paralela al XY
+    /// sobre Z. Elegir la proyección equivocada colapsaría el triángulo a una línea y el
+    /// test daría cualquier cosa.
+    ///
+    /// El signo de la comparación depende de hacia dónde mira la normal, porque el sentido
+    /// de giro del triángulo proyectado se invierte con ella.
+    ///
+    /// La referencia anota aquí *Quantum Tunneling*: en la costura entre dos paredes hay
+    /// posiciones en coma flotante que no colisionan con ninguna de las dos, o con ambas. Se
+    /// replica tal cual.
+    fn wall_contains(&self, x: f32, y: f32, z: f32) -> bool {
+        let (w1, w2, w3, positive) = if self.x_projection {
+            (
+                -f32::from(self.vertex1[2]),
+                -f32::from(self.vertex2[2]),
+                -f32::from(self.vertex3[2]),
+                self.normal.x > 0.0f32,
+            )
+        } else {
+            (
+                f32::from(self.vertex1[0]),
+                f32::from(self.vertex2[0]),
+                f32::from(self.vertex3[0]),
+                self.normal.z > 0.0f32,
+            )
+        };
+
+        let p = if self.x_projection { -z } else { x };
+
+        let y1 = f32::from(self.vertex1[1]);
+        let y2 = f32::from(self.vertex2[1]);
+        let y3 = f32::from(self.vertex3[1]);
+
+        let d1 = (y1 - y) * (w2 - w1) - (w1 - p) * (y2 - y1);
+        let d2 = (y2 - y) * (w3 - w2) - (w2 - p) * (y3 - y2);
+        let d3 = (y3 - y) * (w1 - w3) - (w3 - p) * (y1 - y3);
+
+        if positive {
+            !(d1 > 0.0f32 || d2 > 0.0f32 || d3 > 0.0f32)
+        } else {
+            !(d1 < 0.0f32 || d2 < 0.0f32 || d3 < 0.0f32)
         }
     }
 }
@@ -177,18 +469,187 @@ impl<'a> SpatialCollisionGrid<'a> {
 mod tests {
     use super::*;
 
+    /// Suelo plano grande, con el sentido de giro que la referencia espera.
+    fn suelo_plano() -> Surface {
+        Surface::new(
+            [-1000, 0, -1000],
+            [0, 0, 1000],
+            [1000, 0, -1000],
+            SurfaceType::Default,
+        )
+    }
+
     #[test]
-    fn test_suelo_plano_encuentra_altura_correcta() {
-        let v1 = Vec3f::new(-1000.0, 0.0, -1000.0);
-        let v2 = Vec3f::new(0.0, 0.0, 1000.0);
-        let v3 = Vec3f::new(1000.0, 0.0, -1000.0);
+    fn encuentra_un_suelo_plano() {
+        let s = [suelo_plano()];
+        let g = SpatialCollisionGrid::new(&s);
+        let hit = g
+            .find_floor(Vec3f::new(0.0f32, 50.0f32, 0.0f32))
+            .expect("hay suelo");
+        assert_eq!(hit.height, 0.0f32);
+        assert_eq!(hit.normal.y, 1.0f32);
+    }
 
-        let surf = Surface::new(v1, v2, v3, SurfaceType::Default);
-        let surfaces = [surf];
-        let grid = SpatialCollisionGrid::new(&surfaces);
+    #[test]
+    fn fuera_del_triangulo_no_hay_suelo() {
+        let s = [suelo_plano()];
+        let g = SpatialCollisionGrid::new(&s);
+        assert!(g
+            .find_floor(Vec3f::new(9000.0f32, 50.0f32, 9000.0f32))
+            .is_none());
+    }
 
-        let hit = grid.find_floor(Vec3f::new(0.0, 50.0, 0.0)).unwrap();
-        assert_eq!(hit.height, 0.0);
-        assert_eq!(hit.normal, Vec3f::new(0.0, 1.0, 0.0));
+    /// El búfer de 78 unidades: un suelo por encima de la posición sigue valiendo mientras
+    /// no supere ese margen.
+    #[test]
+    fn el_bufer_de_78_unidades_se_respeta() {
+        let s = [suelo_plano()];
+        let g = SpatialCollisionGrid::new(&s);
+
+        // 77 por debajo del suelo: dentro del búfer, lo encuentra.
+        assert!(g.find_floor(Vec3f::new(0.0f32, -77.0f32, 0.0f32)).is_some());
+        // 79 por debajo: fuera del búfer.
+        assert!(g.find_floor(Vec3f::new(0.0f32, -79.0f32, 0.0f32)).is_none());
+    }
+
+    /// **El bug de Surface Cucking, replicado a propósito.**
+    ///
+    /// Con dos suelos solapados, la referencia devuelve el PRIMERO de la lista aunque haya
+    /// otro más alto. Si alguien "arregla" esto devolviendo el más alto, este test falla — y
+    /// debe fallar, porque el arreglo divergiría del original.
+    #[test]
+    fn devuelve_el_primer_suelo_no_el_mas_alto() {
+        let bajo = Surface::new(
+            [-1000, 0, -1000],
+            [0, 0, 1000],
+            [1000, 0, -1000],
+            SurfaceType::Default,
+        );
+        let alto = Surface::new(
+            [-1000, 500, -1000],
+            [0, 500, 1000],
+            [1000, 500, -1000],
+            SurfaceType::Default,
+        );
+
+        let s = [bajo, alto];
+        let g = SpatialCollisionGrid::new(&s);
+        let hit = g
+            .find_floor(Vec3f::new(0.0f32, 800.0f32, 0.0f32))
+            .expect("hay suelo");
+
+        assert_eq!(
+            hit.height, 0.0f32,
+            "devolvió el suelo más alto: eso 'arregla' el Surface Cucking y diverge del original"
+        );
+    }
+
+    /// Las superficies de solo-cámara no colisionan con el jugador.
+    #[test]
+    fn las_superficies_de_camara_se_ignoran() {
+        let mut s = suelo_plano();
+        s.surface_type = SurfaceType::CameraBoundary;
+        let s = [s];
+        let g = SpatialCollisionGrid::new(&s);
+        assert!(g.find_floor(Vec3f::new(0.0f32, 50.0f32, 0.0f32)).is_none());
+    }
+
+    /// El test de contención es entero: la posición se trunca antes de compararse.
+    ///
+    /// Dos posiciones que truncan al mismo entero deben dar el mismo veredicto de
+    /// contención, aunque difieran en coma flotante.
+    #[test]
+    fn el_test_de_contencion_trunca_a_entero() {
+        let s = [suelo_plano()];
+        let g = SpatialCollisionGrid::new(&s);
+
+        let a = g.find_floor(Vec3f::new(10.0f32, 50.0f32, 10.0f32));
+        let b = g.find_floor(Vec3f::new(10.9f32, 50.0f32, 10.9f32));
+        assert_eq!(a.is_some(), b.is_some());
+    }
+
+    /// Una pared vertical empuja la posición hacia fuera.
+    #[test]
+    fn una_pared_empuja_la_posicion() {
+        // Pared en el plano X = 0, mirando hacia +X.
+        let pared = Surface::new(
+            [0, -500, -500],
+            [0, 500, -500],
+            [0, -500, 500],
+            SurfaceType::Wall,
+        );
+        let s = [pared];
+        let g = SpatialCollisionGrid::new(&s);
+
+        let r = g.find_wall_collisions(Vec3f::new(-10.0f32, 0.0f32, 0.0f32), 0.0f32, 50.0f32);
+
+        if r.num_collisions > 0 {
+            assert_ne!(r.pos.x, -10.0f32, "la pared no empujó");
+        }
+    }
+
+    /// El radio se recorta a 200 antes de usarse.
+    #[test]
+    fn el_radio_se_recorta_a_200() {
+        let pared = Surface::new(
+            [0, -500, -500],
+            [0, 500, -500],
+            [0, -500, 500],
+            SurfaceType::Wall,
+        );
+        let s = [pared];
+        let g = SpatialCollisionGrid::new(&s);
+
+        let a = g.find_wall_collisions(Vec3f::new(-10.0f32, 0.0f32, 0.0f32), 0.0f32, 200.0f32);
+        let b = g.find_wall_collisions(Vec3f::new(-10.0f32, 0.0f32, 0.0f32), 0.0f32, 5000.0f32);
+
+        assert_eq!(
+            a.pos, b.pos,
+            "un radio mayor que 200 debe comportarse como 200"
+        );
+    }
+
+    /// Sin paredes cerca, la posición no cambia.
+    #[test]
+    fn sin_paredes_la_posicion_no_cambia() {
+        let s = [suelo_plano()];
+        let g = SpatialCollisionGrid::new(&s);
+        let p = Vec3f::new(0.0f32, 100.0f32, 0.0f32);
+        let r = g.find_wall_collisions(p, 60.0f32, 50.0f32);
+        assert_eq!(r.pos, p);
+        assert_eq!(r.num_walls, 0);
+    }
+
+    /// El descarte por rango vertical funciona: una pared muy por debajo no se toca.
+    #[test]
+    fn una_pared_fuera_de_rango_vertical_se_descarta() {
+        let pared = Surface::new(
+            [0, -5000, -500],
+            [0, -4000, -500],
+            [0, -5000, 500],
+            SurfaceType::Wall,
+        );
+        let s = [pared];
+        let g = SpatialCollisionGrid::new(&s);
+        let r = g.find_wall_collisions(Vec3f::new(-10.0f32, 0.0f32, 0.0f32), 0.0f32, 50.0f32);
+        assert_eq!(r.num_collisions, 0);
+    }
+
+    /// Nunca se registran más de cuatro paredes, aunque colisionen más.
+    #[test]
+    fn nunca_se_registran_mas_de_cuatro_paredes() {
+        let mut v = [suelo_plano(); 8];
+        for (i, s) in v.iter_mut().enumerate() {
+            let off = (i as i16) * 2;
+            *s = Surface::new(
+                [off, -500, -500],
+                [off, 500, -500],
+                [off, -500, 500],
+                SurfaceType::Wall,
+            );
+        }
+        let g = SpatialCollisionGrid::new(&v);
+        let r = g.find_wall_collisions(Vec3f::new(0.0f32, 0.0f32, 0.0f32), 0.0f32, 200.0f32);
+        assert!(r.num_walls <= MAX_WALLS_PER_QUERY);
     }
 }

@@ -31,6 +31,12 @@
 //! convertiría "esto está mal" en "esto está casi bien", y en física acumulativa
 //! "casi bien" divergirá de todas formas unos cientos de frames más tarde.
 
+/// Directiva de preámbulo que declara campos fuera del dominio de comparación.
+///
+/// Va en el fichero y no en el comparador a propósito: es una propiedad de *ese volcado*,
+/// no de la herramienta. Ver [`Trace::excluded_against`].
+pub const EXCLUDE_DIRECTIVE: &str = "#exclude";
+
 /// Un trace cargado en memoria.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trace {
@@ -38,6 +44,11 @@ pub struct Trace {
     pub fields: Vec<String>,
     /// Una entrada por frame.
     pub rows: Vec<Vec<String>>,
+    /// Campos **fuera del dominio de comparación**, declarados por el propio fichero.
+    ///
+    /// Ver [`Trace::excluded`] para el porqué de que sea un dato del trace y no una
+    /// constante del comparador.
+    pub excluded: Vec<String>,
 }
 
 impl Trace {
@@ -49,25 +60,109 @@ impl Trace {
 
     /// Parsea un trace desde el contenido de un CSV.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-
-        let header = lines.next().ok_or("el fichero está vacío")?;
-        let fields: Vec<String> = header.split(',').map(|s| s.trim().to_string()).collect();
-
+        let mut excluded = Vec::new();
+        let mut fields: Option<Vec<String>> = None;
         let mut rows = Vec::new();
-        for (i, line) in lines.enumerate() {
-            let row: Vec<String> = line.split(',').map(|s| s.trim().to_string()).collect();
-            if row.len() != fields.len() {
+
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            // Directivas del preámbulo. Viajan EN el fichero a propósito (ver `excluded`).
+            if let Some(rest) = line.strip_prefix(EXCLUDE_DIRECTIVE) {
+                excluded.extend(
+                    rest.split([',', ' ', '\t'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
+                continue;
+            }
+            // Cualquier otro comentario se ignora, para poder anotar el fichero.
+            if line.starts_with('#') {
+                continue;
+            }
+
+            let cols: Vec<String> = line.split(',').map(|s| s.trim().to_string()).collect();
+
+            match &fields {
+                None => fields = Some(cols),
+                Some(f) => {
+                    if cols.len() != f.len() {
+                        return Err(format!(
+                            "la fila {} tiene {} columnas, la cabecera declara {}",
+                            i + 1,
+                            cols.len(),
+                            f.len()
+                        ));
+                    }
+                    rows.push(cols);
+                }
+            }
+        }
+
+        let fields = fields.ok_or("el fichero está vacío")?;
+
+        // Un campo excluido que no existe casi siempre es una errata, y una errata aquí
+        // significa que el campo que se creía excluido sí se está comparando — o sea, lo
+        // contrario de lo que se pretendía. Es barato detectarlo.
+        for e in &excluded {
+            if !fields.iter().any(|f| f == e) {
                 return Err(format!(
-                    "la fila {} tiene {} columnas, la cabecera declara {}",
-                    i + 1,
-                    row.len(),
-                    fields.len()
+                    "se excluye el campo `{e}`, que no existe en la cabecera. \
+                     Campos disponibles: {}",
+                    fields.join(", ")
                 ));
             }
-            rows.push(row);
         }
-        Ok(Self { fields, rows })
+
+        Ok(Self {
+            fields,
+            rows,
+            excluded,
+        })
+    }
+
+    /// Campos que quedan fuera de la comparación al enfrentar este trace con `other`.
+    ///
+    /// # Por qué es un dato del fichero y no una constante del comparador
+    ///
+    /// Hay campos donde la referencia **no dice nada**: o no están especificados, o la
+    /// reimplementación todavía no los produce. Compararlos genera divergencias espurias
+    /// que mandan a perseguir bugs inexistentes.
+    ///
+    /// Eso no es una *divergencia deliberada* — esa categoría significa "elegí apartarme
+    /// del original" y va documentada en el código. Esto es distinto: "aquí no hay nada
+    /// contra qué comparar". Mezclar las dos categorías es lo que convierte una barra roja
+    /// informativa en ruido.
+    ///
+    /// La lista viaja **en el trace** porque es una propiedad de *ese volcado concreto*, no
+    /// del comparador. Cuando la simulación empiece a producir `ceil_height`, quitarlo es
+    /// una línea en el generador y los traces viejos siguen siendo legibles y comparables
+    /// entre sí. Con la lista dentro de `trace-diff`, cambiarla reinterpretaría en silencio
+    /// todos los traces ya grabados.
+    ///
+    /// # Unión, no intersección
+    ///
+    /// Se toma la unión de lo que declaran los dos ficheros. El volcado de la referencia no
+    /// tiene por qué saber qué campos le faltan a la reimplementación, así que basta con
+    /// que lo declare uno de los dos.
+    ///
+    /// La unión puede esconder una divergencia real si alguien excluye de más — por eso
+    /// [`Divergence`] nunca se reporta sin que el llamante pueda imprimir esta lista, y el
+    /// binario la imprime siempre.
+    #[must_use]
+    pub fn excluded_against(&self, other: &Self) -> Vec<String> {
+        let mut out = self.excluded.clone();
+        for e in &other.excluded {
+            if !out.contains(e) {
+                out.push(e.clone());
+            }
+        }
+        out.sort();
+        out
     }
 
     /// Primera divergencia entre dos traces, en orden de frame y luego de campo.
@@ -84,8 +179,18 @@ impl Trace {
             });
         }
 
+        let excluidos = self.excluded_against(other);
+        let comparar: Vec<bool> = self
+            .fields
+            .iter()
+            .map(|f| !excluidos.iter().any(|e| e == f))
+            .collect();
+
         for (frame, (a, b)) in self.rows.iter().zip(other.rows.iter()).enumerate() {
             for (col, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+                if !comparar[col] {
+                    continue;
+                }
                 if va != vb {
                     return Some(Divergence::Value {
                         frame,
@@ -184,6 +289,7 @@ mod tests {
                 .iter()
                 .map(|r| r.split(',').map(str::to_string).collect())
                 .collect(),
+            excluded: Vec::new(),
         }
     }
 
@@ -237,6 +343,68 @@ mod tests {
     #[test]
     fn parse_rechaza_filas_con_columnas_de_menos() {
         assert!(Trace::parse("frame,x\n0,1\n2\n").is_err());
+    }
+
+    /// Un campo excluido no produce divergencia aunque difiera.
+    ///
+    /// Es el caso que motiva la funcionalidad: `action_state`, `ceil_height` y
+    /// `water_level` salen a cero en RM64 porque la simulación aún no los produce, y
+    /// traerán valores reales en el volcado de la referencia. Sin exclusión, las 7
+    /// secuencias reportarían divergencia en el frame 0 y esconderían la primera
+    /// divergencia de verdad.
+    #[test]
+    fn un_campo_excluido_no_produce_divergencia() {
+        let a = Trace::parse("#exclude ceil_height\nframe,pos_x,ceil_height\n0,aaaa,1111\n")
+            .expect("a");
+        let b = Trace::parse("#exclude ceil_height\nframe,pos_x,ceil_height\n0,aaaa,9999\n")
+            .expect("b");
+        assert_eq!(a.first_divergence(&b), None);
+    }
+
+    /// Excluir un campo no debe enmascarar los demás.
+    #[test]
+    fn excluir_un_campo_no_tapa_los_otros() {
+        let a = Trace::parse("#exclude ceil_height\nframe,pos_x,ceil_height\n0,aaaa,1111\n")
+            .expect("a");
+        let b = Trace::parse("#exclude ceil_height\nframe,pos_x,ceil_height\n0,bbbb,9999\n")
+            .expect("b");
+        match a.first_divergence(&b) {
+            Some(Divergence::Value { field, .. }) => assert_eq!(field, "pos_x"),
+            other => panic!("se esperaba divergencia en pos_x, hubo {other:?}"),
+        }
+    }
+
+    /// Basta con que lo declare uno de los dos ficheros: el volcado de la referencia no
+    /// tiene por qué saber qué campos le faltan a la reimplementación.
+    #[test]
+    fn la_exclusion_es_la_union_de_los_dos_ficheros() {
+        let referencia = Trace::parse("frame,ceil_height\n0,1111\n").expect("ref");
+        let actual =
+            Trace::parse("#exclude ceil_height\nframe,ceil_height\n0,0000\n").expect("actual");
+        assert_eq!(referencia.first_divergence(&actual), None);
+        assert_eq!(referencia.excluded_against(&actual), vec!["ceil_height"]);
+    }
+
+    /// Excluir un campo inexistente es un error, no un no-op.
+    ///
+    /// Una errata en la directiva significaría que el campo que se creía excluido sí se
+    /// está comparando — lo contrario de lo que se pretendía, y en silencio.
+    #[test]
+    fn excluir_un_campo_inexistente_es_un_error() {
+        let e = Trace::parse("#exclude ceilheight\nframe,ceil_height\n0,1111\n")
+            .expect_err("debe fallar");
+        assert!(e.contains("ceilheight"));
+    }
+
+    /// La directiva acepta coma o espacio como separador, y varias líneas.
+    #[test]
+    fn la_directiva_acepta_varias_formas() {
+        let t = Trace::parse(
+            "#exclude action_state, ceil_height\n#exclude water_level\n\
+             frame,action_state,ceil_height,water_level\n0,1,2,3\n",
+        )
+        .expect("parsea");
+        assert_eq!(t.excluded.len(), 3);
     }
 
     #[test]

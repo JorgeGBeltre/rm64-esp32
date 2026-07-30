@@ -37,12 +37,28 @@ fn main() -> ExitCode {
         }
     };
 
+    // Los campos excluidos se imprimen SIEMPRE, coincidan o no los traces.
+    //
+    // La exclusión es la unión de lo que declaran los dos ficheros, así que un `#exclude`
+    // de más escondería una divergencia real. Que la lista salga en cada ejecución hace
+    // imposible que eso pase inadvertido: un "diff cero" con seis campos excluidos se lee
+    // muy distinto de un "diff cero" con cero.
+    let excluidos = reference.excluded_against(&actual);
+    if !excluidos.is_empty() {
+        eprintln!(
+            "fuera del dominio de comparación ({}): {}",
+            excluidos.len(),
+            excluidos.join(", ")
+        );
+    }
+
     match reference.first_divergence(&actual) {
         None => {
             println!(
-                "OK — diff cero sobre {} frames y {} campos.",
+                "OK — diff cero sobre {} frames y {} campos comparados ({} excluidos).",
                 reference.rows.len(),
-                reference.fields.len()
+                reference.fields.len() - excluidos.len(),
+                excluidos.len()
             );
             ExitCode::SUCCESS
         }

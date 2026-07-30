@@ -279,7 +279,7 @@ mod tests {
         let mut mario = MarioState::new(Vec3f::new(0.0, 100.0, 0.0));
         mario.set_action(actions::ACT_FREEFALL);
 
-        let floor_surf = Surface::new(
+        let floor_surf = Surface::from_f32(
             Vec3f::new(-1000.0, 0.0, -1000.0),
             Vec3f::new(0.0, 0.0, 1000.0),
             Vec3f::new(1000.0, 0.0, -1000.0),

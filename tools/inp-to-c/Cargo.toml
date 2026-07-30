@@ -1,0 +1,16 @@
+[package]
+name = "inp-to-c"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Convierte una secuencia .inp en la tabla C que se empotra en la ROM de la referencia"
+
+[dependencies]
+# Reutiliza el MISMO parser que usa RM64. Si cada lado interpretara el .inp por su
+# cuenta, una discrepancia en la expansión de `xN` o en la derivación de los flancos
+# haría divergir todos los traces por una causa que no es la física.
+rm64-core.workspace = true
+rm64-platform-std.workspace = true
+
+[lints.clippy]
+all = "warn"

@@ -757,6 +757,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "inp-to-c"
+version = "0.1.0"
+dependencies = [
+ "rm64-core",
+ "rm64-platform-std",
+]
+
+[[package]]
 name = "instability"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
