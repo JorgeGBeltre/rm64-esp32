@@ -1,0 +1,53 @@
+[package]
+name = "rm64-platform-esp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Plataforma ESP32-S3: LCD_CAM, GDMA, 74HC165, ADC1, I2S, flash XIP"
+
+[dependencies]
+rm64-math.workspace = true
+rm64-assets.workspace = true
+rm64-core.workspace = true
+rm64-render.workspace = true
+
+# ---------------------------------------------------------------------------
+# esp-hal 1.0, NO 0.23. ADR-018 lo decide y es explícito en el porqué del momento:
+# el driver de LCD_CAM en modo i8080 mejora sustancialmente en 1.0, y es el
+# periférico central del proyecto. "La migración se hace ANTES de M1, no a mitad
+# del desarrollo."
+#
+# EspressoOS está en 0.23.1 y su conocimiento de drivers transfiere, pero la
+# superficie de API NO: `esp_hal::time::now()`, la macro `#[handler]`, `steal()` y
+# el formato de imagen cambian entre esa generación y 1.0. Es trabajo real.
+#
+# Sin `esp-wifi`, y no por omisión: reserva decenas de KB de SRAM **interna**, que
+# es exactamente el recurso del que dependen los tile buffers (ADR-013). Levantarlo
+# "solo para depurar" es el modo de fallo nº 6 de MASTER_ROADMAP §8.
+#
+# PRIMERA divergencia de API encontrada al compilar, y ejemplo concreto de por qué
+# ADR-018 manda migrar antes de M1 y no a mitad del desarrollo:
+#
+# En 0.23 la PSRAM se pedía con una feature de cargo (`octal-psram` o `quad-psram`
+# según el chip). En 1.x esas features NO EXISTEN: el módulo `esp_hal::psram` se
+# gatea por el cfg `soc_has_psram`, que el build script deriva del SoC
+# seleccionado. Basta `esp32s3` + `unstable`, y el bus octal/quad se autodetecta o
+# se fija en runtime con `PsramConfig`.
+#
+# Consecuencia práctica: el manifiesto de EspressoOS no se puede copiar; falla al
+# resolver dependencias antes de compilar una sola línea. Verificado leyendo
+# esp-hal-1.1.1/src/lib.rs:352 y src/psram/mod.rs.
+#
+# La PSRAM exige compilar en RELEASE — esta lección de EspressoOS sí sigue vigente.
+# ---------------------------------------------------------------------------
+[dependencies.esp-hal]
+version = "1.1"
+features = ["esp32s3", "unstable"]
+
+[lints.rust]
+# Permitido sin restricción: registros, DMA y MMU no se tocan de otra forma. Cada
+# bloque lleva su `// SAFETY:` justificando cada invariante (CODING_GUIDELINES §3).
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

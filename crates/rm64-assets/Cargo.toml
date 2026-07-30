@@ -1,0 +1,19 @@
+[package]
+name = "rm64-assets"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Tipos de asset de RM64, acceso zero-copy al blob, y el DrawList de frontera"
+
+[dependencies]
+rm64-math.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
+
+[lints.rust]
+# NO se prohíbe `unsafe` aquí, a diferencia de math y core: este crate necesita
+# los casts zero-copy. La política de CODING_GUIDELINES §3 lo permite
+# EXCLUSIVAMENTE a través de `bytemuck`, nunca con punteros a mano.
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

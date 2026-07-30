@@ -1,0 +1,43 @@
+/target
+**/target
+Cargo.lock.bak
+.idea/
+.vscode/
+
+# ---------------------------------------------------------------------------
+# Salida derivada de la referencia — ARCHITECTURE.md §6.3
+#
+# El repositorio contiene el EXTRACTOR, nunca su salida. Nada generado a partir
+# de la ROM del usuario o de la descompilación se commitea:
+#
+#  - el blob de assets (geometría, colisión, atlas de texturas, animaciones)
+#  - las LUTs trigonométricas extraídas de la referencia (ADR-014)
+#  - la propia descompilación, si alguien la copia dentro del árbol
+#
+# El DoD de M10 es explícito: "el repositorio no contiene assets derivados de la
+# ROM". Estas reglas son lo que lo garantiza mecánicamente.
+# ---------------------------------------------------------------------------
+/reference/
+*.rm64blob
+*.z64
+*.n64
+*.v64
+/crates/rm64-math/generated/
+/tools/asset-extract/out/
+
+# Golden traces: los .inp (secuencias de entrada) SÍ se commitean — son entradas
+# propias del proyecto, no datos derivados. Los volcados de la referencia contra
+# los que se comparan también, porque son la especificación ejecutable en forma
+# de números y sin ellos M6 no es verificable por un tercero.
+!/tests/inputs/*.inp
+
+# ---------------------------------------------------------------------------
+.idea/
+.vscode/
+docs/
+docs/superpowers/
+# NOTA: `docs/` NO se ignora. Contiene OPEN-QUESTIONS.md y CAMERA-PARTITION.md,
+# que son el registro de decisiones del proyecto. En un proyecto cuya disciplina es
+# "mide, no asumas", excluir ese registro del control de versiones es lo contrario
+# de lo que se quiere: la mitad del valor esta en poder reconstruir POR QUE se
+# decidio cada cosa. Solo se ignora la salida DERIVADA (ver arriba).

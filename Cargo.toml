@@ -1,0 +1,84 @@
+# RM64 — workspace raíz
+#
+# Seis crates del núcleo + herramientas de PC. Ver Plan/ARCHITECTURE.md §2.
+#
+# `rm64-platform-esp` está FUERA de `default-members` a propósito: solo compila
+# para `xtensa-esp32s3-none-elf`, y meterlo en el conjunto por defecto rompería
+# `cargo test --workspace` en el host, que es el comando del DoD de M0.
+# Se construye explícitamente:
+#     cargo build -p rm64-platform-esp --target xtensa-esp32s3-none-elf
+#
+# El mismo patrón que EspressoOS aplica a su crate `bootloader`.
+[workspace]
+resolver = "2"
+members = [
+    "crates/rm64-math",
+    "crates/rm64-assets",
+    "crates/rm64-core",
+    "crates/rm64-render",
+    "crates/rm64-platform-esp",
+    "crates/rm64-platform-std",
+    "tools/lut-extract",
+    "tools/trace-diff",
+    "tools/asset-extract",
+]
+default-members = [
+    "crates/rm64-math",
+    "crates/rm64-assets",
+    "crates/rm64-core",
+    "crates/rm64-render",
+    "crates/rm64-platform-std",
+    "tools/lut-extract",
+    "tools/trace-diff",
+    "tools/asset-extract",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = ""
+
+[workspace.dependencies]
+rm64-math = { path = "crates/rm64-math" }
+rm64-assets = { path = "crates/rm64-assets" }
+rm64-core = { path = "crates/rm64-core" }
+rm64-render = { path = "crates/rm64-render" }
+# Solo para las herramientas de `tools/`, que pueden depender de cualquier cosa
+# (ARCHITECTURE §3 regla 5). Ninguna crate del núcleo la lista.
+rm64-platform-std = { path = "crates/rm64-platform-std" }
+
+# Único uso permitido de `unsafe` en rm64-assets: casts zero-copy.
+# Ver Plan/CODING_GUIDELINES.md §3.
+bytemuck = { version = "1.19", default-features = false }
+
+# ---------------------------------------------------------------------------
+# Perfiles — Plan/PERFORMANCE_GUIDE.md §9.
+#
+# `codegen-units = 1` NO es negociable: con más unidades el reordenamiento entre
+# builds hace irreproducibles tanto las mediciones como los golden traces, que es
+# el mecanismo central de validación del proyecto (§7 de CODING_GUIDELINES).
+#
+# `debug = true` en release no cuesta nada en runtime y es imprescindible para
+# diagnosticar las trampas de §4.1 (ventanas de registro) y §4.2 (IRAM) sobre el
+# desensamblado.
+#
+# NOTA sobre EspressoOS: su perfil de release usa `opt-level = "s"`, correcto para
+# un kernel donde manda el tamaño. Aquí manda la velocidad del rasterizador, así
+# que es `3`. No copiar el perfil del OS por inercia.
+# ---------------------------------------------------------------------------
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = true
+
+[profile.bench]
+inherits = "release"
+
+# Algo de optimización en dev: el target embebido se comporta mejor y entra en
+# memoria con -O, y los golden traces en debug tardarían de más sin esto.
+[profile.dev]
+opt-level = 1
+debug = true
+lto = false

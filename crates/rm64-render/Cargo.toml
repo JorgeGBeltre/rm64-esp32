@@ -1,0 +1,24 @@
+[package]
+name = "rm64-render"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Trait Renderer y rasterizador sort-middle por tiles"
+
+[dependencies]
+rm64-math.workspace = true
+# Arista propuesta (ver docs/OPEN-QUESTIONS.md): el renderizador necesita el
+# vocabulario de DrawList/Vertex/MaterialRef, que vive en rm64-assets porque
+# ARCHITECTURE.md §3 no deja que lo posea ni core ni render.
+rm64-assets.workspace = true
+# NO rm64-core. Prohibida por §3 regla 2: el rasterizador no debe conocer el
+# concepto de "Mario".
+
+[lints.rust]
+# Permitido en el hot path, y SOLO con justificación de perfil: cada bloque lleva
+# un `// SAFETY:` que justifica cada invariante más el número medido que lo motiva
+# (CODING_GUIDELINES §3). No hay ninguno todavía — llega en M9, después de medir.
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

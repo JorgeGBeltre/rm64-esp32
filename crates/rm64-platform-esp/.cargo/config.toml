@@ -1,0 +1,44 @@
+# Configuración del target Xtensa. Aplica solo cuando el cwd es este crate, o
+# cuando se pasa --manifest-path apuntando aquí (ver el alias `cargo esp`).
+#
+# Casi todo esto viene medido y depurado en EspressoOS; las notas explican por
+# qué cada flag existe, para no perderlas al copiar.
+
+[build]
+target = "xtensa-esp32s3-none-elf"
+rustflags = [
+  # Script de linker de ENTRADA de esp-hal (por chip): orquesta memory.x, alias.x,
+  # esp32s3.x, hal-defaults.x y rom-functions.x. esp-hal lo copia a OUT_DIR y añade
+  # el search path desde su build.rs, pero NO pasa el `-T`: hay que hacerlo aquí.
+  "-C", "link-arg=-Tlinkall.x",
+  # En Xtensa el linker es gcc; se le impide añadir su crt0/startfiles, porque el
+  # arranque lo proveen xtensa-lx-rt / esp-hal y no la libc del host.
+  "-C", "link-arg=-nostartfiles",
+  # NOTA — divergencia deliberada respecto a EspressoOS, que añade aquí
+  # `-C force-frame-pointers`. En un kernel eso compra backtraces fiables y no
+  # cuesta nada medible. Aquí el inner loop de spans es el hot path del proyecto
+  # entero (PERFORMANCE_GUIDE §5.3) y un prólogo de frame pointer por llamada
+  # trabaja en contra de §4.1. Si hiciera falta para depurar, se activa a mano en
+  # una build de diagnóstico, no en el perfil por defecto.
+]
+
+# El canal `esp` no trae `core` precompilado para este target (`rustup show` lista
+# `installed targets:` vacío), así que se compila desde fuente. Requiere el
+# componente `rust-src`, que rust-toolchain.toml ya declara.
+#
+# `compiler-builtins-mem` aporta las intrínsecas de memoria (memcpy/memset/memcmp)
+# que en bare-metal no vienen de ningún std precompilado; sin esto el enlazado
+# falla con símbolos `memcpy` indefinidos. Lección de EspressoOS, ahorra una tarde.
+#
+# SOLO `core`, SIN `alloc` — PERFORMANCE_GUIDE §9.1 lo especifica y el motivo es
+# ADR-012: el núcleo no tiene allocator. EspressoOS compila `["core", "alloc"]`
+# porque un kernel necesita heap; copiarlo aquí sería exactamente el "heredar por
+# inercia" que esa tabla advierte. Dejar `alloc` disponible no rompería nada por sí
+# mismo, pero hace que violar ADR-012 sea un `use alloc::` de distancia en lugar de
+# un error de compilación — y esa diferencia es todo el valor de la regla.
+[unstable]
+build-std = ["core"]
+build-std-features = ["compiler-builtins-mem"]
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor"

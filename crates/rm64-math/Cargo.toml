@@ -1,0 +1,61 @@
+[package]
+name = "rm64-math"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Aritmética de RM64: ángulos s16, vectores, matrices y LUTs trigonométricas"
+
+# ADR-020: `libm` permitido EXCLUSIVAMENTE para `sqrtf`.
+#
+# Es la única dependencia que este crate tendrá nunca, y el listón para añadir otra es
+# alto: la función debe estar **correctamente redondeada** por IEEE754, de modo que su
+# resultado sea único y toda implementación conforme dé los mismos bits. `sqrt` cumple;
+# `sin`, `cos`, `exp` y `log` NO, y por eso van por LUT extraída de la referencia
+# (ADR-014).
+#
+# `force-soft-floats` NO es opcional, y el motivo es la parte no obvia de esta decisión.
+#
+# Por defecto `libm::sqrtf` pasa por `select_implementation!`, que en x86-64 usa
+# `arch::x86::sqrtf` — `asm!("sqrtss")` — porque `sse2` es baseline, y en aarch64 usa
+# `fsqrt`. En Xtensa **no hay módulo de arquitectura**, así que cae a `generic::sqrt`.
+#
+# Consecuencia: sin esta feature, el host ejecuta la instrucción de FPU y el target
+# ejecuta software, y un test que compare `libm::sqrtf` contra `f32::sqrt` en x86-64
+# estaría comparando `sqrtss` consigo mismo. Tautológico: no diría nada sobre la ruta que
+# de verdad corre en el target. (Ese error se cometió y se corrigió aquí.)
+#
+# Con la feature activada, las TRES plataformas ejecutan `generic::sqrt`: el mismo código
+# fuente en todas. Eso es una garantía más fuerte que confiar en que dos implementaciones
+# distintas coincidan por ser `sqrt` correctamente redondeada — que lo es, pero ahora no
+# hace falta apoyarse en ello.
+#
+# El coste es una raíz software en PC y Pi. Irrelevante: PERFORMANCE_GUIDE §6 dice que el
+# rendimiento en esas plataformas no significa nada. En el target el coste es CERO, porque
+# Xtensa ya tomaba esa ruta.
+#
+# `default-features = false` quita la feature `arch`, que es la que habilita el dispatch.
+#
+# Verificado, no asumido: `tests/sqrt_conformance.rs` compara la ruta software contra la
+# instrucción de FPU, y hay un test que comprueba que `sqrtss` NO aparece en el binario
+# del test — si reapareciera, la evidencia volvería a ser tautológica.
+#
+# Cualquier otra entrada en esta sección viola la regla 4 del grafo de dependencias, y el
+# CI la rechaza comprobando que la lista es exactamente `libm`.
+[dependencies]
+libm = { version = "0.2", default-features = false, features = ["force-soft-floats"] }
+
+# build.rs solo usa std. Sin dependencias tampoco aquí: parsear tres arrays de C
+# no justifica arrastrar un crate, y una build-dependency es una dependencia que
+# alguien tendrá que auditar.
+[build-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+# Ruido a propósito: cada operación en coma flotante del núcleo debe ser
+# deliberada. Ver CODING_GUIDELINES.md §12. Se silencia por módulo con #[allow]
+# y un comentario, nunca globalmente.
+float_arithmetic = "warn"

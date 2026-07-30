@@ -1,0 +1,343 @@
+//! **Vocabulario de datos compartido.** Define qué es una malla, un material, un
+//! vértice y un comando de dibujo, y da acceso zero-copy al blob que los contiene. No
+//! conoce ni la lógica de juego ni el hardware.
+//!
+//! Esa carta es la de ADR-021, y sustituye a la anterior ("acceso a los assets"), que
+//! describía la mitad de su contenido.
+//!
+//! # Por qué el `DrawList` vive aquí
+//!
+//! ARCHITECTURE.md §3 fija dos reglas que, juntas, dejaban al `DrawList` sin dueño:
+//!
+//! 1. `rm64-core` **no** depende de `rm64-render` — emite un `DrawList`.
+//! 2. `rm64-render` **no** depende de `rm64-core` — consume un `DrawList`.
+//!
+//! Ambos necesitan el tipo y ninguno puede definirlo. El error de fondo era tratar el
+//! `DrawList` como una *salida* de la lógica de juego, cuando es un **contrato entre dos
+//! crates que no se conocen** — y un contrato no puede vivir en uno de los dos lados.
+//!
+//! Aquí es su sitio por definición, no por descarte: un `DrawList` es una lista de
+//! mallas y materiales, y las mallas y los materiales son parte de este vocabulario.
+//!
+//! La consecuencia aceptada es la arista `rm64-render → rm64-assets`, que **debe** estar
+//! en la verificación de CI del grafo. Si no, el grafo verificado y el grafo real
+//! divergen, que es peor que no verificar.
+//!
+//! # Quién conduce el bucle
+//!
+//! Ni el core ni el render: la capa de plataforma. Llama a `core.update()`, obtiene el
+//! `&DrawList` y se lo pasa al `Renderer`. Coherente con §3 regla 3.
+//!
+//! # Zero-copy
+//!
+//! El blob se lee con `bytemuck::from_bytes` sobre slices mapeados: en ESP32 desde
+//! flash XIP, en PC y Pi desde `mmap`. Si hubiera que deserializar en RAM, el
+//! presupuesto de ARCHITECTURE.md §4.1 deja de cerrar — no es una optimización, es
+//! la condición para que la memoria alcance.
+
+#![no_std]
+#![warn(missing_docs)]
+
+use bytemuck::{Pod, Zeroable};
+
+/// Devuelve el blob de assets como un slice.
+///
+/// Devuelve un slice y **no** un lector a propósito: obliga al acceso zero-copy por
+/// construcción. Un trait con `read(&mut buf)` permitiría deserializar en RAM, que
+/// es justo lo que el presupuesto no admite.
+///
+/// Congelado en M0. Modificarlo requiere un ADR (ARCHITECTURE.md §7).
+pub trait AssetSource {
+    /// El blob completo. En el target apunta a flash mapeada; en PC, a un `mmap`.
+    fn blob(&self) -> &[u8];
+}
+
+/// Vértice del formato propio: 16 bytes, alineado a 4.
+///
+/// Las display lists de la referencia se resuelven **offline** (ADR-009), así que
+/// aquí llegan mallas indexadas con materiales ya resueltos. En el target no hay
+/// intérprete de F3D.
+///
+/// # El relleno es explícito a propósito
+///
+/// ARCHITECTURE.md §6.1 describe el formato como
+/// `{ pos: [i16; 3], uv: [i16; 2], color: [u8; 4] }` y lo llama de 16 bytes, pero
+/// esos campos suman **14**: 6 + 4 + 4. Con alineación natural de `i16` el struct
+/// mediría 14 y quedaría alineado a 2.
+///
+/// Eso rompería dos cosas a la vez. El presupuesto de §4.1 cuenta 4k × 16 B = 64 KB
+/// para los vértices transformados, y §6.2 exige alineación a **4 bytes** para que
+/// el blob se pueda leer con `bytemuck::from_bytes` sobre un slice mapeado sin
+/// copia. Los dos bytes de relleno reconcilian las tres afirmaciones: 16 bytes,
+/// alineado a 4, y el presupuesto cuadra.
+///
+/// Declararlo explícitamente y no dejarlo al compilador es lo que hace que el
+/// layout sea idéntico en x86-64, aarch64 y Xtensa — condición para que el mismo
+/// blob sirva en las tres plataformas.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Vertex {
+    /// Posición en el espacio del modelo.
+    pub pos: [i16; 3],
+    /// Coordenadas de textura.
+    pub uv: [i16; 2],
+    /// Color/normal empaquetado, tal como lo usa el material resuelto.
+    pub color: [u8; 4],
+    /// Relleno explícito hasta 16 bytes. No lo lee nadie; existe para que el
+    /// tamaño y la alineación sean los que el presupuesto y el zero-copy asumen.
+    pub _pad: [u8; 2],
+}
+
+const _: () = assert!(
+    core::mem::size_of::<Vertex>() == 16,
+    "el formato de vértice de ARCHITECTURE.md §6.1 son 16 bytes; el presupuesto de \
+     vértices transformados de §4.1 (4k × 16 B = 64 KB) depende de este número"
+);
+
+const _: () = assert!(
+    core::mem::align_of::<Vertex>() == 4,
+    "el blob se lee con bytemuck sobre slices mapeados y §6.2 exige alineación a 4 \
+     bytes; con alineación 2 el cast zero-copy falla en tiempo de ejecución"
+);
+
+/// Índice de una malla dentro del blob.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Pod, Zeroable)]
+pub struct MeshRef(pub u16);
+
+/// Índice de un material dentro del blob.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Pod, Zeroable)]
+pub struct MaterialRef(pub u16);
+
+/// Capa de render, que determina el orden de dibujo.
+///
+/// Los ocho valores y su orden numérico son los de la referencia
+/// (`include/sm64.h:43-50`). No es una elección de diseño: el orden **es** la semántica
+/// de render del original, y renumerarlas cambiaría qué geometría tapa a qué otra.
+///
+/// El renderizador dibuja por capa creciente. Las tres primeras son opacas y pueden
+/// resolverse con Z-buffer en cualquier orden; de `Alpha` en adelante el orden importa,
+/// que es la razón por la que el `DrawList` conserva la capa en lugar de ordenar por
+/// profundidad (ADR-006 rechaza el painter's algorithm precisamente porque SM64 tiene
+/// geometría entrelazada).
+///
+/// `Force` va primero y se dibuja sin test de profundidad: es la que el original usa
+/// para lo que debe aparecer siempre.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum Layer {
+    /// Sin test de profundidad. Se dibuja siempre.
+    Force = 0,
+    /// Opaca.
+    #[default]
+    Opaque = 1,
+    /// Opaca, decal sobre otra superficie.
+    OpaqueDecal = 2,
+    /// Opaca, interpenetrante.
+    OpaqueInter = 3,
+    /// Con test de alpha (recortada, sin mezcla).
+    Alpha = 4,
+    /// Translúcida, con mezcla.
+    Transparent = 5,
+    /// Translúcida, decal.
+    TransparentDecal = 6,
+    /// Translúcida, interpenetrante.
+    TransparentInter = 7,
+}
+
+impl Layer {
+    /// Número de capas.
+    pub const COUNT: usize = 8;
+
+    /// Si la capa necesita mezcla alpha.
+    ///
+    /// A partir de `Alpha` el orden de dibujo dentro de la capa deja de ser indiferente,
+    /// y el rasterizador no puede apoyarse solo en el Z-buffer.
+    #[must_use]
+    pub fn needs_blending(self) -> bool {
+        (self as u8) >= (Self::Alpha as u8)
+    }
+}
+
+/// Una orden de dibujo: una malla con su transformada y su material.
+///
+/// Datos planos, sin punteros a recursos gráficos. Eso es lo que permite que el
+/// mismo `DrawList` alimente al rasterizador software y al backend GL, y lo que lo
+/// hace trivialmente enviable por la cola SPSC entre cores (ADR-017).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DrawCmd {
+    /// Transformada modelo→mundo, en orden de filas.
+    pub transform: [[f32; 4]; 4],
+    /// Malla a dibujar.
+    pub mesh: MeshRef,
+    /// Material con el que dibujarla.
+    pub material: MaterialRef,
+    /// Habitación a la que pertenece, para el culling por habitación — el nivel de
+    /// culling más barato y más efectivo (ARCHITECTURE.md §4.3).
+    pub room: u16,
+    /// Capa de render. Determina el orden de dibujo.
+    pub layer: Layer,
+    /// Relleno explícito para que el layout sea estable entre plataformas.
+    pub _pad: u8,
+}
+
+/// Órdenes de dibujo de un frame.
+///
+/// Capacidad fija: cero asignación dinámica durante el frame (ADR-012). Al llenarse
+/// **descarta de forma determinista y documentada** — no crece y no entra en pánico
+/// en release (CODING_GUIDELINES §4).
+#[derive(Clone)]
+pub struct DrawList {
+    cmds: [DrawCmd; Self::CAPACITY],
+    len: usize,
+    dropped: u32,
+}
+
+impl DrawList {
+    /// Máximo de órdenes por frame.
+    ///
+    /// Deriva del presupuesto de triángulos visibles de ARCHITECTURE.md §4.1: 1200
+    /// triángulos tras culling reparten entre bastantes menos mallas, porque una
+    /// malla aporta decenas de triángulos. 512 da margen sobrado sin que el array
+    /// pese: 512 × 80 B ≈ 40 KB.
+    pub const CAPACITY: usize = 512;
+
+    /// Lista vacía.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cmds: [DrawCmd {
+                transform: [[0.0f32; 4]; 4],
+                mesh: MeshRef(0),
+                material: MaterialRef(0),
+                room: 0,
+                layer: Layer::Opaque,
+                _pad: 0,
+            }; Self::CAPACITY],
+            len: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Vacía la lista sin tocar la memoria. Se llama al inicio de cada frame.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.dropped = 0;
+    }
+
+    /// Añade una orden. Si la lista está llena, la descarta y lo contabiliza.
+    ///
+    /// Descartar en silencio sería un bug invisible; el contador es lo que hace que
+    /// el desbordamiento aparezca en el volcado del profiler
+    /// (PERFORMANCE_GUIDE.md §3.3) en lugar de manifestarse como geometría que
+    /// parpadea sin explicación.
+    pub fn push(&mut self, cmd: DrawCmd) {
+        if self.len < Self::CAPACITY {
+            self.cmds[self.len] = cmd;
+            self.len += 1;
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    /// Las órdenes acumuladas.
+    #[must_use]
+    pub fn cmds(&self) -> &[DrawCmd] {
+        &self.cmds[..self.len]
+    }
+
+    /// Órdenes descartadas por desbordamiento en este frame.
+    #[must_use]
+    pub fn dropped(&self) -> u32 {
+        self.dropped
+    }
+}
+
+impl Default for DrawList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd() -> DrawCmd {
+        DrawCmd {
+            transform: [[0.0f32; 4]; 4],
+            mesh: MeshRef(1),
+            material: MaterialRef(2),
+            room: 3,
+            layer: Layer::Opaque,
+            _pad: 0,
+        }
+    }
+
+    /// El orden numérico de las capas es el de `include/sm64.h:43-50`. Renumerarlas
+    /// cambiaría qué geometría tapa a qué otra, así que el test lo fija.
+    #[test]
+    fn el_orden_de_las_capas_es_el_de_la_referencia() {
+        assert_eq!(Layer::Force as u8, 0);
+        assert_eq!(Layer::Opaque as u8, 1);
+        assert_eq!(Layer::OpaqueDecal as u8, 2);
+        assert_eq!(Layer::OpaqueInter as u8, 3);
+        assert_eq!(Layer::Alpha as u8, 4);
+        assert_eq!(Layer::Transparent as u8, 5);
+        assert_eq!(Layer::TransparentDecal as u8, 6);
+        assert_eq!(Layer::TransparentInter as u8, 7);
+        assert_eq!(Layer::COUNT, 8);
+    }
+
+    /// La frontera entre opaco y mezclado cae en `Alpha`: de ahí en adelante el Z-buffer
+    /// solo no basta y el orden dentro de la capa importa.
+    #[test]
+    fn la_mezcla_empieza_en_alpha() {
+        assert!(!Layer::Force.needs_blending());
+        assert!(!Layer::Opaque.needs_blending());
+        assert!(!Layer::OpaqueInter.needs_blending());
+        assert!(Layer::Alpha.needs_blending());
+        assert!(Layer::TransparentInter.needs_blending());
+    }
+
+    /// Las capas se ordenan por su valor numérico, que es el orden de dibujo.
+    #[test]
+    fn las_capas_se_ordenan_por_orden_de_dibujo() {
+        assert!(Layer::Force < Layer::Opaque);
+        assert!(Layer::Opaque < Layer::Alpha);
+        assert!(Layer::Alpha < Layer::TransparentInter);
+    }
+
+    #[test]
+    fn push_acumula() {
+        let mut l = DrawList::new();
+        l.push(cmd());
+        assert_eq!(l.cmds().len(), 1);
+        assert_eq!(l.dropped(), 0);
+    }
+
+    /// El desbordamiento no entra en pánico y se contabiliza. Esto es el
+    /// comportamiento que CODING_GUIDELINES §4 exige que sea determinista.
+    #[test]
+    fn desbordar_descarta_y_cuenta() {
+        let mut l = DrawList::new();
+        for _ in 0..DrawList::CAPACITY + 7 {
+            l.push(cmd());
+        }
+        assert_eq!(l.cmds().len(), DrawList::CAPACITY);
+        assert_eq!(l.dropped(), 7);
+    }
+
+    #[test]
+    fn clear_resetea_el_contador() {
+        let mut l = DrawList::new();
+        for _ in 0..DrawList::CAPACITY + 1 {
+            l.push(cmd());
+        }
+        l.clear();
+        assert_eq!(l.cmds().len(), 0);
+        assert_eq!(l.dropped(), 0);
+    }
+}

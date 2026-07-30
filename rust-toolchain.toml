@@ -1,0 +1,18 @@
+# Toolchain de Espressif para Xtensa, instalado con `espup install`.
+#
+# El canal "esp" es un fork de rustc/LLVM con soporte del target Xtensa, que NO
+# está en el upstream de Rust. Es un rustc completo, así que sirve también para
+# compilar y testear en el host — que es donde vive el desarrollo del núcleo
+# (ADR-001) — y para cruzar a aarch64 (la Pi).
+#
+# `rust-src` es obligatorio: el canal esp no trae `core`/`alloc` precompilados
+# para xtensa, así que se compilan desde fuente vía build-std. Ver
+# crates/rm64-platform-esp/.cargo/config.toml.
+#
+# `asm_experimental_arch` (nightly feature, no un componente) lo necesita el
+# `asm!` de Xtensa, que a su vez lo necesita el profiler `CCOUNT` de
+# PERFORMANCE_GUIDE §3.1. El canal esp lo permite; el stable upstream no.
+[toolchain]
+channel = "esp"
+components = ["rust-src", "rustfmt", "clippy"]
+targets = ["aarch64-unknown-linux-gnu"]

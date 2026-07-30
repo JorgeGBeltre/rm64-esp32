@@ -1,0 +1,35 @@
+# Configuración del workspace para las plataformas de DESARROLLO (host y Pi).
+#
+# Deliberadamente NO define `[build] target` ni `[unstable] build-std`:
+#
+#  - Sin `target`, `cargo test --workspace` corre en el host, que es el comando
+#    del Definition of Done de M0.
+#  - `[unstable] build-std` es una clave GLOBAL, no por target. Si viviera aquí,
+#    los builds de host intentarían recompilar `core`/`alloc` desde fuente y
+#    fallarían. Vive únicamente en crates/rm64-platform-esp/.cargo/config.toml,
+#    que cargo aplica cuando el cwd es ese directorio.
+#
+# Por eso el target del ESP32 se construye desde DENTRO de su crate:
+#     cd crates/rm64-platform-esp && cargo build --release
+# o con el alias:
+#     cargo esp
+
+[alias]
+# Atajos de las tres plataformas. `xtask`-lite: nada de scripts, solo cargo.
+esp = "build --release --manifest-path crates/rm64-platform-esp/Cargo.toml --target xtensa-esp32s3-none-elf"
+pi = "build --release --target aarch64-unknown-linux-gnu -p rm64-platform-std"
+# Verificación del grafo de dependencias de ARCHITECTURE.md §3.
+graph = "tree --workspace --edges normal"
+
+[target.aarch64-unknown-linux-gnu]
+# Requiere el cross-linker instalado (paquete gcc-aarch64-linux-gnu en Debian).
+linker = "aarch64-linux-gnu-gcc"
+
+[env]
+# Ruta a la descompilación de referencia, usada por los build.rs de extracción
+# de LUTs y por asset-extract. Es la ÚNICA vía por la que datos derivados de la
+# referencia entran al build. Ver ARCHITECTURE.md §6.3.
+#
+# `relative = true` la resuelve contra la raíz del workspace, así que el default
+# apunta al `sm64/` que vive junto a este directorio.
+RM64_DECOMP = { value = "../sm64", relative = true, force = false }
