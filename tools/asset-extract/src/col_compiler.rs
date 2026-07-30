@@ -4,8 +4,11 @@
 
 #![allow(dead_code)]
 
-/// Triángulo 3D extraído del archivo de colisiones de la referencia.
-#[derive(Clone, Copy, Debug)]
+use bytemuck::{Pod, Zeroable};
+
+/// Triángulo 3D extraído del archivo de colisiones de la referencia (alineado a 4 bytes).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct ExtractedSurface {
     /// Vértice 0 (x, y, z).
     pub v0: [f32; 3],
@@ -15,6 +18,8 @@ pub struct ExtractedSurface {
     pub v2: [f32; 3],
     /// Tipo de superficie (0 = default, 1 = slippery, etc.)
     pub surface_type: u8,
+    /// Relleno de alineación.
+    pub _pad: [u8; 3],
 }
 
 /// Compilador de colisiones de niveles.
@@ -73,6 +78,7 @@ impl CollisionCompiler {
                                     v1: vertices[i1],
                                     v2: vertices[i2],
                                     surface_type: current_type,
+                                    _pad: [0; 3],
                                 });
                             }
                         }

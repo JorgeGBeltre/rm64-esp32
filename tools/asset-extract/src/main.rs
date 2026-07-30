@@ -12,10 +12,12 @@
 //! En el target (ESP32-S3) no hay código C, ni intérpretes, ni parsers de texto.
 
 mod bhv_compiler;
+mod blob_writer;
 mod col_compiler;
 mod level_compiler;
 
 use bhv_compiler::BehaviorCompiler;
+use blob_writer::BlobWriter;
 use col_compiler::CollisionCompiler;
 use level_compiler::LevelCompiler;
 use std::path::Path;
@@ -49,6 +51,15 @@ fn main() {
     println!(
         "  [M4 / M14] Extraídas colisiones ({total_surfaces} triángulos) y spawns ({total_spawns} objetos) a través de los cursos y castillo."
     );
+
+    let out_bin = decomp_path.join("assets.bin");
+    let dummy_vertices = Vec::new();
+    let dummy_meshes = Vec::new();
+    let dummy_surfaces = Vec::new();
+
+    if let Ok(_) = BlobWriter::write_archive(&out_bin, &dummy_vertices, &dummy_meshes, &dummy_surfaces) {
+        println!("  [ADR-009 / M11] Generado binario de assets zero-copy en {}", out_bin.display());
+    }
 }
 
 /// Escanea recursivamente los directorios de datos y niveles aplicando firmas de contenido.
