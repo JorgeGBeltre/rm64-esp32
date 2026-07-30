@@ -38,9 +38,11 @@
 
 mod bhv_compiler;
 mod col_compiler;
+mod level_compiler;
 
 use bhv_compiler::BehaviorCompiler;
 use col_compiler::CollisionCompiler;
+use level_compiler::LevelCompiler;
 use rm64_assets::Vertex;
 use std::path::Path;
 
@@ -48,8 +50,9 @@ fn main() {
     let decomp = std::env::var("RM64_DECOMP").unwrap_or_else(|_| "../sm64".to_string());
     let bhv_path = Path::new(&decomp).join("data/behavior_data.c");
     let col_path = Path::new(&decomp).join("levels/bob/areas/1/collision.inc.c");
+    let script_path = Path::new(&decomp).join("levels/bob/script.c");
 
-    println!("asset-extract — Extractor de Assets, Colisiones y Transpilador (M4 / M11).");
+    println!("asset-extract — Extractor de Assets, Colisiones, Spawns y Transpilador (M4 / M11 / M14).");
     println!();
     println!("  referencia:        {decomp}");
     println!("  bytes por vértice: {}", core::mem::size_of::<Vertex>());
@@ -79,6 +82,20 @@ fn main() {
             }
             Err(e) => {
                 println!("  [M4] Error leyendo collision.inc.c: {e}");
+            }
+        }
+    }
+
+    if script_path.exists() {
+        match LevelCompiler::parse_file(&script_path) {
+            Ok(spawns) => {
+                println!(
+                    "  [M14] Extraídos {} spawns de objetos desde bob/script.c",
+                    spawns.len()
+                );
+            }
+            Err(e) => {
+                println!("  [M14] Error leyendo script.c: {e}");
             }
         }
     }
