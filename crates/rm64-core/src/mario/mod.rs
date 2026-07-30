@@ -2,6 +2,8 @@
 //!
 //! Reimplementación determinista en `no_std` de `mario.c` y `mario_step.c` de SM64.
 
+#![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
+
 use crate::collision::SpatialCollisionGrid;
 use crate::ControllerState;
 use rm64_math::{atan2s, Angle, Vec3f};

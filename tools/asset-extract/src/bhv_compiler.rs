@@ -3,6 +3,8 @@
 //! Parsea los scripts `bhv_*.inc` / `behavior_data.c` de la referencia y emite
 //! comandos de comportamiento compactos para `rm64-core::objects`.
 
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::Path;
 

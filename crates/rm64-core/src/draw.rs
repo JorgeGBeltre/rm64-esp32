@@ -2,6 +2,8 @@
 //!
 //! Emite órdenes de dibujo planos (ADR-005 y ADR-021) sin depender del backend.
 
+#![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
+
 use crate::camera::Camera;
 use crate::mario::MarioState;
 use crate::objects::ObjectPool;
@@ -12,7 +14,6 @@ pub struct FrameDrawListBuilder;
 
 impl FrameDrawListBuilder {
     /// Construye la `DrawList` correspondiente al estado actual del frame.
-    #[must_use]
     pub fn build(
         mario: &MarioState,
         camera: &Camera,
@@ -40,7 +41,7 @@ impl FrameDrawListBuilder {
 
         target_list.push(DrawCmd {
             transform: mv_matrix,
-            mesh: MeshRef(1),     // Malla de Mario por defecto
+            mesh: MeshRef(1), // Malla de Mario por defecto
             material: MaterialRef(1),
             room: 0,
             layer: Layer::Opaque,
@@ -74,10 +75,8 @@ fn multiply_mat4(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut out = [[0.0f32; 4]; 4];
     for r in 0..4 {
         for c in 0..4 {
-            out[r][c] = a[r][0] * b[0][c]
-                + a[r][1] * b[1][c]
-                + a[r][2] * b[2][c]
-                + a[r][3] * b[3][c];
+            out[r][c] =
+                a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
         }
     }
     out

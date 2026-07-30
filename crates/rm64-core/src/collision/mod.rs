@@ -2,6 +2,8 @@
 //!
 //! Reimplementación determinista en `no_std` del sistema de colisión triangular de SM64.
 
+#![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
+
 use rm64_math::Vec3f;
 
 /// Tipo de superficie (suelo, pared, techo, tipo de terreno).

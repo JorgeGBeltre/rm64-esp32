@@ -21,7 +21,10 @@ unsafe impl Sync for DualCoreFrameQueue {}
 impl Default for DualCoreFrameQueue {
     fn default() -> Self {
         Self {
-            buffers: [UnsafeCell::new(DrawList::new()), UnsafeCell::new(DrawList::new())],
+            buffers: [
+                UnsafeCell::new(DrawList::new()),
+                UnsafeCell::new(DrawList::new()),
+            ],
             read_index: AtomicU32::new(0),
             write_index: AtomicU32::new(0),
         }

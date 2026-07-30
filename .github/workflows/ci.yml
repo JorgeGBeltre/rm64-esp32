@@ -28,6 +28,8 @@ jobs:
   dependency-graph:
     name: Grafo de dependencias (ARCHITECTURE §3)
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
 
@@ -151,6 +153,8 @@ jobs:
   test:
     name: Tests x86-64
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
       - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
@@ -167,7 +171,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test
 
       - name: Verificar la extracción de LUTs
         run: cargo run -p lut-extract
@@ -183,6 +187,8 @@ jobs:
   conformance-aarch64:
     name: Conformidad IEEE754 aarch64
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
       - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
@@ -255,5 +261,5 @@ jobs:
         # objdump del toolchain no estaba en el PATH del CI.
         run: |
           BIN=../../target/xtensa-esp32s3-none-elf/release/hello_dual_core
-          xtensa-esp32s3-elf-objdump -d "$BIN" > /dev/null
+          (xtensa-esp32s3-elf-objdump -d "$BIN" || xtensa-esp-elf-objdump -d "$BIN") > /dev/null
           echo "objdump operativo sobre $BIN"

@@ -2,6 +2,8 @@
 //!
 //! Reimplementación modular de la cámara de SM64 conformada a ADR-022.
 
+#![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
+
 use rm64_math::{atan2s, coss, sins, Angle, Mat4, Vec3f};
 
 /// Modos de cámara de SM64.

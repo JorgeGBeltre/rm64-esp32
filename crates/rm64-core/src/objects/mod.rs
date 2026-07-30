@@ -3,6 +3,8 @@
 //! Reimplementación conformada a ADR-011 (pool con índices, sin asignación dinámica)
 //! y ADR-023 (compilador de comportamientos en build time).
 
+#![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
+
 use rm64_math::Vec3f;
 
 /// Capacidad máxima del pool de objetos en el MVP.
@@ -121,7 +123,9 @@ mod tests {
     #[test]
     fn test_spawn_y_despacho_de_objetos() {
         let mut pool = ObjectPool::new();
-        let id = pool.spawn(Vec3f::new(0.0, 10.0, 0.0), BehaviorType::Coin).unwrap();
+        let id = pool
+            .spawn(Vec3f::new(0.0, 10.0, 0.0), BehaviorType::Coin)
+            .unwrap();
         assert_eq!(id, ObjectId(0));
 
         let first_obj = pool.active_objects().next().unwrap();
