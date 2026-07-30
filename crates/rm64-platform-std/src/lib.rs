@@ -38,6 +38,8 @@
 
 #![warn(missing_docs)]
 
+pub mod runner;
 pub mod trace;
 
+pub use runner::HostRunner;
 pub use trace::{trace_to_bytes, TraceWriter};
