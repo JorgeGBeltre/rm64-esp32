@@ -8,6 +8,7 @@ description = "El juego: física, colisión, animación, cámara y objetos"
 [dependencies]
 rm64-math.workspace = true
 rm64-assets.workspace = true
+bytemuck = { workspace = true }
 libm = "0.2.11"
 # NO rm64-render. Esa arista está prohibida por ARCHITECTURE.md §3 regla 1 y CI la
 # verifica. Este crate emite un DrawList y no sabe quién lo consume.
