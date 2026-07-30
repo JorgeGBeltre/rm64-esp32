@@ -75,7 +75,9 @@ impl AudioEngine {
                     SoundEffect::MarioJump => {
                         // Onda cuadrada modulada en tono ascendente
                         let freq = 300.0 + (self.sfx_phase as f32 * 2.0);
-                        if ((self.sfx_phase as f32 * freq / self.sample_rate as f32) as u32) % 2 == 0 {
+                        if ((self.sfx_phase as f32 * freq / self.sample_rate as f32) as u32)
+                            .is_multiple_of(2)
+                        {
                             4000
                         } else {
                             -4000
@@ -84,7 +86,9 @@ impl AudioEngine {
                     SoundEffect::Coin => {
                         // Tono doble tipo moneda (987 Hz y 1318 Hz)
                         let freq = if self.sfx_phase < 1500 { 987.0 } else { 1318.0 };
-                        if ((self.sfx_phase as f32 * freq / self.sample_rate as f32) as u32) % 2 == 0 {
+                        if ((self.sfx_phase as f32 * freq / self.sample_rate as f32) as u32)
+                            .is_multiple_of(2)
+                        {
                             6000
                         } else {
                             -6000
