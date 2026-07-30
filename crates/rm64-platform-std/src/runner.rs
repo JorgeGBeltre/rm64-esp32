@@ -181,3 +181,151 @@ mod tests {
         assert!(runner.mario.pos.z > 0.0 || runner.mario.pos.x != 0.0);
     }
 }
+
+#[cfg(test)]
+mod tests_cableado {
+    use super::*;
+    use rm64_core::collision::SurfaceType;
+
+    /// Nivel de prueba con suelo y una pared frontal en Z = 500.
+    fn con_pared() -> HostRunner {
+        let mut r = HostRunner::new();
+        r.level_surfaces = [Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        )];
+        r
+    }
+
+    /// **El bucle real ejecuta los cuartos de paso.**
+    ///
+    /// Antes de cablearlos, `step` integraba con `pos += vel` y pegaba la Y al suelo. Con
+    /// los cuartos de paso, la posición la escribe `perform_ground_step`, que consulta
+    /// suelo, techo y paredes cuatro veces por frame.
+    ///
+    /// La señal observable es que Mario queda **pegado a la altura del suelo** aunque
+    /// empiece por encima: eso lo hace la rama de tierra del cuarto de paso, no la
+    /// integración vieja.
+    #[test]
+    fn el_bucle_pega_a_mario_al_suelo_mediante_el_paso_de_tierra() {
+        let mut r = con_pared();
+        r.mario.pos = Vec3f::new(0.0, 40.0, 0.0);
+
+        r.step_simulation(ControllerState {
+            stick_y: 40,
+            ..ControllerState::NEUTRAL
+        });
+
+        assert_eq!(
+            r.mario.pos.y, 0.0,
+            "el paso de tierra debería pegar la Y al suelo"
+        );
+    }
+
+    /// El estado de colisión nuevo llega a `MarioState`.
+    ///
+    /// `floor` y `floor_normal_y` no existían antes de este cableado. Que estén poblados
+    /// tras un frame demuestra que el paso los escribe de vuelta.
+    #[test]
+    fn el_paso_devuelve_el_estado_de_colision() {
+        let mut r = con_pared();
+
+        r.step_simulation(ControllerState::NEUTRAL);
+
+        assert!(r.mario.floor.is_some(), "debería haber suelo identificado");
+        assert_eq!(r.mario.floor_normal_y, 1.0, "el suelo de prueba es plano");
+    }
+
+    /// Sin suelo bajo los pies, Mario se queda quieto.
+    ///
+    /// **No es un hueco: es el comportamiento de la referencia.** La versión anterior de
+    /// este comentario decía que Mario se quedaba quieto porque faltaba la capa de
+    /// acciones, y que al llegar habría que actualizarlo. La capa ya llegó, y resultó que
+    /// la conclusión era otra: `execute_mario_action` sale en cuanto el suelo es nulo,
+    /// **antes** de despachar ninguna acción. Caerse del mapa congela a Mario hasta que el
+    /// código de fuera de límites actúa; nunca lo manda a caída libre.
+    ///
+    /// Ese retorno temprano es lo que permite que el resto del código use el suelo sin
+    /// comprobarlo, y por eso el paso de tierra puede asumir que existe.
+    #[test]
+    fn sin_suelo_mario_se_queda_quieto_por_estar_fuera_de_limites() {
+        let mut r = HostRunner::new();
+        r.level_surfaces = [Surface::from_f32(
+            // Suelo lejano: Mario arranca fuera de él.
+            Vec3f::new(9000.0, 0.0, 9000.0),
+            Vec3f::new(9000.0, 0.0, 9500.0),
+            Vec3f::new(9500.0, 0.0, 9000.0),
+            SurfaceType::Default,
+        )];
+
+        let antes = r.mario.pos;
+        r.step_simulation(ControllerState::NEUTRAL);
+
+        assert_eq!(
+            r.mario.action,
+            rm64_core::mario::actions::ACT_IDLE,
+            "fuera de límites no se despacha ninguna acción, así que sigue en reposo"
+        );
+        assert_eq!(
+            r.mario.pos, antes,
+            "y como no se despacha nada, tampoco se mueve"
+        );
+    }
+
+    /// La gravedad del módulo real actúa en el aire.
+    ///
+    /// Antes había un `-4.0` escrito a mano en `step_airborne`; ahora sale de
+    /// `apply_gravity`, con sus ocho ramas. Con la acción de caída libre y sin nada más, la
+    /// rama que aplica es la por defecto.
+    #[test]
+    fn la_gravedad_real_actua_en_el_aire() {
+        let mut r = con_pared();
+        r.mario.pos = Vec3f::new(0.0, 1000.0, 0.0);
+        r.mario.set_action(rm64_core::mario::actions::ACT_FREEFALL);
+        r.mario.vel.y = 0.0;
+
+        r.step_simulation(ControllerState::NEUTRAL);
+
+        assert_eq!(r.mario.vel.y, -4.0, "la rama por defecto resta 4");
+    }
+
+    /// Varios frames en el aire caen de forma acumulativa y acaban aterrizando.
+    #[test]
+    fn cayendo_desde_alto_acaba_aterrizando() {
+        let mut r = con_pared();
+        r.mario.pos = Vec3f::new(0.0, 800.0, 0.0);
+        r.mario.set_action(rm64_core::mario::actions::ACT_FREEFALL);
+
+        for _ in 0..120 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+
+        assert_eq!(r.mario.pos.y, 0.0, "debería haber aterrizado en el suelo");
+    }
+
+    /// La simulación sigue siendo determinista tras el cableado.
+    ///
+    /// Es la propiedad que sostiene los golden traces, y el cableado es justo el cambio que
+    /// podría haberla roto.
+    #[test]
+    fn el_bucle_cableado_sigue_siendo_determinista() {
+        let entrada = ControllerState {
+            stick_y: 60,
+            ..ControllerState::NEUTRAL
+        };
+
+        let mut a = con_pared();
+        let mut b = con_pared();
+
+        for _ in 0..200 {
+            a.step_simulation(entrada);
+            b.step_simulation(entrada);
+        }
+
+        assert_eq!(a.mario.pos, b.mario.pos);
+        assert_eq!(a.mario.vel, b.mario.vel);
+        assert_eq!(a.mario.action, b.mario.action);
+    }
+}

@@ -6,6 +6,9 @@
 
 use rm64_math::{atan2s, coss, sins, Angle, Mat4, Vec3f};
 
+/// Media vuelta en el sistema de ángulos s16. Ver ADR-014.
+const HALF_TURN: i16 = i16::MIN; // 0x8000
+
 /// Modos de cámara de SM64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CameraMode {
@@ -25,7 +28,18 @@ pub struct Camera {
     pub pos: Vec3f,
     /// Punto de enfoque (target / objetivo).
     pub focus: Vec3f,
-    /// Ángulo de guiñada (yaw).
+    /// Ángulo de guiñada (yaw), **del enfoque hacia la cámara**.
+    ///
+    /// El sentido importa y es fácil de invertir: apunta de Mario **hacia** la cámara, no
+    /// hacia donde la cámara mira. Con la cámara detrás de Mario vale su rumbo más media
+    /// vuelta.
+    ///
+    /// Es la convención de la referencia (`camera.c:3433`, `calculate_yaw(c->focus,
+    /// c->pos)`), y no es un capricho: el rumbo pretendido se calcula sumando este ángulo
+    /// al del stick, y ese cálculo solo sale bien con este sentido. Guardar aquí hacia
+    /// dónde mira la cámara invierte los controles — y lo hace en silencio, porque a la
+    /// vez el ángulo del stick suele estar invertido también y los dos errores se cancelan
+    /// hasta que alguien arregla uno solo.
     pub yaw: Angle,
     /// Ángulo de inclinación (pitch).
     pub pitch: Angle,
@@ -37,10 +51,14 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
+        // El estado inicial es el mismo que produce `update` con Mario en el origen
+        // mirando a +Z. Antes la cámara arrancaba en +Z —es decir, DELANTE de Mario— con
+        // guiñada cero, y eso no es una posición que el modo radial genere nunca: el primer
+        // frame salía con los controles espejados respecto a todos los demás.
         Self {
-            pos: Vec3f::new(0.0, 500.0, 1000.0),
-            focus: Vec3f::ZERO,
-            yaw: Angle::ZERO,
+            pos: Vec3f::new(0.0, 420.0, -800.0),
+            focus: Vec3f::new(0.0, 120.0, 0.0),
+            yaw: Angle(HALF_TURN),
             pitch: Angle::ZERO,
             distance: 800.0,
             mode: CameraMode::LakituRadial,
@@ -55,6 +73,16 @@ impl Camera {
         Self::default()
     }
 
+    /// Guiñada del enfoque hacia la cámara.
+    ///
+    /// Equivalente a `calculate_yaw(focus, pos)` (`camera.c:3433`). El orden de argumentos
+    /// de `atan2s` es `(z, x)` — invertirlo espeja el ángulo respecto a la diagonal, que no
+    /// es lo mismo que girarlo, así que el error no se nota en los ejes y sí en diagonal.
+    #[must_use]
+    fn yaw_hacia_camara(focus: Vec3f, pos: Vec3f) -> Angle {
+        Angle(atan2s(pos.z - focus.z, pos.x - focus.x))
+    }
+
     /// Actualiza la posición de la cámara según el estado de Mario.
     pub fn update(&mut self, mario_pos: Vec3f, mario_face_yaw: Angle) {
         match self.mode {
@@ -62,28 +90,31 @@ impl Camera {
                 // Enfoque a Mario con offset de altura
                 self.focus = mario_pos + Vec3f::new(0.0, 120.0, 0.0);
 
-                // La cámara sigue suavemente detrás del ángulo de Mario
-                self.yaw = mario_face_yaw;
-
-                let sin_y = sins(self.yaw.0);
-                let cos_y = coss(self.yaw.0);
+                // La cámara se coloca detrás del rumbo de Mario.
+                let sin_y = sins(mario_face_yaw.0);
+                let cos_y = coss(mario_face_yaw.0);
                 let cam_x = self.focus.x - self.distance * sin_y;
                 let cam_z = self.focus.z - self.distance * cos_y;
                 let cam_y = self.focus.y + 300.0;
 
                 self.pos = Vec3f::new(cam_x, cam_y, cam_z);
+
+                // Media vuelta sobre el rumbo de Mario, que es exactamente lo que da
+                // `calculate_yaw(focus, pos)` con la cámara colocada detrás. Se pone
+                // directo en vez de recalcularlo desde la posición para no pasar por la
+                // LUT dos veces y arrastrar el error de ida y vuelta.
+                self.yaw = mario_face_yaw.wrapping_add(Angle(HALF_TURN));
             }
             CameraMode::Fixed => {
                 self.focus = mario_pos;
-                let dir = self.focus - self.pos;
-                self.yaw = Angle(atan2s(dir.x, dir.z));
+                self.yaw = Self::yaw_hacia_camara(self.focus, self.pos);
             }
             CameraMode::FirstPerson => {
                 self.pos = mario_pos + Vec3f::new(0.0, 140.0, 0.0);
-                self.yaw = mario_face_yaw;
-                let sin_y = sins(self.yaw.0);
-                let cos_y = coss(self.yaw.0);
+                let sin_y = sins(mario_face_yaw.0);
+                let cos_y = coss(mario_face_yaw.0);
                 self.focus = self.pos + Vec3f::new(sin_y * 100.0, 0.0, cos_y * 100.0);
+                self.yaw = mario_face_yaw.wrapping_add(Angle(HALF_TURN));
             }
         }
     }
