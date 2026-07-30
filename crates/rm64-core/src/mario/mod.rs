@@ -64,18 +64,32 @@ pub mod actions {
     // Acciones Aéreas
     /// Salto simple.
     pub const ACT_JUMP: u32 = 0x0300_0880;
-    /// Salto doble.
+    /// Doble salto.
     pub const ACT_DOUBLE_JUMP: u32 = 0x0300_0881;
-    /// Salto triple.
+    /// Triple salto.
     pub const ACT_TRIPLE_JUMP: u32 = 0x0300_0882;
-    /// Salto mortal atrás (Backflip).
-    pub const ACT_BACKFLIP: u32 = 0x0300_088D;
-    /// Caída libre.
-    pub const ACT_FREEFALL: u32 = 0x0100_088C;
-    /// Salto lateral (Side flip).
-    pub const ACT_SIDE_FLIP: u32 = 0x0100_0877;
+    /// Salto de pared (Wall kick).
+    pub const ACT_WALL_KICK_AIR: u32 = 0x0300_0886;
     /// Salto largo (Long jump).
     pub const ACT_LONG_JUMP: u32 = 0x0300_0888;
+    /// Salto mortal hacia atrás (Backflip).
+    pub const ACT_BACKFLIP: u32 = 0x0300_088D;
+    /// Salto lateral (Sideflip).
+    pub const ACT_SIDE_FLIP: u32 = 0x0300_0887;
+    /// Caída libre.
+    pub const ACT_FREEFALL: u32 = 0x0100_088C;
+    /// Pisotón en el aire (Ground Pound).
+    pub const ACT_GROUND_POUND: u32 = 0x0080_08A9;
+    /// Planchazo / Tirarse de cabeza (Dive).
+    pub const ACT_DIVE: u32 = 0x0188_088E;
+
+    // Acciones Acuáticas
+    /// Flotar en el agua.
+    pub const ACT_WATER_IDLE: u32 = 0x3800_00C1;
+    /// Nadar estático / brazada.
+    pub const ACT_SWIMMING_ENDLESS: u32 = 0x3000_00C2;
+    /// Pataleo constante (Flutter kick).
+    pub const ACT_FLUTTER_KICK: u32 = 0x3000_00C3;
 }
 
 /// Estado numérico de Mario durante un frame.
@@ -182,6 +196,7 @@ impl MarioState {
             actions::ACT_GROUP_STATIONARY => self.step_stationary(),
             actions::ACT_GROUP_MOVING => self.step_moving(),
             actions::ACT_GROUP_AIRBORNE => self.step_airborne(),
+            actions::ACT_GROUP_SUBMERGED => self.step_submerged(),
             _ => self.step_stationary(),
         }
 
@@ -238,6 +253,20 @@ impl MarioState {
             }
         }
     }
+
+    fn step_submerged(&mut self) {
+        // Flotabilidad y fricción del agua de SM64
+        self.forward_vel *= 0.92;
+        self.vel.y = (self.vel.y * 0.90) + 1.0; // Flotabilidad hacia arriba
+
+        if self.intended_mag > 0.0 {
+            self.face_angle.0 = self.intended_yaw;
+            self.forward_vel = (self.forward_vel + 2.0).min(16.0);
+        }
+
+        self.vel.x = self.forward_vel * self.face_angle.0.sin();
+        self.vel.z = self.forward_vel * self.face_angle.0.cos();
+    }
 }
 
 #[cfg(test)]
@@ -266,5 +295,17 @@ mod tests {
 
         assert_eq!(mario.pos.y, 0.0);
         assert_eq!(mario.action, actions::ACT_IDLE);
+    }
+
+    #[test]
+    fn test_mario_flota_en_el_agua() {
+        let mut mario = MarioState::new(Vec3f::new(0.0, 50.0, 0.0));
+        mario.set_action(actions::ACT_WATER_IDLE);
+
+        let surfaces = [];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        mario.step(&grid);
+        assert!(mario.vel.y > 0.0); // Flotabilidad positiva en el agua
     }
 }
