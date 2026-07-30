@@ -67,6 +67,9 @@ pub mod profiler {
     }
 }
 
+pub mod spsc;
+pub use spsc::DualCoreFrameQueue;
+
 /// Presupuesto de memoria del target. Ver ARCHITECTURE.md §4.1.
 pub mod budget {
     /// SRAM interna presupuestada.
