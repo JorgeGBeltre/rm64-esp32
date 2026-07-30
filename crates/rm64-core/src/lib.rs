@@ -35,18 +35,22 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod audio;
 pub mod camera;
 pub mod collision;
 pub mod draw;
 pub mod hud;
+pub mod level;
 pub mod mario;
 pub mod objects;
 pub mod save;
 pub mod trace;
 
+pub use audio::{AudioEngine, AudioSample, SoundEffect};
 pub use camera::{Camera, CameraMode};
 pub use draw::FrameDrawListBuilder;
 pub use hud::HudState;
+pub use level::{ActiveLevel, CourseId};
 pub use mario::{actions, MarioState};
 pub use objects::{GameObject, ObjectPool};
 pub use save::SaveFile;
