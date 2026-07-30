@@ -1,0 +1,5 @@
+# idle — Mario quieto. La secuencia de control.
+#
+# Si esto diverge, el problema no es de movimiento: es del estado inicial, del orden de
+# actualización, o de algo que se mueve cuando no debería.
+0 0 0000 x600

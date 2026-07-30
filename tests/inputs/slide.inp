@@ -1,0 +1,12 @@
+# slide — deslizamiento por pendiente.
+#
+# Ejercita la física de superficies inclinadas y el control limitado durante el deslice.
+# Depende de que el nivel tenga una pendiente: con el suelo plano de prueba se comporta
+# como `walk`, y el trace lo muestra.
+0 0 0000 x30
+0 80 0000 x120      # entrar en la pendiente
+0 0 0000 x180       # soltar: la gravedad hace el resto
+40 0 0000 x60       # intentar corregir a un lado
+-40 0 0000 x60
+0 0 0004 x120       # Z: agacharse durante el deslice
+0 0 0000 x180

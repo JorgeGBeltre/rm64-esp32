@@ -1,0 +1,10 @@
+# walk — caminar, girar y parar.
+#
+# Ejercita: aceleración desde parado, velocidad de crucero, giro con el stick, y la
+# deceleración al soltar. La divergencia más probable está en la fricción.
+0 0 0000 x30
+0 80 0000 x150      # al frente, a fondo
+40 70 0000 x90      # giro suave a la derecha
+-40 70 0000 x90     # y a la izquierda
+0 30 0000 x60       # stick a medias: velocidad de caminar, no de correr
+0 0 0000 x180       # soltar y decelerar

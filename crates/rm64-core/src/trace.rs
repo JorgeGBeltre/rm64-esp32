@@ -73,6 +73,47 @@ pub struct TraceFrame {
 }
 
 impl TraceFrame {
+    /// Captura el estado de un frame a partir de la simulación real.
+    ///
+    /// Es la costura que conecta el motor con la maquinaria de golden traces. Sin ella,
+    /// `TraceWriter` y `trace-diff` existen pero no tienen nada real que comparar — que era
+    /// exactamente el estado del proyecto hasta ahora: el formato definido, la herramienta
+    /// probada con frames sintéticos, y cero frames procedentes de física de verdad.
+    ///
+    /// # Campos que todavía no se simulan
+    ///
+    /// `action_state`, `ceil_height` y `water_level` se emiten a cero porque
+    /// [`crate::mario::MarioState`] aún no los tiene. **Se dejan en el trace a propósito**,
+    /// en vez de quitarlos del formato: cuando la simulación los produzca, el esquema no
+    /// cambia y los traces viejos siguen siendo comparables. Quitarlos ahora obligaría a
+    /// regenerar toda la referencia el día que aparezcan.
+    ///
+    /// Que salgan a cero es visible en el CSV y no engaña: una columna constante a cero
+    /// durante 600 frames se ve a simple vista.
+    #[must_use]
+    pub fn capture(frame: u32, input: ControllerState, mario: &crate::mario::MarioState) -> Self {
+        Self {
+            frame,
+            input,
+            pos: mario.pos,
+            vel: mario.vel,
+            forward_vel: mario.forward_vel,
+            face_angle: Vec3s::new(
+                mario.face_angle.0 .0,
+                mario.face_angle.1 .0,
+                mario.face_angle.2 .0,
+            ),
+            action: mario.action,
+            action_timer: mario.action_timer,
+            floor_height: mario.floor_height,
+
+            // Pendientes de que la simulación los produzca. Ver la nota de arriba.
+            action_state: 0,
+            ceil_height: 0.0f32,
+            water_level: 0.0f32,
+        }
+    }
+
     /// Nombres de campo, en el mismo orden que [`TraceFrame::field_bits`].
     ///
     /// Son la cabecera del CSV. `trace-diff` compara esta lista antes que los valores:

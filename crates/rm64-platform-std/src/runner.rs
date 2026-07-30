@@ -8,9 +8,24 @@ use rm64_core::collision::{SpatialCollisionGrid, Surface, SurfaceType};
 use rm64_core::draw::FrameDrawListBuilder;
 use rm64_core::mario::MarioState;
 use rm64_core::objects::ObjectPool;
-use rm64_core::ControllerState;
+use rm64_core::{ControllerState, InputSource, TraceFrame};
 use rm64_math::Vec3f;
 use rm64_render::{Renderer, SoftwareRenderer};
+
+/// Frecuencia de simulación, en Hz. Ver ADR-010.
+///
+/// El juego original simula a 30 Hz y su física asume ese paso: las constantes de
+/// gravedad, aceleración y fricción están calibradas **por frame**, no por segundo. Con
+/// delta variable se pierde la fidelidad que justifica el proyecto entero, y además la
+/// simulación deja de ser determinista, lo que invalida los golden traces.
+pub const FRAME_RATE_HZ: u32 = 30;
+
+/// Duración de un frame de simulación, en microsegundos.
+///
+/// `1_000_000 / 30` no es exacto (33333.33…), y el resto importa: acumular 33_333 µs por
+/// frame pierde ~1 frame cada 3000, o sea uno cada 100 segundos. Por eso el acumulador de
+/// [`FixedTimestep`] trabaja en nanosegundos.
+pub const FRAME_TIME_US: u64 = 1_000_000 / FRAME_RATE_HZ as u64;
 
 /// Conductor del bucle de juego en la plataforma Host (ADR-021).
 pub struct HostRunner {
@@ -26,6 +41,8 @@ pub struct HostRunner {
     pub draw_list: DrawList,
     /// Renderizador por software.
     pub renderer: SoftwareRenderer,
+    /// Frames de simulación transcurridos. Es el eje de los golden traces.
+    pub frame: u32,
 }
 
 impl Default for HostRunner {
@@ -44,6 +61,7 @@ impl Default for HostRunner {
             level_surfaces: [floor],
             draw_list: DrawList::new(),
             renderer: SoftwareRenderer::new(),
+            frame: 0,
         }
     }
 }
@@ -55,19 +73,68 @@ impl HostRunner {
         Self::default()
     }
 
-    /// Ejecuta un frame del motor: procesa entrada, física, cámara, objetos y renderizado.
-    pub fn step_frame(&mut self, input: ControllerState) -> &DrawList {
+    /// Ejecuta un frame **de simulación**, sin renderizar.
+    ///
+    /// Separado de [`HostRunner::step_frame`] porque ADR-010 exige *frame skip*: cuando el
+    /// render no llega, se saltan frames de presentación pero **nunca** se altera el paso
+    /// de simulación. Con las dos fases fundidas en una función eso sería imposible de
+    /// expresar.
+    ///
+    /// Y hay una segunda razón, más importante para M0: los golden traces registran
+    /// simulación, no render. Un replay que compare traces debe poder correr miles de
+    /// frames sin rasterizar un solo píxel.
+    pub fn step_simulation(&mut self, input: ControllerState) {
         let grid = SpatialCollisionGrid::new(&self.level_surfaces);
 
-        // 1. Actualizar Mario
         self.mario.update_inputs(&input, self.camera.yaw);
         self.mario.step(&grid);
-
-        // 2. Actualizar Cámara
         self.camera.update(self.mario.pos, self.mario.face_angle.0);
-
-        // 3. Actualizar Objetos
         self.objects.step();
+
+        self.frame += 1;
+    }
+
+    /// Captura el estado actual como frame de trace.
+    ///
+    /// Se toma **después** de `step_simulation`, así que refleja el estado resultante del
+    /// frame, que es la convención de los volcados de la referencia.
+    #[must_use]
+    pub fn capture_trace(&self, input: ControllerState) -> TraceFrame {
+        // `frame - 1` porque `step_simulation` ya lo incrementó: el frame que se acaba de
+        // simular es el anterior al contador actual. Un off-by-one aquí desplazaría el
+        // trace entero y `trace-diff` señalaría divergencia en el frame 0.
+        TraceFrame::capture(self.frame.saturating_sub(1), input, &self.mario)
+    }
+
+    /// Reproduce una secuencia completa y devuelve su trace.
+    ///
+    /// Es el camino que cierra el Definition of Done de M0: entrada reproducible →
+    /// simulación → trace comparable. No renderiza, por lo dicho en
+    /// [`HostRunner::step_simulation`].
+    ///
+    /// Consume la secuencia hasta agotarla. Si se agota antes de `max_frames`, el trace
+    /// sale más corto — y eso es deliberado: `trace-diff` lo reporta como divergencia de
+    /// longitud, que es un fallo con nombre, en lugar de rellenar con neutro y producir un
+    /// trace de la longitud correcta con datos equivocados.
+    pub fn run_replay<I: InputSource>(&mut self, input: &mut I, frames: usize) -> Vec<TraceFrame> {
+        let mut trace = Vec::with_capacity(frames);
+
+        for _ in 0..frames {
+            let state = input.poll();
+            self.step_simulation(state);
+            trace.push(self.capture_trace(state));
+        }
+
+        trace
+    }
+
+    /// Ejecuta un frame del motor: procesa entrada, física, cámara, objetos y renderizado.
+    pub fn step_frame(&mut self, input: ControllerState) -> &DrawList {
+        // 1-3. Simulación. Delegada para que no haya dos copias del orden de actualización:
+        // si `run_replay` y `step_frame` simularan por caminos distintos, un golden trace
+        // podría pasar mientras el juego real se comporta de otra forma — el peor modo de
+        // fallo posible para la maquinaria de fidelidad.
+        self.step_simulation(input);
 
         // 4. Construir DrawList (ADR-005 / ADR-021)
         FrameDrawListBuilder::build(
