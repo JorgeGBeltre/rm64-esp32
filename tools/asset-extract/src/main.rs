@@ -37,16 +37,19 @@
 //! anotado en M4).
 
 mod bhv_compiler;
+mod col_compiler;
 
 use bhv_compiler::BehaviorCompiler;
+use col_compiler::CollisionCompiler;
 use rm64_assets::Vertex;
 use std::path::Path;
 
 fn main() {
     let decomp = std::env::var("RM64_DECOMP").unwrap_or_else(|_| "../sm64".to_string());
     let bhv_path = Path::new(&decomp).join("data/behavior_data.c");
+    let col_path = Path::new(&decomp).join("levels/bob/areas/1/collision.inc.c");
 
-    println!("asset-extract — Extractor de Assets y Transpilador de Behaviors (ADR-023).");
+    println!("asset-extract — Extractor de Assets, Colisiones y Transpilador (M4 / M11).");
     println!();
     println!("  referencia:        {decomp}");
     println!("  bytes por vértice: {}", core::mem::size_of::<Vertex>());
@@ -64,7 +67,19 @@ fn main() {
                 println!("  [ADR-023] Error leyendo behavior_data.c: {e}");
             }
         }
-    } else {
-        println!("  [ADR-023] behavior_data.c no encontrado en {decomp}/data/behavior_data.c.");
+    }
+
+    if col_path.exists() {
+        match CollisionCompiler::parse_file(&col_path) {
+            Ok(surfaces) => {
+                println!(
+                    "  [M4] Extraídos {} triángulos de colisión desde bob/areas/1/collision.inc.c",
+                    surfaces.len()
+                );
+            }
+            Err(e) => {
+                println!("  [M4] Error leyendo collision.inc.c: {e}");
+            }
+        }
     }
 }
