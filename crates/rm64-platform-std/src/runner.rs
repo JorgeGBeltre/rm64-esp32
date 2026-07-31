@@ -41,6 +41,13 @@ pub struct HostRunner {
     /// Es la geometría **de un área cada vez**: cargar otra descarta esta. Arranca con un
     /// suelo de prueba porque todavía no hay nada que decida por qué nivel se empieza.
     pub level_surfaces: LevelSurfaces,
+    /// La pantalla de curso completado, cuando está en pantalla.
+    ///
+    /// La abre la escena de salida de Mario y la cierra el jugador al elegir. Mientras no
+    /// haya ninguna, nadie escribe la opción y Mario espera — que es lo que hace la
+    /// referencia.
+    pub course_complete: Option<rm64_core::level::course_complete::CourseCompleteScreen>,
+
     /// La partida guardada.
     ///
     /// Vive aquí y no con Mario porque **el fichero no es suyo**: Mario pide que se guarde y
@@ -91,6 +98,7 @@ impl Default for HostRunner {
             camera: Camera::new(),
             objects: ObjectPool::new(),
             level_surfaces,
+            course_complete: None,
             save: rm64_core::save::SaveFile::new(),
             quit_requested: false,
             level: ActiveLevel::new(LevelId::CastleGrounds),
@@ -143,9 +151,49 @@ impl HostRunner {
         self.objects
             .process_door_interactions(&mut self.mario, &self.save);
 
+        self.paso_pantalla_de_curso(&input);
+
         self.atender_peticiones();
 
         self.frame += 1;
+    }
+
+    /// Un frame de la pantalla de curso completado.
+    ///
+    /// # La opción elegida es pegajosa
+    ///
+    /// La pantalla devuelve «ninguna» todos los frames menos uno, y **solo ese valor distinto
+    /// de ninguna se copia**. Mario la consulta durante muchos frames —espera a que su
+    /// animación de celebración acabe—, así que sin esa pegajosidad la elección se perdería
+    /// entre el frame en que se pulsa y el frame en que se mira.
+    fn paso_pantalla_de_curso(&mut self, input: &ControllerState) {
+        // La escena de salida es la que la abre.
+        if self.mario.action == rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG
+            && self.course_complete.is_none()
+        {
+            self.course_complete =
+                Some(rm64_core::level::course_complete::CourseCompleteScreen::new());
+            // Y al abrirla se limpia la elección anterior, que si no seguiría pegada.
+            self.mario.save_option = rm64_core::level::menu::MenuOption::None;
+        }
+
+        let Some(pantalla) = self.course_complete.as_mut() else {
+            return;
+        };
+
+        let confirmar = input.buttons & (rm64_core::buttons::A | rm64_core::buttons::START) != 0;
+        let salida = pantalla.step(
+            i32::from(self.mario.num_coins),
+            i16::from(input.stick_y),
+            confirmar,
+        );
+
+        self.mario.num_lives += salida.lives_gained as i8;
+
+        if salida.chosen != rm64_core::level::menu::MenuOption::None {
+            self.mario.save_option = salida.chosen;
+            self.course_complete = None;
+        }
     }
 
     /// Atiende lo que Mario haya pedido este frame.
@@ -917,5 +965,128 @@ mod tests_ciclo_de_aviso {
         r.level.inform_mario(&mut r.mario);
         assert!(!r.mario.terrain_is_slide, "y el castillo no");
         assert!(r.mario.in_castle, "pero sí es el castillo");
+    }
+
+    /// **La cadena completa: salir de un curso, contar monedas, elegir, y seguir jugando.**
+    ///
+    /// Es la unión de cinco piezas —celebración, pantalla, menú, diálogo y vuelta al juego— y
+    /// ninguna por separado la ve entera. Antes se quedaba clavada esperando una opción que
+    /// nadie escribía.
+    #[test]
+    fn salir_de_un_curso_cuenta_monedas_y_vuelve_al_juego() {
+        use rm64_core::level::menu::MenuOption;
+
+        let mut r = HostRunner::new();
+        r.mario.floor_height = 0.0;
+        r.mario.num_coins = 12;
+        r.mario.num_stars = 40;
+        r.mario.prev_num_stars_for_dialog = 40;
+        r.mario
+            .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
+
+        // La escena abre la pantalla en su primer frame.
+        r.step_simulation(ControllerState::NEUTRAL);
+        assert!(r.course_complete.is_some(), "la pantalla debería abrirse");
+
+        // Y las monedas se cuentan solas: doce, a una cada dos frames.
+        for _ in 0..30 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+        let pantalla = r.course_complete.expect("sigue abierta");
+        assert_eq!(pantalla.coins_shown, 12, "las doce monedas contadas");
+        assert!(pantalla.coins_equal);
+
+        // Nadie ha elegido, así que Mario sigue celebrando.
+        assert_eq!(
+            r.mario.action,
+            rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG
+        );
+        assert_eq!(r.mario.save_option, MenuOption::None);
+
+        // Hasta que se puede confirmar.
+        let mut pulsando = ControllerState::NEUTRAL;
+        pulsando.buttons = rm64_core::buttons::A;
+
+        let mut eligio = false;
+        for _ in 0..200 {
+            r.step_simulation(pulsando);
+            if r.mario.save_option != MenuOption::None {
+                eligio = true;
+                break;
+            }
+        }
+        assert!(eligio, "debería poder elegirse");
+        assert_eq!(
+            r.mario.save_option,
+            MenuOption::SaveAndContinue,
+            "la primera opción, que es donde arranca el cursor"
+        );
+        assert!(r.course_complete.is_none(), "y la pantalla se cierra");
+
+        // Y Mario acaba volviendo al juego.
+        let mut de_pie = false;
+        for _ in 0..400 {
+            r.step_simulation(ControllerState::NEUTRAL);
+            if r.mario.action == rm64_core::mario::actions::ACT_IDLE {
+                de_pie = true;
+                break;
+            }
+        }
+        assert!(
+            de_pie,
+            "debería volver al juego, quedó en {:#010x}",
+            r.mario.action
+        );
+    }
+
+    /// **Con muchas monedas, la pantalla espera a que terminen de contarse.**
+    ///
+    /// Y de paso regala las vidas de las marcas.
+    #[test]
+    fn con_muchas_monedas_la_pantalla_espera() {
+        let mut r = HostRunner::new();
+        r.mario.floor_height = 0.0;
+        r.mario.num_coins = 100;
+        let vidas = r.mario.num_lives;
+        r.mario
+            .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
+
+        for _ in 0..102 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+
+        let pantalla = r.course_complete.expect("sigue abierta");
+        assert_eq!(
+            pantalla.state,
+            rm64_core::level::course_complete::ScreenState::Open,
+            "cien monedas van a una por frame, así que ya acabaron"
+        );
+        assert_eq!(r.mario.num_lives, vidas + 2, "y regalan dos vidas");
+    }
+
+    /// **La opción elegida sobrevive a que la pantalla se cierre.**
+    ///
+    /// Mario la consulta muchos frames después. Sin esa pegajosidad se perdería entre el frame
+    /// en que se pulsa y el frame en que se mira.
+    #[test]
+    fn la_opcion_elegida_sobrevive_al_cierre() {
+        use rm64_core::level::menu::MenuOption;
+
+        let mut r = HostRunner::new();
+        r.mario.floor_height = 0.0;
+        r.mario
+            .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
+
+        let mut pulsando = ControllerState::NEUTRAL;
+        pulsando.buttons = rm64_core::buttons::A;
+        for _ in 0..120 {
+            r.step_simulation(pulsando);
+            if r.mario.save_option != MenuOption::None {
+                break;
+            }
+        }
+
+        assert!(r.course_complete.is_none(), "la pantalla se cerró");
+        assert_ne!(r.mario.save_option, MenuOption::None, "y la elección sigue");
     }
 }
