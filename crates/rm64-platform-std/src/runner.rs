@@ -139,6 +139,9 @@ impl HostRunner {
         // posiciones del frame anterior y un enemigo podría atravesar a Mario sin tocarlo.
         self.objects
             .process_mario_interactions(&mut self.mario, &mut self.rng);
+        // Las puertas van aparte: no hacen daño ni se atacan, solo cambian a Mario de acción.
+        self.objects
+            .process_door_interactions(&mut self.mario, &self.save);
 
         self.atender_peticiones();
 
@@ -179,7 +182,7 @@ impl HostRunner {
         self.level.pending_warp = pedidos.warp;
 
         // El espejo que Mario lee para saber si la puerta ya se cerró.
-        self.mario.used_obj_action = self.objects.door_action();
+        self.objects.refresh_used_door(&mut self.mario);
     }
 
     /// Captura el estado actual como frame de trace.
@@ -723,8 +726,9 @@ mod tests_ciclo_de_aviso {
             x: 0.0,
             z: 0.0,
             yaw: 0,
+            param: 1,
+            action: 0,
         });
-        r.mario.used_door_param = 1;
         r.mario
             .set_action(rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR);
 
@@ -790,5 +794,128 @@ mod tests_ciclo_de_aviso {
             r.level.pending_warp.is_none(),
             "y al frame siguiente se sirve"
         );
+    }
+
+    /// Un runner con una puerta plantada donde se diga.
+    fn con_puerta(
+        kind: rm64_core::objects::door::DoorKind,
+        param: u8,
+        x: f32,
+        z: f32,
+    ) -> HostRunner {
+        use rm64_core::objects::{door, GameObject, ObjectState};
+
+        let mut r = HostRunner::new();
+        let puerta = GameObject {
+            active: true,
+            pos: Vec3f::new(x, 0.0, z),
+            move_yaw: 0,
+            behavior_param: param,
+            state: ObjectState::Door {
+                kind,
+                state: door::DoorState::default(),
+            },
+            ..GameObject::default()
+        };
+        r.objects.replace(0, puerta);
+        r
+    }
+
+    /// **Andar contra una puerta la cruza, sin que nadie prepare nada a mano.**
+    ///
+    /// Es la prueba de que el mundo alimenta las entradas: antes había que darle a Mario la
+    /// puerta que usaba, y ahora se la da el contacto.
+    #[test]
+    fn andar_contra_una_puerta_la_cruza() {
+        use rm64_core::objects::door::DoorKind;
+
+        let mut r = con_puerta(DoorKind::Normal, 0, 0.0, 0.0);
+        r.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
+        r.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+
+        r.step_simulation(ControllerState::NEUTRAL);
+
+        assert_eq!(
+            r.mario.action,
+            rm64_core::mario::cutscene::door_ids::ACT_PULLING_DOOR,
+            "debería empezar a cruzarla"
+        );
+        assert!(
+            r.mario.used_door.is_some(),
+            "y la puerta que usa se la da el contacto"
+        );
+    }
+
+    /// **Sin estrellas, la puerta lo manda a leer cuántas faltan.**
+    #[test]
+    fn sin_estrellas_la_puerta_manda_a_leer() {
+        use rm64_core::objects::door::DoorKind;
+
+        let mut r = con_puerta(DoorKind::Normal, 8, 0.0, 0.0);
+        r.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
+        r.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+
+        r.step_simulation(ControllerState::NEUTRAL);
+
+        assert_eq!(
+            r.mario.action,
+            rm64_core::mario::cutscene::exits::ACT_READING_AUTOMATIC_DIALOG
+        );
+        assert_eq!(r.mario.action_arg >> 16, 26, "el diálogo de las ocho");
+        assert_eq!(r.mario.action_arg & 0xFFFF, 8, "y faltan las ocho");
+        assert!(r.objects.showing_door_text, "y el texto queda marcado");
+    }
+
+    /// **El antirrebote se limpia solo cuando Mario no toca ninguna puerta.**
+    ///
+    /// Limpiarlo al dejar de tocar *esta* haría que dos puertas juntas se pisaran el mensaje.
+    #[test]
+    fn el_antirrebote_se_limpia_al_soltar_todas() {
+        use rm64_core::objects::door::DoorKind;
+
+        let mut r = con_puerta(DoorKind::Normal, 8, 0.0, 0.0);
+        r.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
+        r.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.step_simulation(ControllerState::NEUTRAL);
+        assert!(r.objects.showing_door_text);
+
+        // Lejos de la puerta.
+        r.mario.pos = Vec3f::new(0.0, 0.0, -3000.0);
+        r.step_simulation(ControllerState::NEUTRAL);
+        assert!(!r.objects.showing_door_text, "al soltarla se limpia");
+    }
+
+    /// **Parado no se abre nada.**
+    #[test]
+    fn parado_la_puerta_no_hace_nada() {
+        use rm64_core::objects::door::DoorKind;
+
+        let mut r = con_puerta(DoorKind::Normal, 0, 0.0, 0.0);
+        r.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
+        r.mario.set_action(rm64_core::mario::actions::ACT_IDLE);
+
+        r.step_simulation(ControllerState::NEUTRAL);
+
+        assert_eq!(r.mario.action, rm64_core::mario::actions::ACT_IDLE);
+        assert!(r.mario.used_door.is_none());
+    }
+
+    /// **Entrar en un área le cuenta a Mario lo que el nivel sabe.**
+    ///
+    /// Antes había que decírselo a mano y se quedaba con lo del área anterior: es exactamente
+    /// el fallo que tuvo el tobogán.
+    #[test]
+    fn entrar_en_un_area_informa_a_mario() {
+        let mut r = HostRunner::new();
+
+        r.level.enter_area(LevelId::Pss, 1);
+        r.level.inform_mario(&mut r.mario);
+        assert!(r.mario.terrain_is_slide, "la Rampa Secreta resbala");
+        assert!(!r.mario.in_castle);
+
+        r.level.enter_area(LevelId::CastleInside, 1);
+        r.level.inform_mario(&mut r.mario);
+        assert!(!r.mario.terrain_is_slide, "y el castillo no");
+        assert!(r.mario.in_castle, "pero sí es el castillo");
     }
 }
