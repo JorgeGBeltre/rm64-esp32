@@ -56,6 +56,8 @@ pub use rm64_assets::anim::{anim_metadata, AnimMetadata, ANIM_METADATA_COUNT};
 pub mod ids {
     /// Caerse de espaldas. `0x01`.
     pub const FALL_OVER_BACKWARDS: u16 = 0x01;
+    /// Despedido hacia atrás por el aire.
+    pub const BACKWARD_AIR_KB: u16 = 0x02;
     /// Derrapar por el suelo. `0x0F`.
     pub const SKID_ON_GROUND: u16 = 0x0F;
     /// Terminar de derrapar. `0x10`.
@@ -64,8 +66,14 @@ pub mod ids {
     pub const LAND_ON_STOMACH: u16 = 0x2C;
     /// Aterrizar de un salto doble. `0x4B`.
     pub const LAND_FROM_DOUBLE_JUMP: u16 = 0x4B;
+    /// Salto simple. La usan la tubería y la salida lanzada.
+    pub const SINGLE_JUMP: u16 = 0x4D;
     /// Aterrizar de un salto simple. `0x4E`.
     pub const LAND_FROM_SINGLE_JUMP: u16 = 0x4E;
+    /// Girando hacia adelante. La aparición con giro.
+    pub const FORWARD_SPINNING: u16 = 0x6F;
+    /// Cámara en primera persona: la postura quieta de las escenas de puerta y teletransporte.
+    pub const FIRST_PERSON: u16 = 0xC2;
     /// Caída genérica. `0x56`.
     pub const GENERAL_FALL: u16 = 0x56;
     /// Aterrizaje genérico. `0x57`.
