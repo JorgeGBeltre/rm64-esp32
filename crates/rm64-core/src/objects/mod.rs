@@ -7,6 +7,7 @@
 
 pub mod behavior;
 pub mod collectible;
+pub mod door;
 pub mod enemies;
 pub mod random;
 pub mod step;
@@ -36,6 +37,8 @@ pub enum BehaviorType {
     Bobomb,
     /// Plataforma móvil.
     MovingPlatform,
+    /// Puerta.
+    Door,
 }
 
 /// Representación de un objeto en el mundo.
@@ -79,6 +82,15 @@ pub enum ObjectState {
     /// Sin estado propio.
     #[default]
     None,
+    /// Puerta normal o de aviso.
+    ///
+    /// La de estrella no cabe aquí: su estado es otro y su paso también.
+    Door {
+        /// Qué clase de puerta es.
+        kind: door::DoorKind,
+        /// Su máquina de estados.
+        state: door::DoorState,
+    },
     /// Goomba.
     Goomba {
         /// Tamaño, que multiplica toda su física.
@@ -184,6 +196,8 @@ impl ObjectPool {
             match obj.state {
                 ObjectState::Goomba { .. } => obj.step_goomba(grid, mario_pos, rng),
                 ObjectState::Bobomb { .. } => obj.step_bobomb(grid, mario_pos),
+                // Una puerta no se mueve ni cae: solo cuenta frames de su animación.
+                ObjectState::Door { ref mut state, .. } => door::door_step(state),
                 // Sin comportamiento propio: se limita a moverse con lo que lleve.
                 ObjectState::None => {
                     obj.pos.x += obj.vel.x;
@@ -531,6 +545,9 @@ impl ObjectPool {
             // Solo los enemigos tienen caja por ahora. Los demás objetos entran cuando se
             // implemente su comportamiento.
             let (radio, altura, dano) = match obj.state {
+                // La caja de una puerta existe pero no hace daño; entrar por ella es cosa de
+                // la interacción de puerta, que todavía no está.
+                ObjectState::Door { .. } => continue,
                 ObjectState::Goomba { size, .. } => (
                     enemies::GOOMBA_HITBOX.radius,
                     enemies::GOOMBA_HITBOX.height,
@@ -618,6 +635,8 @@ impl GameObject {
     /// los deja saltando hacia Mario. El Bob-omb estalla.
     fn take_attack(&mut self) {
         match self.state {
+            // A una puerta no se le puede pegar: se abre o no se abre.
+            ObjectState::Door { .. } => {}
             ObjectState::Goomba {
                 size, ref mut act, ..
             } => {
