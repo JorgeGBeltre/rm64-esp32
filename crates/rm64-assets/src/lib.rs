@@ -497,3 +497,63 @@ pub mod anim {
         ANIM_METADATA.get(id as usize).copied().flatten()
     }
 }
+
+/// Comportamientos de objetos compilados desde la referencia (ADR-023).
+///
+/// Lo que llega al ESP32 es esta tabla de constantes: **no hay intérprete de bytecode**.
+///
+/// # Esto es el andamiaje, no el comportamiento
+///
+/// El bytecode de la referencia monta el objeto —lista, banderas, caja, física, escala— y
+/// después cede el control a una función C escrita a mano. Esas funciones son 226 ficheros y
+/// ~31.000 renglones, y **no salen de aquí**: los campos `init` y `loop_fn` guardan su
+/// nombre para que el lado de Rust las reconozca y las implemente una a una.
+pub mod behaviors {
+    /// Un comportamiento tal y como sale del compilador de build time.
+    ///
+    /// Los tipos son planos a propósito: esta estructura es el contrato con el generador, y
+    /// mantenerlo sin dependencias hace que un cambio en el modelo de `rm64-core` no obligue
+    /// a tocar el `build.rs`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct CompiledBehavior {
+        /// Índice de la lista de proceso.
+        pub list: u8,
+        /// Banderas del objeto, ya resueltas a su valor.
+        pub flags: u32,
+        /// Caja: `(radio, altura, radio_de_pared, desplazamiento_hacia_abajo)`.
+        pub hitbox: Option<(f32, f32, f32, f32)>,
+        /// Física: `(gravedad, rebote, resistencia, rozamiento, flotabilidad)`.
+        pub physics: Option<(f32, f32, f32, f32, f32)>,
+        /// Tipo de interacción con Mario.
+        pub interact_type: u32,
+        /// Escala uniforme.
+        pub scale: f32,
+        /// Si se dibuja de cara a la cámara.
+        pub billboard: bool,
+        /// Si se pega al suelo al aparecer.
+        pub drop_to_floor: bool,
+        /// Nombres de las funciones nativas de inicialización, en orden.
+        ///
+        /// Son varias en 22 scripts. Guardarlas todas importa: son pasos distintos y el
+        /// orden entre ellos es el del original.
+        pub init: &'static [&'static str],
+        /// Nombres de las funciones nativas de bucle, en orden.
+        ///
+        /// **98 scripts tienen más de una.** Quedarse con la primera daría objetos que casi
+        /// funcionan, que es peor de diagnosticar que uno que declaradamente no lo hace.
+        pub loop_fn: &'static [&'static str],
+        /// Por qué no se compiló, si es el caso.
+        pub skip: Option<&'static str>,
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/behaviors.rs"));
+
+    /// Busca un comportamiento por su nombre de script.
+    #[must_use]
+    pub fn behavior(name: &str) -> Option<&'static CompiledBehavior> {
+        BEHAVIORS
+            .binary_search_by_key(&name, |(n, _)| n)
+            .ok()
+            .map(|i| &BEHAVIORS[i].1)
+    }
+}

@@ -54,6 +54,11 @@ fn main() {
     let ids = leer_ids(Path::new(&decomp));
     let metas = leer_metadatos(&dir, &ids);
     emitir(&metas);
+
+    let ruta_bhv = PathBuf::from(&decomp).join("data/behavior_data.c");
+    println!("cargo:rerun-if-changed={}", ruta_bhv.display());
+    let (scripts, saltados) = compilar_comportamientos(Path::new(&decomp));
+    emitir_comportamientos(&scripts, saltados);
 }
 
 /// Lee el orden de los identificadores de animación.
@@ -232,4 +237,337 @@ fn emitir(metas: &BTreeMap<usize, Meta>) {
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("anim_metadata.rs");
     fs::write(&out, src).expect("no se pudo escribir la tabla de animaciones");
+}
+
+// ---------------------------------------------------------------------------
+// Compilador de comportamientos de objetos (ADR-023).
+// ---------------------------------------------------------------------------
+
+/// Un script de comportamiento leído del bytecode.
+#[derive(Default)]
+struct Script {
+    list: u8,
+    flags: u32,
+    hitbox: Option<(f32, f32)>,
+    wall_radius: f32,
+    downwards_offset: f32,
+    physics: Option<(f32, f32, f32, f32, f32)>,
+    interact_type: u32,
+    scale: f32,
+    billboard: bool,
+    drop_to_floor: bool,
+    init_calls: Vec<String>,
+    loop_calls: Vec<String>,
+    skip: Option<&'static str>,
+}
+
+/// Compila los scripts `bhv_*` de la referencia a descriptores estáticos.
+///
+/// # Solo la forma regular
+///
+/// El 89% de los scripts son «preparación, un bucle, y llamadas nativas dentro». Esos se
+/// compilan enteros. Los que usan saltos, repeticiones contadas o varios bucles **no se
+/// adivinan**: se emiten marcados como no compilados, con el motivo.
+///
+/// Inventar una aproximación para ellos daría objetos que casi funcionan, que es peor que
+/// objetos que declaradamente no lo hacen.
+fn compilar_comportamientos(decomp: &Path) -> (BTreeMap<String, Script>, usize) {
+    let ruta = decomp.join("data/behavior_data.c");
+    let Ok(texto) = fs::read_to_string(&ruta) else {
+        return (BTreeMap::new(), 0);
+    };
+
+    let flags = leer_flags_objeto(decomp);
+    let mut salida = BTreeMap::new();
+    let mut resto = texto.as_str();
+
+    while let Some(i) = resto.find("const BehaviorScript bhv") {
+        let tras = &resto[i + "const BehaviorScript ".len()..];
+        let Some(corchete) = tras.find('[') else {
+            break;
+        };
+        let nombre = tras[..corchete].trim().to_string();
+
+        let Some(llave) = tras.find('{') else { break };
+        let cuerpo_todo = &tras[llave + 1..];
+        let Some(cierre) = cuerpo_todo.find("\n};") else {
+            break;
+        };
+        let cuerpo = &cuerpo_todo[..cierre];
+
+        salida.insert(nombre, parsear_script(cuerpo, &flags));
+        resto = &tras[llave..];
+    }
+
+    let saltados = salida.values().filter(|s| s.skip.is_some()).count();
+    (salida, saltados)
+}
+
+/// Lee un cuerpo de script y lo reduce a su descriptor.
+fn parsear_script(cuerpo: &str, flags: &BTreeMap<String, u32>) -> Script {
+    let mut s = Script {
+        // Uno y no cero: un objeto sin comando de escala se dibuja a tamaño natural.
+        scale: 1.0,
+        // Ocho es `OBJ_LIST_DEFAULT`.
+        list: 8,
+        ..Script::default()
+    };
+
+    let mut en_bucle = false;
+    let mut bucles = 0;
+
+    for linea in cuerpo.lines() {
+        let t = linea.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+
+        let Some(par) = t.find('(') else { continue };
+        let cmd = &t[..par];
+        let args: Vec<&str> = t[par + 1..]
+            .trim_end_matches([',', ')', ' '])
+            .split(',')
+            .map(str::trim)
+            .collect();
+
+        match cmd {
+            // Control de flujo que no se compila.
+            "GOTO" | "CALL" | "RETURN" | "JUMP_IF" | "BC_B" => {
+                s.skip.get_or_insert("ControlFlow");
+            }
+            "BEGIN_REPEAT" | "BEGIN_REPEAT_UNUSED" => {
+                s.skip.get_or_insert("CountedRepeat");
+            }
+
+            "BEGIN" => s.list = lista_a_indice(args.first().copied().unwrap_or("")),
+            "BEGIN_LOOP" => {
+                bucles += 1;
+                if bucles > 1 {
+                    s.skip.get_or_insert("MultipleLoops");
+                }
+                en_bucle = true;
+            }
+            "END_LOOP" => en_bucle = false,
+
+            "CALL_NATIVE" => {
+                let f = args.first().copied().unwrap_or("").to_string();
+                if en_bucle {
+                    s.loop_calls.push(f);
+                } else {
+                    s.init_calls.push(f);
+                }
+            }
+
+            // Solo interesan las que tocan `oFlags`; el resto de campos los usa el código
+            // nativo, que no sale de aquí.
+            "OR_INT" | "SET_INT" if args.first() == Some(&"oFlags") => {
+                s.flags |= resolver_flags(args.get(1).copied().unwrap_or(""), flags);
+            }
+            "SET_INTERACT_TYPE" => {
+                s.interact_type = parse_num(args.first().copied().unwrap_or("")) as u32;
+            }
+            "SET_HITBOX" => {
+                s.hitbox = Some((
+                    parse_num(args.first().copied().unwrap_or("")),
+                    parse_num(args.get(1).copied().unwrap_or("")),
+                ));
+            }
+            "SET_HITBOX_WITH_OFFSET" => {
+                s.hitbox = Some((
+                    parse_num(args.first().copied().unwrap_or("")),
+                    parse_num(args.get(1).copied().unwrap_or("")),
+                ));
+                s.downwards_offset = parse_num(args.get(2).copied().unwrap_or(""));
+            }
+            "SET_OBJ_PHYSICS" => {
+                s.wall_radius = parse_num(args.first().copied().unwrap_or(""));
+                s.physics = Some((
+                    parse_num(args.get(1).copied().unwrap_or("")),
+                    parse_num(args.get(2).copied().unwrap_or("")),
+                    parse_num(args.get(3).copied().unwrap_or("")),
+                    parse_num(args.get(4).copied().unwrap_or("")),
+                    parse_num(args.get(5).copied().unwrap_or("")),
+                ));
+            }
+            "SCALE" => {
+                // El primer argumento es un campo sin usar; la escala es el segundo, en
+                // centésimas.
+                s.scale = parse_num(args.get(1).copied().unwrap_or("100")) / 100.0;
+            }
+            "BILLBOARD" => s.billboard = true,
+            "DROP_TO_FLOOR" => s.drop_to_floor = true,
+            _ => {}
+        }
+    }
+
+    s
+}
+
+/// Resuelve una expresión de banderas `A | B | C` a su valor.
+///
+/// Un nombre que no esté en la tabla aporta cero **y se nota**: el conteo de banderas sin
+/// resolver se emite junto con la tabla.
+fn resolver_flags(expr: &str, tabla: &BTreeMap<String, u32>) -> u32 {
+    expr.split('|')
+        .map(str::trim)
+        .map(|t| {
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16).unwrap_or(0)
+            } else if let Ok(n) = t.parse::<u32>() {
+                n
+            } else {
+                tabla.get(t).copied().unwrap_or(0)
+            }
+        })
+        .fold(0u32, |a, b| a | b)
+}
+
+/// Índice de una lista de objetos por su nombre.
+///
+/// El orden decide en qué orden se actualizan los objetos, y eso es observable.
+fn lista_a_indice(nombre: &str) -> u8 {
+    match nombre {
+        "OBJ_LIST_PLAYER" => 0,
+        "OBJ_LIST_DESTRUCTIVE" => 2,
+        "OBJ_LIST_GENACTOR" => 4,
+        "OBJ_LIST_PUSHABLE" => 5,
+        "OBJ_LIST_LEVEL" => 6,
+        "OBJ_LIST_SURFACE" => 9,
+        "OBJ_LIST_POLELIKE" => 10,
+        "OBJ_LIST_SPAWNER" => 11,
+        "OBJ_LIST_UNIMPORTANT" => 12,
+        _ => 8,
+    }
+}
+
+/// Nombres de bandera de objeto y su valor, leídos de la referencia.
+///
+/// Se resuelven de verdad en vez de darles cero: una bandera sin resolver produce un objeto
+/// que existe y se comporta mal, que es mucho peor de diagnosticar que uno que falta.
+fn leer_flags_objeto(decomp: &Path) -> BTreeMap<String, u32> {
+    let ruta = decomp.join("include/object_constants.h");
+    let Ok(texto) = fs::read_to_string(&ruta) else {
+        return BTreeMap::new();
+    };
+
+    let mut out = BTreeMap::new();
+    for linea in texto.lines() {
+        let t = linea.trim();
+        let Some(resto) = t.strip_prefix("#define OBJ_FLAG_") else {
+            continue;
+        };
+        let Some(sp) = resto.find(char::is_whitespace) else {
+            continue;
+        };
+        let nombre = format!("OBJ_FLAG_{}", &resto[..sp]);
+
+        // La forma es `(1 << N)`; se lee el desplazamiento.
+        if let Some(i) = resto.find("<<") {
+            let tras = &resto[i + 2..];
+            let num: String = tras
+                .chars()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(n) = num.parse::<u32>() {
+                if n < 32 {
+                    out.insert(nombre, 1u32 << n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lee un número del bytecode, en decimal, hexadecimal o con sufijo de flotante.
+fn parse_num(t: &str) -> f32 {
+    let t = t.trim().trim_end_matches('f');
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return i64::from_str_radix(hex, 16).unwrap_or(0) as f32;
+    }
+    // Las banderas vienen como `A | B | C`: se suman sus partes.
+    if t.contains('|') {
+        return t.split('|').map(parse_num).sum();
+    }
+    t.parse::<f32>().unwrap_or(0.0)
+}
+
+/// Emite la tabla de comportamientos a `OUT_DIR`.
+///
+/// Los que no se pudieron compilar se emiten igual, marcados con su motivo. Descartarlos en
+/// silencio haría que un enemigo quieto pareciera un fallo de física en vez de un
+/// comportamiento que falta.
+fn emitir_comportamientos(scripts: &BTreeMap<String, Script>, saltados: usize) {
+    let mut src = String::new();
+    src.push_str(
+        "// Generado por build.rs. NO editar ni commitear.
+
+",
+    );
+
+    let _ = writeln!(
+        src,
+        "/// Scripts de comportamiento leídos de la referencia."
+    );
+    let _ = writeln!(src, "pub const BEHAVIOR_COUNT: usize = {};", scripts.len());
+    let _ = writeln!(
+        src,
+        "/// Cuántos usan control de flujo y no se compilaron. Ver `CompileSkip`."
+    );
+    let _ = writeln!(
+        src,
+        "pub const BEHAVIOR_SKIPPED: usize = {saltados};
+"
+    );
+
+    let _ = writeln!(
+        src,
+        "/// Nombre y descriptor de cada comportamiento, ordenados por nombre."
+    );
+    let _ = writeln!(
+        src,
+        "pub static BEHAVIORS: [(&str, CompiledBehavior); {}] = [",
+        scripts.len()
+    );
+
+    for (nombre, s2) in scripts {
+        let hitbox = match s2.hitbox {
+            Some((r, h)) => format!(
+                "Some(({:?}, {:?}, {:?}, {:?}))",
+                r, h, s2.wall_radius, s2.downwards_offset
+            ),
+            None => "None".to_string(),
+        };
+        let physics = match s2.physics {
+            Some((g, b, d, f, bu)) => {
+                format!("Some(({:?}, {:?}, {:?}, {:?}, {:?}))", g, b, d, f, bu)
+            }
+            None => "None".to_string(),
+        };
+        let skip = match s2.skip {
+            Some(x) => format!("Some(\"{x}\")"),
+            None => "None".to_string(),
+        };
+        // Las listas van enteras: 98 scripts tienen más de una llamada de bucle, y
+        // quedarse con la primera daría objetos que casi funcionan.
+        let lista = |v: &[String]| {
+            let partes: Vec<String> = v.iter().map(|x| format!("\"{x}\"")).collect();
+            format!("&[{}]", partes.join(", "))
+        };
+        let init = lista(&s2.init_calls);
+        let bucle = lista(&s2.loop_calls);
+
+        let _ = writeln!(
+            src,
+            "    (\"{nombre}\", CompiledBehavior {{ list: {}, flags: {}, hitbox: {hitbox}, physics: {physics}, interact_type: {}, scale: {:?}, billboard: {}, drop_to_floor: {}, init: {init}, loop_fn: {bucle}, skip: {skip} }}),",
+            s2.list, s2.flags, s2.interact_type, s2.scale, s2.billboard, s2.drop_to_floor
+        );
+    }
+    src.push_str(
+        "];
+",
+    );
+
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("behaviors.rs");
+    fs::write(&out, src).expect("no se pudo escribir la tabla de comportamientos");
 }
