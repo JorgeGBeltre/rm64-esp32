@@ -76,6 +76,10 @@ pub mod ids {
     pub const LAND_FROM_SINGLE_JUMP: u16 = 0x4E;
     /// Girando hacia adelante. La aparición con giro.
     pub const FORWARD_SPINNING: u16 = 0x6F;
+    /// Cruzar una puerta tirando de ella.
+    pub const PULL_DOOR_WALK_IN: u16 = 0x5F;
+    /// Cruzar una puerta empujándola.
+    pub const PUSH_DOOR_WALK_IN: u16 = 0x60;
     /// Flotar quieto en el agua. Se lee con ella tras un baile de estrella acuático.
     pub const WATER_IDLE: u16 = 0xB2;
     /// Cámara en primera persona: la postura quieta de las escenas de puerta y teletransporte.
