@@ -31,7 +31,7 @@ use rm64_math::{Vec3f, Vec3s};
 /// Es una constante y no un `Vec` porque el volcado también corre en el target, donde
 /// no hay asignación dinámica. Ampliar el conjunto de campos es cambiar este número y
 /// las dos tablas de abajo a la vez — el `const_assert` del final lo verifica.
-pub const TRACE_FIELD_COUNT: usize = 17;
+pub const TRACE_FIELD_COUNT: usize = 20;
 
 /// Estado de un frame de simulación, en la forma exacta en que se compara.
 ///
@@ -70,6 +70,17 @@ pub struct TraceFrame {
     pub ceil_height: f32,
     /// Nivel del agua en la posición actual.
     pub water_level: f32,
+
+    /// Salud de Mario.
+    ///
+    /// Sin ella el trace **no atestigua las interacciones**: un enemigo que hiere y otro que
+    /// no producen exactamente las mismas posiciones durante el retroceso, y la diferencia
+    /// solo se ve aquí.
+    pub health: i16,
+    /// Daño pendiente de aplicar.
+    pub hurt_counter: i16,
+    /// Monedas del nivel.
+    pub num_coins: i16,
 }
 
 impl TraceFrame {
@@ -106,6 +117,9 @@ impl TraceFrame {
             action: mario.action,
             action_timer: mario.action_timer,
             floor_height: mario.floor_height,
+            health: mario.health,
+            hurt_counter: mario.hurt_counter,
+            num_coins: mario.num_coins,
 
             // Pendientes de que la simulación los produzca. Ver la nota de arriba.
             action_state: 0,
@@ -137,6 +151,9 @@ impl TraceFrame {
         "action_state",
         "action_timer",
         "floor_height",
+        "health",
+        "hurt_counter",
+        "num_coins",
     ];
 
     /// Valores del frame como patrones de bits, en el orden de
@@ -167,6 +184,11 @@ impl TraceFrame {
             u32::from(self.action_state),
             u32::from(self.action_timer),
             self.floor_height.to_bits(),
+            // Los enteros con signo se reinterpretan sin él, igual que el stick: un contador
+            // negativo como `0xFFFFFFF8` enterraría el valor real en el diff.
+            u32::from(self.health as u16),
+            u32::from(self.hurt_counter as u16),
+            u32::from(self.num_coins as u16),
         ]
     }
 }

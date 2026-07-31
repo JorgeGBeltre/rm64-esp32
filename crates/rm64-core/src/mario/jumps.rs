@@ -100,6 +100,33 @@ pub struct JumpAction {
     pub b_button: BButton,
     /// Si el botón Z lleva al golpe de suelo.
     pub z_ground_pound: bool,
+
+    /// Impulso vertical base al empezar el salto.
+    ///
+    /// **Sin esto el salto no despega**: Mario cambia de acción con velocidad vertical cero
+    /// y aterriza al frame siguiente. Es lo primero que destapó el golden trace.
+    pub launch_vel_y: f32,
+    /// Cuánto de la velocidad horizontal se convierte en altura.
+    ///
+    /// Es lo que hace que correr y saltar llegue más alto que saltar parado. Solo lo tienen
+    /// el salto simple y el doble; el triple y la voltereta suben lo mismo vayas como vayas.
+    pub launch_speed_bonus: f32,
+    /// Por cuánto se multiplica la velocidad horizontal al despegar.
+    ///
+    /// Menor que uno en los saltos que frenan al iniciarse.
+    pub launch_forward_mul: f32,
+}
+
+/// Velocidad vertical de un salto según la horizontal que Mario llevara.
+///
+/// Equivalente a `set_mario_y_vel_based_on_fspeed`.
+///
+/// El sumando que la referencia añade aquí viene de una función que **siempre devuelve
+/// cero** y que ella misma marca como resto de algo relacionado con los trampolines. No se
+/// replica porque no tiene efecto observable.
+#[must_use]
+pub fn launch_vel_y(action: &JumpAction, forward_vel: f32) -> f32 {
+    action.launch_vel_y + forward_vel * action.launch_speed_bonus
 }
 
 /// Las acciones de salto, con la configuración que las distingue.
@@ -114,6 +141,9 @@ pub const JUMP_ACTIONS: [JumpAction; 6] = [
         step_flags: air_step_flags::CHECK_LEDGE_GRAB | air_step_flags::CHECK_HANG,
         b_button: BButton::KickOrDive,
         z_ground_pound: true,
+        launch_vel_y: 42.0,
+        launch_speed_bonus: 0.25,
+        launch_forward_mul: 0.8,
     },
     JumpAction {
         id: ids::DOUBLE_JUMP,
@@ -121,6 +151,9 @@ pub const JUMP_ACTIONS: [JumpAction; 6] = [
         step_flags: air_step_flags::CHECK_LEDGE_GRAB | air_step_flags::CHECK_HANG,
         b_button: BButton::KickOrDive,
         z_ground_pound: true,
+        launch_vel_y: 52.0,
+        launch_speed_bonus: 0.25,
+        launch_forward_mul: 0.8,
     },
     JumpAction {
         id: ids::TRIPLE_JUMP,
@@ -129,6 +162,9 @@ pub const JUMP_ACTIONS: [JumpAction; 6] = [
         step_flags: 0,
         b_button: BButton::DiveOnly,
         z_ground_pound: true,
+        launch_vel_y: 69.0,
+        launch_speed_bonus: 0.0,
+        launch_forward_mul: 0.8,
     },
     JumpAction {
         id: ids::BACKFLIP,
@@ -138,6 +174,9 @@ pub const JUMP_ACTIONS: [JumpAction; 6] = [
         // La voltereta ignora B por completo.
         b_button: BButton::Ignored,
         z_ground_pound: true,
+        launch_vel_y: 62.0,
+        launch_speed_bonus: 0.0,
+        launch_forward_mul: 1.0,
     },
     JumpAction {
         id: ids::FREEFALL,
@@ -146,6 +185,9 @@ pub const JUMP_ACTIONS: [JumpAction; 6] = [
         step_flags: air_step_flags::CHECK_LEDGE_GRAB,
         b_button: BButton::DiveOnly,
         z_ground_pound: true,
+        launch_vel_y: 0.0,
+        launch_speed_bonus: 0.0,
+        launch_forward_mul: 1.0,
     },
     JumpAction {
         id: ids::SIDE_FLIP,
@@ -153,6 +195,9 @@ pub const JUMP_ACTIONS: [JumpAction; 6] = [
         step_flags: air_step_flags::CHECK_LEDGE_GRAB,
         b_button: BButton::DiveOnly,
         z_ground_pound: true,
+        launch_vel_y: 62.0,
+        launch_speed_bonus: 0.0,
+        launch_forward_mul: 1.0,
     },
 ];
 

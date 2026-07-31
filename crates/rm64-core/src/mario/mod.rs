@@ -542,6 +542,16 @@ impl MarioState {
             self.prev_action = self.action;
             self.action = action;
             self.action_timer = 0;
+
+            // Entrar en un salto le da su impulso. La referencia lo hace aquí y no en la
+            // acción, y por eso es un efecto de **cambiar** de acción y no de estar en ella:
+            // volver a asignar la misma acción no relanza a Mario.
+            if let Some(salto) = jumps::jump_action(action) {
+                if salto.launch_vel_y != 0.0 {
+                    self.vel.y = jumps::launch_vel_y(salto, self.forward_vel);
+                    self.forward_vel *= salto.launch_forward_mul;
+                }
+            }
         }
     }
 

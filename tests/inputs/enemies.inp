@@ -1,0 +1,48 @@
+# enemies — recorrido que ejercita objetos, interacción y las dos gravedades.
+#
+# Es la primera secuencia que toca algo más que la física de Mario. Ejercita, en orden:
+#
+#   1. Andar hacia un enemigo con el modelo de velocidad real (no la fricción provisional).
+#   2. Saltar y caerle encima: pisotón, muerte del objeto y rebote de Mario.
+#   3. Tocar otro de pie: daño, retroceso, y la cadena tierra ↔ aire del retroceso.
+#   4. Golpear desde abajo, que NO mata y sí duele.
+#   5. Quedarse quieto mientras un Bob-omb se enciende y estalla.
+#
+# # Por qué los tramos son largos
+#
+# El retroceso dura lo que dura su animación —entre 20 y 43 frames según la variante— y la
+# mecha del Bob-omb arde 150. Un tramo corto cortaría la cadena a la mitad y el trace no
+# cubriría el final, que es justo donde están las transiciones que menos se han probado.
+#
+# # El botón A aparece pulsado un solo frame
+#
+# `buttons_pressed` es un flanco derivado, no un estado. Mantener A pulsado durante veinte
+# frames produce **un** flanco, no veinte, y las acciones que miran el flanco solo
+# reaccionan al primero. Los tramos de un frame son deliberados.
+
+# --- 1. Arranque y aproximación -------------------------------------------------
+0 0 0000 x30            # reposo: fija el estado inicial antes de tocar nada
+0 80 0000 x120          # al frente a fondo — acelera por la curva real, no de golpe
+
+# --- 2. Salto y pisotón ---------------------------------------------------------
+0 80 0001 x1            # A: flanco único, salto simple
+0 80 0000 x40           # en el aire, manteniendo el avance
+0 40 0000 x60           # caída y aterrizaje encima del enemigo
+
+# --- 3. Contacto de pie ---------------------------------------------------------
+0 0 0000 x40            # quieto: deja que el enemigo llegue y golpee
+0 0 0000 x60            # retroceso completo, hasta que la animación acaba
+
+# --- 4. Golpe desde abajo -------------------------------------------------------
+0 -60 0000 x40          # retroceder para colocarse debajo
+0 0 0001 x1             # A: salto vertical contra el enemigo por su base
+0 0 0000 x50            # el golpe no lo mata; Mario cae y recibe
+
+# --- 5. Mecha del Bob-omb -------------------------------------------------------
+0 30 0000 x60           # acercarse despacio hasta entrar en su arco de visión
+0 0 0000 x160           # quieto mientras la mecha arde sus 150 frames y estalla
+
+# --- 6. Cola de reposo ----------------------------------------------------------
+# Deja que todo se asiente: sin ella el trace acabaría a mitad de una transición y una
+# divergencia en el último frame sería indistinguible de un corte.
+0 0 0000 x60
