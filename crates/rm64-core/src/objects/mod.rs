@@ -5,6 +5,8 @@
 
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
+pub mod behavior;
+
 use rm64_math::Vec3f;
 
 /// Capacidad máxima del pool de objetos en el MVP.
