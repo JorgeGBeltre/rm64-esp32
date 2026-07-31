@@ -51,3 +51,29 @@ missing_docs = "warn"
 
 [lints.clippy]
 all = "warn"
+
+# ---------------------------------------------------------------------------
+# Escritura en flash para la partida guardada.
+#
+# `esp-storage` es el crate oficial de Espressif y vive en el mismo monorepo que
+# esp-hal. Implementa los traits de `embedded-storage`, es `no_std` sin asignación
+# y su feature `esp32s3` activa exactamente `esp-hal/esp32s3` + `esp-hal/unstable`,
+# que es lo que este crate ya pedía.
+#
+# Dos cosas que condicionan cómo se usa, y que están en su fuente:
+#
+# 1. Las rutinas de borrado y escritura llevan `#[link_section = ".rwtext"]`: se
+#    ejecutan desde RAM. No es opcional — no se puede leer instrucciones de la
+#    flash mientras se le está borrando un sector.
+#
+# 2. Un búfer no alineado a palabra le hace reservar CUATRO KILOBYTES en la pila
+#    para copiar. Nuestros registros son de 64 bytes y van alineados a 4 (ADR-012
+#    prohíbe el montón, y cuatro kilobytes de pila en el núcleo de juego no son
+#    aceptables), así que la ruta rápida es la única que se toma.
+# ---------------------------------------------------------------------------
+[dependencies.esp-storage]
+version = "0.9"
+features = ["esp32s3"]
+
+[dependencies.embedded-storage]
+version = "0.3"
