@@ -286,15 +286,58 @@ pub struct WallCollisions {
 }
 
 /// Conjunto de superficies del nivel activo.
+///
+/// # El orden de recorrido es parte del resultado
+///
+/// Las consultas devuelven **la primera superficie que sirve**, así que en qué orden se
+/// recorren decide cuál sale. La referencia no las recorre en orden de fichero: al cargar el
+/// nivel inserta cada una en la lista de su celda **ordenada por la altura de su primer
+/// vértice** —de mayor a menor para suelos, de menor a mayor para techos— y en orden de
+/// llegada para paredes.
+///
+/// Y el original anota, en ese mismo sitio, que ordenar por el **primer** vértice y no por el
+/// más alto es lo que empeora el Surface Cucking. O sea: este orden **es** el bug que hay que
+/// replicar, no un detalle de implementación.
 pub struct SpatialCollisionGrid<'a> {
     surfaces: &'a [Surface],
+    floor_order: Option<&'a [u16]>,
+    ceil_order: Option<&'a [u16]>,
 }
 
 impl<'a> SpatialCollisionGrid<'a> {
-    /// Envuelve un slice de superficies.
+    /// Envuelve un slice de superficies, recorriéndolo en el orden en que viene.
+    ///
+    /// Para escenas hechas a mano, donde el orden es el que quiso quien las escribió. La
+    /// geometría de la referencia entra por [`LevelSurfaces::grid`], que sí trae el orden.
     #[must_use]
     pub const fn new(surfaces: &'a [Surface]) -> Self {
-        Self { surfaces }
+        Self {
+            surfaces,
+            floor_order: None,
+            ceil_order: None,
+        }
+    }
+
+    /// Envuelve un slice con el orden de recorrido de cada clase.
+    #[must_use]
+    pub const fn ordered(
+        surfaces: &'a [Surface],
+        floor_order: &'a [u16],
+        ceil_order: &'a [u16],
+    ) -> Self {
+        Self {
+            surfaces,
+            floor_order: Some(floor_order),
+            ceil_order: Some(ceil_order),
+        }
+    }
+
+    /// El índice que toca visitar en la posición `k` de un recorrido.
+    fn en_orden(orden: Option<&[u16]>, k: usize) -> usize {
+        match orden {
+            Some(o) => o[k] as usize,
+            None => k,
+        }
     }
 
     /// Las superficies que contiene.
@@ -321,7 +364,10 @@ impl<'a> SpatialCollisionGrid<'a> {
         let z = pos.z as i32;
         let y = pos.y;
 
-        for (i, surf) in self.surfaces.iter().enumerate() {
+        for k in 0..self.surfaces.len() {
+            let i = Self::en_orden(self.floor_order, k);
+            let surf = &self.surfaces[i];
+
             // Solo la lista de suelos. Ver `SurfaceClass`.
             if classify_surface(surf.normal.y) != SurfaceClass::Floor {
                 continue;
@@ -371,7 +417,10 @@ impl<'a> SpatialCollisionGrid<'a> {
         let z = pos.z as i32;
         let y = pos.y;
 
-        for (i, surf) in self.surfaces.iter().enumerate() {
+        for k in 0..self.surfaces.len() {
+            let i = Self::en_orden(self.ceil_order, k);
+            let surf = &self.surfaces[i];
+
             // Solo la lista de techos.
             if classify_surface(surf.normal.y) != SurfaceClass::Ceiling {
                 continue;
@@ -534,7 +583,7 @@ impl Surface {
 /// Dimensionado por el área más grande de la referencia —Rainbow Ride, con 3.089
 /// triángulos—, redondeado hacia arriba. Un área no cabe dos veces: se carga una y se
 /// descarta la anterior.
-pub const MAX_LEVEL_SURFACES: usize = 3200;
+pub const MAX_LEVEL_SURFACES: usize = 3400;
 
 /// Las superficies de un área ya expandidas.
 ///
@@ -549,6 +598,10 @@ pub const MAX_LEVEL_SURFACES: usize = 3200;
 pub struct LevelSurfaces {
     surfaces: [Surface; MAX_LEVEL_SURFACES],
     count: usize,
+    /// En qué orden recorrer los suelos. Ver [`LevelSurfaces::ordenar`].
+    floor_order: [u16; MAX_LEVEL_SURFACES],
+    /// En qué orden recorrer los techos.
+    ceil_order: [u16; MAX_LEVEL_SURFACES],
 }
 
 impl Default for LevelSurfaces {
@@ -567,6 +620,8 @@ impl Default for LevelSurfaces {
         Self {
             surfaces: [VACIA; MAX_LEVEL_SURFACES],
             count: 0,
+            floor_order: [0; MAX_LEVEL_SURFACES],
+            ceil_order: [0; MAX_LEVEL_SURFACES],
         }
     }
 }
@@ -576,6 +631,21 @@ impl LevelSurfaces {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Añade una superficie suelta. Devuelve si cupo.
+    ///
+    /// Existe para los escenarios de prueba y para el nivel de arranque, que no salen de un
+    /// área de la referencia. **Cargar un área descarta lo que hubiera**, así que esto y
+    /// `load_area` no se mezclan: o el nivel es de verdad, o es de prueba.
+    pub fn push(&mut self, surface: Surface) -> bool {
+        if self.count >= MAX_LEVEL_SURFACES {
+            return false;
+        }
+        self.surfaces[self.count] = surface;
+        self.count += 1;
+        self.ordenar();
+        true
     }
 
     /// Carga la geometría de un área. Devuelve cuántas superficies entraron.
@@ -605,7 +675,70 @@ impl LevelSurfaces {
             self.count += 1;
         }
 
+        self.ordenar();
         self.count
+    }
+
+    /// Calcula en qué orden se recorren suelos y techos.
+    ///
+    /// Equivalente a lo que hace `add_surface_to_cell` al insertar cada superficie en la lista
+    /// de su celda.
+    ///
+    /// # Por la altura del PRIMER vértice, que no es el más alto
+    ///
+    /// La referencia ordena por `vertex1[1]`, y el propio original anota ahí que usar el
+    /// vértice más alto sería mejor: **ordenar por el primero es lo que empeora el Surface
+    /// Cucking**, porque muchos triángulos altos quedan detrás de otros bajos y las consultas
+    /// se paran en el primero que sirve. Es un bug de 1996 y hay que replicarlo.
+    ///
+    /// Los suelos van de mayor a menor y los techos al revés; las paredes no se ordenan
+    /// —`sortDir` cero— y por eso no hay una tercera lista.
+    ///
+    /// # Empates en orden de carga
+    ///
+    /// La referencia inserta **detrás** de los de igual altura, así que los empates conservan
+    /// el orden de llegada. Aquí el desempate va explícito en la clave en vez de confiarlo a
+    /// una ordenación estable, que en `core` no está disponible sin asignación.
+    fn ordenar(&mut self) {
+        for k in 0..self.count {
+            self.floor_order[k] = k as u16;
+            self.ceil_order[k] = k as u16;
+        }
+
+        let alturas = &self.surfaces;
+        self.floor_order[..self.count]
+            .sort_unstable_by_key(|&i| (-alturas[i as usize].vertex1[1] as i32, i));
+        self.ceil_order[..self.count]
+            .sort_unstable_by_key(|&i| (alturas[i as usize].vertex1[1] as i32, i));
+    }
+
+    /// El índice que toca visitar en la posición `k` del recorrido de suelos.
+    ///
+    /// Público para poder fijar el orden en un test: es el orden lo que decide qué suelo
+    /// devuelve una consulta, así que merece comprobarse directamente y no solo por su efecto.
+    #[must_use]
+    pub fn floor_order_at(&self, k: usize) -> u16 {
+        self.floor_order[k]
+    }
+
+    /// Lo mismo para el recorrido de techos. Ver [`LevelSurfaces::floor_order_at`].
+    #[must_use]
+    pub fn ceil_order_at(&self, k: usize) -> u16 {
+        self.ceil_order[k]
+    }
+
+    /// La rejilla de colisión de esta geometría, con su orden de recorrido.
+    ///
+    /// **Usar esto y no `SpatialCollisionGrid::new(as_slice())`**: la segunda recorre en orden
+    /// de fichero, que no es el de la referencia y da otro suelo en cuanto dos triángulos se
+    /// solapan.
+    #[must_use]
+    pub fn grid(&self) -> SpatialCollisionGrid<'_> {
+        SpatialCollisionGrid::ordered(
+            self.as_slice(),
+            &self.floor_order[..self.count],
+            &self.ceil_order[..self.count],
+        )
     }
 
     /// Las superficies cargadas.
@@ -910,8 +1043,8 @@ mod tests {
         use rm64_assets::collision;
 
         assert_eq!(collision::AREA_COUNT, 45);
-        assert_eq!(collision::TOTAL_TRIS, 40_654);
-        assert_eq!(collision::MAX_AREA_TRIS, 3089, "Rainbow Ride es la mayor");
+        assert_eq!(collision::TOTAL_TRIS, 41_397);
+        assert_eq!(collision::MAX_AREA_TRIS, 3157, "Rainbow Ride es la mayor");
 
         // Y el buffer esta dimensionado para la mayor.
         const { assert!(MAX_LEVEL_SURFACES >= collision::MAX_AREA_TRIS) };
@@ -1046,6 +1179,175 @@ mod tests {
             vistos.count_ones() > 1,
             "deberia traer mas de un tipo, trajo {}",
             vistos.count_ones()
+        );
+    }
+
+    /// **«Sin colisión de cámara» es una superficie sólida.**
+    ///
+    /// `SURFACE_NO_CAM_COLLISION` solo le dice a la cámara que no choque; el jugador sí choca.
+    /// Metiéndola en el mismo saco que `SURFACE_CAMERA_BOUNDARY` se volvían intangibles mil
+    /// quinientos ochenta triángulos en dieciocho áreas —suelos y paredes enteras de Tick Tock
+    /// Clock, la Rampa Secreta y Bowser in the Sky—.
+    #[test]
+    fn sin_colision_de_camara_sigue_siendo_solido() {
+        use rm64_assets::collision;
+
+        // Tick Tock Clock declara muchos triángulos de ese tipo.
+        let geo = collision::area_geometry("ttc", 1).expect("existe");
+
+        let intangibles = (0..geo.tri_count())
+            .filter_map(|i| geo.tri(i))
+            .filter(|t| surface_type_from_index(t.surface_type) == SurfaceType::CameraBoundary)
+            .count();
+
+        // De los tres `SURFACE_CAMERA_BOUNDARY` de todo el juego, ninguno está en TTC.
+        assert_eq!(
+            intangibles, 0,
+            "TTC no debería tener triángulos intangibles, tiene {intangibles}"
+        );
+
+        // Y su geometría se carga y responde.
+        let mut nivel = LevelSurfaces::new();
+        let n = nivel.load_area("ttc", 1);
+        assert!(
+            n > 1000,
+            "TTC debería traer más de mil superficies, trajo {n}"
+        );
+    }
+
+    /// **Los triángulos especiales son geometría como los demás.**
+    ///
+    /// Llevan un cuarto parámetro —la dirección de una corriente, la fuerza de un viento— y
+    /// por eso su macro es otro, pero son suelo. Sin ellos faltarían setecientos cuarenta y
+    /// tres triángulos: la arena movediza de Shifting Sand Land y el río de la Caverna de la
+    /// Gorra Metálica se quedaban sin suelo.
+    #[test]
+    fn los_triangulos_especiales_se_extraen() {
+        use rm64_assets::collision;
+
+        // El total incluye los especiales.
+        assert_eq!(collision::TOTAL_TRIS, 41_397);
+
+        // Y la Caverna de la Gorra Metálica, que es casi toda río, trae geometría.
+        let mut nivel = LevelSurfaces::new();
+        let n = nivel.load_area("cotmc", 1);
+        assert!(n > 0, "la Caverna de la Gorra Metálica debería traer suelo");
+    }
+
+    /// **Los suelos se recorren de mayor a menor altura del primer vértice.**
+    ///
+    /// Es el orden de la referencia, y **es el que produce el Surface Cucking**: al ordenar
+    /// por el primer vértice y no por el más alto, muchos triángulos altos quedan detrás de
+    /// otros bajos y la consulta se para en el primero que sirve. Recorriendo en orden de
+    /// fichero salía otro suelo en casi la mitad de las consultas.
+    #[test]
+    fn los_suelos_se_recorren_por_altura_descendente() {
+        let mut nivel = LevelSurfaces::new();
+        nivel.load_area("ttc", 1);
+
+        let grid = nivel.grid();
+        let sup = grid.surfaces();
+
+        // El recorrido de suelos va de mayor a menor `vertex1[1]`, con los empates en orden
+        // de carga.
+        let mut anterior: Option<(i16, u16)> = None;
+        for k in 0..sup.len() {
+            let i = nivel.floor_order_at(k);
+            let clave = (sup[i as usize].vertex1[1], i);
+
+            if let Some(prev) = anterior {
+                assert!(
+                    prev.0 > clave.0 || (prev.0 == clave.0 && prev.1 < clave.1),
+                    "orden roto en {k}: {prev:?} antes que {clave:?}"
+                );
+            }
+            anterior = Some(clave);
+        }
+    }
+
+    /// Los techos van al revés, de menor a mayor.
+    #[test]
+    fn los_techos_se_recorren_por_altura_ascendente() {
+        let mut nivel = LevelSurfaces::new();
+        nivel.load_area("ttc", 1);
+
+        let sup = nivel.as_slice();
+        let mut anterior: Option<(i16, u16)> = None;
+        for k in 0..sup.len() {
+            let i = nivel.ceil_order_at(k);
+            let clave = (sup[i as usize].vertex1[1], i);
+
+            if let Some(prev) = anterior {
+                assert!(
+                    prev.0 < clave.0 || (prev.0 == clave.0 && prev.1 < clave.1),
+                    "orden roto en {k}: {prev:?} antes que {clave:?}"
+                );
+            }
+            anterior = Some(clave);
+        }
+    }
+
+    /// **El orden cambia qué suelo se encuentra.**
+    ///
+    /// Si no lo cambiara, ordenar no serviría de nada y este arreglo sería cosmético. Se
+    /// comprueba sobre geometría real y contando: basta con que difieran unas cuantas.
+    #[test]
+    fn el_orden_cambia_el_suelo_encontrado() {
+        let mut nivel = LevelSurfaces::new();
+        nivel.load_area("ttc", 1);
+
+        let ordenada = nivel.grid();
+        let sin_ordenar = SpatialCollisionGrid::new(nivel.as_slice());
+
+        let mut distintas = 0;
+        let mut consultadas = 0;
+        let mut x = -2500;
+        while x <= 2500 {
+            let mut z = -2500;
+            while z <= 2500 {
+                let p = Vec3f::new(x as f32, 0.0, z as f32);
+                let a = ordenada.find_floor(p).map(|h| h.height);
+                let b = sin_ordenar.find_floor(p).map(|h| h.height);
+                if a.is_some() || b.is_some() {
+                    consultadas += 1;
+                    if a != b {
+                        distintas += 1;
+                    }
+                }
+                z += 125;
+            }
+            x += 125;
+        }
+
+        assert!(consultadas > 0, "la muestra debería tocar geometría");
+        assert!(
+            distintas > 0,
+            "el orden debería cambiar algún resultado; {distintas} de {consultadas}"
+        );
+    }
+
+    /// El coste en memoria de tener un área cargada, fijado.
+    ///
+    /// Es el dato que decide si cabe en la SRAM del ESP32, así que va en un test y no en un
+    /// comentario: un campo nuevo en `Surface` lo sube en ochenta kilobytes de golpe y esto
+    /// lo dice antes de que el enlazador lo diga peor.
+    #[test]
+    fn el_area_cargada_cabe_en_la_sram() {
+        let bytes = core::mem::size_of::<LevelSurfaces>();
+
+        assert!(
+            bytes < 256 * 1024,
+            "un área cargada ocupa {} KB, que ya es un cuarto de la SRAM",
+            bytes / 1024
+        );
+
+        // Y el reparto: las superficies son casi todo, los dos órdenes de recorrido son
+        // trece kilobytes que compran la fidelidad del Surface Cucking.
+        let ordenes = 2 * MAX_LEVEL_SURFACES * core::mem::size_of::<u16>();
+        assert!(
+            ordenes < 16 * 1024,
+            "los órdenes ocupan {} KB",
+            ordenes / 1024
         );
     }
 }

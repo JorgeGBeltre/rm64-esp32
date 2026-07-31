@@ -4,8 +4,9 @@
 
 use rm64_assets::DrawList;
 use rm64_core::camera::Camera;
-use rm64_core::collision::{SpatialCollisionGrid, Surface, SurfaceType};
+use rm64_core::collision::{LevelSurfaces, Surface, SurfaceType};
 use rm64_core::draw::FrameDrawListBuilder;
+use rm64_core::level::{ActiveLevel, LevelId};
 use rm64_core::mario::MarioState;
 use rm64_core::objects::ObjectPool;
 use rm64_core::{ControllerState, InputSource, TraceFrame};
@@ -36,7 +37,15 @@ pub struct HostRunner {
     /// Pool de objetos.
     pub objects: ObjectPool,
     /// Superficies del nivel activo.
-    pub level_surfaces: [Surface; 1],
+    ///
+    /// Es la geometría **de un área cada vez**: cargar otra descarta esta. Arranca con un
+    /// suelo de prueba porque todavía no hay nada que decida por qué nivel se empieza.
+    pub level_surfaces: LevelSurfaces,
+    /// Nivel y área activos, con los nodos de destino que declaran.
+    ///
+    /// Va aquí y no dentro de Mario porque **los nodos son del área, no suyos**: cambiar de
+    /// área los cambia todos de golpe y Mario no se entera.
+    pub level: ActiveLevel,
     /// Generador aleatorio del juego.
     ///
     /// Va en el estado del runner y no escondido en un global: es lo que decide hacia dónde
@@ -64,11 +73,15 @@ impl Default for HostRunner {
             SurfaceType::Default,
         );
 
+        let mut level_surfaces = LevelSurfaces::new();
+        level_surfaces.push(floor);
+
         Self {
             mario: MarioState::new(Vec3f::new(0.0, 0.0, 0.0)),
             camera: Camera::new(),
             objects: ObjectPool::new(),
-            level_surfaces: [floor],
+            level_surfaces,
+            level: ActiveLevel::new(LevelId::CastleGrounds),
             rng: rm64_core::objects::random::Rng::new(0),
             draw_list: DrawList::new(),
             renderer: SoftwareRenderer::new(),
@@ -95,7 +108,16 @@ impl HostRunner {
     /// simulación, no render. Un replay que compare traces debe poder correr miles de
     /// frames sin rasterizar un solo píxel.
     pub fn step_simulation(&mut self, input: ControllerState) {
-        let grid = SpatialCollisionGrid::new(&self.level_surfaces);
+        // Servir el aviso es **lo primero** del frame, y armarlo y contarlo es lo último.
+        // Ese orden es el de la referencia y tiene una consecuencia visible: un aviso que
+        // llega a cero en un frame no se sirve hasta el siguiente.
+        //
+        // Va antes de construir la rejilla porque puede cambiar la geometría entera bajo los
+        // pies de Mario.
+        self.level
+            .serve_warp(&mut self.mario, &mut self.level_surfaces);
+
+        let grid = self.level_surfaces.grid();
 
         self.mario.update_inputs(&input, self.camera.yaw);
         self.mario.step(&grid);
@@ -201,12 +223,13 @@ mod tests_cableado {
     /// Nivel de prueba con suelo y una pared frontal en Z = 500.
     fn con_pared() -> HostRunner {
         let mut r = HostRunner::new();
-        r.level_surfaces = [Surface::from_f32(
+        r.level_surfaces = LevelSurfaces::new();
+        r.level_surfaces.push(Surface::from_f32(
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
             SurfaceType::Default,
-        )];
+        ));
         r
     }
 
@@ -266,13 +289,14 @@ mod tests_cableado {
     #[test]
     fn sin_suelo_mario_se_queda_quieto_por_estar_fuera_de_limites() {
         let mut r = HostRunner::new();
-        r.level_surfaces = [Surface::from_f32(
+        r.level_surfaces = LevelSurfaces::new();
+        r.level_surfaces.push(Surface::from_f32(
             // Suelo lejano: Mario arranca fuera de él.
             Vec3f::new(9000.0, 0.0, 9000.0),
             Vec3f::new(9000.0, 0.0, 9500.0),
             Vec3f::new(9500.0, 0.0, 9000.0),
             SurfaceType::Default,
-        )];
+        ));
 
         let antes = r.mario.pos;
         r.step_simulation(ControllerState::NEUTRAL);
@@ -341,5 +365,257 @@ mod tests_cableado {
         assert_eq!(a.mario.pos, b.mario.pos);
         assert_eq!(a.mario.vel, b.mario.vel);
         assert_eq!(a.mario.action, b.mario.action);
+    }
+}
+
+/// El ciclo completo: morir en un curso y reaparecer en el castillo.
+///
+/// Estos tests corren el bucle real —el mismo `step_simulation` del juego— sobre la geometría
+/// real de la referencia. Es lo único que demuestra que las cinco piezas encajan: el aviso se
+/// arma, cuenta, dispara, recarga el área y coloca a Mario. Cada una tiene sus propios tests
+/// aparte; ninguno de ellos vería un cable suelto entre dos.
+#[cfg(test)]
+mod tests_ciclo_de_aviso {
+    use super::*;
+    use rm64_core::level::warp::WarpOp;
+
+    /// Prepara el runner en un curso real, con su geometría cargada y Mario sobre el suelo.
+    fn en_bob() -> HostRunner {
+        let mut r = HostRunner::new();
+
+        r.level_surfaces = LevelSurfaces::new();
+        let cargadas = r.level_surfaces.load_area("bob", 1);
+        assert!(cargadas > 0, "Bob-omb Battlefield debería traer geometría");
+        r.level.enter_area(LevelId::Bob, 1);
+
+        // Sobre el suelo del origen, que en BoB existe.
+        r.mario.pos = Vec3f::new(0.0, 1000.0, 0.0);
+        r
+    }
+
+    /// **Morir en Bob-omb Battlefield acaba con Mario en el castillo.**
+    ///
+    /// El ciclo entero de una vez: armar, contar cuarenta y ocho frames, disparar, recargar
+    /// la geometría del castillo y colocar a Mario en el objeto que hay allí.
+    #[test]
+    fn morir_en_bob_acaba_en_el_castillo() {
+        let mut r = en_bob();
+        let superficies_bob = r.level_surfaces.len();
+
+        assert!(r.mario.warp.trigger(WarpOp::Death, 3), "se arma el aviso");
+
+        // Cuarenta y ocho para disparar, y uno más para servirlo: servir es lo primero del
+        // frame siguiente, no lo último del que dispara.
+        for _ in 0..49 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+
+        assert_eq!(
+            r.level.level,
+            LevelId::CastleInside,
+            "debería estar en el castillo"
+        );
+        assert_eq!(r.level.area_index, 1);
+        assert_ne!(
+            r.level_surfaces.len(),
+            superficies_bob,
+            "y con otra geometría cargada"
+        );
+
+        // En el sitio que dice el objeto del castillo, no en el origen.
+        assert!(
+            (r.mario.pos.x - (-5422.0)).abs() < 1.0,
+            "X debería ser la del objeto, es {}",
+            r.mario.pos.x
+        );
+        assert!((r.mario.pos.z - (-461.0)).abs() < 1.0);
+    }
+
+    /// **La colocación deja a Mario en la acción del tipo de aparición.**
+    ///
+    /// Se comprueba sobre el servicio directamente y no tras un frame entero, porque el
+    /// frame siguiente lo saca de ahí: ver el test de abajo.
+    #[test]
+    fn la_colocacion_deja_la_accion_del_tipo_de_aparicion() {
+        let mut r = en_bob();
+
+        let mut w = rm64_core::level::warp::DelayedWarp::default();
+        w.trigger(WarpOp::Death, 3);
+        r.mario.warp_fired = Some(w);
+
+        r.level.serve_warp(&mut r.mario, &mut r.level_surfaces);
+
+        assert_eq!(
+            r.mario.action,
+            rm64_core::level::spawn::ids::ACT_DEATH_EXIT,
+            "morir en un curso saca a Mario del cuadro"
+        );
+    }
+
+    /// **Hueco conocido: el grupo de escena todavía no se despacha.**
+    ///
+    /// Las acciones de aparición pertenecen al grupo de escena (`acción & 0x1C0 == 0x100`),
+    /// que aún no tiene rama propia en el despacho: caen en la de estacionario, el paso de
+    /// tierra ve que no hay suelo debajo y las convierte en caída libre al frame siguiente.
+    ///
+    /// El respaldo es benigno —Mario cae y aterriza donde tocaba— pero **no es la referencia**:
+    /// allí cada acción de aparición tiene su animación, su velocidad y su transición. Este
+    /// test fija el comportamiento actual para que se vea cuándo deja de hacer falta.
+    #[test]
+    fn hueco_las_acciones_de_aparicion_caen_al_respaldo() {
+        let mut r = en_bob();
+        r.mario.warp.trigger(WarpOp::Death, 3);
+
+        for _ in 0..49 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+
+        assert_eq!(
+            r.mario.action,
+            rm64_core::mario::actions::ACT_FREEFALL,
+            "hoy cae al respaldo; cuando el grupo de escena exista, esto cambiará"
+        );
+
+        // Y el respaldo no lo pierde: sigue en el sitio del castillo.
+        assert!((r.mario.pos.x - (-5422.0)).abs() < 1.0);
+    }
+
+    /// **El aviso se sirve el frame siguiente al que dispara, no el mismo.**
+    ///
+    /// Armar y contar son lo último de un frame; servir es lo primero del siguiente. Ese
+    /// frame de diferencia es visible en el juego: Mario pasa uno más tirado en el sitio.
+    #[test]
+    fn el_aviso_se_sirve_el_frame_siguiente() {
+        let mut r = en_bob();
+        r.mario.warp.trigger(WarpOp::Death, 3);
+
+        for _ in 0..48 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+
+        assert!(
+            r.mario.warp_fired.is_some(),
+            "en el 48 ya disparó, pero todavía no se ha servido"
+        );
+        assert_eq!(r.level.level, LevelId::Bob, "y sigue en BoB");
+
+        r.step_simulation(ControllerState::NEUTRAL);
+
+        assert!(r.mario.warp_fired.is_none(), "y en el 49 se consume");
+        assert_eq!(r.level.level, LevelId::CastleInside);
+    }
+
+    /// **Un aviso dentro de la misma área no recarga geometría.**
+    ///
+    /// Es la diferencia que más se nota en el ESP32: recargar es leer de flash, y moverse
+    /// dentro del área no lee nada.
+    #[test]
+    fn un_aviso_en_la_misma_area_no_recarga() {
+        let mut r = en_bob();
+
+        // El nodo 0x0A de BoB manda a BoB área 1: al mismo sitio.
+        let mut w = rm64_core::level::warp::DelayedWarp::default();
+        w.trigger(WarpOp::WarpObject, 3);
+        w.node = rm64_core::level::warp::WarpNode::Id(0x0A);
+        r.mario.warp_fired = Some(w);
+
+        let antes = r.level_surfaces.len();
+        let destino = r
+            .level
+            .serve_warp(&mut r.mario, &mut r.level_surfaces)
+            .expect("resuelve");
+
+        assert_eq!(destino.kind, rm64_core::level::area::WarpType::SameArea);
+        assert!(!destino.kind.needs_area_load());
+        assert_eq!(
+            r.level_surfaces.len(),
+            antes,
+            "no debería tocar la geometría"
+        );
+
+        // Pero a Mario sí lo mueve, al objeto de ese nodo.
+        assert!(
+            (r.mario.pos.x - (-6558.0)).abs() < 1.0,
+            "x = {}",
+            r.mario.pos.x
+        );
+    }
+
+    /// **Un aviso que no resuelve se consume igual.**
+    ///
+    /// Dejarlo pendiente lo reintentaría cada frame para siempre. Un aviso roto tiene que no
+    /// hacer nada, no congelar el juego.
+    #[test]
+    fn un_aviso_que_no_resuelve_no_se_reintenta() {
+        let mut r = en_bob();
+
+        let mut w = rm64_core::level::warp::DelayedWarp::default();
+        w.trigger(WarpOp::WarpObject, 3);
+        // Un nodo que BoB no declara.
+        w.node = rm64_core::level::warp::WarpNode::Id(0x7E);
+        r.mario.warp_fired = Some(w);
+
+        let sitio = r.mario.pos;
+        assert!(r
+            .level
+            .serve_warp(&mut r.mario, &mut r.level_surfaces)
+            .is_none());
+
+        assert!(
+            r.mario.warp_fired.is_none(),
+            "el aviso debería consumirse aunque no resuelva"
+        );
+        assert_eq!(r.mario.pos, sitio, "y Mario quedarse donde estaba");
+    }
+
+    /// **Aparecer en un sitio con agua deja a Mario nadando.**
+    ///
+    /// La altura del agua sale de las cajas de entorno del área de **destino**, no de la de
+    /// origen. Sin leerlas, cualquier aparición sumergida dejaba a Mario de pie bajo el agua.
+    #[test]
+    fn una_aparicion_sumergida_deja_a_mario_nadando() {
+        // Jolly Roger Bay: el aviso de su área 1 al área 2 lleva a la cueva sumergida.
+        let agua = rm64_assets::collision::find_water_level("jrb", 1, 0.0, 0.0);
+        assert!(
+            agua > rm64_assets::collision::FLOOR_LOWER_LIMIT,
+            "el origen de JRB debería estar dentro de una caja de agua"
+        );
+
+        let mut r = HostRunner::new();
+        r.level_surfaces = LevelSurfaces::new();
+        r.level_surfaces.load_area("jrb", 1);
+        r.level.enter_area(LevelId::Jrb, 1);
+
+        // Un punto de aparición fabricado, muy por debajo de la superficie del agua real.
+        let punto = rm64_assets::warps::SpawnPointData {
+            pos: (0, (agua as i16) - 500, 0),
+            yaw: 0,
+            spawn_type: rm64_core::level::spawn::types::NONE,
+        };
+        let grid = r.level_surfaces.grid();
+        r.mario.place_at_spawn(&punto, 0, &grid, |_, _| agua);
+
+        assert_eq!(
+            r.mario.action,
+            rm64_core::mario::actions::ACT_WATER_IDLE,
+            "debería aparecer nadando"
+        );
+    }
+
+    /// El suelo del área nueva es el que manda en cuanto se carga.
+    #[test]
+    fn tras_recargar_manda_la_geometria_nueva() {
+        let mut r = en_bob();
+        r.mario.warp.trigger(WarpOp::Death, 3);
+
+        for _ in 0..49 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+
+        // Mario tiene suelo bajo los pies en el castillo, no está cayendo al vacío.
+        assert!(
+            r.mario.floor.is_some(),
+            "debería haber encontrado suelo en el área nueva"
+        );
     }
 }

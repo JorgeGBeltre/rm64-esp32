@@ -47,7 +47,7 @@ fn main() {
         emitir(&BTreeMap::new());
         emitir_comportamientos(&BTreeMap::new(), 0);
         emitir_colisiones(&[]);
-        emitir_avisos(&[], &[]);
+        emitir_avisos(&[], &[], &[]);
         return;
     };
 
@@ -68,8 +68,8 @@ fn main() {
     let areas = extraer_colisiones(Path::new(&decomp));
     emitir_colisiones(&areas);
 
-    let (nodos, puntos) = extraer_avisos(Path::new(&decomp));
-    emitir_avisos(&nodos, &puntos);
+    let (nodos, puntos, terrenos) = extraer_avisos(Path::new(&decomp));
+    emitir_avisos(&nodos, &puntos, &terrenos);
 }
 
 /// Lee el orden de los identificadores de animación.
@@ -593,6 +593,11 @@ struct AreaCollision {
     area: u8,
     verts: Vec<[i16; 3]>,
     tris: Vec<(u16, u16, u16, u8)>,
+    /// Cajas de entorno: `(tipo, x1, z1, x2, z2, y)`.
+    ///
+    /// Van en el mismo fichero que la geometría porque **son geometría**: definen a qué
+    /// altura está la superficie del agua en cada trozo del área.
+    water: Vec<(u8, i16, i16, i16, i16, i16)>,
 }
 
 /// Extrae la colisión de todas las áreas de la referencia.
@@ -667,6 +672,7 @@ fn extraer_colisiones(decomp: &Path) -> Vec<AreaCollision> {
 fn parsear_colision(texto: &str, level: &str, area: u8) -> Option<AreaCollision> {
     let mut verts: Vec<[i16; 3]> = Vec::new();
     let mut tris: Vec<(u16, u16, u16, u8)> = Vec::new();
+    let mut water: Vec<(u8, i16, i16, i16, i16, i16)> = Vec::new();
     let mut tipo_actual: u8 = 0;
 
     for linea in texto.lines() {
@@ -680,10 +686,30 @@ fn parsear_colision(texto: &str, level: &str, area: u8) -> Option<AreaCollision>
         } else if let Some(resto) = t.strip_prefix("COL_TRI_INIT(") {
             let nombre = resto.split(',').next().unwrap_or("").trim();
             tipo_actual = tipo_superficie(nombre);
-        } else if let Some(resto) = t.strip_prefix("COL_TRI(") {
+        } else if let Some(resto) = t
+            .strip_prefix("COL_TRI(")
+            // **Los especiales son triángulos como los demás.** Llevan un cuarto campo con un
+            // parámetro —la dirección de una corriente, la fuerza de un viento— que aquí no se
+            // usa todavía, pero su geometría es geometría: son setecientos cuarenta y tres
+            // triángulos en diez áreas, y sin ellos la arena movediza de Shifting Sand Land y
+            // el río de la Caverna de la Gorra Metálica no tienen suelo.
+            .or_else(|| t.strip_prefix("COL_TRI_SPECIAL("))
+        {
             let n = leer_enteros(resto);
             if n.len() >= 3 {
                 tris.push((n[0] as u16, n[1] as u16, n[2] as u16, tipo_actual));
+            }
+        } else if let Some(resto) = t.strip_prefix("COL_WATER_BOX(") {
+            let n = leer_enteros(resto);
+            if n.len() >= 6 {
+                water.push((
+                    n[0] as u8,
+                    n[1] as i16,
+                    n[2] as i16,
+                    n[3] as i16,
+                    n[4] as i16,
+                    n[5] as i16,
+                ));
             }
         }
     }
@@ -697,6 +723,7 @@ fn parsear_colision(texto: &str, level: &str, area: u8) -> Option<AreaCollision>
         area,
         verts,
         tris,
+        water,
     })
 }
 
@@ -710,13 +737,36 @@ fn leer_enteros(s: &str) -> Vec<i32> {
 
 /// Traduce un nombre de superficie de la referencia al índice del `enum` de Rust.
 ///
-/// Los que no se reconocen caen a `Default`. **No es una pérdida silenciosa**: el conteo de
-/// tipos sin traducir se emite junto al blob, así que se ve cuántos faltan por mapear.
+/// # «Sin colisión de cámara» no significa «sin colisión»
+///
+/// `SURFACE_NO_CAM_COLLISION` (`0x76`) es una superficie **sólida** que solo le dice a la
+/// cámara que no choque con ella. `SURFACE_CAMERA_BOUNDARY` (`0x72`) sí es intangible. Son dos
+/// constantes distintas y meterlas en el mismo brazo volvía intangibles mil quinientos ochenta
+/// triángulos repartidos por dieciocho áreas: en Tick Tock Clock, la Rampa Secreta y Bowser in
+/// the Sky desaparecían suelos y paredes enteras.
+///
+/// # Las clases resbaladizas salen de `mario_get_floor_class`
+///
+/// Los nombres agrupados en cada brazo son literalmente los `case` de ese `switch`
+/// (`game/mario.c:400-422`), incluidos los tres `NOISE_VERY_SLIPPERY` y las dos variantes
+/// `NO_CAM_COL_*`. Faltando alguno, su suelo se comporta con el umbral de pendiente del
+/// neutro —quince grados en vez de cinco— y el hielo deja de resbalar.
+///
+/// Los que no se reconocen caen a `Default`.
 fn tipo_superficie(nombre: &str) -> u8 {
     match nombre {
-        "SURFACE_DEFAULT" | "SURFACE_NOISE_DEFAULT" => 0,
-        "SURFACE_SLIPPERY" | "SURFACE_NOISE_SLIPPERY" | "SURFACE_HARD_SLIPPERY" => 1,
-        "SURFACE_VERY_SLIPPERY" | "SURFACE_ICE" | "SURFACE_HARD_VERY_SLIPPERY" => 2,
+        "SURFACE_DEFAULT" | "SURFACE_NOISE_DEFAULT" | "SURFACE_HARD" => 0,
+        "SURFACE_SLIPPERY"
+        | "SURFACE_NOISE_SLIPPERY"
+        | "SURFACE_HARD_SLIPPERY"
+        | "SURFACE_NO_CAM_COL_SLIPPERY" => 1,
+        "SURFACE_VERY_SLIPPERY"
+        | "SURFACE_ICE"
+        | "SURFACE_HARD_VERY_SLIPPERY"
+        | "SURFACE_NOISE_VERY_SLIPPERY_73"
+        | "SURFACE_NOISE_VERY_SLIPPERY_74"
+        | "SURFACE_NOISE_VERY_SLIPPERY"
+        | "SURFACE_NO_CAM_COL_VERY_SLIPPERY" => 2,
         "SURFACE_NOT_SLIPPERY" | "SURFACE_HARD_NOT_SLIPPERY" | "SURFACE_SWITCH" => 3,
         "SURFACE_SLOW" => 4,
         "SURFACE_WALL_MISC" => 5,
@@ -725,8 +775,12 @@ fn tipo_superficie(nombre: &str) -> u8 {
         | "SURFACE_DEEP_QUICKSAND"
         | "SURFACE_INSTANT_QUICKSAND"
         | "SURFACE_QUICKSAND"
-        | "SURFACE_MOVING_QUICKSAND" => 7,
-        "SURFACE_NO_CAM_COLLISION" | "SURFACE_CAMERA_BOUNDARY" => 8,
+        | "SURFACE_MOVING_QUICKSAND"
+        | "SURFACE_SHALLOW_MOVING_QUICKSAND"
+        | "SURFACE_DEEP_MOVING_QUICKSAND"
+        | "SURFACE_INSTANT_MOVING_QUICKSAND" => 7,
+        // Solo esta es intangible. La de «sin colisión de cámara» es sólida y cae al neutro.
+        "SURFACE_CAMERA_BOUNDARY" => 8,
         _ => 0,
     }
 }
@@ -790,6 +844,40 @@ fn emitir_colisiones(areas: &[AreaCollision]) {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("collision.bin"), &blob).expect("no se pudo escribir el blob");
 
+    let cajas: Vec<CajaConArea<'_>> = areas
+        .iter()
+        .flat_map(|a| a.water.iter().map(|c| (a.level.as_str(), a.area, *c)))
+        .collect();
+
+    let _ = writeln!(
+        src,
+        "\n/// Una caja de entorno: `(nivel, área, tipo, x1, z1, x2, z2, y)`."
+    );
+    let _ = writeln!(
+        src,
+        "pub type WaterBoxRow = (&'static str, u8, u8, i16, i16, i16, i16, i16);"
+    );
+    let _ = writeln!(
+        src,
+        "/// Cajas de entorno de todas las áreas, en orden de declaración."
+    );
+    let _ = writeln!(
+        src,
+        "///\n/// **El orden es la semántica**: la búsqueda devuelve la primera que contenga el punto."
+    );
+    let _ = writeln!(
+        src,
+        "pub static WATER_BOXES: [WaterBoxRow; {}] = [",
+        cajas.len()
+    );
+    for (nivel, area, c) in &cajas {
+        let _ = writeln!(
+            src,
+            "    (\"{nivel}\", {area}, {}, {}, {}, {}, {}, {}),",
+            c.0, c.1, c.2, c.3, c.4, c.5
+        );
+    }
+    src.push_str("];\n");
     let _ = writeln!(src, "\n/// Tamaño del blob en bytes.");
     let _ = writeln!(src, "pub const BLOB_LEN: usize = {};", blob.len());
 
@@ -880,6 +968,11 @@ const NIVELES: [&str; 39] = [
 /// Los nombres de nivel que no coinciden con su carpeta.
 const ALIAS_NIVEL: [(&str, u8); 1] = [("castle", 6)];
 
+/// Una caja de entorno con el área a la que pertenece.
+///
+/// Va con nombre porque una tupla anidada de tres y seis no dice cuál es cuál.
+type CajaConArea<'a> = (&'a str, u8, (u8, i16, i16, i16, i16, i16));
+
 /// Un nodo de destino declarado por un área.
 struct NodoAviso {
     /// Si vino de un `PAINTING_WARP_NODE`. **Son dos tablas distintas en la referencia**:
@@ -896,6 +989,18 @@ struct NodoAviso {
     flags: u8,
 }
 
+/// El tipo de terreno de un área.
+///
+/// Solo interesan sus tres bits bajos. **El de tobogán no es cosmético**: la referencia da
+/// clase «muy resbaladizo» a *todo* suelo de un área de tobogán, sea cual sea su tipo, así
+/// que sin este dato la Rampa Secreta y los toboganes de Cool, Cool Mountain y Tall, Tall
+/// Mountain se recorren andando.
+struct TerrenoArea {
+    nivel: u8,
+    area: u8,
+    tipo: u8,
+}
+
 /// Un objeto que sirve de punto de aparición.
 struct PuntoAparicion {
     nivel: u8,
@@ -904,6 +1009,20 @@ struct PuntoAparicion {
     pos: [i16; 3],
     yaw: i16,
     tipo: u8,
+}
+
+/// Traduce el nombre de un tipo de terreno a su valor.
+fn terreno_por_nombre(nombre: &str) -> Option<u8> {
+    Some(match nombre.trim() {
+        "TERRAIN_GRASS" => 0,
+        "TERRAIN_STONE" => 1,
+        "TERRAIN_SNOW" => 2,
+        "TERRAIN_SAND" => 3,
+        "TERRAIN_SPOOKY" => 4,
+        "TERRAIN_WATER" => 5,
+        "TERRAIN_SLIDE" => 6,
+        _ => return None,
+    })
 }
 
 /// Traduce el nombre de un nivel de la referencia a su identificador.
@@ -960,13 +1079,14 @@ fn grados_a_s16(grados: i32) -> i16 {
 /// un objeto del castillo.
 ///
 /// Por eso son dos índices y no uno: se cruzan en tiempo de ejecución, no aquí.
-fn extraer_avisos(decomp: &Path) -> (Vec<NodoAviso>, Vec<PuntoAparicion>) {
+fn extraer_avisos(decomp: &Path) -> (Vec<NodoAviso>, Vec<PuntoAparicion>, Vec<TerrenoArea>) {
     let mut nodos = Vec::new();
     let mut puntos = Vec::new();
+    let mut terrenos = Vec::new();
 
     let raiz = decomp.join("levels");
     let Ok(entradas) = fs::read_dir(&raiz) else {
-        return (nodos, puntos);
+        return (nodos, puntos, terrenos);
     };
     let mut dirs: Vec<PathBuf> = entradas.flatten().map(|e| e.path()).collect();
     // Orden estable: los índices generados tienen que salir iguales en cada build.
@@ -985,12 +1105,12 @@ fn extraer_avisos(decomp: &Path) -> (Vec<NodoAviso>, Vec<PuntoAparicion>) {
             continue;
         };
 
-        parsear_script_nivel(&texto, nivel, &mut nodos, &mut puntos);
+        parsear_script_nivel(&texto, nivel, &mut nodos, &mut puntos, &mut terrenos);
     }
 
     extraer_aparaciones_especiales(decomp, &mut puntos);
 
-    (nodos, puntos)
+    (nodos, puntos, terrenos)
 }
 
 /// Lee el script de un nivel.
@@ -1012,6 +1132,7 @@ fn parsear_script_nivel(
     nivel: u8,
     nodos: &mut Vec<NodoAviso>,
     puntos: &mut Vec<PuntoAparicion>,
+    terrenos: &mut Vec<TerrenoArea>,
 ) {
     let bloques = leer_subrutinas(texto);
     let mut area: Option<u8> = None;
@@ -1046,13 +1167,13 @@ fn parsear_script_nivel(
         if let Some(nombre) = nombre_de_subrutina(t) {
             if let Some((_, cuerpo)) = bloques.iter().find(|(n, _)| n == nombre) {
                 for l in cuerpo {
-                    procesar_comando(l, nivel, a, nodos, puntos);
+                    procesar_comando(l, nivel, a, nodos, puntos, terrenos);
                 }
             }
             continue;
         }
 
-        procesar_comando(t, nivel, a, nodos, puntos);
+        procesar_comando(t, nivel, a, nodos, puntos, terrenos);
     }
 }
 
@@ -1099,7 +1220,16 @@ fn procesar_comando(
     area: u8,
     nodos: &mut Vec<NodoAviso>,
     puntos: &mut Vec<PuntoAparicion>,
+    terrenos: &mut Vec<TerrenoArea>,
 ) {
+    if let Some(resto) = t.strip_prefix("TERRAIN_TYPE(") {
+        let campos = resto.trim_end_matches([')', ',']);
+        if let Some(tipo) = leer_campo_nivel(campos, 0).and_then(terreno_por_nombre) {
+            terrenos.push(TerrenoArea { nivel, area, tipo });
+        }
+        return;
+    }
+
     if let Some(resto) = t.strip_prefix("PAINTING_WARP_NODE(") {
         if let Some(n) = parsear_nodo(resto, nivel, area, true) {
             nodos.push(n);
@@ -1225,7 +1355,7 @@ fn leer_campo_nivel(s: &str, n: usize) -> Option<&str> {
 }
 
 /// Emite los dos índices de avisos.
-fn emitir_avisos(nodos: &[NodoAviso], puntos: &[PuntoAparicion]) {
+fn emitir_avisos(nodos: &[NodoAviso], puntos: &[PuntoAparicion], terrenos: &[TerrenoArea]) {
     let mut src = String::new();
     src.push_str("// Generado por build.rs. NO editar ni commitear.\n\n");
 
@@ -1318,6 +1448,31 @@ fn emitir_avisos(nodos: &[NodoAviso], puntos: &[PuntoAparicion]) {
         );
     }
     src.push_str("];\n");
+
+    let _ = writeln!(
+        src,
+        "
+/// El terreno de un área: `(nivel, área, tipo)`."
+    );
+    let _ = writeln!(src, "pub type TerrainRow = (u8, u8, u8);");
+    let _ = writeln!(src, "/// Tipo de terreno declarado por cada área.");
+    let _ = writeln!(
+        src,
+        "///
+/// El de tobogán no es cosmético: da clase «muy resbaladizo» a todos los suelos del área."
+    );
+    let _ = writeln!(
+        src,
+        "pub static AREA_TERRAIN: [TerrainRow; {}] = [",
+        terrenos.len()
+    );
+    for t in terrenos {
+        let _ = writeln!(src, "    ({}, {}, {}),", t.nivel, t.area, t.tipo);
+    }
+    src.push_str(
+        "];
+",
+    );
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("warps.rs"), src).expect("no se pudo escribir los avisos");

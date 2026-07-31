@@ -351,6 +351,78 @@ impl Default for DrawList {
 
 #[cfg(test)]
 mod tests {
+
+    /// **Las cajas de agua se extraen y responden.**
+    #[test]
+    fn las_cajas_de_agua_se_extraen() {
+        use crate::collision::{find_water_level, FLOOR_LOWER_LIMIT, WATER_BOXES};
+
+        assert_eq!(WATER_BOXES.len(), 39, "el juego declara treinta y nueve");
+
+        // Jolly Roger Bay tiene agua en su origen.
+        let jrb = find_water_level("jrb", 1, 0.0, 0.0);
+        assert!(jrb > FLOOR_LOWER_LIMIT, "JRB debería tener agua, dio {jrb}");
+
+        // Y un área sin cajas devuelve el centinela, no cero.
+        assert_eq!(find_water_level("bitdw", 1, 0.0, 0.0), FLOOR_LOWER_LIMIT);
+        assert_eq!(
+            find_water_level("no_existe", 1, 0.0, 0.0),
+            FLOOR_LOWER_LIMIT
+        );
+    }
+
+    /// **Las cajas que no son agua no cuentan.**
+    ///
+    /// Por encima del tipo 50 son gas y neblina: se atraviesan, no se nada en ellas. Cinco de
+    /// las treinta y nueve lo son, y tratarlas como agua pondría a Mario a nadar en el aire.
+    #[test]
+    fn el_gas_no_es_agua() {
+        use crate::collision::{find_water_level, WATER_BOXES, WATER_TYPE_LIMIT};
+
+        let gas = WATER_BOXES
+            .iter()
+            .find(|(_, _, t, ..)| *t >= WATER_TYPE_LIMIT)
+            .expect("debería haber alguna caja que no sea agua");
+
+        // El centro de una de ellas no devuelve su altura.
+        let (nivel, area, _, x1, z1, x2, z2, y) = gas;
+        let cx = (f32::from(*x1) + f32::from(*x2)) / 2.0;
+        let cz = (f32::from(*z1) + f32::from(*z2)) / 2.0;
+
+        assert_ne!(
+            find_water_level(nivel, *area, cx, cz),
+            f32::from(*y),
+            "una caja de gas no debería dar altura de agua"
+        );
+    }
+
+    /// **Los bordes de una caja quedan fuera.**
+    ///
+    /// Las cuatro comparaciones de la referencia son estrictas.
+    #[test]
+    fn los_bordes_de_una_caja_quedan_fuera() {
+        use crate::collision::{
+            find_water_level, FLOOR_LOWER_LIMIT, WATER_BOXES, WATER_TYPE_LIMIT,
+        };
+
+        let caja = WATER_BOXES
+            .iter()
+            .find(|(_, _, t, ..)| *t < WATER_TYPE_LIMIT)
+            .expect("hay cajas de agua");
+        let (nivel, area, _, x1, z1, x2, z2, y) = caja;
+
+        // El centro sí.
+        let cx = (f32::from(*x1) + f32::from(*x2)) / 2.0;
+        let cz = (f32::from(*z1) + f32::from(*z2)) / 2.0;
+        assert_eq!(find_water_level(nivel, *area, cx, cz), f32::from(*y));
+
+        // La esquina exacta, no.
+        assert_eq!(
+            find_water_level(nivel, *area, f32::from(*x1), cz),
+            FLOOR_LOWER_LIMIT,
+            "el borde es estricto"
+        );
+    }
     use super::*;
 
     fn cmd() -> DrawCmd {
@@ -612,6 +684,50 @@ pub mod collision {
         tris: &'static [u8],
         vert_count: usize,
         tri_count: usize,
+    }
+
+    /// Altura por debajo de la cual se considera que no hay nada.
+    ///
+    /// Es lo que devuelve la búsqueda de agua cuando el punto no cae en ninguna caja, y el
+    /// mismo valor que usa la búsqueda de suelo fuera de los límites.
+    pub const FLOOR_LOWER_LIMIT: f32 = -11_000.0;
+
+    /// A partir de este tipo, una caja de entorno **no es agua**.
+    ///
+    /// Los tipos por encima son gas y neblina tóxica: se atraviesan y no se nada en ellos.
+    /// De las treinta y nueve cajas del juego, cinco están por encima.
+    pub const WATER_TYPE_LIMIT: u8 = 50;
+
+    /// La altura de la superficie del agua en un punto.
+    ///
+    /// Equivalente a `find_water_level`. Devuelve [`FLOOR_LOWER_LIMIT`] si el punto no cae en
+    /// ninguna caja de agua.
+    ///
+    /// # Gana la primera, no la más alta
+    ///
+    /// La referencia recorre las cajas en orden de declaración y **para en la primera** que
+    /// contenga el punto. Donde dos cajas se solapan, la que manda es la que el nivel declaró
+    /// antes, aunque la otra esté más arriba. Buscar la más alta sería más razonable y daría
+    /// otra respuesta.
+    ///
+    /// Las cuatro comparaciones son **estrictas**: un punto justo en el borde de una caja
+    /// queda fuera.
+    #[must_use]
+    pub fn find_water_level(level: &str, area: u8, x: f32, z: f32) -> f32 {
+        for (l, a, tipo, x1, z1, x2, z2, y) in WATER_BOXES {
+            if l != level || a != area || tipo >= WATER_TYPE_LIMIT {
+                continue;
+            }
+
+            let (lo_x, lo_z) = (f32::from(x1), f32::from(z1));
+            let (hi_x, hi_z) = (f32::from(x2), f32::from(z2));
+
+            if lo_x < x && x < hi_x && lo_z < z && z < hi_z {
+                return f32::from(y);
+            }
+        }
+
+        FLOOR_LOWER_LIMIT
     }
 
     /// Busca la geometría de un área.
