@@ -9,7 +9,10 @@ use rm64_core::draw::FrameDrawListBuilder;
 use rm64_core::level::{ActiveLevel, LevelId};
 use rm64_core::mario::MarioState;
 use rm64_core::objects::ObjectPool;
+use rm64_core::save::{SaveReport, SaveSession};
 use rm64_core::{ControllerState, InputSource, TraceFrame};
+
+use crate::save_disk::DiskFlash;
 use rm64_math::Vec3f;
 use rm64_render::{Renderer, SoftwareRenderer};
 
@@ -48,11 +51,37 @@ pub struct HostRunner {
     /// referencia.
     pub course_complete: Option<rm64_core::level::course_complete::CourseCompleteScreen>,
 
-    /// La partida guardada.
+    /// La partida guardada, y si difiere de lo que hay en el disco.
     ///
     /// Vive aquí y no con Mario porque **el fichero no es suyo**: Mario pide que se guarde y
     /// esta capa lo hace, igual que con los avisos de nivel.
-    pub save: rm64_core::save::SaveFile,
+    ///
+    /// Es una [`SaveSession`] y no un `SaveFile` a pelo porque la petición de guardado se
+    /// repite en cada frame mientras dura la escena de salida, y sin la marca de «hay cambios»
+    /// cada frame gastaría una ranura del cuaderno.
+    pub save: SaveSession,
+
+    /// Dónde se persiste la partida, si es que se persiste.
+    ///
+    /// **`None` por defecto, y eso no es pereza.** Los golden traces se generan con
+    /// `HostRunner::new()`: si esta capa cargara una partida del disco, el mismo `.inp` daría
+    /// dos traces distintos según lo que hubiera guardado, y el determinismo que hace útiles
+    /// los traces se acabaría ahí. Persistir es algo que hay que pedir, con
+    /// [`HostRunner::con_partida`].
+    pub almacen: Option<DiskFlash>,
+
+    /// Qué pasó en el último volcado que llegó a escribir.
+    ///
+    /// `None` mientras no se haya escrito nada. No se limpia: es información para enseñar, no
+    /// estado del juego.
+    pub ultimo_guardado: Option<SaveReport>,
+
+    /// Por qué falló el último volcado, si falló.
+    ///
+    /// **Un guardado que falla no interrumpe la partida**: el juego sigue y los cambios quedan
+    /// pendientes para el siguiente intento. Pero tiene que quedar constancia en algún sitio, o
+    /// el jugador se entera al reiniciar.
+    pub error_de_guardado: Option<std::io::ErrorKind>,
     /// Si la última petición de guardado pedía además volver a la pantalla de inicio.
     ///
     /// Se anota y no se sirve: **no hay pantalla de inicio todavía**. Fingir que se vuelve
@@ -99,7 +128,10 @@ impl Default for HostRunner {
             objects: ObjectPool::new(),
             level_surfaces,
             course_complete: None,
-            save: rm64_core::save::SaveFile::new(),
+            save: SaveSession::new(),
+            almacen: None,
+            ultimo_guardado: None,
+            error_de_guardado: None,
             quit_requested: false,
             level: ActiveLevel::new(LevelId::CastleGrounds),
             rng: rm64_core::objects::random::Rng::new(0),
@@ -112,9 +144,32 @@ impl Default for HostRunner {
 
 impl HostRunner {
     /// Crea un nuevo runner con la posición inicial de Mario y nivel básico.
+    ///
+    /// **Sin persistencia.** Ver [`HostRunner::con_partida`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Crea un runner que carga la partida de un fichero y guarda en él.
+    ///
+    /// Que el fichero no exista **no es un error**: es la primera partida. Lo que sí es un
+    /// error es no poder leerlo, y entonces se devuelve en vez de empezar de cero en silencio:
+    /// arrancar con una partida vacía porque el disco falló es la forma más rápida de que un
+    /// jugador pierda ciento veinte estrellas sin que nadie se lo diga.
+    ///
+    /// # Errors
+    ///
+    /// Lo que devuelva el sistema de ficheros al leer.
+    pub fn con_partida(ruta: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let mut almacen = DiskFlash::new(ruta);
+        let save = SaveSession::load(&mut almacen)?;
+
+        Ok(Self {
+            save,
+            almacen: Some(almacen),
+            ..Self::default()
+        })
     }
 
     /// Ejecuta un frame **de simulación**, sin renderizar.
@@ -149,7 +204,7 @@ impl HostRunner {
             .process_mario_interactions(&mut self.mario, &mut self.rng);
         // Las puertas van aparte: no hacen daño ni se atacan, solo cambian a Mario de acción.
         self.objects
-            .process_door_interactions(&mut self.mario, &self.save);
+            .process_door_interactions(&mut self.mario, self.save.file());
 
         self.paso_pantalla_de_curso(&input);
 
@@ -213,15 +268,14 @@ impl HostRunner {
         }
 
         // Marcar una puerta y gastar una llave son cosas distintas, y abrir una puerta con
-        // llave hace las dos a la vez.
-        self.save.flags |= pedidos.set_flags;
-        self.save.flags &= !pedidos.clear_flags;
+        // llave hace las dos a la vez. Las dos encienden además «la partida existe»: esa
+        // bandera la pone el progreso, nunca el guardado.
+        self.save
+            .apply_flags(pedidos.set_flags, pedidos.clear_flags);
 
         if let Some(peticion) = pedidos.save {
             if peticion.write {
-                // El volcado a memoria no volátil es de la capa de plataforma; en el host la
-                // partida vive en RAM y basta con dejarla marcada como existente.
-                self.save.flags |= rm64_core::save::SAVE_FLAG_FILE_EXISTS;
+                self.volcar_partida();
             }
             self.quit_requested |= peticion.quit;
         }
@@ -231,6 +285,34 @@ impl HostRunner {
 
         // El espejo que Mario lee para saber si la puerta ya se cerró.
         self.objects.refresh_used_door(&mut self.mario);
+    }
+
+    /// Escribe la partida al disco, si hay dónde y si hay algo que escribir.
+    ///
+    /// # Los dos «si» son los que hacen esto barato
+    ///
+    /// La petición de guardado se reemite en **cada frame** mientras dura la escena de salida:
+    /// sin la marca de cambios pendientes, dos segundos de escena gastarían el cuaderno entero
+    /// y forzarían un borrado para escribir sesenta veces los mismos bytes.
+    ///
+    /// # Un fallo no corta la partida
+    ///
+    /// Se anota y se sigue. Los cambios quedan pendientes, así que el siguiente guardado vuelve
+    /// a intentarlo; abortar el frame por un error de disco sería peor que no haber guardado.
+    fn volcar_partida(&mut self) {
+        let Some(almacen) = self.almacen.as_mut() else {
+            return;
+        };
+
+        match self.save.flush(almacen) {
+            Ok(Some(informe)) => {
+                self.ultimo_guardado = Some(informe);
+                self.error_de_guardado = None;
+            }
+            // Nada que escribir: la partida ya estaba en el disco tal cual.
+            Ok(None) => {}
+            Err(e) => self.error_de_guardado = Some(e.kind()),
+        }
     }
 
     /// Captura el estado actual como frame de trace.
@@ -768,7 +850,8 @@ mod tests_ciclo_de_aviso {
     #[test]
     fn abrir_con_llave_marca_y_gasta_en_el_mismo_frame() {
         let mut r = HostRunner::new();
-        r.save.flags |= rm64_core::objects::door_interact::save_flags::HAVE_KEY_2;
+        r.save
+            .apply_flags(rm64_core::objects::door_interact::save_flags::HAVE_KEY_2, 0);
 
         r.mario.used_door = Some(rm64_core::mario::UsedDoor {
             x: 0.0,
@@ -788,9 +871,9 @@ mod tests_ciclo_de_aviso {
         }
 
         let banderas = rm64_core::objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR;
-        assert_ne!(r.save.flags & banderas, 0, "la puerta queda marcada");
+        assert_ne!(r.save.file().flags & banderas, 0, "la puerta queda marcada");
         assert_eq!(
-            r.save.flags & rm64_core::objects::door_interact::save_flags::HAVE_KEY_2,
+            r.save.file().flags & rm64_core::objects::door_interact::save_flags::HAVE_KEY_2,
             0,
             "y la llave gastada"
         );

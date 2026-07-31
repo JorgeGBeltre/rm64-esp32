@@ -22,15 +22,45 @@
 //! Cada registro lleva magia y suma de comprobación al final, con el mismo algoritmo que la
 //! N64: **la suma cubre todo menos sus propios dos bytes**, magia incluida. Un registro a
 //! medio escribir no valida y se salta; el anterior sigue ahí.
+//!
+//! # Por qué además hay un número de generación
+//!
+//! «El último válido» se dedujo primero del **orden de las ranuras**, y eso solo vale mientras
+//! el sector esté entero borrado o escrito de principio a fin. El guardado que llena el
+//! cuaderno rompe esa premisa: borra el sector —decenas de milisegundos, la ventana de corte
+//! más larga de toda la operación, mucho más que programar sesenta y cuatro bytes— y escribe en
+//! la ranura cero.
+//!
+//! Si la corriente se va en mitad de ese borrado, pueden quedar las ranuras bajas a unos y
+//! alguna alta con su registro viejo todavía legible. Al arrancar, la ranura alta es «la
+//! última» por índice, y el juego **resucitaría una partida de hasta sesenta y cuatro guardados
+//! atrás** sin decir nada. Es el peor fallo posible de un sistema de guardado: silencioso y
+//! plausible.
+//!
+//! Con un contador que sube en cada registro y no se reinicia al borrar, el más reciente es el
+//! de generación mayor, esté en la ranura que esté.
+//!
+//! # El pie del registro no es parte de la partida
+//!
+//! Los seis últimos bytes son generación, magia y suma. Son **cómo se guardó**, no qué se
+//! guardó, así que al cargar se ponen a cero: una partida cargada tiene que salir idéntica a la
+//! que se guardó, y no «igual salvo tres detalles de almacenamiento».
 
 use super::{SaveFile, SAVE_MAGIC};
 use bytemuck::{Pod, Zeroable};
 
 /// Cuántos bytes ocupa un registro.
 ///
-/// Es el tamaño de la partida más su firma. Sesenta y cuatro entra sesenta y cuatro veces
-/// justas en un sector, que no es casualidad: se eligió así.
+/// **Es exactamente el tamaño de la partida**, no el tamaño más el pie: el pie se escribe
+/// DENTRO, sobre los seis últimos bytes de la estructura, que hoy caen en su relleno. Sesenta
+/// y cuatro entra sesenta y cuatro veces justas en un sector, que no es casualidad: se eligió
+/// así.
 pub const RECORD_SIZE: usize = core::mem::size_of::<SaveFile>();
+
+/// Cuántos bytes del final del registro NO son partida.
+///
+/// Generación, magia y suma. Ver [`Footer`].
+pub const FOOTER_SIZE: usize = core::mem::size_of::<Footer>();
 
 /// Tamaño del sector de borrado de la flash NOR.
 ///
@@ -46,13 +76,16 @@ pub const RECORDS_PER_SECTOR: usize = SECTOR_SIZE / RECORD_SIZE;
 /// llevar la cuenta aparte**: la cuenta también habría que guardarla en algún sitio.
 pub const ERASED: u8 = 0xFF;
 
-/// La firma que cierra un registro.
+/// El pie que cierra un registro.
 ///
-/// Cuatro bytes al final: magia y suma. Mismo esquema que la N64, que pone la magia en los dos
-/// bytes anteriores a la suma.
+/// Seis bytes al final. Los cuatro últimos son el esquema de la N64 —magia y luego suma—; la
+/// generación va delante porque **tiene que entrar en la suma**: si quedara fuera, un contador
+/// corrupto pasaría la validación y elegiría la partida equivocada, que es peor que no tenerlo.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
-pub struct Signature {
+pub struct Footer {
+    /// Cuál de todos los registros del sector es el más reciente. Ver la nota del módulo.
+    pub seq: u16,
     /// Marca de que esto es un registro de partida.
     pub magic: u16,
     /// Suma de comprobación de todo lo anterior.
@@ -84,22 +117,48 @@ pub fn checksum(block: &[u8]) -> u16 {
     suma
 }
 
-/// Escribe la firma al final de un bloque.
+/// Escribe el pie al final de un bloque: generación, magia y suma.
 ///
-/// Devuelve si cupo. La firma ocupa los últimos cuatro bytes.
-pub fn sign(block: &mut [u8]) -> bool {
-    if block.len() < 4 {
+/// Devuelve si cupo.
+pub fn sign(block: &mut [u8], seq: u16) -> bool {
+    if block.len() < FOOTER_SIZE {
         return false;
     }
 
     let n = block.len();
+    block[n - 6..n - 4].copy_from_slice(&seq.to_le_bytes());
     block[n - 4..n - 2].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
 
-    // La suma se calcula **con la magia ya puesta**: entra en el total.
+    // La suma se calcula **con generación y magia ya puestas**: las dos entran en el total.
     let suma = checksum(block);
     block[n - 2..].copy_from_slice(&suma.to_le_bytes());
 
     true
+}
+
+/// La generación de un registro, sin comprobar que sea válido.
+///
+/// Quien la llame debe haber pasado antes por [`verify`]: en un bloque sin validar, estos dos
+/// bytes son basura.
+#[must_use]
+pub fn seq_of(block: &[u8]) -> u16 {
+    if block.len() < FOOTER_SIZE {
+        return 0;
+    }
+    let n = block.len();
+    u16::from_le_bytes([block[n - 6], block[n - 5]])
+}
+
+/// Si `a` es más reciente que `b`.
+///
+/// **Resta envolvente y no comparación directa.** El contador da la vuelta a los sesenta y
+/// cinco mil guardados, y con `>` a secas la partida de la generación 0 parecería más vieja que
+/// la 65535 justo después de la vuelta. Como en un sector caben sesenta y cuatro registros, la
+/// distancia real entre dos generaciones vivas nunca pasa de sesenta y tres, así que el signo
+/// de la resta es siempre concluyente.
+#[must_use]
+pub fn mas_reciente(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) as i16) > 0
 }
 
 /// Si un bloque tiene firma válida.
@@ -109,7 +168,7 @@ pub fn sign(block: &mut [u8]) -> bool {
 /// consigo mismo.
 #[must_use]
 pub fn verify(block: &[u8]) -> bool {
-    if block.len() < 4 {
+    if block.len() < FOOTER_SIZE {
         return false;
     }
 
@@ -164,17 +223,12 @@ pub fn plan_write(sector: &[u8]) -> WritePlan {
     WritePlan::EraseFirst
 }
 
-/// La partida más reciente que hay en el sector.
+/// La generación del registro más reciente que haya en el sector.
 ///
-/// # El último válido, no el último escrito
-///
-/// Se recorre entero y se devuelve el último que valide. Un registro a medio escribir —porque
-/// se fue la corriente— no valida y **se salta**, así que la partida buena de antes sigue
-/// siendo la que se carga. Parar en el primer registro inválido perdería todo lo que hubiera
-/// detrás.
+/// `None` si no hay ninguno válido, que es lo que pasa la primera vez.
 #[must_use]
-pub fn find_latest(sector: &[u8]) -> Option<SaveFile> {
-    let mut ultima = None;
+pub fn latest_seq(sector: &[u8]) -> Option<u16> {
+    let mut mejor: Option<u16> = None;
 
     for i in 0..RECORDS_PER_SECTOR {
         let inicio = i * RECORD_SIZE;
@@ -188,29 +242,107 @@ pub fn find_latest(sector: &[u8]) -> Option<SaveFile> {
             continue;
         }
 
-        // **La firma se borra al cargar.** No es estado del juego: es cómo se guardó. Si se
-        // dejara puesta, una partida cargada no sería igual a la misma partida antes de
+        let s = seq_of(bloque);
+        if mejor.is_none_or(|m| mas_reciente(s, m)) {
+            mejor = Some(s);
+        }
+    }
+
+    mejor
+}
+
+/// Qué generación le toca al próximo registro.
+///
+/// **No se reinicia al borrar el sector**, y ahí está toda la gracia: es lo que permite que el
+/// registro escrito justo después de un borrado gane a los que hayan sobrevivido a un borrado
+/// interrumpido.
+#[must_use]
+pub fn next_seq(sector: &[u8]) -> u16 {
+    latest_seq(sector).map_or(0, |s| s.wrapping_add(1))
+}
+
+/// La partida más reciente que hay en el sector.
+///
+/// # El de generación mayor, no el de ranura mayor
+///
+/// Se recorre el sector entero y gana el registro válido con la generación más alta. Un
+/// registro a medio escribir —porque se fue la corriente— no valida y **se salta**, así que la
+/// partida buena de antes sigue siendo la que se carga.
+///
+/// Elegir por ranura sería más simple y estaría mal en el único caso que importa: ver la nota
+/// del módulo sobre el borrado interrumpido.
+#[must_use]
+pub fn find_latest(sector: &[u8]) -> Option<SaveFile> {
+    let mut mejor: Option<(u16, SaveFile)> = None;
+
+    for i in 0..RECORDS_PER_SECTOR {
+        let inicio = i * RECORD_SIZE;
+        let fin = inicio + RECORD_SIZE;
+        if fin > sector.len() {
+            break;
+        }
+
+        let bloque = &sector[inicio..fin];
+        if !verify(bloque) {
+            continue;
+        }
+
+        let s = seq_of(bloque);
+        if mejor.is_some_and(|(m, _)| !mas_reciente(s, m)) {
+            continue;
+        }
+
+        // **El pie se borra al cargar.** No es estado del juego: es cómo se guardó. Si se
+        // dejara puesto, una partida cargada no sería igual a la misma partida antes de
         // guardarla, y cualquier comparación de partidas daría distinto por un detalle de
         // almacenamiento.
         let mut limpio = [0_u8; RECORD_SIZE];
         limpio.copy_from_slice(bloque);
         let n = limpio.len();
-        limpio[n - 4..].fill(0);
+        limpio[n - FOOTER_SIZE..].fill(0);
 
-        ultima = bytemuck::try_from_bytes::<SaveFile>(&limpio).ok().copied();
+        // `pod_read_unaligned` y no `from_bytes`: `SaveFile` pide alineación de cuatro y un
+        // `[u8; 64]` de pila solo la tiene por casualidad. Con la versión alineada, el día que
+        // el compilador decida otra cosa la partida no se cargaría —y el fallo sería devolver
+        // «no hay partida», que es indistinguible de una consola nueva.
+        mejor = Some((s, bytemuck::pod_read_unaligned::<SaveFile>(&limpio)));
     }
 
-    ultima
+    mejor.map(|(_, f)| f)
 }
 
-/// Prepara una partida para escribirla: la serializa y la firma.
+/// Prepara una partida para escribirla: la serializa y le pone el pie.
+///
+/// La generación la decide quien escribe, no la partida: es un dato del cuaderno. Ver
+/// [`next_seq`].
 #[must_use]
-pub fn encode(save: &SaveFile) -> [u8; RECORD_SIZE] {
+pub fn encode(save: &SaveFile, seq: u16) -> [u8; RECORD_SIZE] {
     let mut bytes = [0_u8; RECORD_SIZE];
     bytes.copy_from_slice(bytemuck::bytes_of(save));
-    sign(&mut bytes);
+    sign(&mut bytes, seq);
     bytes
 }
+
+/// Que el pie quepa dentro del relleno de `SaveFile` y no pise ningún campo real.
+///
+/// **Esta es la guarda que falta si solo se comprueba el tamaño.** Alguien puede convertir
+/// cuatro bytes del relleno en un campo de verdad —unas monedas, un curso— sin que el tamaño
+/// cambie: compilaría, `sign` machacaría ese campo al guardar y `find_latest` lo devolvería a
+/// cero al cargar, en silencio. Aquí se cae la compilación.
+const _: () = {
+    assert!(RECORD_SIZE == 64);
+    assert!(FOOTER_SIZE == 6);
+    assert!(
+        SECTOR_SIZE.is_multiple_of(RECORD_SIZE),
+        "el sector se aprovecha entero"
+    );
+    assert!(RECORDS_PER_SECTOR == 64);
+    // El pie vive en los seis últimos bytes; el relleno de SaveFile tiene que llegar hasta ahí.
+    assert!(
+        core::mem::offset_of!(SaveFile, _pad) + 6 == RECORD_SIZE,
+        "el pie del registro pisaría un campo de la partida"
+    );
+};
 
 #[cfg(test)]
 mod tests {
@@ -254,7 +386,7 @@ mod tests {
     #[test]
     fn firmar_y_verificar_se_entienden() {
         let save = SaveFile::new();
-        let bytes = encode(&save);
+        let bytes = encode(&save, 0);
 
         assert!(verify(&bytes));
     }
@@ -263,7 +395,7 @@ mod tests {
     #[test]
     fn un_byte_cambiado_invalida_el_registro() {
         let save = SaveFile::new();
-        let mut bytes = encode(&save);
+        let mut bytes = encode(&save, 0);
 
         bytes[10] ^= 0x01;
 
@@ -302,7 +434,8 @@ mod tests {
             assert_eq!(offset, i * RECORD_SIZE);
 
             save.collect_star(i, 0);
-            sector[offset..offset + RECORD_SIZE].copy_from_slice(&encode(&save));
+            sector[offset..offset + RECORD_SIZE]
+                .copy_from_slice(&encode(&save, u16::try_from(i).expect("cabe")));
         }
 
         let cargada = find_latest(&sector).expect("hay partida");
@@ -317,7 +450,8 @@ mod tests {
 
         for i in 0..RECORDS_PER_SECTOR {
             let o = i * RECORD_SIZE;
-            sector[o..o + RECORD_SIZE].copy_from_slice(&encode(&save));
+            sector[o..o + RECORD_SIZE]
+                .copy_from_slice(&encode(&save, u16::try_from(i).expect("cabe")));
         }
 
         assert_eq!(plan_write(&sector), WritePlan::EraseFirst);
@@ -334,13 +468,13 @@ mod tests {
         let mut buena = SaveFile::new();
         buena.collect_star(0, 0);
         buena.collect_star(0, 1);
-        sector[..RECORD_SIZE].copy_from_slice(&encode(&buena));
+        sector[..RECORD_SIZE].copy_from_slice(&encode(&buena, 0));
 
         // Y ahora un guardado que se corta a la mitad: se escribió media partida y el resto
         // se quedó sin escribir.
         let mut siguiente = buena;
         siguiente.collect_star(1, 0);
-        let bytes = encode(&siguiente);
+        let bytes = encode(&siguiente, 1);
         sector[RECORD_SIZE..RECORD_SIZE + 30].copy_from_slice(&bytes[..30]);
 
         let cargada = find_latest(&sector).expect("debería quedar la buena");
@@ -356,17 +490,17 @@ mod tests {
         let mut save = SaveFile::new();
 
         save.collect_star(0, 0);
-        sector[..RECORD_SIZE].copy_from_slice(&encode(&save));
+        sector[..RECORD_SIZE].copy_from_slice(&encode(&save, 0));
 
         // El segundo, corrupto.
         save.collect_star(0, 1);
-        let mut roto = encode(&save);
+        let mut roto = encode(&save, 1);
         roto[5] ^= 0xFF;
         sector[RECORD_SIZE..2 * RECORD_SIZE].copy_from_slice(&roto);
 
         // Y el tercero, bueno.
         save.collect_star(0, 2);
-        sector[2 * RECORD_SIZE..3 * RECORD_SIZE].copy_from_slice(&encode(&save));
+        sector[2 * RECORD_SIZE..3 * RECORD_SIZE].copy_from_slice(&encode(&save, 2));
 
         let cargada = find_latest(&sector).expect("hay partida");
         assert_eq!(
@@ -387,11 +521,88 @@ mod tests {
         save.flags |= super::super::SAVE_FLAG_CAP_ON_KLEPTO;
         save.course_coin_scores[3] = 87;
 
-        sector[..RECORD_SIZE].copy_from_slice(&encode(&save));
+        sector[..RECORD_SIZE].copy_from_slice(&encode(&save, 0));
 
         let cargada = find_latest(&sector).expect("hay partida");
         assert_eq!(cargada.course_stars, save.course_stars);
         assert_eq!(cargada.flags, save.flags);
         assert_eq!(cargada.course_coin_scores, save.course_coin_scores);
+    }
+
+    /// **Entre dos registros válidos gana el de generación mayor, no el de ranura mayor.**
+    ///
+    /// Este es el borrado interrumpido: el registro nuevo quedó en la ranura cero y un registro
+    /// viejo sobrevivió en la ranura cinco. Eligiendo por ranura se cargaría la partida vieja.
+    #[test]
+    fn entre_dos_validos_gana_la_generacion_mayor() {
+        let mut sector = sector_vacio();
+
+        // El superviviente del sector anterior: muchas estrellas pero viejo.
+        let mut vieja = SaveFile::new();
+        for i in 0..5 {
+            vieja.collect_star(i, 0);
+        }
+        sector[5 * RECORD_SIZE..6 * RECORD_SIZE].copy_from_slice(&encode(&vieja, 9));
+
+        // Y el recién escrito tras el borrado: una estrella más y generación siguiente.
+        let mut nueva = vieja;
+        nueva.collect_star(5, 0);
+        sector[..RECORD_SIZE].copy_from_slice(&encode(&nueva, 10));
+
+        let cargada = find_latest(&sector).expect("hay partida");
+        assert_eq!(
+            cargada.total_stars(),
+            6,
+            "la de generación 10, no la de la ranura 5"
+        );
+    }
+
+    /// **La generación no se reinicia al borrar el sector.**
+    ///
+    /// Si se reiniciara, el registro escrito tras el borrado empataría con los supervivientes y
+    /// volveríamos a decidir por ranura, que es justo lo que se quiere evitar.
+    #[test]
+    fn la_generacion_no_se_reinicia_al_borrar() {
+        let mut sector = sector_vacio();
+        assert_eq!(next_seq(&sector), 0, "la primera de todas");
+
+        let save = SaveFile::new();
+        sector[..RECORD_SIZE].copy_from_slice(&encode(&save, 40));
+        assert_eq!(next_seq(&sector), 41);
+
+        // Un borrado que solo llegó a limpiar la ranura cero.
+        sector[..RECORD_SIZE].fill(ERASED);
+        assert_eq!(latest_seq(&sector), None, "no queda ninguna válida");
+    }
+
+    /// **La comparación de generaciones aguanta la vuelta del contador.**
+    ///
+    /// A los sesenta y cinco mil guardados el contador vuelve a cero. Con una comparación
+    /// normal, esa partida parecería la más vieja de todas y se cargaría una de hace un rato.
+    #[test]
+    fn la_comparacion_aguanta_la_vuelta_del_contador() {
+        assert!(mas_reciente(1, 0));
+        assert!(!mas_reciente(0, 1));
+        assert!(mas_reciente(0, u16::MAX), "cero es posterior a 65535");
+        assert!(!mas_reciente(u16::MAX, 0));
+        assert!(
+            !mas_reciente(7, 7),
+            "una generación no es posterior a sí misma"
+        );
+    }
+
+    /// **Un contador corrupto no cuela: entra en la suma.**
+    ///
+    /// Si la generación quedara fuera de la comprobación, un bit cambiado ahí elegiría la
+    /// partida equivocada sin que nada lo notara.
+    #[test]
+    fn la_generacion_entra_en_la_suma() {
+        let save = SaveFile::new();
+        let mut bytes = encode(&save, 3);
+        assert!(verify(&bytes));
+
+        let n = bytes.len();
+        bytes[n - 6] ^= 0x01;
+        assert!(!verify(&bytes), "la suma debería cazarlo");
     }
 }

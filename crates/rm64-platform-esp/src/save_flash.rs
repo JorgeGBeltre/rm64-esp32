@@ -41,7 +41,7 @@ use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use esp_bootloader_esp_idf::partitions::{read_partition_table, PARTITION_TABLE_MAX_LEN};
 use esp_hal::peripherals::FLASH;
 use esp_storage::FlashStorage;
-use rm64_core::save::journal::SECTOR_SIZE;
+use rm64_core::save::journal::{RECORD_SIZE, SECTOR_SIZE};
 use rm64_core::save::store::SaveStorage;
 
 /// Cómo se llama la partición de la partida en `partitions.csv`.
@@ -135,7 +135,20 @@ impl<'d> FlashSave<'d> {
     ///
     /// El propio `esp-storage` entra en pánico si se le pide la flash dos veces.
     pub fn new(flash: FLASH<'d>) -> Result<Self, SetupError> {
-        let mut flash = FlashStorage::new(flash);
+        // **`multicore_auto_park` no es una optimización: sin él no se guarda nunca.**
+        //
+        // Borrar y escribir la flash exigen que ningún otro núcleo esté buscando instrucciones
+        // en ella, y la estrategia que trae `esp-storage` por defecto ante eso es `Error`: si
+        // el segundo núcleo está corriendo, TODA escritura y TODO borrado fallan con
+        // `OtherCoreRunning`. Este proyecto arranca el segundo núcleo por diseño (ADR-017), así
+        // que con el ajuste por defecto el síntoma sería «carga bien, no guarda jamás» — y solo
+        // aparecería en la placa.
+        //
+        // `AutoPark` aparca el otro núcleo justo antes y lo despierta al terminar. La
+        // alternativa, `Ignore`, es `unsafe` y solo vale si uno puede jurar que el otro núcleo
+        // no toca la flash mientras tanto; aquí sí la toca, porque el código del juego vive en
+        // ella.
+        let mut flash = FlashStorage::new(flash).multicore_auto_park();
 
         let mut buf = [0_u8; PARTITION_TABLE_MAX_LEN];
         let tabla =
@@ -168,6 +181,14 @@ impl<'d> FlashSave<'d> {
 #[repr(align(4))]
 struct SectorBuf([u8; SECTOR_SIZE]);
 
+/// Un búfer del tamaño de un registro, alineado a palabra.
+///
+/// **Existe para no gastar cuatro kilobytes de pila en mover sesenta y cuatro bytes.** Un
+/// guardado ya mantiene vivo un sector entero en `save::store` mientras llama aquí; sumar otro
+/// sector para copiar un registro duplicaba el pico de pila del momento más caro del juego.
+#[repr(align(4))]
+struct RecordBuf([u8; RECORD_SIZE]);
+
 impl SaveStorage for FlashSave<'_> {
     type Error = esp_storage::FlashStorageError;
 
@@ -186,10 +207,19 @@ impl SaveStorage for FlashSave<'_> {
     }
 
     fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Self::Error> {
+        // **La escritura se acota al sector aquí y no en otro sitio.** El `check_bounds` de
+        // `esp-storage` compara contra la capacidad de toda la flash, no contra la partición:
+        // un desplazamiento pasado de rosca no daría error, escribiría dentro de la partición
+        // siguiente — que es el propio firmware en ejecución. Hoy el cuaderno nunca pide tanto,
+        // pero el conductor no puede fiarse de quien le llama para eso.
+        if offset.saturating_add(bytes.len()) > SECTOR_SIZE {
+            return Err(esp_storage::FlashStorageError::OutOfBounds);
+        }
+
         // El registro entra alineado porque su tamaño y su desplazamiento son múltiplos de
         // cuatro por construcción del cuaderno. El relleno a 0xFF es por si algún día dejan de
         // serlo: en NOR, escribir unos no cambia ningún bit.
-        let mut buf = SectorBuf([0xFF; SECTOR_SIZE]);
+        let mut buf = RecordBuf([0xFF; RECORD_SIZE]);
         let n = bytes.len().min(buf.0.len());
         buf.0[..n].copy_from_slice(&bytes[..n]);
 

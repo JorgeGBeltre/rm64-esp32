@@ -63,6 +63,10 @@ fn main() -> ExitCode {
     };
 
     let frames = input.frames().len();
+    // **`new` y nunca `con_partida`, por mucho que apetezca.** Un generador de traces que
+    // cargue una partida del disco deja de ser reproducible: el mismo `.inp` daría dos traces
+    // distintos según lo que hubiera guardado, y comparar contra la referencia dejaría de
+    // significar nada.
     let mut runner = HostRunner::new();
     montar_escena(&mut runner, escena);
 
