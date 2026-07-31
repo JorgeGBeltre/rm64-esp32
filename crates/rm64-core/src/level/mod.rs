@@ -11,6 +11,12 @@ pub mod warp;
 
 pub use ids::LevelId;
 
+/// Terreno de hierba. Es el valor cero y el que se usa cuando un área no declara ninguno.
+pub const TERRAIN_GRASS: u8 = 0;
+
+/// Terreno de tobogán. Valores de `include/surface_terrains.h:179-186`.
+pub const TERRAIN_SLIDE: u8 = 6;
+
 /// Identificadores de cursos de SM64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -130,6 +136,13 @@ pub struct ActiveLevel {
     pub course_id: CourseId,
     /// Área / Sub-mapa activo (1..=8).
     pub area_index: u8,
+    /// Tipo de terreno del área activa.
+    ///
+    /// **El de tobogán cambia la física de todos sus suelos**: la referencia le da clase «muy
+    /// resbaladizo» a cualquier suelo de un área de tobogán, sea cual sea su tipo. Son cinco
+    /// áreas —la Rampa Secreta, la de Cool, Cool Mountain y las tres de Tall, Tall Mountain—
+    /// y sin este dato se recorren andando.
+    pub terrain_type: u8,
     /// Número de estrellas disponibles en este curso.
     pub stars_count: u8,
     /// Nodos de destino declarados por el área activa.
@@ -145,6 +158,7 @@ impl ActiveLevel {
         Self {
             level,
             course_id,
+            terrain_type: TERRAIN_GRASS,
             area_index: 1,
             stars_count,
             warp_nodes: area::WarpNodeTable::new(),
@@ -168,6 +182,11 @@ impl ActiveLevel {
         };
         self.area_index = area;
         self.warp_nodes = area::WarpNodeTable::new();
+
+        self.terrain_type = rm64_assets::warps::AREA_TERRAIN
+            .iter()
+            .find(|(l, a, _)| *l == level as u8 && *a == area)
+            .map_or(TERRAIN_GRASS, |(_, _, t)| *t);
 
         for (l, a, id, dl, da, dn, _flags) in rm64_assets::warps::WARP_NODES {
             if l == level as u8 && a == area {
@@ -212,6 +231,81 @@ impl ActiveLevel {
             self.level as u8,
             self.area_index,
         ))
+    }
+
+    /// Sirve el aviso que Mario acaba de disparar: recarga lo que haga falta y lo coloca.
+    ///
+    /// Equivalente a `warp_area` seguido de `init_mario_after_warp`. Devuelve a dónde fue, o
+    /// `None` si no había aviso o si no resolvió.
+    ///
+    /// # Va al principio del frame, no al final
+    ///
+    /// El armado y la cuenta atrás son lo **último** de un frame; servir es lo **primero** del
+    /// siguiente. La consecuencia es que un aviso que llega a cero en el frame N no se sirve
+    /// hasta el N+1, y ese frame de diferencia es visible: Mario pasa un frame más muerto en
+    /// el sitio antes de reaparecer.
+    ///
+    /// # Cuánto se recarga
+    ///
+    /// Solo se lee geometría si el destino está en otra área o en otro nivel. Ir a otro sitio
+    /// **de la misma área** no lee nada de flash: solo se mueve a Mario. Es la diferencia que
+    /// más se nota en el ESP32.
+    ///
+    /// # El aviso se consume aunque no resuelva
+    ///
+    /// Si el área no declara el nodo, Mario se queda donde está pero el aviso desaparece
+    /// igual. Dejarlo pendiente lo reintentaría cada frame para siempre: un aviso roto
+    /// congelaría el juego en vez de no hacer nada.
+    pub fn serve_warp(
+        &mut self,
+        mario: &mut crate::mario::MarioState,
+        surfaces: &mut crate::collision::LevelSurfaces,
+    ) -> Option<area::WarpDest> {
+        let disparado = mario.warp_fired.take()?;
+        let destino = self.resolve_warp(&disparado)?;
+
+        let nivel_destino = LevelId::from_u8(destino.level)?;
+        let carpeta = nivel_destino.folder()?;
+
+        // Un fin de partida no es una muerte con otro destino: la referencia lo desvía antes
+        // de resolver ningún nodo, a recargar la partida guardada. Aquí todavía no hay a
+        // dónde desviarlo, así que se dice y no se sirve —dejarlo pasar hacía que morir sin
+        // vidas fuera byte a byte igual que morir con tres, y el fin de partida no existiera.
+        if matches!(disparado.op, warp::WarpOp::GameOver) {
+            return None;
+        }
+
+        if destino.kind.needs_area_load() {
+            let cargadas = surfaces.load_area(carpeta, destino.area);
+            // Un área de destino sin geometría deja a Mario cayendo para siempre. Es
+            // preferible verlo aquí que descubrirlo jugando, pero no es motivo para no
+            // colocarlo: sin colocación tampoco habría a dónde volver.
+            debug_assert!(cargadas > 0, "el área de destino no trajo geometría");
+
+            self.enter_area(nivel_destino, destino.area);
+        }
+
+        // El terreno es del área, y Mario tiene que enterarse: es lo que hace que los cinco
+        // toboganes del juego resbalen.
+        mario.terrain_is_slide = self.terrain_is_slide();
+
+        // El punto de aparición se busca **después** de cargar el área, igual que en la
+        // referencia: allí los nodos se enlazan con sus objetos durante la carga, así que
+        // buscarlos antes no encontraría nada.
+        if let Some(punto) = Self::spawn_for(&destino) {
+            let grid = surfaces.grid();
+            mario.place_at_spawn(&punto, destino.arg, &grid, |x, z| {
+                rm64_assets::collision::find_water_level(carpeta, destino.area, x, z)
+            });
+        }
+
+        Some(destino)
+    }
+
+    /// Si el área activa es de tobogán.
+    #[must_use]
+    pub const fn terrain_is_slide(&self) -> bool {
+        self.terrain_type == TERRAIN_SLIDE
     }
 
     /// El punto donde aparece Mario al servir un destino.
@@ -439,5 +533,93 @@ mod tests {
                 "el tipo {tipo:#04x} no está en la tabla del core"
             );
         }
+    }
+
+    /// **Las cinco áreas de tobogán del juego se reconocen como tales.**
+    ///
+    /// Son la Rampa Secreta, la de Cool, Cool Mountain y las tres de Tall, Tall Mountain. Sin
+    /// este dato sus suelos tienen la clase de su tipo y se recorren andando.
+    #[test]
+    fn las_areas_de_tobogan_se_reconocen() {
+        let mut nivel = ActiveLevel::new(LevelId::Pss);
+
+        nivel.enter_area(LevelId::Pss, 1);
+        assert!(nivel.terrain_is_slide(), "la Rampa Secreta es un tobogán");
+
+        nivel.enter_area(LevelId::Ccm, 2);
+        assert!(
+            nivel.terrain_is_slide(),
+            "la de Cool, Cool Mountain también"
+        );
+
+        // Y un área normal no lo es.
+        nivel.enter_area(LevelId::Bob, 1);
+        assert!(!nivel.terrain_is_slide());
+        assert_eq!(nivel.terrain_type, TERRAIN_GRASS);
+    }
+
+    /// **Cuántas áreas de tobogán hay, fijado.**
+    ///
+    /// Si el extractor dejara de leer `TERRAIN_TYPE` el número caería a cero en silencio y
+    /// nadie lo notaría hasta jugar un tobogán.
+    #[test]
+    fn el_juego_declara_cinco_areas_de_tobogan() {
+        let toboganes = rm64_assets::warps::AREA_TERRAIN
+            .iter()
+            .filter(|(_, _, t)| *t == TERRAIN_SLIDE)
+            .count();
+
+        assert_eq!(toboganes, 5);
+        assert_eq!(rm64_assets::warps::AREA_TERRAIN.len(), 45, "una por área");
+    }
+
+    /// **Un fin de partida no se sirve como una muerte.**
+    ///
+    /// `trigger` convierte la muerte sin vidas en fin de partida pero le deja el nodo de
+    /// muerte. Sirviéndolo sin mirar la operación, morir sin vidas acababa byte a byte igual
+    /// que morir con tres y el fin de partida no ocurría nunca.
+    #[test]
+    fn un_fin_de_partida_no_se_sirve_como_una_muerte() {
+        let mut nivel = ActiveLevel::new(LevelId::Bob);
+        nivel.enter_area(LevelId::Bob, 1);
+
+        let mut mario = crate::mario::MarioState::new(rm64_math::Vec3f::ZERO);
+        let mut superficies = crate::collision::LevelSurfaces::new();
+        superficies.load_area("bob", 1);
+
+        // Sin vidas, la muerte se convierte en fin de partida.
+        let mut w = warp::DelayedWarp::default();
+        w.trigger(warp::WarpOp::Death, 0);
+        assert_eq!(w.op, warp::WarpOp::GameOver, "sin vidas es fin de partida");
+        assert_eq!(w.node, warp::WarpNode::Death, "pero conserva el nodo");
+
+        let sitio = mario.pos;
+        mario.warp_fired = Some(w);
+
+        assert!(
+            nivel.serve_warp(&mut mario, &mut superficies).is_none(),
+            "no debería servirse como un aviso normal"
+        );
+        assert_eq!(mario.pos, sitio, "y Mario no debería moverse");
+        assert_eq!(nivel.level, LevelId::Bob, "ni cambiar de nivel");
+    }
+
+    /// Con vidas, la misma muerte sí se sirve.
+    #[test]
+    fn con_vidas_la_muerte_si_se_sirve() {
+        let mut nivel = ActiveLevel::new(LevelId::Bob);
+        nivel.enter_area(LevelId::Bob, 1);
+
+        let mut mario = crate::mario::MarioState::new(rm64_math::Vec3f::ZERO);
+        let mut superficies = crate::collision::LevelSurfaces::new();
+        superficies.load_area("bob", 1);
+
+        let mut w = warp::DelayedWarp::default();
+        w.trigger(warp::WarpOp::Death, 3);
+        mario.warp_fired = Some(w);
+
+        let destino = nivel.serve_warp(&mut mario, &mut superficies);
+        assert!(destino.is_some());
+        assert_eq!(nivel.level, LevelId::CastleInside);
     }
 }

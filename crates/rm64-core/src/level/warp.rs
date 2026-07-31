@@ -69,6 +69,13 @@ impl WarpOp {
     /// **Ninguno es inmediato.** El de morir es el más largo con diferencia —cuarenta y ocho
     /// frames, más de un segundo y medio— porque tiene que dar tiempo a la animación de
     /// desplomarse y al fundido.
+    ///
+    /// El valor no es solo ritmo: la referencia lo reutiliza como longitud del fundido de
+    /// música, `(3 * temporizador / 2) * 8 - 2`. Acortarlo acorta las dos cosas.
+    ///
+    /// `CreditsNext` es el único que no es constante —sesenta en la primera entrada de
+    /// créditos y veinte en el resto—; aquí da veinte, que es la rama común, porque la
+    /// secuencia de créditos todavía no existe.
     #[must_use]
     pub const fn delay(self) -> i16 {
         match self {
@@ -76,6 +83,9 @@ impl WarpOp {
             Self::Death => 48,
             Self::StarExit => 32,
             Self::CreditsEnd => 60,
+            // Los tres del fundido medio: entrar a la Torre de la Gorra Alada, entrar a la
+            // mansión y empezar los créditos.
+            Self::Unknown01 | Self::Unknown02 | Self::CreditsStart => 30,
             // El resto comparte los veinte frames del fundido corto.
             _ => 20,
         }
@@ -404,5 +414,22 @@ mod tests {
 
         assert!(w.trigger(WarpOp::Death, 3), "el siguiente ya cabe");
         assert_eq!(w.op, WarpOp::Death);
+    }
+
+    /// **Los retardos del fundido medio son treinta, no veinte.**
+    ///
+    /// Entrar a la Torre de la Gorra Alada, entrar a la mansión y empezar los créditos usan
+    /// treinta frames. El valor no es solo ritmo: la referencia lo reutiliza como longitud del
+    /// fundido de música.
+    #[test]
+    fn los_retardos_del_fundido_medio_son_treinta() {
+        assert_eq!(WarpOp::Unknown01.delay(), 30, "Torre de la Gorra Alada");
+        assert_eq!(WarpOp::Unknown02.delay(), 30, "mansión");
+        assert_eq!(WarpOp::CreditsStart.delay(), 30);
+
+        // Y los cortos siguen en veinte.
+        assert_eq!(WarpOp::WarpDoor.delay(), 20);
+        assert_eq!(WarpOp::Teleport.delay(), 20);
+        assert_eq!(WarpOp::WarpObject.delay(), 20);
     }
 }

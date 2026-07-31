@@ -871,6 +871,10 @@ impl MarioState {
     /// decisión —si tiene con qué—. Por eso un comportamiento que no está en la tabla deja a
     /// Mario flotando en vez de de pie: la acción provisional se queda.
     ///
+    /// El nivel del agua se pide con una función y no con un valor porque **hay que
+    /// consultarlo en la posición final**, y la posición final no se conoce hasta después del
+    /// ajuste de puerta.
+    ///
     /// # Lo que no se reinicia
     ///
     /// Salud, vidas, monedas y estrellas **sobreviven al aviso**. Cruzar una puerta con dos
@@ -881,7 +885,7 @@ impl MarioState {
         spawn: &SpawnPointData,
         warp_arg: u32,
         grid: &SpatialCollisionGrid,
-        water_level: f32,
+        water_at: impl Fn(f32, f32) -> f32,
     ) -> bool {
         // Sin inicializar, la referencia se salta el bloque entero. Es lo que impide que
         // cargar una partida coloque a Mario dos veces.
@@ -894,6 +898,12 @@ impl MarioState {
         } else {
             (spawn.pos, spawn.yaw)
         };
+
+        // **El agua se consulta con la posición ya ajustada.** La referencia mueve
+        // `startPos` en el ajuste de puerta y solo después busca el nivel del agua a partir
+        // de ella. Consultándola antes, una puerta que aparte a Mario trescientas unidades
+        // hacia el agua —o fuera de ella— leería la caja equivocada.
+        let water_level = water_at(f32::from(pos.0), f32::from(pos.2));
 
         // --- Inicialización, en el orden de la referencia. ---
         self.face_angle = (Angle(yaw), Angle(0), Angle(0));
@@ -3288,7 +3298,7 @@ mod tests {
             spawn_type: spawn::types::AIRBORNE,
         };
 
-        assert!(mario.place_at_spawn(&punto, 0, &grid, -11000.0));
+        assert!(mario.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0));
 
         assert_eq!(mario.pos.x, 1500.0);
         assert_eq!(mario.pos.y, 200.0);
@@ -3320,7 +3330,7 @@ mod tests {
             yaw: 0,
             spawn_type: spawn::types::AIRBORNE,
         };
-        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0);
         assert_eq!(mario.pos.y, 150.0, "debería subir al suelo");
 
         // Y ahora el mismo objeto cuatrocientas unidades por debajo del suelo: fuera del
@@ -3328,7 +3338,7 @@ mod tests {
         let hondo = suelo_a(500.0);
         let grid_hondo = SpatialCollisionGrid::new(&hondo);
         let mut enterrado = MarioState::new(Vec3f::ZERO);
-        enterrado.place_at_spawn(&punto, 0, &grid_hondo, -11000.0);
+        enterrado.place_at_spawn(&punto, 0, &grid_hondo, |_, _| -11000.0);
 
         assert_eq!(
             enterrado.pos.y, 100.0,
@@ -3350,7 +3360,7 @@ mod tests {
             spawn_type: spawn::types::AIRBORNE,
         };
 
-        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0);
         assert_eq!(mario.pos.y, 1200.0, "la corrección es solo hacia arriba");
     }
 
@@ -3373,11 +3383,11 @@ mod tests {
         };
 
         // Superficie del agua a 500: Mario aparece a 0, muy por debajo del margen.
-        mario.place_at_spawn(&punto, 0, &grid, 500.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| 500.0);
         assert_eq!(mario.action, actions::ACT_WATER_IDLE);
 
         // Y con el agua justo encima de él, no: el margen son cien unidades.
-        mario.place_at_spawn(&punto, 0, &grid, 50.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| 50.0);
         assert_eq!(mario.action, actions::ACT_IDLE);
     }
 
@@ -3398,7 +3408,7 @@ mod tests {
         };
 
         // Mario a 0, agua a 100: la diferencia es exactamente el margen.
-        mario.place_at_spawn(&punto, 0, &grid, 100.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| 100.0);
         assert_eq!(mario.action, actions::ACT_WATER_IDLE, "el borde cuenta");
     }
 
@@ -3418,7 +3428,7 @@ mod tests {
             spawn_type: spawn::types::UNKNOWN_03,
         };
 
-        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0);
 
         assert_eq!(mario.action, spawn_ids::ACT_EMERGE_FROM_PIPE);
         assert_eq!(mario.vel.y, 52.0);
@@ -3437,7 +3447,7 @@ mod tests {
             spawn_type: spawn::types::SPIN_AIRBORNE,
         };
 
-        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0);
 
         assert_eq!(mario.action, spawn_ids::ACT_SPAWN_SPIN_AIRBORNE);
         assert_eq!(mario.forward_vel, 2.0);
@@ -3460,10 +3470,10 @@ mod tests {
         };
 
         let mut recto = MarioState::new(Vec3f::ZERO);
-        recto.place_at_spawn(&punto, 0, &grid, -11000.0);
+        recto.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0);
 
         let mut vuelto = MarioState::new(Vec3f::ZERO);
-        vuelto.place_at_spawn(&punto, spawn::DOOR_ARG_FLIP, &grid, -11000.0);
+        vuelto.place_at_spawn(&punto, spawn::DOOR_ARG_FLIP, &grid, |_, _| -11000.0);
 
         assert!(recto.pos.z > 0.0, "sin el bit sale hacia +Z");
         assert!(vuelto.pos.z < 0.0, "con el bit sale hacia -Z");
@@ -3496,7 +3506,7 @@ mod tests {
             yaw: 0,
             spawn_type: spawn::types::AIRBORNE,
         };
-        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0);
 
         assert_eq!(mario.health, 0x300, "la salud no se toca");
         assert_eq!(mario.num_coins, 42);
@@ -3524,7 +3534,7 @@ mod tests {
             spawn_type: spawn::types::AIRBORNE,
         };
 
-        assert!(!mario.place_at_spawn(&punto, 0, &grid, -11000.0));
+        assert!(!mario.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0));
         assert_eq!(mario.pos.x, 77.0, "no debería haberse movido");
         assert_eq!(mario.action, spawn_ids::ACT_UNINITIALIZED);
     }
@@ -3544,7 +3554,7 @@ mod tests {
             yaw: 0,
             spawn_type: spawn::types::AIRBORNE,
         };
-        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+        mario.place_at_spawn(&punto, 0, &grid, |_, _| -11000.0);
 
         assert!(!mario.metal_cap, "la metálica se pierde");
         assert!(mario.cap_on_head, "y la normal vuelve a la cabeza");
@@ -3573,5 +3583,38 @@ mod tests {
         assert_eq!(disparado.op, crate::level::warp::WarpOp::StarExit);
         assert_eq!(disparado.node, crate::level::warp::WarpNode::Success);
         assert!(!mario.warp.is_pending(), "y el pendiente queda limpio");
+    }
+
+    /// **El agua se consulta donde Mario acaba, no donde está la puerta.**
+    ///
+    /// Una puerta aparta a Mario trescientas unidades. Consultando el agua en la posición del
+    /// objeto, una puerta al borde de una masa de agua leería la caja equivocada: Mario
+    /// aparecería de pie dentro del agua, o nadando en tierra.
+    #[test]
+    fn el_agua_se_consulta_en_la_posicion_final() {
+        let surfaces = suelo_a(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let punto = SpawnPointData {
+            pos: (0, 0, 0),
+            yaw: 0, // mira a +Z, así que Mario acaba en z = +300
+            spawn_type: spawn::types::DOOR_WARP,
+        };
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        // Agua solo en la mitad positiva de Z: si se consultara en (0,0) no la vería.
+        mario.place_at_spawn(
+            &punto,
+            0,
+            &grid,
+            |_, z| if z > 100.0 { 500.0 } else { -11000.0 },
+        );
+
+        assert!(mario.pos.z > 0.0, "la puerta lo aparta hacia +Z");
+        assert!(
+            mario.water_level > 0.0,
+            "debería haber leído la caja de su posición final, leyó {}",
+            mario.water_level
+        );
     }
 }
