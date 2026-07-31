@@ -92,7 +92,7 @@ const UPPER_WALL_RADIUS: f32 = 50.0;
 pub const CEIL_PROBE_ABOVE_FLOOR: f32 = 80.0;
 
 /// Por encima de esta altura sobre el suelo, Mario deja el suelo.
-const AIRBORNE_THRESHOLD: f32 = 100.0;
+pub const AIRBORNE_THRESHOLD: f32 = 100.0;
 
 /// Hueco vertical que Mario necesita para caber.
 pub const MARIO_CLEARANCE: f32 = 160.0;

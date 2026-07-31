@@ -100,9 +100,12 @@ pub mod buttons {
 /// de romper el proyecto entero, y por eso el tipo lo impide por construcción.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ControllerState {
-    /// Eje X del stick, en `-80..=80` con deadzone ya aplicada.
+    /// Eje X del stick **en crudo**, en `-80..=80`.
+    ///
+    /// Crudo de verdad: la zona muerta la aplica [`ControllerState::analog`], porque en la
+    /// referencia es parte del ajuste del stick y no del transporte.
     pub stick_x: i8,
-    /// Eje Y del stick, en `-80..=80` con deadzone ya aplicada.
+    /// Eje Y del stick **en crudo**, en `-80..=80`. Ver [`ControllerState::stick_x`].
     pub stick_y: i8,
     /// Botones pulsados este frame. Ver [`buttons`].
     pub buttons: u16,
@@ -137,6 +140,56 @@ impl ControllerState {
     #[must_use]
     pub fn just_pressed(&self, mask: u16) -> bool {
         self.buttons_pressed & mask != 0
+    }
+
+    /// Aplica la zona muerta y el recorte de magnitud del stick.
+    ///
+    /// Equivalente a `adjust_analog_stick` (`game/game_init.c:425`). Devuelve
+    /// `(x, y, magnitud)` ya ajustados.
+    ///
+    /// # La zona muerta desplaza, no recorta
+    ///
+    /// Fuera de `-8..8` el valor **se acerca 6 hacia el cero** en vez de quedarse como
+    /// está. Eso deja un salto: el primer valor que pasa la zona muerta vale 2, no 8. Un
+    /// recorte a secas —dejar pasar el valor íntegro— haría que el stick arrancara con más
+    /// fuerza de la que debe justo al salir del centro.
+    ///
+    /// La magnitud se limita a 64, y al limitarla **también se reescalan los ejes**, así
+    /// que en diagonal ambos bajan.
+    #[must_use]
+    #[allow(clippy::float_arithmetic)]
+    pub fn analog(&self) -> (f32, f32, f32) {
+        /// Media anchura de la zona muerta.
+        const DEADZONE: i32 = 8;
+        /// Cuánto se acerca al cero un valor que sale de la zona muerta.
+        const OFFSET: i32 = 6;
+        /// Magnitud máxima tras el ajuste.
+        const MAX_MAG: f32 = 64.0;
+
+        let ajusta = |raw: i8| -> f32 {
+            let raw = i32::from(raw);
+            if raw <= -DEADZONE {
+                (raw + OFFSET) as f32
+            } else if raw >= DEADZONE {
+                (raw - OFFSET) as f32
+            } else {
+                0.0
+            }
+        };
+
+        let mut x = ajusta(self.stick_x);
+        let mut y = ajusta(self.stick_y);
+        let mut mag = libm::sqrtf(x * x + y * y);
+
+        if mag > MAX_MAG {
+            // El original escala con `64 / mag` y reusa ese cociente para ambos ejes.
+            let escala = MAX_MAG / mag;
+            x *= escala;
+            y *= escala;
+            mag = MAX_MAG;
+        }
+
+        (x, y, mag)
     }
 }
 

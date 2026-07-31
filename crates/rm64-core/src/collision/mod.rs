@@ -60,6 +60,14 @@ pub enum SurfaceType {
     Slippery,
     /// Muy resbaladizo.
     VerySlippery,
+    /// Nada resbaladizo. Trepable, y con él Mario frena antes y acelera menos en pendiente.
+    NotSlippery,
+    /// Frena a Mario: le baja el tope de velocidad al caminar de 32 a 24.
+    ///
+    /// La referencia lo marca como no usado en ningún nivel. Se implementa igual: el coste
+    /// es una constante, y que un tipo de superficie exista pero se comporte como otro es
+    /// justo la clase de diferencia que aparece cuando alguien añade geometría nueva.
+    Slow,
     /// Pared.
     Wall,
     /// Lava.
@@ -68,6 +76,46 @@ pub enum SurfaceType {
     Quicksand,
     /// Solo colisiona con la cámara. Se ignora para la colisión del jugador.
     CameraBoundary,
+}
+
+/// En qué lista cae una superficie.
+///
+/// La referencia **reparte las superficies en tres listas al cargar el nivel**
+/// (`engine/surface_load.c:113`), y cada consulta recorre solo la suya: buscar suelo nunca
+/// ve una pared, y buscar paredes nunca ve un suelo.
+///
+/// Sin este reparto una rampa de 45° cuenta a la vez como suelo y como pared, y Mario choca
+/// contra el suelo que está pisando. Es el tipo de fallo que no rompe nada en llano y hace
+/// imposible cualquier pendiente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceClass {
+    /// Se puede pisar.
+    Floor,
+    /// Está por encima.
+    Ceiling,
+    /// Bloquea el paso horizontal.
+    Wall,
+}
+
+/// Umbral de la normal Y que separa suelos y techos de paredes.
+///
+/// El valor de la referencia. Nótese que **no es cero**: hay una franja estrecha alrededor
+/// de la vertical donde una superficie es pared aunque su normal apunte ligeramente hacia
+/// arriba.
+pub const WALL_NORMAL_Y: f32 = 0.01;
+
+/// Clasifica una superficie por su normal.
+///
+/// Equivalente al reparto de `add_surface_to_cell`.
+#[must_use]
+pub fn classify_surface(normal_y: f32) -> SurfaceClass {
+    if normal_y > WALL_NORMAL_Y {
+        SurfaceClass::Floor
+    } else if normal_y < -WALL_NORMAL_Y {
+        SurfaceClass::Ceiling
+    } else {
+        SurfaceClass::Wall
+    }
 }
 
 /// Referencia a una superficie por índice.
@@ -274,6 +322,11 @@ impl<'a> SpatialCollisionGrid<'a> {
         let y = pos.y;
 
         for (i, surf) in self.surfaces.iter().enumerate() {
+            // Solo la lista de suelos. Ver `SurfaceClass`.
+            if classify_surface(surf.normal.y) != SurfaceClass::Floor {
+                continue;
+            }
+
             if !surf.contains_xz_floor(x, z) {
                 continue;
             }
@@ -319,6 +372,11 @@ impl<'a> SpatialCollisionGrid<'a> {
         let y = pos.y;
 
         for (i, surf) in self.surfaces.iter().enumerate() {
+            // Solo la lista de techos.
+            if classify_surface(surf.normal.y) != SurfaceClass::Ceiling {
+                continue;
+            }
+
             if !surf.contains_xz_ceil(x, z) {
                 continue;
             }
@@ -382,6 +440,12 @@ impl<'a> SpatialCollisionGrid<'a> {
         };
 
         for (i, surf) in self.surfaces.iter().enumerate() {
+            // Solo la lista de paredes: un suelo inclinado no frena a Mario por muy vertical
+            // que parezca desde su normal.
+            if classify_surface(surf.normal.y) != SurfaceClass::Wall {
+                continue;
+            }
+
             // Descarte rápido por rango vertical.
             if y < surf.lower_y || y > surf.upper_y {
                 continue;
@@ -468,6 +532,72 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Una rampa es suelo y no pared.**
+    ///
+    /// Sin el reparto en tres listas, una pendiente aparecía a la vez en la búsqueda de
+    /// suelo y en la de paredes: Mario chocaba contra el suelo que estaba pisando y ningún
+    /// deslizamiento pasaba de dos frames.
+    #[test]
+    fn una_rampa_es_suelo_y_no_pared() {
+        // Rampa de 45°: normal Y ≈ 0.707.
+        let rampa = Surface::from_f32(
+            Vec3f::new(-4000.0, 4000.0, -4000.0),
+            Vec3f::new(0.0, -4000.0, 4000.0),
+            Vec3f::new(4000.0, 4000.0, -4000.0),
+            SurfaceType::Default,
+        );
+
+        assert_eq!(classify_surface(rampa.normal.y), SurfaceClass::Floor);
+
+        let surfaces = [rampa];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        assert!(
+            grid.find_floor(Vec3f::new(0.0, 100.0, 0.0)).is_some(),
+            "debería encontrarse como suelo"
+        );
+        assert_eq!(
+            grid.find_wall_collisions(Vec3f::new(0.0, 0.0, 0.0), 30.0, 50.0)
+                .num_walls,
+            0,
+            "y no debería aparecer como pared"
+        );
+    }
+
+    /// El umbral del reparto no es cero.
+    ///
+    /// Hay una franja estrecha alrededor de la vertical donde la superficie es pared aunque
+    /// su normal apunte ligeramente hacia arriba. Redondearlo a cero movería esa franja.
+    #[test]
+    fn el_umbral_del_reparto_no_es_cero() {
+        assert_eq!(classify_surface(0.005), SurfaceClass::Wall, "casi vertical");
+        assert_eq!(classify_surface(-0.005), SurfaceClass::Wall);
+        assert_eq!(
+            classify_surface(WALL_NORMAL_Y),
+            SurfaceClass::Wall,
+            "estricto"
+        );
+
+        assert_eq!(classify_surface(0.02), SurfaceClass::Floor);
+        assert_eq!(classify_surface(-0.02), SurfaceClass::Ceiling);
+    }
+
+    /// Una pared vertical no se devuelve como suelo.
+    #[test]
+    fn una_pared_vertical_no_es_suelo() {
+        let pared = Surface::from_f32(
+            Vec3f::new(-500.0, 0.0, 0.0),
+            Vec3f::new(-500.0, 1000.0, 0.0),
+            Vec3f::new(500.0, 0.0, 0.0),
+            SurfaceType::Default,
+        );
+        assert_eq!(classify_surface(pared.normal.y), SurfaceClass::Wall);
+
+        let surfaces = [pared];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        assert!(grid.find_floor(Vec3f::new(0.0, 500.0, 0.0)).is_none());
+    }
 
     /// Suelo plano grande, con el sentido de giro que la referencia espera.
     fn suelo_plano() -> Surface {

@@ -6,13 +6,40 @@
 
 pub mod air;
 pub mod airborne;
+pub mod animation;
+pub mod holding;
 pub mod jumps;
+pub mod knockback;
+pub mod moving;
 pub mod physics;
+pub mod sliding;
+pub mod stationary;
 pub mod step;
+pub mod water;
 
-use crate::collision::SpatialCollisionGrid;
-use crate::ControllerState;
+use crate::collision::{SpatialCollisionGrid, SurfaceRef};
+use crate::{buttons, ControllerState};
 use rm64_math::{atan2s, Angle, Vec3f};
+
+use self::step::StepState;
+
+/// Cuántas veces puede cambiar de acción Mario dentro de un mismo frame.
+///
+/// La referencia no tiene límite: da vueltas hasta que una acción no cancela. El valor es
+/// un cortafuegos, no una regla del juego — está lo bastante alto como para no recortar
+/// ninguna cadena real (las más largas encadenan dos o tres cambios) y lo bastante bajo
+/// como para que un ciclo entre dos acciones no cuelgue el frame.
+const MAX_ACTION_SHIFTS_PER_FRAME: u8 = 8;
+
+/// Si la acción fija la orientación de Mario en el aire.
+///
+/// El salto largo, la voltereta hacia atrás y el salto lateral no dejan girar: el stick
+/// produce desplazamiento lateral en vez de rotación. Todas las demás usan el modo con giro.
+fn uses_fixed_facing(action: u32) -> bool {
+    action == jumps::ids::BACKFLIP
+        || action == jumps::ids::SIDE_FLIP
+        || action == step::actions::LONG_JUMP
+}
 
 /// Definiciones de constantes de acciones de Mario.
 pub mod actions {
@@ -41,61 +68,79 @@ pub mod actions {
     /// Flag: Acción de ataque.
     pub const ACT_FLAG_ATTACKING: u32 = 1 << 23;
 
-    // Acciones Estacionarias
-    /// Reposo.
-    pub const ACT_IDLE: u32 = 0x0C40_0201;
-    /// Agacharse inicio.
-    pub const ACT_START_CROUCHING: u32 = 0x0C00_8220;
-    /// Agachado.
-    pub const ACT_CROUCHING: u32 = 0x0C00_8221;
-    /// Agacharse fin.
-    pub const ACT_STOP_CROUCHING: u32 = 0x0C00_8222;
-    /// Parada de frenado.
-    pub const ACT_BRAKING_STOP: u32 = 0x0C00_023D;
-    /// Aterrizaje de salto parado.
-    pub const ACT_JUMP_LAND_STOP: u32 = 0x0C00_0230;
+    // -----------------------------------------------------------------------
+    // Acciones estacionarias.
+    //
+    // Se RE-EXPORTAN desde `stationary::ids` por el mismo motivo que las aéreas: aquí
+    // había copias propias y `ACT_START_CROUCHING` y `ACT_CROUCHING` estaban
+    // INTERCAMBIADAS (`8220` es agachado, `8221` es empezar a agacharse).
+    //
+    // El efecto: pulsar Z metía a Mario directamente en agachado y se saltaba la
+    // animación de agacharse. Los tests no lo veían porque ninguno pulsaba Z.
+    // -----------------------------------------------------------------------
+    pub use super::stationary::ids::{
+        BRAKING_STOP as ACT_BRAKING_STOP, CROUCHING as ACT_CROUCHING, IDLE as ACT_IDLE,
+        JUMP_LAND_STOP as ACT_JUMP_LAND_STOP, START_CROUCHING as ACT_START_CROUCHING,
+        STOP_CROUCHING as ACT_STOP_CROUCHING, WALKING as ACT_WALKING,
+    };
 
-    // Acciones de Movimiento
-    /// Caminar.
-    pub const ACT_WALKING: u32 = 0x0400_0440;
-    /// Dar media vuelta.
-    pub const ACT_TURNING_AROUND: u32 = 0x0000_0443;
-    /// Frenar.
-    pub const ACT_BRAKING: u32 = 0x0400_0445;
-    /// Desacelerar.
-    pub const ACT_DECELERATING: u32 = 0x0400_044A;
-    /// Aterrizaje en movimiento.
-    pub const ACT_JUMP_LAND: u32 = 0x0400_0470;
+    // Acciones de movimiento, re-exportadas desde `moving::ids` por lo mismo de siempre.
+    pub use super::moving::ids::{
+        BRAKING as ACT_BRAKING, CROUCH_SLIDE as ACT_CROUCH_SLIDE, DECELERATING as ACT_DECELERATING,
+        FINISH_TURNING_AROUND as ACT_FINISH_TURNING_AROUND, JUMP_LAND as ACT_JUMP_LAND,
+        MOVE_PUNCHING as ACT_MOVE_PUNCHING, TURNING_AROUND as ACT_TURNING_AROUND,
+    };
 
-    // Acciones Aéreas
-    /// Salto simple.
-    pub const ACT_JUMP: u32 = 0x0300_0880;
-    /// Doble salto.
-    pub const ACT_DOUBLE_JUMP: u32 = 0x0300_0881;
-    /// Triple salto.
-    pub const ACT_TRIPLE_JUMP: u32 = 0x0300_0882;
-    /// Salto de pared (Wall kick).
-    pub const ACT_WALL_KICK_AIR: u32 = 0x0300_0886;
-    /// Salto largo (Long jump).
+    // -----------------------------------------------------------------------
+    // Acciones aéreas.
+    //
+    // Se RE-EXPORTAN desde `jumps::ids`, que es la fuente única. Este módulo llegó a
+    // tener sus propias copias y CUATRO estaban mal: `TRIPLE_JUMP`, `BACKFLIP`,
+    // `SIDE_FLIP` y `DIVE`.
+    //
+    // No eran erratas inocuas. Las tres primeras llevaban `0x03` donde la referencia
+    // pone `0x01`, y ese bit de más es CONTROL_JUMP_HEIGHT: con esos valores, soltar A
+    // habría acortado un triple salto y una voltereta hacia atrás, que es exactamente
+    // lo que el original NO hace.
+    //
+    // Dos listas de las mismas constantes es una invitación a que diverjan en silencio,
+    // así que ahora solo hay una.
+    // -----------------------------------------------------------------------
+    pub use super::jumps::ids::{
+        BACKFLIP as ACT_BACKFLIP, DIVE as ACT_DIVE, DOUBLE_JUMP as ACT_DOUBLE_JUMP,
+        FREEFALL as ACT_FREEFALL, GROUND_POUND as ACT_GROUND_POUND, JUMP as ACT_JUMP,
+        SIDE_FLIP as ACT_SIDE_FLIP, TRIPLE_JUMP as ACT_TRIPLE_JUMP,
+        WALL_KICK_AIR as ACT_WALL_KICK_AIR,
+    };
+
+    /// Salto largo. `include/sm64.h:263`.
     pub const ACT_LONG_JUMP: u32 = 0x0300_0888;
-    /// Salto mortal hacia atrás (Backflip).
-    pub const ACT_BACKFLIP: u32 = 0x0300_088D;
-    /// Salto lateral (Sideflip).
-    pub const ACT_SIDE_FLIP: u32 = 0x0300_0887;
-    /// Caída libre.
-    pub const ACT_FREEFALL: u32 = 0x0100_088C;
-    /// Pisotón en el aire (Ground Pound).
-    pub const ACT_GROUND_POUND: u32 = 0x0080_08A9;
-    /// Planchazo / Tirarse de cabeza (Dive).
-    pub const ACT_DIVE: u32 = 0x0188_088E;
 
-    // Acciones Acuáticas
-    /// Flotar en el agua.
-    pub const ACT_WATER_IDLE: u32 = 0x3800_00C1;
-    /// Nadar estático / brazada.
-    pub const ACT_SWIMMING_ENDLESS: u32 = 0x3000_00C2;
-    /// Pataleo constante (Flutter kick).
-    pub const ACT_FLUTTER_KICK: u32 = 0x3000_00C3;
+    /// Vuelo con la gorra alada. `include/sm64.h:271`.
+    ///
+    /// Es la única acción aérea que **no** pasa por la gravedad: la referencia guarda esa
+    /// llamada con `action != ACT_FLYING`.
+    pub const ACT_FLYING: u32 = 0x1088_0899;
+
+    // -----------------------------------------------------------------------
+    // Acciones acuáticas.
+    //
+    // Se RE-EXPORTAN desde `water::ids`. Aquí había copias propias y las TRES estaban
+    // inventadas: `ACT_WATER_IDLE` decía `0x380000C1` cuando la referencia pone
+    // `0x380022C0`, y lo mismo con las otras dos.
+    //
+    // Nadie lo notó porque lo único que se miraba de ellas era el grupo de acción, que
+    // sale de los bits 6-8 — y esos coincidían por casualidad. En cuanto una acción se
+    // compare por identificador completo, la diferencia importa.
+    //
+    // Es el tercer sitio donde pasa lo mismo, después de los cuatro saltos y el par de
+    // agacharse. Por eso ya no queda ninguna lista paralela de constantes.
+    // -----------------------------------------------------------------------
+    pub use super::water::ids::{
+        BREASTSTROKE as ACT_BREASTSTROKE, FLUTTER_KICK as ACT_FLUTTER_KICK,
+        SWIMMING_END as ACT_SWIMMING_END, WATER_ACTION_END as ACT_WATER_ACTION_END,
+        WATER_IDLE as ACT_WATER_IDLE, WATER_PLUNGE as ACT_WATER_PLUNGE,
+    };
 }
 
 /// Estado numérico de Mario durante un frame.
@@ -118,6 +163,47 @@ pub struct MarioState {
     /// Orientación de la cara (yaw, pitch, roll).
     pub face_angle: (Angle, Angle, Angle),
 
+    /// Flags de entrada del frame. Ver [`stationary::input_flags`].
+    ///
+    /// No es solo el mando: mezcla botones y geometría, y se reconstruye entero cada frame.
+    pub input: u16,
+
+    /// Ejes del stick ya ajustados: zona muerta aplicada y magnitud recortada.
+    ///
+    /// Nadar los usa **directamente** en vez de pasar por el rumbo pretendido: bajo el agua
+    /// el stick controla giro y cabeceo por separado, no una dirección de mundo.
+    pub stick_x: f32,
+    /// Eje Y del stick ajustado. Ver [`MarioState::stick_x`].
+    pub stick_y: f32,
+
+    /// Qué lleva Mario en brazos, si algo.
+    ///
+    /// No es solo decorativo: **cambia de acción**. Cogiendo algo, Mario pasa a la variante
+    /// con objeto de lo que estuviera haciendo, y soltándolo vuelve a la normal.
+    pub held: Option<holding::Carry>,
+
+    /// Si Mario lleva la gorra metálica puesta.
+    ///
+    /// Con ella se hunde y anda por el fondo en vez de nadar. Es lo único del sistema de
+    /// gorras que la lógica acuática necesita saber.
+    pub metal_cap: bool,
+
+    /// Fuerza de la brazada. **Sobrevive a los cambios de acción** — es lo que hace que
+    /// nadar con ritmo sea más rápido que aporrear el botón.
+    pub swim_strength: water::SwimStrength,
+    /// Ritmo de la brazada en curso.
+    pub stroke: water::StrokeState,
+
+    /// Velocidad angular de cabeceo. Solo la usa el nado.
+    pub angle_vel_pitch: i16,
+    /// Velocidad angular de rumbo. Solo la usa el nado, y es lo que le da inercia al giro.
+    pub angle_vel_yaw: i16,
+
+    /// Altura de la superficie del agua en la posición de Mario.
+    ///
+    /// Muy por debajo significa que no hay agua. Lo fija el nivel; aquí solo se consume.
+    pub water_level: f32,
+
     /// Magnitud pretendida del stick (-80..=80).
     pub intended_mag: f32,
     /// Ángulo pretendido del movimiento (según la cámara).
@@ -127,6 +213,50 @@ pub struct MarioState {
     pub floor_height: f32,
     /// Salud de Mario (8 sectores de 0x100 = 0x800 max).
     pub health: i16,
+    /// Daño pendiente de aplicar a la salud.
+    pub hurt_counter: i16,
+    /// Frames de invulnerabilidad restantes.
+    pub invinc_timer: u16,
+
+    /// Reloj de animación. Ver [`animation::AnimState`].
+    ///
+    /// No dibuja nada: lleva la cuenta de qué frame toca y de cuándo termina, que es de lo
+    /// que dependen las transiciones que esperan al final de una animación.
+    pub anim: animation::AnimState,
+
+    /// Altura máxima alcanzada mientras Mario sube.
+    ///
+    /// Es lo que mide el daño por caída: la diferencia entre esto y la altura de aterrizaje.
+    /// Se actualiza **mientras la velocidad vertical no sea negativa**, así que registra el
+    /// punto más alto y se queda ahí durante toda la bajada.
+    pub peak_height: f32,
+
+    // -----------------------------------------------------------------------
+    // Campos que exigen los pasos de tierra y aire. Antes no existían, y por eso
+    // `step` integraba la posición a mano con `pos += vel` en vez de usar los
+    // cuartos de paso.
+    // -----------------------------------------------------------------------
+    /// Suelo bajo Mario.
+    pub floor: Option<SurfaceRef>,
+    /// Todo lo que el modelo de velocidad necesita del suelo: clase, normal, inclinación
+    /// y rumbo de máxima pendiente.
+    ///
+    /// Va junto y no en campos sueltos porque se deriva **entero** del mismo `FloorHit` en
+    /// un único sitio. Tenerlo repartido invita a que una parte se actualice y otra no.
+    pub floor_info: moving::FloorInfo,
+
+    /// Si el área es de tipo tobogán. Propiedad del nivel, no de la superficie.
+    pub terrain_is_slide: bool,
+    /// Última pared tocada. El paso la pone a `None` al empezar cada cuarto.
+    pub wall: Option<SurfaceRef>,
+    /// Techo sobre Mario.
+    pub ceil: Option<SurfaceRef>,
+    /// Altura del techo.
+    pub ceil_height: f32,
+    /// Velocidad de deslizamiento en X, derivada del rumbo.
+    pub slide_vel_x: f32,
+    /// Velocidad de deslizamiento en Z.
+    pub slide_vel_z: f32,
 }
 
 impl Default for MarioState {
@@ -135,14 +265,36 @@ impl Default for MarioState {
             action: actions::ACT_IDLE,
             prev_action: actions::ACT_UNINITIALIZED,
             action_timer: 0,
+            input: 0,
             pos: Vec3f::ZERO,
             vel: Vec3f::ZERO,
             forward_vel: 0.0,
             face_angle: (Angle::ZERO, Angle::ZERO, Angle::ZERO),
+            stick_x: 0.0,
+            stick_y: 0.0,
+            held: None,
+            metal_cap: false,
+            swim_strength: water::SwimStrength::default(),
+            stroke: water::StrokeState::default(),
+            angle_vel_pitch: 0,
+            angle_vel_yaw: 0,
+            water_level: step::FLOOR_LOWER_LIMIT,
             intended_mag: 0.0,
             intended_yaw: Angle::ZERO,
             floor_height: 0.0,
             health: 0x0800,
+            hurt_counter: 0,
+            invinc_timer: 0,
+            anim: animation::AnimState::default(),
+            peak_height: 0.0,
+            floor: None,
+            floor_info: moving::FloorInfo::default(),
+            terrain_is_slide: false,
+            wall: None,
+            ceil: None,
+            ceil_height: step::CELL_HEIGHT_LIMIT,
+            slide_vel_x: 0.0,
+            slide_vel_z: 0.0,
         }
     }
 }
@@ -157,8 +309,99 @@ impl MarioState {
         }
     }
 
+    /// Fija la animación de Mario y avanza su reloj. Devuelve el frame resultante.
+    ///
+    /// Equivalente a `set_mario_animation` seguido del avance que la referencia hace en otro
+    /// sitio. Se juntan porque toda acción que fija animación quiere el frame ya avanzado —
+    /// el reloj se protege solo contra avanzar dos veces en el mismo frame.
+    ///
+    /// Si la animación no está en la tabla extraída devuelve `None` y el reloj no se toca.
+    /// Eso deja las transiciones que esperan al final sin disparar, que es un fallo visible;
+    /// inventar un `loop_end` daría transiciones a destiempo, que no lo sería.
+    pub fn set_animation(&mut self, id: u16) -> Option<i16> {
+        let meta = animation::anim_metadata(id)?;
+        self.anim.set(id, meta);
+        self.anim.advance();
+        Some(self.anim.frame)
+    }
+
+    /// Si la animación en curso está en su último frame.
+    #[must_use]
+    pub fn is_anim_at_end(&self) -> bool {
+        self.anim.id.is_some() && self.anim.is_at_end()
+    }
+
+    /// Coge un objeto y pasa a la variante con brazos ocupados.
+    ///
+    /// Si la acción actual no tiene gemela con objeto, Mario cae a la de reposo que
+    /// corresponda — que **no es la misma** para un objeto ligero que para uno pesado.
+    pub fn pick_up(&mut self, carry: holding::Carry) {
+        self.held = Some(carry);
+
+        let destino = if carry.is_heavy() {
+            holding::idle_for(self.held)
+        } else {
+            holding::held_variant(self.action).unwrap_or_else(|| holding::idle_for(self.held))
+        };
+        self.set_action(destino);
+    }
+
+    /// Suelta lo que Mario lleve y vuelve a la acción sin objeto.
+    ///
+    /// Equivalente a `mario_drop_held_object` más el regreso a la acción normal. Devuelve
+    /// dónde cae el objeto, o `None` si no llevaba nada.
+    ///
+    /// # El bug de clonado
+    ///
+    /// La posición de caída toma la X y la Z del objeto pero **la Y de Mario**. Ver
+    /// [`holding::drop_position`].
+    pub fn drop_held(&mut self, held_last_pos: Vec3f) -> Option<Vec3f> {
+        let carry = self.held.take()?;
+        let _ = carry;
+
+        // Volver a la acción equivalente sin objeto. Si la actual no tenía gemela —las
+        // pesadas, por ejemplo— se cae a reposo.
+        let destino = holding::bare_variant(self.action).unwrap_or(stationary::ids::IDLE);
+        self.set_action(destino);
+
+        Some(holding::drop_position(held_last_pos, self.pos.y))
+    }
+
+    /// Si Mario tiene los brazos ocupados.
+    #[must_use]
+    pub const fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// Cambia la acción de Mario.
+    ///
+    /// Algunas acciones son **marcadores** que se resuelven aquí y nunca llegan a
+    /// ejecutarse. Es lo que hace la referencia en `mario.c:918`: `BEGIN_SLIDING` se traduce
+    /// a sentarse o a caer de bruces según hacia dónde mire Mario, y nadie la ve puesta.
     pub fn set_action(&mut self, action: u32) {
+        let action = if action == stationary::ids::BEGIN_SLIDING {
+            sliding::resolve_begin_sliding(self.floor_info.angle, self.face_angle.0 .0)
+        } else {
+            action
+        };
+
+        // Con los brazos ocupados, el destino se traduce a su variante con objeto.
+        //
+        // La referencia NO hace esto: cada acción con objeto nombra explícitamente sus
+        // destinos con objeto, treinta veces. La tabla de parejas se construyó leyendo
+        // justamente esos destinos, así que traducir aquí da el mismo resultado con una
+        // trigésima parte del código.
+        //
+        // Lo que se pierde es la posibilidad de que una pareja fuera asimétrica —que una
+        // acción con objeto saltara a algo que no es la variante de su destino normal—. No
+        // ocurre en ninguna de las treinta, y si apareciera al implementar las que faltan,
+        // el sitio para tratarla es este.
+        let action = if self.is_holding() {
+            holding::held_variant(action).unwrap_or(action)
+        } else {
+            action
+        };
+
         if self.action != action {
             self.prev_action = self.action;
             self.action = action;
@@ -168,110 +411,1175 @@ impl MarioState {
 
     /// Procesa la entrada del mando y calcula la intención de movimiento de Mario.
     pub fn update_inputs(&mut self, input: &ControllerState, cam_yaw: Angle) {
-        let mag_sq = (input.stick_x as i32 * input.stick_x as i32
-            + input.stick_y as i32 * input.stick_y as i32) as f32;
+        // El orden es el de la referencia: se limpia el conjunto, entran los botones, entra
+        // el stick, y la geometría se añade más tarde —en `step`— porque necesita el suelo
+        // ya resuelto.
+        self.input = 0;
+        self.update_button_flags(input);
 
-        if mag_sq > 0.0 {
-            // Ángulo relativo del stick usando atan2s
-            let stick_angle = Angle(atan2s(input.stick_y as f32, input.stick_x as f32));
+        let (stick_x, stick_y, stick_mag) = input.analog();
+        self.stick_x = stick_x;
+        self.stick_y = stick_y;
+
+        // La respuesta del stick es CUADRÁTICA, no lineal: se normaliza a 64, se eleva al
+        // cuadrado y se reescala. Con el stick a medias eso da un cuarto de la magnitud, no
+        // la mitad — es lo que permite caminar despacio con precisión, y una rampa lineal
+        // haría que Mario corriera casi a tope en cuanto se toca el stick.
+        let normalizado = stick_mag / 64.0;
+        let mag = (normalizado * normalizado) * 64.0;
+        self.intended_mag = mag / 2.0;
+
+        if self.intended_mag > 0.0 {
+            // `-stick_y` porque el eje Y del mando crece hacia arriba y el eje Z del mundo
+            // crece hacia el otro lado. Sin la negación Mario camina hacia el jugador
+            // cuando el stick pide alejarse.
+            let stick_angle = Angle(atan2s(-stick_y, stick_x));
             self.intended_yaw = cam_yaw.wrapping_add(stick_angle);
-
-            // Magnitud normalizada en 0..=32.0 (mapeada a rango SM64)
-            let mag = libm::sqrtf(mag_sq);
-            self.intended_mag = (mag / 80.0 * 32.0).min(32.0);
+            self.input |= stationary::input_flags::NONZERO_ANALOG;
         } else {
-            self.intended_mag = 0.0;
+            // Sin stick el rumbo pretendido sigue al de la cara. Si se dejara el valor
+            // anterior, soltar el stick y volver a moverse arrancaría con el rumbo viejo.
+            self.intended_yaw = self.face_angle.0;
+        }
+    }
+
+    /// Flags que vienen de los botones.
+    ///
+    /// Equivalente a `update_mario_button_inputs`. A y B miran el flanco de pulsación; Z
+    /// mira si está mantenido, y por eso agacharse aguanta mientras Z siga abajo.
+    ///
+    /// # Flags pendientes
+    ///
+    /// `FIRST_PERSON` depende del modo de cámara y `STOMPED` lo pone el código de daño.
+    /// Ninguno se inventa: quedan a cero, así que su rama nunca dispara.
+    fn update_button_flags(&mut self, input: &ControllerState) {
+        use stationary::input_flags as f;
+
+        if input.just_pressed(buttons::A) {
+            self.input |= f::A_PRESSED;
+        }
+        if input.held(buttons::A) {
+            self.input |= f::A_DOWN;
+        }
+        if input.just_pressed(buttons::B) {
+            self.input |= f::B_PRESSED;
+        }
+        if input.held(buttons::Z) {
+            self.input |= f::Z_DOWN;
+        }
+    }
+
+    /// Flags que vienen de dónde está Mario. Necesita el suelo ya resuelto.
+    ///
+    /// Equivalente a la parte de `update_mario_geometry_inputs` que toca `m->input`.
+    ///
+    /// `ABOVE_SLIDE` queda pendiente: necesita saber si el suelo resbala, y eso pide
+    /// variantes de `SurfaceType` que aún no existen.
+    fn update_geometry_flags(&mut self) {
+        // Solo se está "fuera del suelo" si HAY suelo: la referencia ni entra en esta
+        // comprobación cuando no lo hay. Parece al revés de lo esperado, pero quien cae al
+        // vacío pasa a caída libre por el resultado del paso de tierra, no por este flag.
+        if self.floor.is_some() && self.pos.y > self.floor_height + step::AIRBORNE_THRESHOLD {
+            self.input |= stationary::input_flags::OFF_FLOOR;
         }
     }
 
     /// Ejecuta la física de Mario para un frame.
-    pub fn step(&mut self, grid: &SpatialCollisionGrid) {
-        self.action_timer = self.action_timer.saturating_add(1);
-
-        // Detectar suelo
-        let floor_hit = grid.find_floor(self.pos);
-        if let Some(ref hit) = floor_hit {
-            self.floor_height = hit.height;
-        } else {
-            self.floor_height = -10_000.0;
-        }
-
-        // Despacho de grupos de acciones
-        let group = self.action & actions::ACT_GROUP_MASK;
-        match group {
-            actions::ACT_GROUP_STATIONARY => self.step_stationary(),
-            actions::ACT_GROUP_MOVING => self.step_moving(),
-            actions::ACT_GROUP_AIRBORNE => self.step_airborne(),
-            actions::ACT_GROUP_SUBMERGED => self.step_submerged(),
-            _ => self.step_stationary(),
-        }
-
-        // Integración de posición básica
-        self.pos.x += self.vel.x;
-        self.pos.y += self.vel.y;
-        self.pos.z += self.vel.z;
-
-        // Fijar al suelo si está en o por debajo del suelo
-        if self.pos.y <= self.floor_height {
-            self.pos.y = self.floor_height;
-            self.vel.y = 0.0;
+    /// Vuelca el estado a la forma que consumen los pasos de tierra y aire.
+    fn to_step_state(&self) -> StepState {
+        StepState {
+            pos: self.pos,
+            vel: self.vel,
+            face_yaw: self.face_angle.0 .0,
+            floor_height: self.floor_height,
+            floor_normal_y: self.floor_info.normal_y,
+            floor: self.floor,
+            wall: self.wall,
+            ceil: self.ceil,
+            ceil_height: self.ceil_height,
+            // El techo agarrable necesita una variante de `SurfaceType` que aún no existe.
+            // Hasta entonces es `false`, lo que hace que colgarse del techo nunca dispare —
+            // y eso es preferible a inventarse la condición.
+            ceil_hangable: false,
         }
     }
 
-    fn step_stationary(&mut self) {
+    /// Aplica de vuelta el resultado de un paso.
+    fn apply_step_state(&mut self, st: StepState) {
+        self.pos = st.pos;
+        self.vel = st.vel;
+        self.face_angle.0 = Angle(st.face_yaw);
+        self.floor_height = st.floor_height;
+        self.floor_info.normal_y = st.floor_normal_y;
+        self.floor = st.floor;
+        self.wall = st.wall;
+        self.ceil = st.ceil;
+        self.ceil_height = st.ceil_height;
+    }
+
+    /// Avanza a Mario un frame de simulación.
+    ///
+    /// # Ya no integra la posición a mano
+    ///
+    /// Una versión anterior hacía `pos += vel` y luego pegaba la Y al suelo. Eso no es lo
+    /// que hace la referencia y no puede serlo: sin los **cuartos de paso**, Mario atraviesa
+    /// paredes finas a velocidad alta, y sin la colisión de paredes no hay nada que lo
+    /// empuje fuera de la geometría.
+    ///
+    /// Ahora el movimiento lo resuelven `perform_ground_step` y `perform_air_step`, que
+    /// consultan suelo, techo y paredes cuatro veces por frame y escriben la posición ellos
+    /// mismos.
+    pub fn step(&mut self, grid: &SpatialCollisionGrid) {
+        // El reloj de animación se abre una vez por frame. Avanzarlo es cosa de cada acción,
+        // que fija la suya; esto solo permite que el avance vuelva a ocurrir.
+        self.anim.begin_frame();
+
+        // El temporizador de acción NO se incrementa aquí.
+        //
+        // La referencia no tiene un incremento global: lo pone a cero al cambiar de acción y
+        // cada acción lo sube cuando le hace falta. Subirlo aquí daba la misma cuenta pero
+        // dejaba el valor guardado desplazado un frame, y ese valor va al golden trace.
+
+        // El suelo se resuelve antes de decidir el grupo: la normal escala el avance en
+        // pendientes y el paso de tierra la necesita ya cargada.
+        match grid.find_floor(self.pos) {
+            Some(hit) => {
+                self.floor_height = hit.height;
+                self.floor = Some(hit.surface);
+
+                // Todo lo derivado del suelo se calcula AQUÍ y solo aquí.
+                //
+                // El rumbo de máxima pendiente sale de las componentes horizontales de la
+                // normal — `atan2s(z, x)`, el mismo orden que en el resto del proyecto — y
+                // la inclinación es su módulo. Cuanto más tumbada la normal, más empuja.
+                self.floor_info = moving::FloorInfo {
+                    class: moving::floor_class(hit.surface_type, self.terrain_is_slide),
+                    normal_y: hit.normal.y,
+                    steepness: libm::sqrtf(
+                        hit.normal.x * hit.normal.x + hit.normal.z * hit.normal.z,
+                    ),
+                    angle: atan2s(hit.normal.z, hit.normal.x),
+                    is_slow: hit.surface_type == crate::collision::SurfaceType::Slow,
+                    terrain_is_slide: self.terrain_is_slide,
+                };
+            }
+            None => {
+                self.floor_height = step::FLOOR_LOWER_LIMIT;
+                self.floor = None;
+                self.floor_info = moving::FloorInfo {
+                    normal_y: 0.0,
+                    terrain_is_slide: self.terrain_is_slide,
+                    ..moving::FloorInfo::default()
+                };
+            }
+        }
+
+        // La geometría cierra los flags de entrada: los botones y el stick ya entraron en
+        // `update_inputs`, pero esto necesitaba el suelo del párrafo anterior.
+        self.update_geometry_flags();
+
+        // Sin suelo NO se ejecuta ninguna acción. La referencia sale aquí mismo cuando
+        // Mario está fuera de los límites, antes de despachar. Es lo que permite que el
+        // resto del código desreferencie el suelo sin comprobarlo, y por eso caerse del
+        // mapa no lo manda a caída libre: lo congela hasta que el código de fuera de
+        // límites se ocupa.
+        if self.floor.is_none() {
+            return;
+        }
+
+        // Una acción que cancela vuelve a despachar EN EL MISMO FRAME.
+        //
+        // No es un detalle: estando parado y empujando el stick, la cancelación pasa a
+        // caminar y el paso de caminar se ejecuta ya, en ese frame. Si se dejara para el
+        // siguiente, cada cambio de acción perdería un frame de movimiento y todo el juego
+        // iría un frame por detrás de la referencia.
+        //
+        // El original lo comenta como posible cuelgue si dos acciones se cancelaran
+        // mutuamente, y confía en que no ocurra. Aquí no se puede confiar: un cuelgue en el
+        // ESP32 es un reinicio por watchdog. El límite corta el ciclo y deja a Mario en una
+        // acción válida, que es degradar en vez de morir.
+        let mut vueltas = 0_u8;
+        while self.dispatch_action(grid) {
+            vueltas += 1;
+            if vueltas >= MAX_ACTION_SHIFTS_PER_FRAME {
+                break;
+            }
+        }
+    }
+
+    /// La acción cuya configuración física corresponde a la actual.
+    ///
+    /// Las variantes con objeto **usan la misma física** que su gemela: cambian la animación
+    /// y los destinos, no el movimiento. Así que para buscar en las tablas de configuración
+    /// —paradas, deslizamientos, aterrizajes— se consulta por la acción sin objeto.
+    ///
+    /// Los destinos vuelven a traducirse solos al pasar por `set_action`.
+    #[must_use]
+    fn config_action(&self) -> u32 {
+        holding::bare_variant(self.action).unwrap_or(self.action)
+    }
+
+    /// Despacha un turno de la acción actual. Devuelve si la acción cambió.
+    fn dispatch_action(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        match self.action & actions::ACT_GROUP_MASK {
+            actions::ACT_GROUP_MOVING => self.step_moving(grid),
+            actions::ACT_GROUP_AIRBORNE => self.step_airborne(grid),
+            actions::ACT_GROUP_SUBMERGED => self.step_submerged(grid),
+            // Estacionario y cualquier grupo aún no implementado.
+            _ => self.step_stationary(grid),
+        }
+    }
+
+    /// Un frame parado sobre el suelo.
+    ///
+    /// Aunque Mario no se mueva, el paso de tierra se ejecuta igual: es lo que lo mantiene
+    /// pegado al suelo y lo que detecta que el suelo desapareció bajo sus pies.
+    fn step_stationary(&mut self, grid: &SpatialCollisionGrid) -> bool {
         self.vel.x = 0.0;
         self.vel.z = 0.0;
         self.forward_vel = 0.0;
+        self.slide_vel_x = 0.0;
+        self.slide_vel_z = 0.0;
 
-        if self.intended_mag > 0.0 {
-            self.set_action(actions::ACT_WALKING);
+        // Las cancelaciones se evalúan ANTES del paso, como en la referencia. Si se
+        // evaluaran después, un frame en el que Mario salta también ejecutaría el paso de
+        // tierra, que lo volvería a pegar al suelo y se comería el primer frame del salto.
+        let ctx = stationary::StationaryContext {
+            input: self.input,
+            floor_normal_y: self.floor_info.normal_y,
+            intended_yaw: self.intended_yaw.0,
+        };
+
+        // Aterrizar y estar parado no usan la misma cadena, y no son intercambiables.
+        let cancel = match stationary::land_stop(self.config_action()) {
+            Some(s) => stationary::check_common_landing_cancels(&ctx, s.jump),
+            None => stationary::check_common_idle_cancels(&ctx),
+        };
+
+        if self.apply_cancel(cancel) {
+            return true;
+        }
+
+        // La animación decide cuándo acaba la parada. Antes esto no podía cerrarse y Mario
+        // se quedaba en la parada de aterrizaje para siempre.
+        if let Some(parada) = stationary::land_stop(self.config_action()) {
+            self.set_animation(parada.anim);
+            if let stationary::StationaryOutcome::AnimationEnded(siguiente) =
+                stationary::stopping_step(parada.next, self.is_anim_at_end())
+            {
+                self.set_action(siguiente);
+                return true;
+            }
+        }
+
+        let mut st = self.to_step_state();
+        let result = step::perform_ground_step(&mut st, grid);
+        self.apply_step_state(st);
+
+        if result == step::GroundStep::LeftGround {
+            self.set_action(actions::ACT_FREEFALL);
+            return true;
+        }
+
+        false
+    }
+
+    /// Aplica el resultado de una cadena de cancelación. Devuelve si cambió de acción.
+    fn apply_cancel(&mut self, cancel: stationary::Cancel) -> bool {
+        match cancel {
+            stationary::Cancel::None => false,
+            stationary::Cancel::To(a) => {
+                self.set_action(a);
+                true
+            }
+            stationary::Cancel::ToWalkingFacingIntent => {
+                // El rumbo se fija ANTES de cambiar de acción: Mario arranca ya girado en
+                // vez de girar durante el primer frame de caminata.
+                self.face_angle.0 = self.intended_yaw;
+                self.set_action(actions::ACT_WALKING);
+                true
+            }
+            stationary::Cancel::ToJump => {
+                self.set_action(actions::ACT_JUMP);
+                true
+            }
         }
     }
 
-    fn step_moving(&mut self) {
-        if self.intended_mag == 0.0 {
-            self.forward_vel *= 0.8; // Fricción básica
-            if self.forward_vel.abs() < 0.5 {
-                self.set_action(actions::ACT_IDLE);
+    /// Un frame moviéndose por el suelo.
+    ///
+    /// El modelo de velocidad ya es el de la referencia: aceleración que se apaga sola,
+    /// giro con tope, y empuje de la pendiente según la clase del suelo. La multiplicación
+    /// por 0.8 que hacía de marcador de posición ha desaparecido.
+    fn step_moving(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // Los retrocesos en tierra no se controlan: Mario resbala hasta que la animación
+        // llega a su frame de corte.
+        if let Some(kb) = knockback::ground_knockback(self.config_action()) {
+            return self.step_ground_knockback(grid, *kb);
+        }
+
+        // Los deslizamientos tienen su propio modelo: no hay velocidad hacia adelante que se
+        // integre, hay un vector que la pendiente empuja y el rozamiento encoge.
+        if let Some(cfg) = sliding::slide_config(self.config_action()) {
+            return self.step_sliding(grid, *cfg);
+        }
+
+        // Los aterrizajes son su propia cadena y su propio modelo de velocidad. No pasan por
+        // las cancelaciones de caminar.
+        if let Some((la, a_press)) = moving::landing_action(self.config_action()) {
+            let ctx = moving::LandingContext {
+                input: self.input,
+                forward_vel: self.forward_vel,
+                face_yaw: self.face_angle.0 .0,
+                wing_cap: false, // La gorra alada aún no existe.
+            };
+            if let Some(next) = moving::common_landing_cancels(
+                la,
+                *a_press,
+                &ctx,
+                &self.floor_info,
+                &mut self.action_timer,
+            ) {
+                self.set_action(next);
+                return true;
+            }
+
+            let mut mv = self.to_move_state();
+            moving::common_landing_speed(&mut mv, &self.floor_info, self.input);
+            self.apply_move_state(mv);
+
+            let mut st = self.to_step_state();
+            let result = step::perform_ground_step(&mut st, grid);
+            self.apply_step_state(st);
+
+            if result == step::GroundStep::LeftGround {
+                self.set_action(la.off_floor);
+                return true;
+            }
+            return false;
+        }
+
+        // Cancelaciones de `act_walking`, en su orden. La primera que coincide gana, igual
+        // que en las cadenas de reposo.
+        if moving::should_begin_sliding(
+            self.input,
+            self.forward_vel,
+            self.floor_info.angle,
+            self.face_angle.0 .0,
+            self.terrain_is_slide,
+        ) {
+            self.set_action(stationary::ids::BEGIN_SLIDING);
+            return true;
+        }
+
+        let has = |f: u16| self.input & f != 0;
+
+        if has(stationary::input_flags::FIRST_PERSON) {
+            self.set_action(moving::braking_action(
+                self.forward_vel,
+                self.floor_info.normal_y,
+            ));
+            return true;
+        }
+        if has(stationary::input_flags::A_PRESSED) {
+            self.set_action(actions::ACT_JUMP);
+            return true;
+        }
+        if has(stationary::input_flags::B_PRESSED) {
+            self.set_action(actions::ACT_MOVE_PUNCHING);
+            return true;
+        }
+        // Darse la vuelta pide el stick atrás **y** ir rápido. Lento, Mario simplemente gira.
+        if moving::analog_stick_held_back(self.intended_yaw.0, self.face_angle.0 .0)
+            && self.forward_vel >= moving::BRAKE_MIN_SPEED
+        {
+            self.set_action(actions::ACT_TURNING_AROUND);
+            return true;
+        }
+
+        let mut mv = self.to_move_state();
+        moving::update_walking_speed(
+            &mut mv,
+            &self.floor_info,
+            self.intended_mag,
+            self.intended_yaw.0,
+        );
+        self.apply_move_state(mv);
+
+        let mut st = self.to_step_state();
+        let result = step::perform_ground_step(&mut st, grid);
+        self.apply_step_state(st);
+
+        if result == step::GroundStep::LeftGround {
+            self.set_action(actions::ACT_FREEFALL);
+            return true;
+        }
+
+        false
+    }
+
+    /// Un frame de retroceso en tierra.
+    ///
+    /// Equivalente a `common_ground_knockback_action`.
+    ///
+    /// # El frame de animación va por el temporizador
+    ///
+    /// La referencia usa el frame de la animación que está sonando para decidir cuándo Mario
+    /// deja de resbalar. Sin sistema de animación se usa el temporizador de la acción, que
+    /// avanza igual —uno por frame desde que empieza la acción— y por tanto coincide
+    /// mientras la animación no se reinicie ni salte.
+    ///
+    /// **Es un sustituto, no una equivalencia.** Cuando haya animaciones, este es el sitio
+    /// donde hay que leer el frame de verdad; y el salto a reposo al terminar la animación
+    /// sigue pendiente por lo mismo.
+    fn step_ground_knockback(
+        &mut self,
+        grid: &SpatialCollisionGrid,
+        kb: knockback::GroundKnockback,
+    ) -> bool {
+        // El frame sale del reloj de animación, que es de donde lo saca la referencia.
+        // Antes era el temporizador de la acción, como sustituto.
+        let anim_frame = self
+            .set_animation(kb.anim)
+            .map_or_else(|| i32::from(self.action_timer), i32::from);
+
+        let mut mv = self.to_move_state();
+        knockback::ground_knockback_speed(&mut mv, &self.floor_info, anim_frame, kb.slide_until);
+        self.apply_move_state(mv);
+
+        let mut st = self.to_step_state();
+        let result = step::perform_ground_step(&mut st, grid);
+        self.apply_step_state(st);
+
+        if result == step::GroundStep::LeftGround {
+            // El sentido lo decide el signo que la velocidad tenga AHORA, no el que tenía al
+            // recibir el golpe: un rebote contra una pared puede haberlo invertido.
+            self.set_action(knockback::air_knockback_for(self.forward_vel));
+            return true;
+        }
+
+        // Morir durante el retroceso tiene acción propia en las variantes fuertes.
+        if self.health < knockback::DEATH_HEALTH {
+            self.set_action(kb.death.unwrap_or(knockback::ids::STANDING_DEATH));
+            return true;
+        }
+
+        // Y al terminar la animación, Mario se levanta.
+        if self.is_anim_at_end() {
+            if self.hurt_counter > 0 {
+                self.invinc_timer = knockback::INVINCIBILITY_FRAMES;
+            }
+            self.set_action(actions::ACT_IDLE);
+            return true;
+        }
+
+        false
+    }
+
+    /// Un frame de retroceso en el aire.
+    ///
+    /// Equivalente a `common_air_knockback_step`.
+    ///
+    /// Chocar con una pared **invierte la velocidad**: Mario sale rebotado en el sentido
+    /// contrario y el retroceso continúa. Es lo que hace que salir despedido contra una
+    /// pared estrecha lo mande de vuelta.
+    fn step_air_knockback(
+        &mut self,
+        grid: &SpatialCollisionGrid,
+        kb: knockback::AirKnockback,
+    ) -> bool {
+        // Los retrocesos por golpe imponen su velocidad cada frame; los de haber sido
+        // lanzado conservan la que traigan.
+        let speed = kb.speed.unwrap_or(self.forward_vel);
+        let mut mv = self.to_move_state();
+        moving::set_forward_vel(&mut mv, speed);
+        self.apply_move_state(mv);
+
+        let mut st = self.to_step_state();
+        let result = air::perform_air_step(&mut st, grid, 0);
+        self.apply_step_state(st);
+
+        if self.vel.y >= 0.0 {
+            self.peak_height = self.pos.y;
+        }
+
+        let gravity_ctx = step::GravityContext {
+            action: self.action,
+            a_down: false,
+            unknown_08: false,
+            wing_cap: false,
+            getting_blown_gravity: 0.0,
+        };
+        self.vel.y = step::apply_gravity(&gravity_ctx, self.vel.y);
+
+        match result {
+            step::AirStep::Landed => {
+                let ctx = knockback::FallContext {
+                    peak_height: self.peak_height,
+                    pos_y: self.pos.y,
+                    vel_y: self.vel.y,
+                    floor_normal_y: self.floor_info.normal_y,
+                    floor_is_slippery: moving::floor_is_slippery(
+                        self.floor_info.class,
+                        self.floor_info.normal_y,
+                        self.terrain_is_slide,
+                    ),
+                    ..knockback::FallContext::default()
+                };
+                let (desenlace, dano) = knockback::check_fall_damage(&ctx);
+                self.hurt_counter = self.hurt_counter.saturating_add(dano);
+
+                let destino = match desenlace {
+                    knockback::FallOutcome::Stuck => knockback::ids::FEET_STUCK_IN_GROUND,
+                    knockback::FallOutcome::HardFall => kb.hard_fall,
+                    // El daño leve no cambia el destino: solo resta salud.
+                    knockback::FallOutcome::Damaged | knockback::FallOutcome::None => kb.land,
+                };
+                self.set_action(destino);
+                self.vel.y = 0.0;
+                true
+            }
+            step::AirStep::HitWall => {
+                let st = self.to_step_state();
+                // Con `false`: da media vuelta al rumbo y conserva la velocidad.
+                let (yaw, _) =
+                    physics::bonk_reflection(&st, self.wall_normal(grid), self.forward_vel, false);
+                self.face_angle.0 = Angle(yaw);
+
+                if self.vel.y > 0.0 {
+                    self.vel.y = 0.0;
+                }
+
+                // La velocidad se invierte: el retroceso sigue, en sentido contrario.
+                let mut mv = self.to_move_state();
+                moving::set_forward_vel(&mut mv, -speed);
+                self.apply_move_state(mv);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Un frame deslizándose.
+    ///
+    /// Equivalente a `common_slide_action_with_jump` más `common_slide_action`.
+    ///
+    /// La salida con botones está **cerrada los primeros cinco frames** en todos los
+    /// deslizamientos menos la zambullida. El temporizador deja de subir al llegar a cinco,
+    /// así que a partir de ahí la salida queda abierta para siempre: es una espera inicial,
+    /// no una ventana.
+    fn step_sliding(&mut self, grid: &SpatialCollisionGrid, cfg: sliding::SlideConfig) -> bool {
+        let has = |f: u16| self.input & f != 0;
+        let abierto = !cfg.gated || self.action_timer >= sliding::SLIDE_EXIT_GATE;
+
+        if abierto {
+            match cfg.exit {
+                sliding::SlideExit::Jump(a) if has(stationary::input_flags::A_PRESSED) => {
+                    self.set_action(a);
+                    return true;
+                }
+                sliding::SlideExit::Rollout
+                    if !has(stationary::input_flags::ABOVE_SLIDE)
+                        && (has(stationary::input_flags::A_PRESSED)
+                            || has(stationary::input_flags::B_PRESSED)) =>
+                {
+                    // El deslizamiento boca abajo cuenta el cero como ir hacia adelante; la
+                    // zambullida no. Con velocidad exactamente cero salen volteretas
+                    // opuestas.
+                    let cero_adelante = cfg.id != sliding::ids::DIVE_SLIDE;
+                    self.set_action(sliding::rollout_action(self.forward_vel, cero_adelante));
+                    return true;
+                }
+                _ => {}
             }
         } else {
-            // Orientar gradualmente a Mario hacia intended_yaw
-            self.face_angle.0 = self.intended_yaw;
-            self.forward_vel = self.intended_mag;
+            self.action_timer += 1;
         }
 
-        // Trigonometría por LUT usando las funciones de Angle
-        self.vel.x = self.forward_vel * self.face_angle.0.sin();
-        self.vel.z = self.forward_vel * self.face_angle.0.cos();
+        let mut mv = self.to_move_state();
+        let parado = sliding::update_sliding(
+            &mut mv,
+            &self.floor_info,
+            self.intended_yaw.0,
+            self.intended_mag,
+            cfg.stop_speed,
+        );
+        self.apply_move_state(mv);
+
+        if parado {
+            self.set_action(cfg.stop);
+            return true;
+        }
+
+        let mut st = self.to_step_state();
+        let result = step::perform_ground_step(&mut st, grid);
+        self.apply_step_state(st);
+
+        match result {
+            step::GroundStep::LeftGround => {
+                self.set_action(cfg.air);
+                true
+            }
+            step::GroundStep::HitWallStopQsteps | step::GroundStep::HitWallContinueQsteps => {
+                // Contra un suelo que no resbala, chocar duele. Contra uno que sí, el
+                // deslizamiento rebota y sigue.
+                if moving::floor_is_slippery(
+                    self.floor_info.class,
+                    self.floor_info.normal_y,
+                    self.terrain_is_slide,
+                ) {
+                    if let Some(n) = self.wall_normal(grid) {
+                        let mut mv = self.to_move_state();
+                        sliding::slide_wall_reflect(&mut mv, atan2s(n.z, n.x));
+                        self.apply_move_state(mv);
+                    }
+                    false
+                } else {
+                    match sliding::slide_bonk(self.forward_vel, sliding::ids::GROUND_BONK, cfg.stop)
+                    {
+                        sliding::SlideBonk::Hard(a) => {
+                            // Con `true`: conserva el rumbo reflejado e invierte la
+                            // velocidad, que es como sale despedido de un choque fuerte.
+                            let st = self.to_step_state();
+                            let (yaw, vel) = physics::bonk_reflection(
+                                &st,
+                                self.wall_normal(grid),
+                                self.forward_vel,
+                                true,
+                            );
+                            self.face_angle.0 = Angle(yaw);
+                            self.forward_vel = vel;
+                            self.set_action(a);
+                        }
+                        sliding::SlideBonk::Soft(a) => {
+                            let mut mv = self.to_move_state();
+                            moving::set_forward_vel(&mut mv, 0.0);
+                            self.apply_move_state(mv);
+                            self.set_action(a);
+                        }
+                    }
+                    true
+                }
+            }
+            step::GroundStep::None => false,
+        }
     }
 
-    fn step_airborne(&mut self) {
-        // Gravedad de SM64 (-4.0 unidades / frame^2 en caída libre)
-        self.vel.y -= 4.0;
+    /// Normal de la última pared tocada, si la hay.
+    fn wall_normal(&self, grid: &SpatialCollisionGrid) -> Option<Vec3f> {
+        let w = self.wall?;
+        grid.surfaces().get(w.0 as usize).map(|s| s.normal)
+    }
 
-        if self.pos.y <= self.floor_height {
-            self.pos.y = self.floor_height;
-            self.vel.y = 0.0;
-            if self.intended_mag > 0.0 {
-                self.set_action(actions::ACT_WALKING);
-            } else {
-                self.set_action(actions::ACT_IDLE);
+    /// Vuelca el estado a la forma que consume el modelo de velocidad.
+    fn to_move_state(&self) -> moving::MoveState {
+        moving::MoveState {
+            forward_vel: self.forward_vel,
+            face_yaw: self.face_angle.0 .0,
+            slide_vel_x: self.slide_vel_x,
+            slide_vel_z: self.slide_vel_z,
+            slide_yaw: self.face_angle.0 .0,
+            vel: (self.vel.x, self.vel.y, self.vel.z),
+        }
+    }
+
+    /// Recoge lo que el modelo de velocidad escribió.
+    fn apply_move_state(&mut self, mv: moving::MoveState) {
+        self.forward_vel = mv.forward_vel;
+        self.face_angle.0 = Angle(mv.face_yaw);
+        self.slide_vel_x = mv.slide_vel_x;
+        self.slide_vel_z = mv.slide_vel_z;
+        self.vel = Vec3f::new(mv.vel.0, mv.vel.1, mv.vel.2);
+    }
+
+    /// Un frame en el aire: control, paso de aire, desenlace y gravedad.
+    ///
+    /// # El orden es el de la referencia
+    ///
+    /// La gravedad se aplica **después** del paso, no antes. Aplicarla primero cambiaría la
+    /// velocidad con la que el paso sondea la colisión, y con ella el frame exacto en que
+    /// Mario aterriza.
+    fn step_airborne(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // Los retrocesos aéreos no tienen control: velocidad impuesta y a esperar el suelo.
+        if let Some(kb) = knockback::air_knockback(self.action) {
+            return self.step_air_knockback(grid, *kb);
+        }
+
+        let jump = jumps::jump_action(self.action);
+
+        // 1. Control aéreo. Las acciones que fijan la orientación usan el modo sin giro.
+        let control_input = airborne::AirControlInput {
+            action: self.action,
+            nonzero_analog: self.intended_mag > 0.0,
+            intended_yaw: self.intended_yaw.0,
+            intended_mag: self.intended_mag,
+        };
+
+        let control = if uses_fixed_facing(self.action) {
+            airborne::update_air_without_turn(control_input, self.forward_vel, self.face_angle.0 .0)
+        } else {
+            airborne::update_air_with_turn(control_input, self.forward_vel, self.face_angle.0 .0)
+        };
+
+        self.forward_vel = control.forward_vel;
+        self.face_angle.0 = Angle(control.face_yaw);
+        self.slide_vel_x = control.slide_vel_x;
+        self.slide_vel_z = control.slide_vel_z;
+        self.vel.x = control.slide_vel_x;
+        self.vel.z = control.slide_vel_z;
+
+        // 2. Paso de aire, con los modificadores que permita esta acción concreta.
+        let step_flags = jump.map_or(0, |a| a.step_flags);
+        let mut st = self.to_step_state();
+        let result = air::perform_air_step(&mut st, grid, step_flags);
+        self.apply_step_state(st);
+
+        // La cima se registra **mientras Mario no baje**, así que al empezar a caer se queda
+        // congelada en el punto más alto. Es la referencia contra la que se mide el daño por
+        // caída, y va justo aquí —tras los cuartos de paso, antes de la gravedad— porque en
+        // la referencia vive dentro de `perform_air_step`.
+        if self.vel.y >= 0.0 {
+            self.peak_height = self.pos.y;
+        }
+
+        // 3. Gravedad. Va AQUÍ, entre el paso y el desenlace, no al final.
+        //
+        // En la referencia vive dentro de `perform_air_step`, justo tras los cuartos de
+        // paso, así que la acción ya ve la velocidad con la gravedad aplicada. Estaba al
+        // final del frame y era una divergencia real: un rebote fija la velocidad vertical
+        // a un valor concreto, y con la gravedad después ese valor se movía. Cada trace
+        // aéreo habría divergido a partir del primer choque.
+        //
+        // El vuelo con la gorra alada es la excepción y no la pasa por aquí.
+        if self.action != actions::ACT_FLYING {
+            let gravity_ctx = step::GravityContext {
+                action: self.action,
+                a_down: false,
+                unknown_08: false,
+                wing_cap: false,
+                getting_blown_gravity: 0.0,
+            };
+            self.vel.y = step::apply_gravity(&gravity_ctx, self.vel.y);
+        }
+
+        // 4. Desenlace.
+        let mut action_st = airborne::AirActionState {
+            forward_vel: self.forward_vel,
+            vel_y: self.vel.y,
+            face_yaw: self.face_angle.0 .0,
+            has_wall: self.wall.is_some(),
+        };
+        let outcome = airborne::resolve_air_step(&mut action_st, result);
+        self.forward_vel = action_st.forward_vel;
+        self.vel.y = action_st.vel_y;
+        self.face_angle.0 = Angle(action_st.face_yaw);
+
+        let mut cambio = false;
+        match outcome {
+            airborne::AirOutcome::Land => {
+                // Cada acción aterriza en la suya. Sin configuración conocida se cae a
+                // parado, que es el destino seguro.
+                let land = jump.map_or(actions::ACT_IDLE, |a| a.land);
+                self.set_action(land);
+                self.vel.y = 0.0;
+                cambio = true;
+            }
+            airborne::AirOutcome::Airborne => {}
+            _ => {
+                // Los demás desenlaces necesitan acciones que aún no existen (agarre,
+                // colgado, retroceso, lava). Se dejan sin transición en vez de inventarse
+                // un destino: un salto que se queda en el aire es un fallo visible; uno que
+                // salta a una acción equivocada es un bug silencioso.
+            }
+        }
+
+        cambio
+    }
+
+    /// Un frame bajo el agua.
+    ///
+    /// Equivalente a `common_idle_step` y `common_swimming_step` según la acción.
+    ///
+    /// El modelo anterior era inventado —fricción de 0.92 y flotabilidad constante de 1.0—
+    /// y no se parecía al original en nada: aquí la flotabilidad cambia de signo según la
+    /// profundidad, la velocidad se reparte en **tres** ejes usando el cabeceo, y el giro
+    /// pasa por una velocidad angular con inercia.
+    fn step_submerged(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        let metal_cap = self.metal_cap;
+
+        // Con la gorra metálica Mario se hunde y anda por el lecho: esas acciones usan el
+        // paso de TIERRA, no el acuático. Es el único sitio del juego donde los dos mundos
+        // se mezclan, y por eso van por su propio camino.
+        if let Some(cambio) = self.step_metal_water(grid) {
+            return cambio;
+        }
+
+        // Cada acción decide primero si sigue siendo ella. Solo entonces se mueve.
+        if let Some(destino) = self.resolve_water_action(metal_cap) {
+            self.set_action(destino);
+            return true;
+        }
+
+        let buoyancy = water::get_buoyancy(self.action, self.water_level, self.pos.y, metal_cap);
+        let mut sw = self.to_swim_state();
+
+        // Las acciones quietas frenan; las de nado se controlan.
+        let quieta = self.action & water::action_flags::STATIONARY != 0;
+        if quieta {
+            water::stationary_slow_down(&mut sw, buoyancy);
+        } else {
+            water::update_swimming_yaw(&mut sw, self.stick_x);
+            water::update_swimming_pitch(&mut sw, self.stick_y);
+            water::update_swimming_speed(
+                &mut sw,
+                self.action,
+                buoyancy,
+                self.swim_strength.decel_threshold(),
+            );
+        }
+        self.apply_swim_state(sw);
+
+        let mut ws = water::WaterStepState {
+            pos: self.pos,
+            vel: self.vel,
+            floor: self.floor,
+            floor_height: self.floor_height,
+        };
+        let resultado = water::perform_water_step(&mut ws, grid, self.water_level);
+        self.pos = ws.pos;
+        self.vel = ws.vel;
+        self.floor = ws.floor;
+        self.floor_height = ws.floor_height;
+
+        if !quieta {
+            let mut sw = self.to_swim_state();
+            // La inclinación del suelo pide consultar la pendiente bajo Mario; sin ella se
+            // usa el plano, que es el caso de casi todos los fondos.
+            water::adjust_pitch_after_step(&mut sw, resultado, 0, self.stick_y);
+            self.apply_swim_state(sw);
+        }
+
+        // Salir del agua de un salto es la única transición acuática cableada por ahora: el
+        // resto de acciones —brazada, pataleo, ahogarse— necesitan animación y temporizador
+        // propios, y van después.
+        if self.input & stationary::input_flags::A_PRESSED != 0
+            && water::check_water_jump(
+                self.pos.y,
+                self.water_level,
+                self.face_angle.1 .0,
+                self.stick_y,
+            )
+        {
+            self.vel.y = water::WATER_JUMP_VEL_Y;
+            self.set_action(water::ids::WATER_JUMP);
+            return true;
+        }
+
+        false
+    }
+
+    /// Un frame de gorra metálica bajo el agua.
+    ///
+    /// Devuelve `None` si la acción actual no es metálica, o `Some(cambió)` si lo es.
+    ///
+    /// # Todas empiezan igual
+    ///
+    /// Las seis acciones metálicas comprueban lo mismo antes que nada: **si Mario perdió la
+    /// gorra, se acabó**. Cualquiera de ellas cae a flotar quieto, sin excepción.
+    fn step_metal_water(&mut self, grid: &SpatialCollisionGrid) -> Option<bool> {
+        use water::metal;
+
+        let es_metalica = matches!(
+            self.action,
+            metal::act::STANDING
+                | metal::act::WALKING
+                | metal::act::FALLING
+                | metal::act::FALL_LAND
+                | metal::act::JUMP
+                | metal::act::JUMP_LAND
+        );
+        if !es_metalica {
+            return None;
+        }
+
+        if !self.metal_cap {
+            self.set_action(metal::without_cap());
+            return Some(true);
+        }
+
+        let has = |f: u16| self.input & f != 0;
+        let analog = has(stationary::input_flags::NONZERO_ANALOG);
+
+        match self.action {
+            metal::act::STANDING => {
+                if has(stationary::input_flags::A_PRESSED) {
+                    self.set_action(metal::act::JUMP);
+                    return Some(true);
+                }
+                if analog {
+                    self.set_action(metal::act::WALKING);
+                    return Some(true);
+                }
+                self.set_animation(animation::ids::IDLE_HEAD_LEFT);
+                self.stop_and_stick_to_floor();
+                Some(false)
+            }
+
+            metal::act::WALKING => {
+                if has(stationary::input_flags::FIRST_PERSON) {
+                    self.set_action(metal::act::STANDING);
+                    return Some(true);
+                }
+                if has(stationary::input_flags::A_PRESSED) {
+                    self.set_action(metal::act::JUMP);
+                    return Some(true);
+                }
+
+                let (v, yaw) = metal::walking_speed(
+                    self.forward_vel,
+                    self.face_angle.0 .0,
+                    self.intended_mag,
+                    self.intended_yaw.0,
+                    self.floor_info.normal_y,
+                );
+                self.forward_vel = v;
+                self.face_angle.0 = Angle(yaw);
+                self.vel = Vec3f::new(
+                    v * self.face_angle.0.sin(),
+                    0.0,
+                    v * self.face_angle.0.cos(),
+                );
+
+                let mut st = self.to_step_state();
+                let paso = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+
+                match paso {
+                    step::GroundStep::LeftGround => {
+                        self.set_action(metal::act::FALLING);
+                        Some(true)
+                    }
+                    step::GroundStep::HitWallStopQsteps
+                    | step::GroundStep::HitWallContinueQsteps => {
+                        self.forward_vel = 0.0;
+                        Some(false)
+                    }
+                    step::GroundStep::None => Some(false),
+                }
+            }
+
+            metal::act::JUMP => {
+                let mut v = self.forward_vel;
+                let mut yaw = self.face_angle.0 .0;
+                let sale = metal::jump_speed(
+                    &mut v,
+                    &mut yaw,
+                    self.pos.y,
+                    self.vel.y,
+                    self.water_level,
+                    self.intended_yaw.0,
+                    analog,
+                );
+                self.forward_vel = v;
+                self.face_angle.0 = Angle(yaw);
+
+                if sale {
+                    self.set_action(water::ids::WATER_JUMP);
+                    return Some(true);
+                }
+
+                self.vel.x = v * self.face_angle.0.sin();
+                self.vel.z = v * self.face_angle.0.cos();
+
+                let mut st = self.to_step_state();
+                let paso = air::perform_air_step(&mut st, grid, 0);
+                self.apply_step_state(st);
+
+                match paso {
+                    step::AirStep::Landed => {
+                        self.set_action(metal::act::JUMP_LAND);
+                        Some(true)
+                    }
+                    step::AirStep::HitWall => {
+                        self.forward_vel = 0.0;
+                        Some(false)
+                    }
+                    _ => Some(false),
+                }
+            }
+
+            metal::act::FALLING => {
+                if analog {
+                    self.face_angle.0 = Angle(metal::falling_turn(
+                        self.face_angle.0 .0,
+                        self.intended_yaw.0,
+                    ));
+                }
+
+                self.set_animation(animation::ids::GENERAL_FALL);
+
+                let buoyancy = water::get_buoyancy(self.action, self.water_level, self.pos.y, true);
+                let mut sw = self.to_swim_state();
+                water::stationary_slow_down(&mut sw, buoyancy);
+                self.apply_swim_state(sw);
+
+                let mut ws = water::WaterStepState {
+                    pos: self.pos,
+                    vel: self.vel,
+                    floor: self.floor,
+                    floor_height: self.floor_height,
+                };
+                let paso = water::perform_water_step(&mut ws, grid, self.water_level);
+                self.pos = ws.pos;
+                self.vel = ws.vel;
+                self.floor = ws.floor;
+                self.floor_height = ws.floor_height;
+
+                if metal::has_landed(paso) {
+                    self.set_action(metal::act::FALL_LAND);
+                    return Some(true);
+                }
+                Some(false)
+            }
+
+            // Los dos aterrizajes son la misma forma: andar los cancela, y si no, esperan a
+            // que acabe su animación.
+            metal::act::JUMP_LAND | metal::act::FALL_LAND => {
+                if analog {
+                    self.set_action(metal::act::WALKING);
+                    return Some(true);
+                }
+
+                self.stop_and_stick_to_floor();
+                self.set_animation(animation::ids::LAND_FROM_SINGLE_JUMP);
+
+                if self.is_anim_at_end() {
+                    self.set_action(metal::act::STANDING);
+                    return Some(true);
+                }
+                Some(false)
+            }
+
+            _ => None,
+        }
+    }
+
+    /// Para a Mario y lo pega a la altura del suelo.
+    ///
+    /// Equivalente a `stop_and_set_height_to_floor`, que las acciones metálicas de reposo
+    /// usan en vez del paso de tierra.
+    fn stop_and_stick_to_floor(&mut self) {
+        self.forward_vel = 0.0;
+        self.vel = Vec3f::new(0.0, 0.0, 0.0);
+        self.pos.y = self.floor_height;
+    }
+
+    /// Decide si la acción acuática actual cede el turno a otra.
+    ///
+    /// Devuelve la acción destino, o `None` para seguir en la actual.
+    ///
+    /// # Las tres acciones de nado se pasan la fuerza
+    ///
+    /// La brazada, su final y el pataleo comparten [`MarioState::swim_strength`], que
+    /// **sobrevive a los cambios de acción**. Ese es el mecanismo de nadar rápido: no vive
+    /// en ninguna de las tres, sino en cómo se turnan.
+    fn resolve_water_action(&mut self, metal_cap: bool) -> Option<u32> {
+        let a_down = self.input & stationary::input_flags::A_DOWN != 0;
+        let mut vel = self.forward_vel;
+        let mut fuerza = self.swim_strength;
+        let mut ritmo = self.stroke;
+
+        let resultado = match self.config_action() {
+            water::ids::BREASTSTROKE => {
+                water::breaststroke(&mut ritmo, &mut fuerza, &mut vel, self.input, metal_cap)
+            }
+            water::ids::SWIMMING_END => water::swimming_end(
+                &mut ritmo,
+                &mut fuerza,
+                &mut vel,
+                self.input,
+                a_down,
+                metal_cap,
+            ),
+            water::ids::FLUTTER_KICK => water::flutter_kick(
+                &mut ritmo,
+                &mut fuerza,
+                &mut vel,
+                self.input,
+                a_down,
+                metal_cap,
+            ),
+            water::ids::WATER_IDLE | water::ids::WATER_ACTION_END => {
+                water::check_water_idle_cancels(self.input, metal_cap)
+            }
+            _ => water::WaterOutcome::Continue,
+        };
+
+        self.forward_vel = vel;
+        self.swim_strength = fuerza;
+        self.stroke = ritmo;
+
+        match resultado {
+            water::WaterOutcome::Continue => {
+                // El final de una acción acuática espera a su animación.
+                if self.action == water::ids::WATER_ACTION_END {
+                    self.set_animation(water::anims::WATER_ACTION_END);
+                    if self.is_anim_at_end() {
+                        return Some(water::ids::WATER_IDLE);
+                    }
+                } else {
+                    self.set_animation(self.water_anim());
+                }
+                None
+            }
+            water::WaterOutcome::To(a) => Some(a),
+            water::WaterOutcome::ChainStroke => {
+                // Encadenar NO pasa por `set_action`: la brazada se reinicia en caliente y
+                // el temporizador ya lo dejó el ritmo. Pasar por la acción lo pondría a cero
+                // y se perdería el ciclo corto.
+                if self.action != water::ids::BREASTSTROKE {
+                    self.stroke.timer = 0;
+                    return Some(water::ids::BREASTSTROKE);
+                }
+                self.anim.set_to_frame(0);
+                None
             }
         }
     }
 
-    fn step_submerged(&mut self) {
-        // Flotabilidad y fricción del agua de SM64
-        self.forward_vel *= 0.92;
-        self.vel.y = (self.vel.y * 0.90) + 1.0; // Flotabilidad hacia arriba
-
-        if self.intended_mag > 0.0 {
-            self.face_angle.0 = self.intended_yaw;
-            self.forward_vel = (self.forward_vel + 2.0).min(16.0);
+    /// Animación que corresponde a la acción acuática actual.
+    fn water_anim(&self) -> u16 {
+        match self.action {
+            water::ids::BREASTSTROKE => water::anims::SWIM_PART1,
+            water::ids::SWIMMING_END => water::anims::SWIM_PART2,
+            water::ids::FLUTTER_KICK => water::anims::FLUTTERKICK,
+            water::ids::DROWNING => water::anims::DROWNING_PART1,
+            _ => water::anims::WATER_IDLE,
         }
+    }
 
-        self.vel.x = self.forward_vel * self.face_angle.0.sin();
-        self.vel.z = self.forward_vel * self.face_angle.0.cos();
+    /// Vuelca el estado a la forma que consume la lógica acuática.
+    fn to_swim_state(&self) -> water::SwimState {
+        water::SwimState {
+            forward_vel: self.forward_vel,
+            vel: (self.vel.x, self.vel.y, self.vel.z),
+            pitch: self.face_angle.1 .0,
+            yaw: self.face_angle.0 .0,
+            roll: self.face_angle.2 .0,
+            angle_vel_pitch: self.angle_vel_pitch,
+            angle_vel_yaw: self.angle_vel_yaw,
+        }
+    }
+
+    /// Recoge lo que la lógica acuática escribió.
+    fn apply_swim_state(&mut self, sw: water::SwimState) {
+        self.forward_vel = sw.forward_vel;
+        self.vel = Vec3f::new(sw.vel.0, sw.vel.1, sw.vel.2);
+        self.face_angle.1 = Angle(sw.pitch);
+        self.face_angle.0 = Angle(sw.yaw);
+        self.face_angle.2 = Angle(sw.roll);
+        self.angle_vel_pitch = sw.angle_vel_pitch;
+        self.angle_vel_yaw = sw.angle_vel_yaw;
     }
 }
 
@@ -300,18 +1608,845 @@ mod tests {
         }
 
         assert_eq!(mario.pos.y, 0.0);
+
+        // La cadena completa de la referencia: caída → aterrizaje → parada de aterrizaje →
+        // reposo.
+        //
+        // Este test ha pasado por tres estados. Primero esperaba reposo y acertaba por el
+        // motivo equivocado —no había capa de aterrizaje y el paso aéreo saltaba al final de
+        // una vez—. Luego, con la capa puesta, se quedaba en la parada de aterrizaje, porque
+        // el último salto necesita que **termine una animación**. Ahora el reloj de
+        // animación existe y la cadena se cierra entera.
         assert_eq!(mario.action, actions::ACT_IDLE);
     }
 
+    /// **La flotabilidad sube cerca de la superficie y hunde en el fondo.**
+    ///
+    /// El mismo número hace dos cosas opuestas según la profundidad, y de ahí sale que Mario
+    /// emerja solo al acercarse arriba y se hunda al quedarse quieto abajo.
+    ///
+    /// Este test ha necesitado dos correcciones de montaje, y las dos por lo mismo: le
+    /// faltaba mundo. Primero nadaba **sin fondo**, y sin suelo no se ejecuta ninguna acción.
+    /// Luego nadaba **sin nivel de agua**, así que la superficie quedaba a once mil unidades
+    /// bajo tierra y Mario chocaba contra ella. Un montaje que no existe en el juego no
+    /// prueba nada.
     #[test]
     fn test_mario_flota_en_el_agua() {
-        let mut mario = MarioState::new(Vec3f::new(0.0, 50.0, 0.0));
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Masa de agua de dos mil unidades sobre el lecho.
+        const NIVEL: f32 = 2000.0;
+
+        // Cerca de la superficie: sube.
+        let mut arriba = MarioState::new(Vec3f::new(0.0, NIVEL - 200.0, 0.0));
+        arriba.water_level = NIVEL;
+        arriba.set_action(actions::ACT_WATER_IDLE);
+        arriba.step(&grid);
+        assert!(
+            arriba.vel.y > 0.0,
+            "cerca de la superficie debería subir, va a {}",
+            arriba.vel.y
+        );
+
+        // En el fondo y quieto: se hunde.
+        let mut abajo = MarioState::new(Vec3f::new(0.0, 100.0, 0.0));
+        abajo.water_level = NIVEL;
+        abajo.set_action(actions::ACT_WATER_IDLE);
+        abajo.step(&grid);
+        assert!(
+            abajo.vel.y < 0.0,
+            "en el fondo y quieto debería hundirse, va a {}",
+            abajo.vel.y
+        );
+    }
+
+    /// **No se puede nadar por encima de la superficie.**
+    ///
+    /// El paso recorta la posición a ochenta unidades bajo el nivel del agua y anula la
+    /// subida. Es lo que mantiene a Mario dentro del volumen sin necesitar una acción de
+    /// «estoy en el borde».
+    #[test]
+    fn no_se_puede_nadar_por_encima_de_la_superficie() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        const NIVEL: f32 = 2000.0;
+        let techo = NIVEL - water::SURFACE_DEPTH;
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, techo - 5.0, 0.0));
+        mario.water_level = NIVEL;
         mario.set_action(actions::ACT_WATER_IDLE);
+
+        for _ in 0..30 {
+            mario.step(&grid);
+            assert!(
+                mario.pos.y <= techo,
+                "no debería pasar del techo del agua, está en {}",
+                mario.pos.y
+            );
+        }
+
+        assert!(
+            (mario.pos.y - techo).abs() < 0.01,
+            "y debería haberse pegado a él, está en {}",
+            mario.pos.y
+        );
+    }
+
+    /// **Fuera de los límites no se ejecuta ninguna acción.**
+    ///
+    /// La referencia sale de `execute_mario_action` en cuanto el suelo es nulo, antes de
+    /// despachar. Es lo que permite que el resto del código use el suelo sin comprobarlo.
+    ///
+    /// Escribí este test esperando caída libre y falló: la expectativa era mía. Caerse del
+    /// mapa **congela** a Mario hasta que el código de fuera de límites actúa; no lo manda
+    /// a caer.
+    #[test]
+    fn sin_suelo_no_se_ejecuta_ninguna_accion() {
+        let mut mario = MarioState::new(Vec3f::new(0.0, 100.0, 0.0));
+        mario.set_action(actions::ACT_FREEFALL);
 
         let surfaces = [];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
+        let antes = mario.pos;
         mario.step(&grid);
-        assert!(mario.vel.y > 0.0); // Flotabilidad positiva en el agua
+
+        assert_eq!(mario.pos, antes, "sin suelo no se mueve");
+        assert_eq!(
+            mario.action,
+            actions::ACT_FREEFALL,
+            "y tampoco cambia de acción"
+        );
+    }
+
+    /// **Empujar el stick hacia arriba manda a Mario hacia donde mira.**
+    ///
+    /// Es la invariante que ata dos convenciones que se pueden invertir por separado: la
+    /// negación de `stick_y` al calcular el ángulo, y el sentido de `Camera::yaw`.
+    ///
+    /// Estaban **las dos** invertidas y se cancelaban, así que caminar funcionaba por
+    /// accidente. Arreglar una sola invierte los controles. Este test falla con cualquiera
+    /// de las dos mal, y por eso comprueba el resultado compuesto y no cada pieza suelta.
+    #[test]
+    fn el_stick_hacia_arriba_manda_hacia_donde_mira_mario() {
+        for rumbo in [0_i16, 0x4000, -0x4000, i16::MIN, 0x2000] {
+            let mut mario = MarioState::new(Vec3f::ZERO);
+            mario.face_angle.0 = Angle(rumbo);
+
+            // Cámara detrás de Mario: media vuelta sobre su rumbo (ver `Camera::yaw`).
+            let cam_yaw = Angle(rumbo).wrapping_add(Angle(i16::MIN));
+
+            mario.update_inputs(
+                &ControllerState {
+                    stick_y: 80,
+                    ..ControllerState::NEUTRAL
+                },
+                cam_yaw,
+            );
+
+            assert_eq!(
+                mario.intended_yaw.0, rumbo,
+                "con rumbo {rumbo:#06x}, el stick arriba debería pedir ese mismo rumbo"
+            );
+        }
+    }
+
+    /// La respuesta del stick es cuadrática, no lineal.
+    ///
+    /// A media deflexión la magnitud es un cuarto de la máxima, no la mitad. Una rampa
+    /// lineal haría que Mario corriera casi a tope en cuanto se toca el stick, y andar
+    /// despacio sería imposible.
+    #[test]
+    fn la_respuesta_del_stick_es_cuadratica() {
+        let mag = |y: i8| {
+            let mut m = MarioState::new(Vec3f::ZERO);
+            m.update_inputs(
+                &ControllerState {
+                    stick_y: y,
+                    ..ControllerState::NEUTRAL
+                },
+                Angle::ZERO,
+            );
+            m.intended_mag
+        };
+
+        // El tope se alcanza con el stick a fondo: 64 normalizado, al cuadrado, entre dos.
+        let tope = mag(80);
+        assert!(
+            (tope - 32.0).abs() < 0.001,
+            "el tope debería ser 32, es {tope}"
+        );
+
+        // A mitad de recorrido útil la magnitud cae a un cuarto, no a la mitad.
+        let medio = mag(38); // 38 - 6 de zona muerta = 32, justo la mitad de 64.
+        let ratio = medio / tope;
+        assert!(
+            (ratio - 0.25).abs() < 0.01,
+            "a media deflexión debería quedar un cuarto del tope, quedó {ratio}"
+        );
+    }
+
+    /// La zona muerta **desplaza** hacia el cero en vez de recortar.
+    ///
+    /// El primer valor que la supera vale 2, no 8. Un recorte a secas haría que el stick
+    /// arrancara con un salto de fuerza justo al salir del centro.
+    #[test]
+    fn la_zona_muerta_desplaza_en_vez_de_recortar() {
+        let c = |x: i8| ControllerState {
+            stick_x: x,
+            ..ControllerState::NEUTRAL
+        };
+
+        assert_eq!(
+            c(7).analog().0,
+            0.0,
+            "dentro de la zona muerta no pasa nada"
+        );
+        assert_eq!(c(8).analog().0, 2.0, "al salir vale 2, no 8");
+        assert_eq!(c(-8).analog().0, -2.0, "y simétrico");
+
+        // 70 y no 80: por encima de 70 el desplazamiento deja el eje por encima de 64 y
+        // entra el recorte de magnitud, que es otra cosa y se comprueba aparte. Con 80 el
+        // resultado es 64 —no 74— porque las dos reglas actúan a la vez.
+        assert_eq!(
+            c(70).analog().0,
+            64.0,
+            "se le restan 6 sin llegar al recorte"
+        );
+    }
+
+    /// La magnitud del stick se limita a 64 y al limitarla reescala los ejes.
+    #[test]
+    fn la_magnitud_del_stick_se_limita_a_64() {
+        let (x, y, mag) = ControllerState {
+            stick_x: 80,
+            stick_y: 80,
+            ..ControllerState::NEUTRAL
+        }
+        .analog();
+
+        assert!((mag - 64.0).abs() < 0.001, "la magnitud se corta en 64");
+        assert!(
+            x < 74.0 && y < 74.0,
+            "y los ejes bajan con ella: ({x}, {y})"
+        );
+    }
+
+    /// La gravedad se aplica **una vez** en un frame aéreo con choque.
+    ///
+    /// En la referencia vive dentro de `perform_air_step`, antes de que la acción resuelva
+    /// el choque; aquí estaba al final del frame. Se movió para que coincida.
+    ///
+    /// # Lo que este test NO comprueba
+    ///
+    /// La rama donde los dos órdenes dan resultados distintos es la de chocar **subiendo
+    /// sin pared registrada**, que corta el impulso vertical a cero exacto: con la gravedad
+    /// después, ese cero se movía. Pero esa rama exige el caso de pared no referenciada
+    /// —choque en un cuarto de paso temprano que un cuarto posterior borra—, que no se monta
+    /// a voluntad. Con pared registrada los dos órdenes son indistinguibles.
+    ///
+    /// Así que esto vigila lo alcanzable: que la gravedad siga estando y se aplique una sola
+    /// vez. El orden en sí está verificado contra la referencia y explicado en el código.
+    #[test]
+    fn la_gravedad_se_aplica_una_vez_en_un_frame_aereo_con_choque() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        // Pared vertical cruzada en Z = 50, justo delante.
+        let pared = Surface::from_f32(
+            Vec3f::new(-500.0, 0.0, 50.0),
+            Vec3f::new(-500.0, 1000.0, 50.0),
+            Vec3f::new(500.0, 0.0, 50.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo, pared];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 200.0, 0.0));
+        mario.set_action(actions::ACT_JUMP);
+        mario.vel.y = 20.0; // Subiendo.
+        mario.forward_vel = 30.0; // Y avanzando contra la pared.
+        mario.face_angle.0 = Angle::ZERO;
+
+        mario.step(&grid);
+
+        assert!(
+            mario.wall.is_some(),
+            "el montaje debería chocar con la pared"
+        );
+
+        // 20 subiendo, menos un tirón de gravedad. Ni 20 (no se aplicó) ni menos aún (se
+        // aplicó dos veces).
+        let esperado = step::apply_gravity(
+            &step::GravityContext {
+                action: actions::ACT_JUMP,
+                a_down: false,
+                unknown_08: false,
+                wing_cap: false,
+                getting_blown_gravity: 0.0,
+            },
+            20.0,
+        );
+        assert_eq!(
+            mario.vel.y, esperado,
+            "la gravedad debería haberse aplicado exactamente una vez"
+        );
+        assert_ne!(mario.vel.y, 20.0, "y no haberse saltado");
+    }
+
+    /// **Caminar ya no usa la fricción provisional.**
+    ///
+    /// El modelo real acelera con un empujón que se apaga solo, así que soltar el stick no
+    /// para a Mario en seco: sigue con la velocidad que llevaba hasta que algo la quita.
+    ///
+    /// La señal de que el marcador de posición se fue: arrancar da exactamente `WALK_ACCEL`,
+    /// no la magnitud del stick. El modelo viejo copiaba `intended_mag` a `forward_vel` de
+    /// golpe, y eso hacía que Mario llegara a velocidad de crucero en un frame.
+    #[test]
+    fn caminar_acelera_en_vez_de_copiar_la_magnitud() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+
+        let stick = ControllerState {
+            stick_y: 80,
+            ..ControllerState::NEUTRAL
+        };
+        // Cámara detrás, para que el stick pida el rumbo que Mario ya tiene.
+        let cam = Angle(i16::MIN);
+
+        mario.update_inputs(&stick, cam);
+        mario.step(&grid);
+
+        assert_eq!(
+            mario.forward_vel,
+            moving::WALK_ACCEL,
+            "el primer frame debería dar el empujón, no la magnitud entera"
+        );
+
+        // Y tras muchos frames se estanca cerca del objetivo, sin dispararse.
+        for _ in 0..200 {
+            mario.update_inputs(&stick, cam);
+            mario.step(&grid);
+        }
+        assert!(
+            mario.forward_vel > 30.0 && mario.forward_vel <= moving::WALK_MAX_TARGET_SPEED + 1.0,
+            "debería estancarse cerca de 32, quedó {}",
+            mario.forward_vel
+        );
+    }
+
+    /// **Un deslizamiento en cuesta acelera y no se para solo.**
+    ///
+    /// La comprobación de parada solo entra en llano, así que en pendiente Mario sigue
+    /// bajando indefinidamente. Es lo que hace que los toboganes no tengan puntos muertos.
+    #[test]
+    fn deslizarse_en_cuesta_acelera_y_no_se_para() {
+        // Rampa que baja hacia +Z: se inclina bajando la altura conforme crece Z.
+        let rampa = Surface::from_f32(
+            Vec3f::new(-4000.0, 4000.0, -4000.0),
+            Vec3f::new(0.0, -4000.0, 4000.0),
+            Vec3f::new(4000.0, 4000.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [rampa];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 0.0, 0.0));
+        mario.step(&grid); // Un frame para asentar el suelo.
+        mario.set_action(sliding::ids::STOMACH_SLIDE);
+
+        let mut anterior = 0.0_f32;
+        for _ in 0..20 {
+            mario.step(&grid);
+            let v = libm::sqrtf(
+                mario.slide_vel_x * mario.slide_vel_x + mario.slide_vel_z * mario.slide_vel_z,
+            );
+            assert!(
+                v >= anterior - 0.001,
+                "la cuesta no debería dejar que frene: {anterior} → {v}"
+            );
+            anterior = v;
+        }
+
+        assert!(
+            anterior > 1.0,
+            "debería haber cogido velocidad, lleva {anterior}"
+        );
+        assert_eq!(
+            mario.action,
+            sliding::ids::STOMACH_SLIDE,
+            "y seguir deslizándose"
+        );
+    }
+
+    /// **Empezar a deslizarse nunca se queda puesto.**
+    ///
+    /// Es un marcador que `set_action` traduce en el acto. Si alguien lo viera en el trace,
+    /// sería un fallo.
+    #[test]
+    fn empezar_a_deslizarse_nunca_queda_como_accion() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(stationary::ids::BEGIN_SLIDING);
+
+        assert_ne!(mario.action, stationary::ids::BEGIN_SLIDING);
+        assert!(
+            sliding::slide_config(mario.action).is_some(),
+            "debería haber caído en un deslizamiento real, quedó {:#010x}",
+            mario.action
+        );
+    }
+
+    /// **El retroceso aéreo aterriza en su versión de tierra.**
+    ///
+    /// Los dos se pasan a Mario el uno al otro. Aquí se comprueba el sentido aire → tierra,
+    /// y que el sentido —adelante o atrás— se conserva al cruzar.
+    #[test]
+    fn el_retroceso_aereo_aterriza_en_el_de_tierra() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for (aereo, tierra) in [
+            (
+                knockback::ids::BACKWARD_AIR_KB,
+                knockback::ids::BACKWARD_GROUND_KB,
+            ),
+            (
+                knockback::ids::FORWARD_AIR_KB,
+                knockback::ids::FORWARD_GROUND_KB,
+            ),
+        ] {
+            let mut mario = MarioState::new(Vec3f::new(0.0, 60.0, 0.0));
+            mario.set_action(aereo);
+
+            for _ in 0..30 {
+                mario.step(&grid);
+                if mario.action != aereo {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                mario.action, tierra,
+                "{aereo:#010x} debería aterrizar en {tierra:#010x}"
+            );
+        }
+    }
+
+    /// **Una caída larguísima estampa a Mario y le resta salud.**
+    ///
+    /// Por encima de tres mil unidades el retroceso pasa a su versión fuerte en vez de a la
+    /// normal, y el daño se acumula en el contador.
+    #[test]
+    fn una_caida_muy_larga_estampa_y_duele() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-8000.0, 0.0, -8000.0),
+            Vec3f::new(0.0, 0.0, 8000.0),
+            Vec3f::new(8000.0, 0.0, -8000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 6000.0, 0.0));
+        mario.set_action(knockback::ids::FORWARD_AIR_KB);
+        mario.peak_height = 6000.0;
+
+        for _ in 0..300 {
+            mario.step(&grid);
+            if mario.action != knockback::ids::FORWARD_AIR_KB {
+                break;
+            }
+        }
+
+        assert_eq!(
+            mario.action,
+            knockback::ids::HARD_FORWARD_GROUND_KB,
+            "debería estamparse, no aterrizar suave"
+        );
+        assert!(
+            mario.hurt_counter > 0,
+            "y haber acumulado daño, lleva {}",
+            mario.hurt_counter
+        );
+    }
+
+    /// **La parada de aterrizaje dura lo que dura su animación.**
+    ///
+    /// No es un contador de frames inventado: sale de los metadatos extraídos de la
+    /// referencia. Que el número coincida con la tabla demuestra que el reloj está
+    /// conduciendo la transición y no un temporizador cualquiera.
+    ///
+    /// # La duración no es `loop_end`
+    ///
+    /// Es `loop_end - start_frame`. **Las animaciones no empiezan todas en cero**: la de
+    /// aterrizaje genérico arranca en el frame 9 y acaba en el 24, así que dura quince, no
+    /// veinticuatro. Escribí este test esperando `loop_end` y falló; el error era mío.
+    #[test]
+    fn la_parada_de_aterrizaje_dura_lo_que_su_animacion() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let parada =
+            stationary::land_stop(stationary::ids::FREEFALL_LAND_STOP).expect("está en la tabla");
+        let meta = animation::anim_metadata(parada.anim).expect("la animación existe");
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(stationary::ids::FREEFALL_LAND_STOP);
+
+        let mut frames = 0;
+        for _ in 0..200 {
+            mario.step(&grid);
+            frames += 1;
+            if mario.action != stationary::ids::FREEFALL_LAND_STOP {
+                break;
+            }
+        }
+
+        assert_eq!(mario.action, actions::ACT_IDLE, "debería acabar en reposo");
+        assert_eq!(
+            frames,
+            i32::from(meta.loop_end - meta.start_frame),
+            "y durar exactamente los frames de su animación"
+        );
+        assert!(
+            meta.start_frame > 0,
+            "y esta en concreto no empieza en cero, que es lo que hace el test interesante"
+        );
+    }
+
+    /// **Nadar con ritmo gana fuerza; aporrear el botón no.**
+    ///
+    /// Es el mecanismo de nadar rápido, y solo se ve ejercitando la cadena entera de
+    /// acciones: la fuerza no vive en ninguna de las tres, sino en cómo se turnan.
+    #[test]
+    fn nadar_con_ritmo_gana_fuerza() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        const NIVEL: f32 = 3000.0;
+
+        // Mantener A: pataleo constante, sin ritmo.
+        let mut aporreando = MarioState::new(Vec3f::new(0.0, 500.0, 0.0));
+        aporreando.water_level = NIVEL;
+        aporreando.set_action(water::ids::FLUTTER_KICK);
+        for _ in 0..60 {
+            aporreando.input = stationary::input_flags::A_DOWN;
+            aporreando.step(&grid);
+        }
+
+        assert_eq!(
+            aporreando.swim_strength.0,
+            water::MIN_SWIM_STRENGTH,
+            "pataleando sin soltar no se gana fuerza"
+        );
+
+        // Soltar A al final de la brazada sí la gana.
+        let mut con_ritmo = MarioState::new(Vec3f::new(0.0, 500.0, 0.0));
+        con_ritmo.water_level = NIVEL;
+        con_ritmo.set_action(water::ids::SWIMMING_END);
+        con_ritmo.stroke.timer = water::SWIMMING_END_CHAIN_AT;
+        con_ritmo.input = stationary::input_flags::A_DOWN;
+        con_ritmo.step(&grid);
+
+        assert!(
+            con_ritmo.swim_strength.0 > water::MIN_SWIM_STRENGTH,
+            "encadenar al final de la brazada debería subir la fuerza, quedó {}",
+            con_ritmo.swim_strength.0
+        );
+    }
+
+    /// **La brazada termina sola en pataleo si se mantiene A.**
+    ///
+    /// Escribí este test sin mantener A y acabó en el final de la brazada, no en el pataleo.
+    /// No era un fallo: el bucle de re-despacho ejecuta el pataleo **en el mismo frame**, y
+    /// sin A mantenido el pataleo cede el turno de inmediato. La cascada de tres acciones en
+    /// un frame es lo que hace la referencia.
+    ///
+    /// Destapó además un hueco: A **mantenido** y A **recién pulsado** son flags distintos, y
+    /// nadar usa los dos para cosas diferentes. Solo existía el segundo.
+    #[test]
+    fn la_brazada_termina_sola_en_pataleo() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 500.0, 0.0));
+        mario.water_level = 3000.0;
+        mario.set_action(water::ids::BREASTSTROKE);
+
+        for _ in 0..40 {
+            // A mantenido pero sin flanco: no encadena la brazada, y el pataleo aguanta.
+            mario.input = stationary::input_flags::A_DOWN;
+            mario.step(&grid);
+            if mario.action != water::ids::BREASTSTROKE {
+                break;
+            }
+        }
+
+        assert_eq!(mario.action, water::ids::FLUTTER_KICK);
+    }
+
+    /// **Con la gorra metálica Mario anda por el fondo en vez de nadar.**
+    ///
+    /// Es la característica del bloque: la acción está en el grupo sumergido pero usa el
+    /// paso de tierra. Se comprueba que se queda pegado al lecho mientras avanza.
+    #[test]
+    fn con_gorra_metalica_mario_anda_por_el_fondo() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.water_level = 3000.0;
+        mario.metal_cap = true;
+        mario.set_action(water::metal::act::WALKING);
+
+        let stick = ControllerState {
+            stick_y: 80,
+            ..ControllerState::NEUTRAL
+        };
+        let cam = Angle(i16::MIN);
+
+        for _ in 0..40 {
+            mario.update_inputs(&stick, cam);
+            mario.step(&grid);
+        }
+
+        assert_eq!(
+            mario.action,
+            water::metal::act::WALKING,
+            "debería seguir andando"
+        );
+        assert_eq!(mario.pos.y, 0.0, "y pegado al lecho, no flotando");
+        assert!(
+            mario.forward_vel > 5.0,
+            "avanzando de verdad, va a {}",
+            mario.forward_vel
+        );
+        assert!(
+            mario.forward_vel <= water::metal::WALK_SPEED_CAP,
+            "sin pasar del tope metálico"
+        );
+    }
+
+    /// **Perder la gorra bajo el agua interrumpe cualquier acción metálica.**
+    #[test]
+    fn perder_la_gorra_bajo_el_agua_devuelve_a_flotar() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for accion in [
+            water::metal::act::STANDING,
+            water::metal::act::WALKING,
+            water::metal::act::FALLING,
+            water::metal::act::JUMP,
+            water::metal::act::JUMP_LAND,
+            water::metal::act::FALL_LAND,
+        ] {
+            let mut mario = MarioState::new(Vec3f::new(0.0, 100.0, 0.0));
+            mario.water_level = 3000.0;
+            mario.metal_cap = false; // Sin gorra.
+            mario.set_action(accion);
+            mario.step(&grid);
+
+            assert_eq!(
+                mario.action,
+                water::ids::WATER_IDLE,
+                "{accion:#010x} debería caer a flotar"
+            );
+        }
+    }
+
+    /// **Con los brazos ocupados, Mario se mueve igual pero cambia de acción.**
+    ///
+    /// La física es la misma —mismo modelo de velocidad, mismo paso— y lo que cambia es en
+    /// qué acción está. Es lo que permite que las variantes sean configuración y no treinta
+    /// copias del movimiento.
+    #[test]
+    fn con_objeto_la_fisica_es_la_misma_pero_la_accion_no() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let stick = ControllerState {
+            stick_y: 80,
+            ..ControllerState::NEUTRAL
+        };
+        let cam = Angle(i16::MIN);
+
+        let correr = |con_objeto: bool| {
+            let mut mario = MarioState::new(Vec3f::ZERO);
+            if con_objeto {
+                mario.held = Some(holding::Carry::Light(crate::objects::ObjectId(0)));
+                mario.set_action(holding::ids::WALKING);
+            } else {
+                mario.set_action(actions::ACT_WALKING);
+            }
+            for _ in 0..30 {
+                mario.update_inputs(&stick, cam);
+                mario.step(&grid);
+            }
+            (mario.action, mario.forward_vel, mario.pos.z)
+        };
+
+        let (accion_libre, vel_libre, z_libre) = correr(false);
+        let (accion_ocupada, vel_ocupada, z_ocupada) = correr(true);
+
+        assert_eq!(vel_libre, vel_ocupada, "la velocidad debería ser idéntica");
+        assert_eq!(z_libre, z_ocupada, "y el avance también");
+
+        assert_eq!(accion_libre, actions::ACT_WALKING);
+        assert_eq!(
+            accion_ocupada,
+            holding::ids::WALKING,
+            "pero la acción es la variante con objeto"
+        );
+    }
+
+    /// **Coger y soltar mueve a Mario entre las dos versiones de su acción.**
+    #[test]
+    fn coger_y_soltar_cambia_de_version() {
+        let mut mario = MarioState::new(Vec3f::new(0.0, 42.0, 0.0));
+        mario.set_action(actions::ACT_WALKING);
+
+        mario.pick_up(holding::Carry::Light(crate::objects::ObjectId(7)));
+        assert_eq!(mario.action, holding::ids::WALKING);
+        assert!(mario.is_holding());
+
+        let caida = mario
+            .drop_held(Vec3f::new(100.0, 999.0, 200.0))
+            .expect("llevaba algo");
+
+        assert_eq!(mario.action, actions::ACT_WALKING, "vuelve a la normal");
+        assert!(!mario.is_holding());
+
+        // El bug de clonado: la Y del objeto es la de Mario, no la suya.
+        assert_eq!(caida.y, 42.0);
+        assert_eq!(caida.x, 100.0);
+    }
+
+    /// **Un objeto pesado manda a Mario a su propia acción, no a la del ligero.**
+    ///
+    /// Y con él no hay variante de caminar normal: solo la pesada.
+    #[test]
+    fn un_objeto_pesado_va_a_sus_propias_acciones() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+
+        mario.pick_up(holding::Carry::Heavy(crate::objects::ObjectId(3)));
+
+        assert_eq!(
+            mario.action,
+            holding::ids::HEAVY_IDLE,
+            "con algo pesado se para, no sigue andando"
+        );
+        assert_ne!(mario.action, holding::ids::IDLE);
+    }
+
+    /// **Cancelar re-despacha en el mismo frame.**
+    ///
+    /// Parado y empujando el stick, la cadena de reposo pasa a caminar y el paso de caminar
+    /// se ejecuta **ya**. La señal observable es que Mario acaba el frame pegado al suelo:
+    /// eso solo lo hace el paso de tierra, que se ejecuta en la segunda vuelta del bucle.
+    ///
+    /// Si el despacho no volviera a entrar, Mario se quedaría flotando a la altura de
+    /// partida y cada cambio de acción costaría un frame.
+    #[test]
+    fn cancelar_vuelve_a_despachar_en_el_mismo_frame() {
+        let mut mario = MarioState::new(Vec3f::new(0.0, 40.0, 0.0));
+        mario.set_action(actions::ACT_IDLE);
+
+        let suelo = Surface::from_f32(
+            Vec3f::new(-1000.0, 0.0, -1000.0),
+            Vec3f::new(0.0, 0.0, 1000.0),
+            Vec3f::new(1000.0, 0.0, -1000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        mario.update_inputs(
+            &ControllerState {
+                stick_y: 40,
+                ..ControllerState::NEUTRAL
+            },
+            Angle::ZERO,
+        );
+        mario.step(&grid);
+
+        assert_eq!(
+            mario.action,
+            actions::ACT_WALKING,
+            "el stick debería cancelar a caminar"
+        );
+        assert_eq!(
+            mario.pos.y, 0.0,
+            "y el paso de caminar debería haberse ejecutado ya, en este mismo frame"
+        );
     }
 }
