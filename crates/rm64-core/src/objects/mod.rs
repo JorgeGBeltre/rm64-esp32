@@ -8,6 +8,7 @@
 pub mod behavior;
 pub mod collectible;
 pub mod enemies;
+pub mod step;
 
 use rm64_math::Vec3f;
 
