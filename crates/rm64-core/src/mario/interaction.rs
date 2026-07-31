@@ -480,6 +480,164 @@ pub fn determine_knockback_action(
     }
 }
 
+/// Interacciones que cuentan como ataque **salvo desde abajo**.
+///
+/// Equivalente a `INT_ATTACK_NOT_FROM_BELOW`. Es la máscara que usan los enemigos pisables:
+/// darles desde abajo no los mata, te hace daño a ti.
+pub const ATTACK_NOT_FROM_BELOW: u32 = kinds::GROUND_POUND_OR_TWIRL
+    | kinds::PUNCH
+    | kinds::KICK
+    | kinds::TRIP
+    | kinds::SLIDE_KICK
+    | kinds::FAST_ATTACK_OR_SHELL
+    | kinds::HIT_FROM_ABOVE;
+
+/// Cualquier interacción que cuente como ataque.
+///
+/// Equivalente a `INT_ANY_ATTACK`. Se diferencia de la anterior en que **incluye golpear
+/// desde abajo**, que a algunos objetos sí les afecta.
+pub const ANY_ATTACK: u32 = ATTACK_NOT_FROM_BELOW | kinds::HIT_FROM_BELOW;
+
+/// Impulso vertical al rebotar sobre un enemigo pisado.
+pub const BOUNCE_OFF_VEL_Y: f32 = 30.0;
+/// Impulso vertical al rebotar con tirabuzón. **Casi el triple.**
+pub const BOUNCE_OFF_VEL_Y_TWIRL: f32 = 80.0;
+/// Retroceso tras acertar un golpe cuerpo a cuerpo, en el aire.
+pub const ATTACK_RECOIL_AIR: f32 = -16.0;
+/// Retroceso tras acertar un golpe cuerpo a cuerpo, en tierra. **El triple que en el aire.**
+pub const ATTACK_RECOIL_GROUND: f32 = -48.0;
+
+/// Cuántos objetos puede tocar a la vez un objeto.
+///
+/// La referencia guarda cuatro y descarta el resto. Con más de cuatro solapes simultáneos,
+/// los que sobran no registran contacto.
+pub const MAX_COLLIDED_OBJS: usize = 4;
+
+/// Si dos cajas de objeto se solapan.
+///
+/// Equivalente a `detect_object_hitbox_overlap`.
+///
+/// # Es un cilindro, no una esfera
+///
+/// La distancia horizontal se compara contra la suma de radios, y la vertical va aparte
+/// comprobando que las dos franjas de altura se cruzan. Una esfera daría resultados distintos
+/// justo en los bordes — que es donde se decide si pisas al Goomba o te da él.
+///
+/// La comparación horizontal es **estricta**: a distancia exactamente igual a la suma de
+/// radios no hay contacto.
+#[must_use]
+pub fn hitbox_overlap(a: &Cylinder, b: &Cylinder) -> bool {
+    let dx = a.pos.x - b.pos.x;
+    let dz = a.pos.z - b.pos.z;
+    let distancia = libm::sqrtf(dx * dx + dz * dz);
+
+    if a.radius + b.radius <= distancia {
+        return false;
+    }
+
+    let a_bajo = a.pos.y - a.down_offset;
+    let b_bajo = b.pos.y - b.down_offset;
+    let a_alto = a_bajo + a.height;
+    let b_alto = b_bajo + b.height;
+
+    // Las dos franjas verticales tienen que cruzarse.
+    a_bajo <= b_alto && a_alto >= b_bajo
+}
+
+/// La caja de un objeto en el mundo, tal y como la ve el test de solape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cylinder {
+    /// Centro de la base, antes de aplicar el desplazamiento.
+    pub pos: Vec3f,
+    /// Radio horizontal.
+    pub radius: f32,
+    /// Altura.
+    pub height: f32,
+    /// Cuánto baja la base respecto al origen del objeto.
+    pub down_offset: f32,
+}
+
+/// Qué pasa al tocar un enemigo pisable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BounceTop {
+    /// Mario lo ataca. Lleva el tipo de ataque y si rebota encima.
+    Attacked {
+        /// Tipo de interacción que se produjo.
+        interaction: u32,
+        /// Si Mario sale rebotado hacia arriba.
+        bounces_off: bool,
+    },
+    /// El enemigo hiere a Mario.
+    Damaged,
+}
+
+/// Resuelve el contacto con un enemigo pisable.
+///
+/// Equivalente a `interact_bounce_top`, que es el manejador del Goomba.
+///
+/// # La gorra metálica convierte cualquier roce en ataque
+///
+/// No pasa por la comprobación de geometría: con ella puesta, tocar un enemigo lo mata
+/// aunque Mario esté quieto. Es lo que hace que el metal se sienta invulnerable de verdad y
+/// no solo resistente.
+///
+/// # Desde abajo no vale
+///
+/// La máscara excluye golpear desde abajo. Saltar contra un Goomba desde debajo **no lo
+/// mata**: te hace daño a ti.
+#[must_use]
+pub fn interact_bounce_top(ctx: &InteractionContext, metal_cap: bool) -> BounceTop {
+    let interaction = if metal_cap {
+        kinds::FAST_ATTACK_OR_SHELL
+    } else {
+        determine_interaction(ctx)
+    };
+
+    if interaction & ATTACK_NOT_FROM_BELOW != 0 {
+        BounceTop::Attacked {
+            interaction,
+            bounces_off: interaction & kinds::HIT_FROM_ABOVE != 0,
+        }
+    } else {
+        BounceTop::Damaged
+    }
+}
+
+/// Retroceso de Mario tras acertar un golpe cuerpo a cuerpo.
+///
+/// Equivalente a `bounce_back_from_attack`. Devuelve la velocidad hacia adelante, o `None`
+/// si este ataque no produce retroceso.
+///
+/// **En tierra el retroceso es el triple que en el aire.** Es lo que hace que dar un
+/// puñetazo de pie te separe del enemigo y darlo saltando casi no.
+#[must_use]
+pub fn attack_recoil(interaction: u32, airborne: bool) -> Option<f32> {
+    if interaction & (kinds::PUNCH | kinds::KICK | kinds::TRIP) == 0 {
+        return None;
+    }
+
+    Some(if airborne {
+        ATTACK_RECOIL_AIR
+    } else {
+        ATTACK_RECOIL_GROUND
+    })
+}
+
+/// Altura y velocidad a la que Mario queda tras rebotar sobre un objeto.
+///
+/// Equivalente a `bounce_off_object`. **Lo coloca encima del objeto**, no donde estaba: la
+/// altura se fija a la del objeto más su caja, así que pisar corrige la posición además de
+/// dar impulso.
+#[must_use]
+pub fn bounce_off_object(object_y: f32, object_height: f32, twirl: bool) -> (f32, f32) {
+    let vel_y = if twirl {
+        BOUNCE_OFF_VEL_Y_TWIRL
+    } else {
+        BOUNCE_OFF_VEL_Y
+    };
+    (object_y + object_height, vel_y)
+}
+
 /// Identificador de la patada en salto. `include/sm64.h:286`.
 const JUMP_KICK_ACTION: u32 = 0x0180_08AC;
 /// Identificador de la culada. Ver [`super::jumps::ids`].
