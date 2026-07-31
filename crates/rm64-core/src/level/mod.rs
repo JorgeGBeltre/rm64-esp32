@@ -5,6 +5,7 @@
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
 pub mod area;
+pub mod course_complete;
 pub mod ids;
 pub mod menu;
 pub mod spawn;
