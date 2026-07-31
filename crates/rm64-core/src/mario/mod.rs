@@ -8,6 +8,7 @@ pub mod air;
 pub mod airborne;
 pub mod animation;
 pub mod holding;
+pub mod interaction;
 pub mod jumps;
 pub mod knockback;
 pub mod moving;
@@ -182,6 +183,9 @@ pub struct MarioState {
     /// con objeto de lo que estuviera haciendo, y soltándolo vuelve a la normal.
     pub held: Option<holding::Carry>,
 
+    /// Si Mario lleva la gorra normal en la cabeza. Amortigua el daño a la mitad.
+    pub cap_on_head: bool,
+
     /// Si Mario lleva la gorra metálica puesta.
     ///
     /// Con ella se hunde y anda por el fondo en vez de nadar. Es lo único del sistema de
@@ -273,6 +277,7 @@ impl Default for MarioState {
             stick_x: 0.0,
             stick_y: 0.0,
             held: None,
+            cap_on_head: true,
             metal_cap: false,
             swim_strength: water::SwimStrength::default(),
             stroke: water::StrokeState::default(),
@@ -365,6 +370,79 @@ impl MarioState {
         self.set_action(destino);
 
         Some(holding::drop_position(held_last_pos, self.pos.y))
+    }
+
+    /// Recibe daño de un objeto y sale despedido. Devuelve el daño aplicado.
+    ///
+    /// Equivalente a `take_damage_and_knock_back`. Es el punto de entrada que usarán los
+    /// objetos que hacen daño cuando existan sus comportamientos.
+    ///
+    /// # Soltar lo que llevaba es parte del golpe
+    ///
+    /// La referencia pasa por `drop_and_set_mario_action`: recibir un golpe **suelta el
+    /// objeto** antes de cambiar de acción. Por eso no se puede llevar nada de un lado a
+    /// otro atravesando enemigos.
+    ///
+    /// Devuelve `None` si Mario es invulnerable ahora mismo.
+    pub fn take_damage_and_knock_back(
+        &mut self,
+        object_pos: Vec3f,
+        damage: i16,
+        big_knockback: bool,
+    ) -> Option<i16> {
+        if self.invinc_timer > 0 {
+            return None;
+        }
+
+        // La gorra normal amortigua; la metálica anula.
+        let dano = interaction::damage_from_object(damage, self.cap_on_head, self.metal_cap);
+        self.hurt_counter = self
+            .hurt_counter
+            .saturating_add(interaction::HURT_PER_DAMAGE * dano);
+
+        if big_knockback {
+            self.forward_vel = interaction::BIG_KNOCKBACK_SPEED;
+        }
+
+        // El medio decide de qué tabla sale el retroceso.
+        let terreno = if self.action & water::action_flags::SWIMMING != 0
+            || self.action & water::action_flags::METAL_WATER != 0
+        {
+            interaction::Terrain::Water
+        } else if self.action & actions::ACT_FLAG_AIR != 0 {
+            interaction::Terrain::Air
+        } else {
+            interaction::Terrain::Ground
+        };
+
+        let fuerza = interaction::knockback_strength(damage, self.health, self.hurt_counter);
+        let angulo = interaction::angle_to_object(self.pos, object_pos);
+
+        let mut kb = interaction::KnockbackState {
+            forward_vel: self.forward_vel,
+            vel_y: self.vel.y,
+            face_yaw: self.face_angle.0 .0,
+        };
+        let destino = interaction::determine_knockback_action(
+            &mut kb,
+            terreno,
+            fuerza,
+            angulo,
+            self.pos.y,
+            object_pos.y,
+        );
+        self.forward_vel = kb.forward_vel;
+        self.vel.y = kb.vel_y;
+        self.face_angle.0 = Angle(kb.face_yaw);
+
+        // Soltar va ANTES de cambiar de acción: si fuera después, el destino se traduciría a
+        // su variante con objeto y Mario saldría despedido con algo que ya no lleva.
+        if self.is_holding() {
+            self.held = None;
+        }
+        self.set_action(destino);
+
+        Some(dano)
     }
 
     /// Si Mario tiene los brazos ocupados.
@@ -2406,6 +2484,110 @@ mod tests {
             "con algo pesado se para, no sigue andando"
         );
         assert_ne!(mario.action, holding::ids::IDLE);
+    }
+
+    /// **Recibir un golpe suelta lo que Mario llevara.**
+    ///
+    /// La referencia lo hace pasando por el helper que suelta antes de cambiar de acción.
+    /// Por eso no se puede transportar nada atravesando enemigos.
+    #[test]
+    fn recibir_un_golpe_suelta_el_objeto() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+        mario.pick_up(holding::Carry::Light(crate::objects::ObjectId(1)));
+        assert!(mario.is_holding());
+
+        let dano = mario
+            .take_damage_and_knock_back(Vec3f::new(0.0, 0.0, 100.0), 2, false)
+            .expect("no era invulnerable");
+
+        assert!(!mario.is_holding(), "el golpe debería soltarlo");
+        assert!(dano > 0);
+
+        // Y el retroceso es uno normal, no su variante con objeto.
+        assert!(
+            knockback::ground_knockback(mario.action).is_some(),
+            "quedó en {:#010x}",
+            mario.action
+        );
+    }
+
+    /// **La gorra metálica anula el daño pero no el retroceso.**
+    #[test]
+    fn el_metal_anula_el_dano_pero_no_el_empujon() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.metal_cap = true;
+        mario.set_action(actions::ACT_WALKING);
+
+        let antes = mario.hurt_counter;
+        let dano = mario
+            .take_damage_and_knock_back(Vec3f::new(0.0, 0.0, 100.0), 4, false)
+            .expect("no era invulnerable");
+
+        assert_eq!(dano, 0, "sin daño");
+        assert_eq!(mario.hurt_counter, antes, "y sin subir el contador");
+        assert!(
+            knockback::ground_knockback(mario.action).is_some(),
+            "pero sí sale despedido"
+        );
+    }
+
+    /// **Sin gorra en la cabeza duele más.**
+    #[test]
+    fn sin_gorra_duele_mas() {
+        let golpear = |cap: bool| {
+            let mut mario = MarioState::new(Vec3f::ZERO);
+            mario.cap_on_head = cap;
+            mario.set_action(actions::ACT_WALKING);
+            mario
+                .take_damage_and_knock_back(Vec3f::new(0.0, 0.0, 100.0), 2, false)
+                .expect("no era invulnerable")
+        };
+
+        assert!(
+            golpear(false) > golpear(true),
+            "sin gorra: {}, con gorra: {}",
+            golpear(false),
+            golpear(true)
+        );
+    }
+
+    /// Siendo invulnerable, el golpe no llega.
+    #[test]
+    fn siendo_invulnerable_el_golpe_no_llega() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+        mario.invinc_timer = 10;
+
+        assert_eq!(
+            mario.take_damage_and_knock_back(Vec3f::new(0.0, 0.0, 100.0), 4, false),
+            None
+        );
+        assert_eq!(mario.action, actions::ACT_WALKING, "y no cambia de acción");
+    }
+
+    /// **El medio decide de qué tabla sale el retroceso.**
+    ///
+    /// El mismo golpe manda a una acción de tierra, de aire o de agua según dónde esté Mario.
+    #[test]
+    fn el_medio_decide_el_tipo_de_retroceso() {
+        let golpear_en = |accion: u32| {
+            let mut mario = MarioState::new(Vec3f::ZERO);
+            mario.set_action(accion);
+            mario.take_damage_and_knock_back(Vec3f::new(0.0, 0.0, 100.0), 2, false);
+            mario.action
+        };
+
+        let en_tierra = golpear_en(actions::ACT_WALKING);
+        let en_aire = golpear_en(actions::ACT_JUMP);
+        let en_agua = golpear_en(water::ids::BREASTSTROKE);
+
+        assert!(knockback::ground_knockback(en_tierra).is_some());
+        assert!(knockback::air_knockback(en_aire).is_some());
+        assert!(
+            en_agua == water::ids::BACKWARD_WATER_KB || en_agua == water::ids::FORWARD_WATER_KB,
+            "en el agua quedó {en_agua:#010x}"
+        );
     }
 
     /// **Cancelar re-despacha en el mismo frame.**
