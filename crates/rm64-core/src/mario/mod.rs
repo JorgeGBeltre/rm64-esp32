@@ -27,7 +27,7 @@ use crate::level::spawn::{self, ids as spawn_ids};
 use crate::objects;
 use crate::{buttons, ControllerState};
 use rm64_assets::warps::SpawnPointData;
-use rm64_math::{atan2s, Angle, Vec3f};
+use rm64_math::{atan2s, coss, sins, Angle, Vec3f};
 
 use self::step::StepState;
 
@@ -152,6 +152,45 @@ pub mod actions {
         WATER_IDLE as ACT_WATER_IDLE, WATER_PLUNGE as ACT_WATER_PLUNGE,
     };
 }
+
+/// El arco desde el rumbo de la puerta al que Mario se acerca para entrar.
+///
+/// Treinta grados. **No es media vuelta**: es un arco que lo deja a un lado del vano en vez de
+/// en el eje, y por eso la entrada se ve en diagonal.
+pub const STAR_DOOR_APPROACH_ANGLE: i16 = 0x1555;
+
+/// Lo que se le suma al arco anterior cuando Mario viene del otro lado. Ciento veinte grados.
+pub const STAR_DOOR_FAR_SIDE_ANGLE: i16 = 0x5556;
+
+/// A qué distancia de la puerta se planta Mario antes de cruzarla.
+pub const STAR_DOOR_APPROACH_DIST: f32 = 150.0;
+
+/// En cuántos frames recorre esa distancia. El paso se calcula **una vez** y se repite.
+pub const STAR_DOOR_APPROACH_FRAMES: f32 = 20.0;
+
+/// Hasta qué frame Mario mira sin moverse.
+pub const STAR_DOOR_TURN_FRAMES: u16 = 15;
+
+/// Hasta qué frame dura el acercamiento.
+pub const STAR_DOOR_WALK_END: u16 = 35;
+
+/// Cuánto avanza por frame en el último tramo, ya de frente por el vano.
+pub const STAR_DOOR_THROUGH_SPEED: f32 = 12.0;
+
+/// Cuánto dura entera la entrada por una puerta de estrella.
+pub const STAR_DOOR_TOTAL_FRAMES: u16 = 48;
+
+/// Frames que Mario sostiene la estrella antes de devolverla a la puerta.
+///
+/// La comparación es post-incremento contra setenta, así que el cambio cae en el **setenta y
+/// uno** de ese estado.
+pub const UNLOCK_STAR_HOLD_FRAMES: u16 = 70;
+
+/// El diálogo que sale tras abrir una puerta de estrella.
+pub const STAR_DOOR_DIALOG: u16 = 38;
+
+/// A qué distancia de una puerta con llave se planta Mario para abrirla.
+pub const KEY_DOOR_STAND_DIST: f32 = 75.0;
 
 /// El frame en el que cruzar una puerta de aviso dispara el aviso de nivel.
 ///
@@ -290,6 +329,37 @@ pub struct MarioState {
     /// La acción de cruzar le reescribe a Mario el rumbo y las coordenadas horizontales desde
     /// aquí **cada frame**: no camina, la animación lo lleva.
     pub used_door: Option<UsedDoor>,
+
+    /// Paso fijo con el que Mario se acerca a una puerta de estrella.
+    ///
+    /// Se calcula **una vez**, en el primer frame, como un veinteavo de lo que falta. No se
+    /// recalcula: por eso llega exacto.
+    pub star_door_step_x: f32,
+    /// Componente Z del paso. Ver [`MarioState::star_door_step_x`].
+    pub star_door_step_z: f32,
+
+    /// Dónde estaba Mario al empezar a abrir una puerta de estrella.
+    ///
+    /// La escena le reescribe la posición desde aquí cada frame: la animación lo balancea
+    /// sobre el sitio en vez de desplazarlo.
+    pub star_door_anchor: (f32, f32),
+
+    /// Bandera de partida que una puerta acaba de desbloquear.
+    ///
+    /// Otro relevo hacia quien tiene el fichero, como el aviso o el menú de guardar.
+    pub door_unlock_flag: Option<u32>,
+
+    /// Llave que se gasta al abrir una puerta con llave.
+    ///
+    /// **Abrirla la consume**: no basta con marcar la puerta. Sin esto, una llave abriría las
+    /// dos puertas.
+    pub key_spent: Option<u32>,
+
+    /// El byte de parámetros de la puerta que Mario está usando.
+    ///
+    /// Uno es la de arriba y cualquier otra cosa la del sótano, que es exactamente lo que
+    /// comprueba la referencia — sin caso por defecto, por descarte.
+    pub used_door_param: u8,
 
     /// En qué acción está la puerta que Mario está usando.
     ///
@@ -452,6 +522,12 @@ impl Default for MarioState {
             save_option: crate::level::menu::MenuOption::None,
             door_open_request: None,
             used_door: None,
+            star_door_step_x: 0.0,
+            star_door_step_z: 0.0,
+            star_door_anchor: (0.0, 0.0),
+            door_unlock_flag: None,
+            key_spent: None,
+            used_door_param: 0,
             used_obj_action: 0,
             dialog_id: crate::dialog::DIALOG_NONE,
             dialog_var: 0,
@@ -1168,6 +1244,14 @@ impl MarioState {
             cutscene::door_ids::ACT_PULLING_DOOR | cutscene::door_ids::ACT_PUSHING_DOOR => {
                 self.step_going_through_door()
             }
+            cutscene::door_ids::ACT_ENTERING_STAR_DOOR => self.step_entering_star_door(),
+            cutscene::door_ids::ACT_UNLOCKING_STAR_DOOR => {
+                let bandera = self.used_door.map_or(0, |p| {
+                    objects::door_interact::door_save_flag(self.used_door_param, p.x, self.pos.y)
+                });
+                self.step_unlocking_star_door(bandera)
+            }
+            cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR => self.step_unlocking_key_door(),
             // Una acción de escena que aún no existe deja a Mario quieto en el suelo en vez
             // de caer al despacho estacionario, que lo mandaría a caída libre. La referencia
             // lee una variable sin inicializar en este caso, así que no hay nada que copiar:
@@ -1450,6 +1534,202 @@ impl MarioState {
                 self.face_angle.0 = Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
             }
             self.set_action(actions::ACT_IDLE);
+        }
+
+        self.action_timer += 1;
+
+        false
+    }
+
+    /// Un frame entrando por una puerta de estrella.
+    ///
+    /// Equivalente a `act_entering_star_door`. Devuelve siempre `false`.
+    ///
+    /// # Mario se acerca a un sitio calculado, no camina hacia él
+    ///
+    /// En el primer frame se calcula un punto a **ciento cincuenta unidades** de la puerta y
+    /// se guarda **un veinteavo** del camino que falta. Los veinte frames siguientes suman ese
+    /// paso fijo: al acabar, Mario está exactamente en el punto, sin haber comprobado nada por
+    /// el camino.
+    ///
+    /// El ángulo de ese punto son **treinta grados** desde el rumbo de la puerta, y ciento
+    /// cincuenta si el bit de empujar está puesto. No es media vuelta: es un arco que deja a
+    /// Mario a un lado del vano en vez de en el eje.
+    ///
+    /// # Y el contador se incrementa dentro de la condición
+    ///
+    /// Post-incremento en el `if` del primer frame, así que **todas las comparaciones de abajo
+    /// ven el valor ya subido**: en el frame N vale N+1. Es lo que hace que la acción dure
+    /// cuarenta y ocho frames y salga en el cuarenta y siete.
+    fn step_entering_star_door(&mut self) -> bool {
+        let previo = self.action_timer;
+        self.action_timer += 1;
+
+        let puerta = self.used_door.unwrap_or(UsedDoor {
+            x: self.pos.x,
+            z: self.pos.z,
+            yaw: self.face_angle.0 .0,
+        });
+
+        if previo == 0 {
+            self.door_open_request = Some(objects::door::flags::OPEN_PULL);
+
+            let mut objetivo = puerta.yaw.wrapping_add(STAR_DOOR_APPROACH_ANGLE);
+            if self.action_arg & objects::door_interact::arg::PUSH != 0 {
+                objetivo = objetivo.wrapping_add(STAR_DOOR_FAR_SIDE_ANGLE);
+            }
+
+            let dx = puerta.x + STAR_DOOR_APPROACH_DIST * sins(objetivo) - self.pos.x;
+            let dz = puerta.z + STAR_DOOR_APPROACH_DIST * coss(objetivo) - self.pos.z;
+
+            self.star_door_step_x = dx / STAR_DOOR_APPROACH_FRAMES;
+            self.star_door_step_z = dz / STAR_DOOR_APPROACH_FRAMES;
+
+            self.face_angle.0 = Angle(atan2s(dz, dx));
+        }
+
+        if self.action_timer < STAR_DOOR_TURN_FRAMES {
+            self.set_animation(animation::ids::FIRST_PERSON);
+        } else if self.action_timer < STAR_DOOR_WALK_END {
+            // Los veinte frames de acercamiento: paso fijo, calculado una vez.
+            self.pos.x += self.star_door_step_x;
+            self.pos.z += self.star_door_step_z;
+            self.set_animation(animation::ids::WALKING);
+        } else {
+            // Y el último tramo va de frente por el vano, ya con el rumbo de la puerta.
+            self.face_angle.0 = Angle(puerta.yaw);
+            if self.action_arg & objects::door_interact::arg::PUSH != 0 {
+                self.face_angle.0 = Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
+            }
+
+            self.pos.x += STAR_DOOR_THROUGH_SPEED * sins(self.face_angle.0 .0);
+            self.pos.z += STAR_DOOR_THROUGH_SPEED * coss(self.face_angle.0 .0);
+            self.set_animation(animation::ids::WALKING);
+        }
+
+        self.stop_and_set_height_to_floor();
+
+        if self.action_timer == STAR_DOOR_TOTAL_FRAMES {
+            self.set_action(actions::ACT_IDLE);
+        }
+
+        false
+    }
+
+    /// Un frame abriendo una puerta de estrella por primera vez.
+    ///
+    /// Equivalente a `act_unlocking_star_door`. Devuelve siempre `false`.
+    ///
+    /// # La posición está anclada, no acumulada
+    ///
+    /// Cada frame se reescriben las coordenadas horizontales desde lo que se guardó en el
+    /// primer frame, y **solo después** se suma el desplazamiento de la animación. Mario no
+    /// se mueve de donde estaba: la animación lo balancea sobre el sitio.
+    fn step_unlocking_star_door(&mut self, save_flags: u32) -> bool {
+        let puerta = self.used_door;
+
+        match self.action_state {
+            0 => {
+                if let Some(p) = puerta {
+                    self.face_angle.0 = Angle(p.yaw);
+                }
+                if self.action_arg & objects::door_interact::arg::PUSH != 0 {
+                    self.face_angle.0 =
+                        Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
+                }
+                // El ancla: aquí y solo aquí.
+                self.star_door_anchor = (self.pos.x, self.pos.z);
+                self.action_state = 1;
+            }
+            1 => {
+                if self.is_anim_at_end() {
+                    // Aquí aparece la estrella que abre la puerta.
+                    self.action_state = 2;
+                }
+            }
+            2 => {
+                // Post-incremento: dispara cuando el valor previo era setenta, o sea en el
+                // frame setenta y uno de este estado.
+                let previo = self.action_timer;
+                self.action_timer += 1;
+                if previo == UNLOCK_STAR_HOLD_FRAMES {
+                    self.action_state = 3;
+                }
+            }
+            _ => {
+                if self.is_anim_at_end() {
+                    self.door_unlock_flag = Some(save_flags);
+                    self.set_action(cutscene::exits::ACT_READING_AUTOMATIC_DIALOG);
+                    self.action_arg = u32::from(STAR_DOOR_DIALOG);
+                }
+            }
+        }
+
+        // La animación se fija **cada frame** porque aquí el reloj avanza al fijarla. En la
+        // referencia se fija una vez por estado y el reloj corre en el dibujado.
+        self.set_animation(if self.action_state <= 2 {
+            animation::ids::SUMMON_STAR
+        } else {
+            animation::ids::RETURN_STAR_APPROACH_DOOR
+        });
+
+        self.pos.x = self.star_door_anchor.0;
+        self.pos.z = self.star_door_anchor.1;
+
+        self.stop_and_set_height_to_floor();
+
+        false
+    }
+
+    /// Un frame abriendo una puerta con llave.
+    ///
+    /// Equivalente a `act_unlocking_key_door`. Devuelve siempre `false`.
+    ///
+    /// # La colocación usa coseno para X y seno para Z
+    ///
+    /// Al revés que el resto del fichero. No es un error de transcripción: está así en la
+    /// referencia, y cambiarlo pondría a Mario a un lado de la puerta en vez de delante.
+    ///
+    /// Y va **antes** del volteo de media vuelta: la posición se calcula con el rumbo de la
+    /// puerta y solo después se le da la vuelta a la cara.
+    ///
+    /// # Termina andando, no parado
+    ///
+    /// Abrir una puerta con llave deja a Mario **caminando** hacia ella. Es lo que hace que
+    /// entre solo en vez de quedarse en el umbral.
+    fn step_unlocking_key_door(&mut self) -> bool {
+        if let Some(p) = self.used_door {
+            self.face_angle.0 = Angle(p.yaw);
+
+            // Coseno para X y seno para Z, con el rumbo **sin voltear**.
+            self.pos.x = p.x + coss(p.yaw) * KEY_DOOR_STAND_DIST;
+            self.pos.z = p.z + sins(p.yaw) * KEY_DOOR_STAND_DIST;
+        }
+
+        if self.action_arg & objects::door_interact::arg::PUSH != 0 {
+            self.face_angle.0 = Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
+        }
+
+        // Ver la nota de la escena de estrella: el reloj avanza al fijar la animación.
+        self.set_animation(animation::ids::UNLOCK_DOOR);
+
+        self.stop_and_set_height_to_floor();
+
+        if self.is_anim_at_end() {
+            // El número de la puerta decide qué se graba y **qué llave se gasta**: abrirla
+            // consume la llave, no solo marca la puerta.
+            self.door_unlock_flag = Some(if self.used_door_param == 1 {
+                objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR
+            } else {
+                objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR
+            });
+            self.key_spent = Some(if self.used_door_param == 1 {
+                objects::door_interact::save_flags::HAVE_KEY_2
+            } else {
+                objects::door_interact::save_flags::HAVE_KEY_1
+            });
+
+            self.set_action(actions::ACT_WALKING);
         }
 
         self.action_timer += 1;
@@ -5674,5 +5954,263 @@ mod tests {
         }
 
         assert!(mario.warp.is_pending(), "la cadena entera debería avisar");
+    }
+
+    /// Mario en una escena de puerta, con la puerta en el origen mirando a +Z.
+    fn escena_de_puerta(accion: u32, arg: u32) -> (MarioState, [Surface; 1]) {
+        let mut m = MarioState::new(Vec3f::new(0.0, 0.0, -400.0));
+        m.floor_height = 0.0;
+        m.water_level = -11000.0;
+        m.used_door = Some(UsedDoor {
+            x: 0.0,
+            z: 0.0,
+            yaw: 0,
+        });
+        m.set_action(accion);
+        m.action_arg = arg;
+        (
+            m,
+            [Surface::from_f32(
+                Vec3f::new(-4000.0, 0.0, -4000.0),
+                Vec3f::new(0.0, 0.0, 4000.0),
+                Vec3f::new(4000.0, 0.0, -4000.0),
+                SurfaceType::Default,
+            )],
+        )
+    }
+
+    /// **Entrar por una puerta de estrella dura cuarenta y ocho frames.**
+    ///
+    /// El contador sube dentro de la condición del primer frame, así que todas las
+    /// comparaciones ven el valor ya subido y la salida cae en el frame cuarenta y siete.
+    #[test]
+    fn entrar_por_una_puerta_de_estrella_dura_cuarenta_y_ocho() {
+        let (mut mario, surfaces) = escena_de_puerta(
+            cutscene::door_ids::ACT_ENTERING_STAR_DOOR,
+            objects::door_interact::arg::PULL,
+        );
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut frames = 0;
+        while mario.action == cutscene::door_ids::ACT_ENTERING_STAR_DOOR {
+            mario.step(&grid);
+            frames += 1;
+            assert!(frames <= 200, "debería terminar");
+        }
+
+        assert_eq!(frames, STAR_DOOR_TOTAL_FRAMES, "cuarenta y ocho");
+        assert_eq!(mario.action, actions::ACT_IDLE);
+    }
+
+    /// **El acercamiento llega exacto a ciento cincuenta unidades de la puerta.**
+    ///
+    /// El paso se calcula una vez —un veinteavo de lo que falta— y se repite veinte veces. No
+    /// se recalcula por el camino, y por eso cae justo.
+    #[test]
+    fn el_acercamiento_llega_exacto() {
+        let (mut mario, surfaces) = escena_de_puerta(
+            cutscene::door_ids::ACT_ENTERING_STAR_DOOR,
+            objects::door_interact::arg::PULL,
+        );
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Los quince primeros solo mira; del quince al treinta y cuatro se acerca.
+        for _ in 0..STAR_DOOR_WALK_END - 1 {
+            mario.step(&grid);
+        }
+
+        let distancia = libm::sqrtf(mario.pos.x * mario.pos.x + mario.pos.z * mario.pos.z);
+        assert!(
+            (distancia - STAR_DOOR_APPROACH_DIST).abs() < 1.0,
+            "debería quedarse a ciento cincuenta, quedó a {distancia}"
+        );
+    }
+
+    /// **Viniendo del otro lado, Mario se planta al otro lado.**
+    ///
+    /// El arco es de treinta grados, o de ciento cincuenta con el bit de empujar. La
+    /// diferencia se ve en el signo de la Z del punto al que se acerca.
+    #[test]
+    fn viniendo_del_otro_lado_se_planta_al_otro_lado() {
+        let surfaces = [Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        )];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let (mut cerca, _) = escena_de_puerta(
+            cutscene::door_ids::ACT_ENTERING_STAR_DOOR,
+            objects::door_interact::arg::PULL,
+        );
+        let (mut lejos, _) = escena_de_puerta(
+            cutscene::door_ids::ACT_ENTERING_STAR_DOOR,
+            objects::door_interact::arg::PUSH,
+        );
+
+        for _ in 0..STAR_DOOR_WALK_END - 1 {
+            cerca.step(&grid);
+            lejos.step(&grid);
+        }
+
+        assert!(cerca.pos.z > 0.0, "tirando se planta del lado +Z");
+        assert!(lejos.pos.z < 0.0, "empujando, del otro");
+    }
+
+    /// **Abrir una puerta de estrella pasa por cuatro estados y acaba en el diálogo.**
+    #[test]
+    fn abrir_una_puerta_de_estrella_acaba_en_el_dialogo() {
+        let (mut mario, surfaces) = escena_de_puerta(
+            cutscene::door_ids::ACT_UNLOCKING_STAR_DOOR,
+            objects::door_interact::arg::PULL,
+        );
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.used_door_param = 8;
+
+        let mut vistos = [false; 4];
+        let mut frames = 0;
+        while mario.action == cutscene::door_ids::ACT_UNLOCKING_STAR_DOOR {
+            vistos[mario.action_state as usize] = true;
+            mario.step(&grid);
+            frames += 1;
+            assert!(frames <= 400, "debería terminar");
+        }
+
+        assert!(vistos.iter().all(|v| *v), "debería pasar por los cuatro");
+        assert_eq!(
+            mario.action,
+            cutscene::exits::ACT_READING_AUTOMATIC_DIALOG,
+            "y acabar leyendo"
+        );
+        assert_eq!(mario.action_arg, u32::from(STAR_DOOR_DIALOG));
+        assert_eq!(
+            mario.door_unlock_flag,
+            Some(objects::door_interact::save_flags::UNLOCKED_BITDW_DOOR),
+            "y grabar la bandera de esa puerta"
+        );
+    }
+
+    /// **Mario sostiene la estrella setenta y un frames.**
+    ///
+    /// La comparación es post-incremento contra setenta, así que el cambio cae en el
+    /// siguiente. Uno de diferencia se ve.
+    #[test]
+    fn mario_sostiene_la_estrella_setenta_y_un_frames() {
+        let (mut mario, surfaces) = escena_de_puerta(
+            cutscene::door_ids::ACT_UNLOCKING_STAR_DOOR,
+            objects::door_interact::arg::PULL,
+        );
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Llegar al estado de sostenerla.
+        while mario.action_state != 2 {
+            mario.step(&grid);
+        }
+
+        let mut frames = 0;
+        while mario.action_state == 2 {
+            mario.step(&grid);
+            frames += 1;
+            assert!(frames <= 200, "debería soltarla");
+        }
+
+        assert_eq!(frames, UNLOCK_STAR_HOLD_FRAMES + 1, "setenta y uno");
+    }
+
+    /// **La posición está anclada: la animación no desplaza a Mario.**
+    #[test]
+    fn abrir_una_puerta_de_estrella_no_desplaza_a_mario() {
+        let (mut mario, surfaces) = escena_de_puerta(
+            cutscene::door_ids::ACT_UNLOCKING_STAR_DOOR,
+            objects::door_interact::arg::PULL,
+        );
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.pos = Vec3f::new(123.0, 0.0, -456.0);
+
+        for _ in 0..100 {
+            mario.step(&grid);
+            assert_eq!(mario.pos.x, 123.0, "no debería moverse");
+            assert_eq!(mario.pos.z, -456.0);
+        }
+    }
+
+    /// **Abrir una puerta con llave la gasta.**
+    ///
+    /// No basta con marcar la puerta: la llave se consume. Sin esto, una llave abriría las dos.
+    #[test]
+    fn abrir_una_puerta_con_llave_la_gasta() {
+        let (mut mario, surfaces) = escena_de_puerta(
+            cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR,
+            objects::door_interact::arg::PULL + objects::door_interact::arg::WARP,
+        );
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.used_door_param = 1; // la de arriba
+
+        let mut frames = 0;
+        while mario.action == cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
+            mario.step(&grid);
+            frames += 1;
+            assert!(frames <= 400, "debería terminar");
+        }
+
+        assert_eq!(
+            mario.door_unlock_flag,
+            Some(objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR)
+        );
+        assert_eq!(
+            mario.key_spent,
+            Some(objects::door_interact::save_flags::HAVE_KEY_2),
+            "y gasta la llave dos"
+        );
+
+        // **Termina andando, no parado**: es lo que hace que entre solo.
+        assert_eq!(mario.action, actions::ACT_WALKING);
+    }
+
+    /// La del sótano gasta la otra llave.
+    #[test]
+    fn la_del_sotano_gasta_la_otra_llave() {
+        let (mut mario, surfaces) = escena_de_puerta(
+            cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR,
+            objects::door_interact::arg::PULL,
+        );
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.used_door_param = 2;
+
+        while mario.action == cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
+            mario.step(&grid);
+        }
+
+        assert_eq!(
+            mario.door_unlock_flag,
+            Some(objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR)
+        );
+        assert_eq!(
+            mario.key_spent,
+            Some(objects::door_interact::save_flags::HAVE_KEY_1)
+        );
+    }
+
+    /// **La colocación de la puerta con llave usa coseno para X y seno para Z.**
+    ///
+    /// Al revés que el resto del código. Con la puerta mirando a +Z, Mario acaba en el eje X,
+    /// no en el Z — que es justo lo contrario de lo que daría la convención normal.
+    #[test]
+    fn la_puerta_con_llave_coloca_al_reves() {
+        let (mut mario, surfaces) = escena_de_puerta(
+            cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR,
+            objects::door_interact::arg::PULL,
+        );
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        mario.step(&grid);
+
+        assert!(
+            (mario.pos.x - KEY_DOOR_STAND_DIST).abs() < 1.0,
+            "con rumbo cero, el coseno manda en X: debería estar en {KEY_DOOR_STAND_DIST}, está en {}",
+            mario.pos.x
+        );
+        assert!(mario.pos.z.abs() < 1.0, "y el seno deja la Z a cero");
     }
 }
