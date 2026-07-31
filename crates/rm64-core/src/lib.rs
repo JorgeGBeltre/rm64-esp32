@@ -157,6 +157,7 @@ impl ControllerState {
     /// La magnitud se limita a 64, y al limitarla **también se reescalan los ejes**, así
     /// que en diagonal ambos bajan.
     #[must_use]
+    #[allow(clippy::float_arithmetic)]
     pub fn analog(&self) -> (f32, f32, f32) {
         /// Media anchura de la zona muerta.
         const DEADZONE: i32 = 8;
