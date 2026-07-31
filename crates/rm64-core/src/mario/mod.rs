@@ -24,6 +24,7 @@ pub mod water;
 use crate::collision::{SpatialCollisionGrid, SurfaceRef};
 use crate::level::menu;
 use crate::level::spawn::{self, ids as spawn_ids};
+use crate::objects;
 use crate::{buttons, ControllerState};
 use rm64_assets::warps::SpawnPointData;
 use rm64_math::{atan2s, Angle, Vec3f};
@@ -152,6 +153,11 @@ pub mod actions {
     };
 }
 
+/// El diálogo de bienvenida al castillo.
+///
+/// Sale una sola vez, al cruzar la puerta principal sin haber entrado nunca.
+pub const CASTLE_ENTRY_DIALOG: u16 = 21;
+
 /// Rozamiento del aterrizaje tras morir por un aviso.
 ///
 /// Es el mismo `0.9` que usan otros aterrizajes, pero va con nombre porque el número está
@@ -256,6 +262,21 @@ pub struct MarioState {
     /// de fuera la escribe y la acción la espera.
     pub save_option: crate::level::menu::MenuOption,
 
+    /// Lo que Mario le pide a la puerta que está cruzando.
+    ///
+    /// Va como petición porque **Mario no tiene los objetos**: lo escribe la escena de
+    /// aparición y lo recoge la capa que mueve la puerta, igual que el aviso de nivel.
+    pub door_open_request: Option<u32>,
+
+    /// En qué acción está la puerta que Mario está usando.
+    ///
+    /// Espejo que refresca la capa de objetos **al final de cada frame**. La referencia lee el
+    /// objeto directamente, y allí las puertas se actualizan **antes** que Mario; aquí el
+    /// orden está invertido pero el resultado sale igual, porque la puerta consume la bandera
+    /// en el mismo frame en que Mario la escribe en vez de en el siguiente. La espera total
+    /// —cuarenta frames— es idéntica.
+    pub used_obj_action: u8,
+
     /// El diálogo abierto ahora mismo, o [`crate::dialog::DIALOG_NONE`] si ninguno.
     ///
     /// **Menos uno y no cero**: el cero es un identificador válido. Lo abre la acción de leer
@@ -268,6 +289,12 @@ pub struct MarioState {
     /// Solo lo usa el dibujado del texto. Va aquí porque es la otra mitad del argumento y
     /// perderla dejaría el cuadro con el identificador correcto y el número en blanco.
     pub dialog_var: i16,
+
+    /// Si el nivel actual es el interior del castillo.
+    ///
+    /// Solo lo mira la aparición por puerta, y junto con la bandera de no haber entrado nunca
+    /// decide si sale el mensaje de bienvenida.
+    pub in_castle: bool,
 
     /// Si Mario todavía no ha entrado nunca al castillo.
     ///
@@ -400,9 +427,12 @@ impl Default for MarioState {
             cap_in_hand: false,
             prev_num_stars_for_dialog: 0,
             save_option: crate::level::menu::MenuOption::None,
+            door_open_request: None,
+            used_obj_action: 0,
             dialog_id: crate::dialog::DIALOG_NONE,
             dialog_var: 0,
             never_entered_castle: false,
+            in_castle: false,
             time_stop: false,
             save_request: None,
             exiting_bowser_course: false,
@@ -1344,9 +1374,32 @@ impl MarioState {
     /// fiel, y el aviso de puerta no lo dispara nada del juego aún.
     fn step_warp_door_spawn(&mut self) -> bool {
         if self.action_state == 0 {
+            // El primer frame marca el estado **antes** de pedirle nada a la puerta, y pide
+            // según el bit cero del argumento: tirando o empujando. Es media apertura, no
+            // entera: la puerta ya estaba abriéndose cuando Mario la cruzó.
             self.action_state = 1;
+
+            self.door_open_request = Some(if self.action_arg & 1 != 0 {
+                objects::door::flags::WARP_PULL
+            } else {
+                objects::door::flags::WARP_PUSH
+            });
+        } else if self.used_obj_action == objects::door::ACTION_CLOSED {
+            // **No puede salir en su primer frame**: la comprobación va en el `else`, así que
+            // ni se evalúa. Lo más pronto que sale es el segundo, y en la práctica son los
+            // cuarenta que tarda la puerta en volver a cerrarse.
+            let siguiente = if self.never_entered_castle && self.in_castle {
+                cutscene::exits::ACT_READING_AUTOMATIC_DIALOG
+            } else {
+                actions::ACT_IDLE
+            };
+            self.set_action(siguiente);
+            if siguiente == cutscene::exits::ACT_READING_AUTOMATIC_DIALOG {
+                self.action_arg = u32::from(CASTLE_ENTRY_DIALOG);
+            }
         }
 
+        // Y esto se ejecuta **después** del posible cambio de acción, todos los frames.
         self.set_animation(animation::ids::FIRST_PERSON);
         self.stop_and_set_height_to_floor();
 
@@ -4555,28 +4608,32 @@ mod tests {
         assert_eq!(mario.forward_vel, 0.0);
     }
 
-    /// **Hueco declarado: la aparición por puerta espera a un objeto que no existe.**
+    /// **Sin puerta que le conteste, Mario sale en cuanto puede.**
     ///
-    /// La referencia sale de ahí cuando el objeto puerta vuelve a su acción cero. Sin objetos
-    /// puerta, esperar es lo fiel — y ningún aviso de puerta se dispara todavía, así que el
-    /// camino es inalcanzable. Este test fija ese estado para que se vea cuándo deja de valer.
+    /// La referencia desreferencia el objeto usado sin comprobarlo: sin puerta, allí se
+    /// rompería. Aquí el espejo se queda a cero —«cerrada»— y Mario sale en su segundo frame,
+    /// que es lo más suave que puede degradar. Se fija para que se vea si alguna vez cambia.
     #[test]
-    fn hueco_la_puerta_espera_a_un_objeto_que_no_existe() {
+    fn sin_puerta_mario_sale_en_cuanto_puede() {
         let surfaces = suelo_escena(0.0);
         let grid = SpatialCollisionGrid::new(&surfaces);
         let mut mario = en_escena(spawn_ids::ACT_WARP_DOOR_SPAWN);
         mario.pos.y = 0.0;
 
-        for _ in 0..120 {
-            mario.step(&grid);
-        }
-
+        mario.step(&grid);
         assert_eq!(
             mario.action,
             spawn_ids::ACT_WARP_DOOR_SPAWN,
-            "sin puerta, se queda; cuando existan los objetos puerta, esto cambiará"
+            "el primero no sale nunca"
         );
-        assert_eq!(mario.action_state, 1, "pero sí marcó su primer frame");
+        assert_eq!(mario.action_state, 1, "pero sí marca su primer frame");
+        assert!(
+            mario.door_open_request.is_some(),
+            "y deja pedida la apertura"
+        );
+
+        mario.step(&grid);
+        assert_eq!(mario.action, actions::ACT_IDLE, "y en el segundo sale");
     }
 
     /// Mario aterrizado en la escena de salida, sobre suelo plano.
@@ -5164,5 +5221,156 @@ mod tests {
         }
 
         assert!(!mario.never_entered_castle, "y al acabar de leer, se baja");
+    }
+
+    /// Mario apareciendo por una puerta, con la puerta que le corresponde.
+    fn tras_una_puerta(arg: u32) -> (MarioState, objects::door::DoorState, [Surface; 1]) {
+        let mut m = MarioState::new(Vec3f::ZERO);
+        m.floor_height = 0.0;
+        m.water_level = -11000.0;
+        m.set_action(spawn_ids::ACT_WARP_DOOR_SPAWN);
+        m.action_arg = arg;
+        (
+            m,
+            objects::door::DoorState::default(),
+            [Surface::from_f32(
+                Vec3f::new(-4000.0, 0.0, -4000.0),
+                Vec3f::new(0.0, 0.0, 4000.0),
+                Vec3f::new(4000.0, 0.0, -4000.0),
+                SurfaceType::Default,
+            )],
+        )
+    }
+
+    /// Un frame del par Mario-puerta, en el orden del runner.
+    fn frame_con_puerta(
+        mario: &mut MarioState,
+        puerta: &mut objects::door::DoorState,
+        grid: &SpatialCollisionGrid,
+    ) {
+        mario.step(grid);
+
+        if let Some(bandera) = mario.door_open_request.take() {
+            puerta.interact_status |= bandera;
+        }
+        objects::door::door_step(puerta);
+
+        // El espejo se refresca al final del frame. Ver `MarioState::used_obj_action`.
+        mario.used_obj_action = puerta.action;
+    }
+
+    /// **Cruzar una puerta deja a Mario esperando exactamente cuarenta frames.**
+    ///
+    /// Es el número que la puerta desbloquea: sin objeto puerta esa espera no terminaba nunca.
+    #[test]
+    fn cruzar_una_puerta_espera_cuarenta_frames() {
+        let (mut mario, mut puerta, surfaces) = tras_una_puerta(0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut frames = 0;
+        while mario.action == spawn_ids::ACT_WARP_DOOR_SPAWN {
+            frame_con_puerta(&mut mario, &mut puerta, &grid);
+            frames += 1;
+            assert!(frames <= 200, "debería salir de la puerta");
+        }
+
+        assert_eq!(frames, 41, "cuarenta de puerta más el que la pide");
+        assert_eq!(mario.action, actions::ACT_IDLE);
+    }
+
+    /// **El bit cero del argumento elige tirar o empujar, y eso cambia la acción de la puerta.**
+    #[test]
+    fn el_bit_cero_elige_tirar_o_empujar() {
+        let surfaces = [Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        )];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Sin el bit: empujando.
+        let (mut empuja, mut p1, _) = tras_una_puerta(0);
+        frame_con_puerta(&mut empuja, &mut p1, &grid);
+        assert_eq!(p1.action, 4, "empujar es la acción cuatro");
+
+        // Con el bit: tirando.
+        let (mut tira, mut p2, _) = tras_una_puerta(1);
+        frame_con_puerta(&mut tira, &mut p2, &grid);
+        assert_eq!(p2.action, 3, "tirar es la tres");
+    }
+
+    /// **Mario no puede salir en su primer frame.**
+    ///
+    /// La comprobación de salida está en el `else`, así que el frame que pide la apertura ni
+    /// la evalúa. Sin ese detalle, Mario saldría de la puerta antes de que se moviera.
+    #[test]
+    fn mario_no_sale_en_su_primer_frame() {
+        let (mut mario, mut puerta, surfaces) = tras_una_puerta(0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // La puerta está cerrada, que es la condición de salida...
+        assert_eq!(puerta.action, objects::door::ACTION_CLOSED);
+
+        frame_con_puerta(&mut mario, &mut puerta, &grid);
+
+        // ...y aun así Mario sigue dentro de la escena.
+        assert_eq!(mario.action, spawn_ids::ACT_WARP_DOOR_SPAWN);
+        assert_eq!(mario.action_state, 1, "y ya marcó su primer frame");
+    }
+
+    /// **Cruzar la puerta principal la primera vez saca el mensaje de bienvenida.**
+    #[test]
+    fn la_primera_entrada_al_castillo_saca_el_mensaje() {
+        let (mut mario, mut puerta, surfaces) = tras_una_puerta(0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.never_entered_castle = true;
+        mario.in_castle = true;
+
+        while mario.action == spawn_ids::ACT_WARP_DOOR_SPAWN {
+            frame_con_puerta(&mut mario, &mut puerta, &grid);
+        }
+
+        assert_eq!(
+            mario.action,
+            cutscene::exits::ACT_READING_AUTOMATIC_DIALOG,
+            "debería ponerse a leer"
+        );
+        assert_eq!(mario.action_arg, u32::from(CASTLE_ENTRY_DIALOG));
+    }
+
+    /// Habiendo entrado ya, la misma puerta lo deja de pie sin más.
+    #[test]
+    fn la_segunda_entrada_no_saca_nada() {
+        let (mut mario, mut puerta, surfaces) = tras_una_puerta(0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.never_entered_castle = false;
+        mario.in_castle = true;
+
+        while mario.action == spawn_ids::ACT_WARP_DOOR_SPAWN {
+            frame_con_puerta(&mut mario, &mut puerta, &grid);
+        }
+
+        assert_eq!(mario.action, actions::ACT_IDLE);
+    }
+
+    /// **Mario se queda quieto en el suelo durante toda la espera.**
+    ///
+    /// La escena lo pega al suelo y le anula la velocidad todos los frames, incluso después
+    /// del cambio de acción.
+    #[test]
+    fn mario_se_queda_quieto_durante_la_espera() {
+        let (mut mario, mut puerta, surfaces) = tras_una_puerta(0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.pos = Vec3f::new(100.0, 500.0, -200.0);
+        mario.forward_vel = 30.0;
+
+        for _ in 0..20 {
+            frame_con_puerta(&mut mario, &mut puerta, &grid);
+            assert_eq!(mario.forward_vel, 0.0, "no debería moverse");
+            assert_eq!(mario.vel.y, 0.0);
+            assert_eq!(mario.pos.y, 0.0, "ni despegarse del suelo");
+        }
+        assert_eq!(mario.pos.x, 100.0, "ni desplazarse");
     }
 }
