@@ -612,14 +612,23 @@ pub fn update_decelerating_speed(st: &mut MoveState) -> bool {
     stopped
 }
 
-/// Reparte una velocidad hacia adelante en sus componentes.
+/// Reparte una velocidad hacia adelante en sus componentes horizontales.
 ///
-/// Equivalente a `mario_set_forward_vel` en su parte de tierra.
+/// Equivalente a `mario_set_forward_vel`.
+///
+/// # La componente vertical NO se toca
+///
+/// Solo escribe X y Z. Ponía también la Y a cero, y eso **congelaba a Mario en el aire**:
+/// los retrocesos aéreos fijan su velocidad cada frame, así que la gravedad se borraba antes
+/// de poder acumularse y Mario no bajaba nunca.
+///
+/// Quien quiera anular la caída lo hace aparte — [`apply_slope_accel`] sí pone la Y a cero,
+/// porque en el suelo la altura la resuelve el paso de tierra.
 pub fn set_forward_vel(st: &mut MoveState, vel: f32) {
     st.forward_vel = vel;
-    st.slide_vel_x = vel * sins(st.face_yaw);
-    st.slide_vel_z = vel * coss(st.face_yaw);
-    st.vel = (st.slide_vel_x, 0.0, st.slide_vel_z);
+    st.slide_vel_x = sins(st.face_yaw) * vel;
+    st.slide_vel_z = coss(st.face_yaw) * vel;
+    st.vel = (st.slide_vel_x, st.vel.1, st.slide_vel_z);
 }
 
 /// Modelo de velocidad al caminar.
@@ -998,6 +1007,38 @@ mod tests {
             correr(1.0),
             "en pendiente el rozamiento no debería cambiar nada"
         );
+    }
+
+    /// **Fijar la velocidad hacia adelante no toca la vertical.**
+    ///
+    /// Ponía la Y a cero, y eso congelaba a Mario en el aire durante los retrocesos: fijan
+    /// su velocidad cada frame, así que la gravedad se borraba antes de acumularse y no
+    /// bajaba nunca. Los tests no lo veían porque ninguno hacía retroceder a Mario.
+    #[test]
+    fn fijar_la_velocidad_no_toca_la_vertical() {
+        let mut st = MoveState {
+            vel: (0.0, -25.0, 0.0),
+            ..MoveState::default()
+        };
+        set_forward_vel(&mut st, 16.0);
+
+        assert_eq!(st.vel.1, -25.0, "la caída debería seguir intacta");
+    }
+
+    /// En cambio la aceleración de la pendiente SÍ anula la vertical.
+    ///
+    /// En el suelo la altura la resuelve el paso de tierra, no la velocidad. Las dos
+    /// funciones se parecen y hacen cosas distintas con la Y a propósito.
+    #[test]
+    fn la_pendiente_si_anula_la_vertical() {
+        let mut st = MoveState {
+            vel: (0.0, -25.0, 0.0),
+            forward_vel: 10.0,
+            ..MoveState::default()
+        };
+        apply_slope_accel(&mut st, &llano());
+
+        assert_eq!(st.vel.1, 0.0);
     }
 
     /// El corte de parada mira el cuadrado, así que atrapa los dos sentidos.

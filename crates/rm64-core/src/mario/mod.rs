@@ -7,6 +7,7 @@
 pub mod air;
 pub mod airborne;
 pub mod jumps;
+pub mod knockback;
 pub mod moving;
 pub mod physics;
 pub mod sliding;
@@ -161,6 +162,17 @@ pub struct MarioState {
     pub floor_height: f32,
     /// Salud de Mario (8 sectores de 0x100 = 0x800 max).
     pub health: i16,
+    /// Daño pendiente de aplicar a la salud.
+    pub hurt_counter: i16,
+    /// Frames de invulnerabilidad restantes.
+    pub invinc_timer: u16,
+
+    /// Altura máxima alcanzada mientras Mario sube.
+    ///
+    /// Es lo que mide el daño por caída: la diferencia entre esto y la altura de aterrizaje.
+    /// Se actualiza **mientras la velocidad vertical no sea negativa**, así que registra el
+    /// punto más alto y se queda ahí durante toda la bajada.
+    pub peak_height: f32,
 
     // -----------------------------------------------------------------------
     // Campos que exigen los pasos de tierra y aire. Antes no existían, y por eso
@@ -205,6 +217,9 @@ impl Default for MarioState {
             intended_yaw: Angle::ZERO,
             floor_height: 0.0,
             health: 0x0800,
+            hurt_counter: 0,
+            invinc_timer: 0,
+            peak_height: 0.0,
             floor: None,
             floor_info: moving::FloorInfo::default(),
             terrain_is_slide: false,
@@ -516,6 +531,12 @@ impl MarioState {
     /// giro con tope, y empuje de la pendiente según la clase del suelo. La multiplicación
     /// por 0.8 que hacía de marcador de posición ha desaparecido.
     fn step_moving(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // Los retrocesos en tierra no se controlan: Mario resbala hasta que la animación
+        // llega a su frame de corte.
+        if let Some(kb) = knockback::ground_knockback(self.action) {
+            return self.step_ground_knockback(grid, *kb);
+        }
+
         // Los deslizamientos tienen su propio modelo: no hay velocidad hacia adelante que se
         // integre, hay un vector que la pendiente empuja y el rozamiento encoge.
         if let Some(cfg) = sliding::slide_config(self.action) {
@@ -614,6 +635,136 @@ impl MarioState {
         }
 
         false
+    }
+
+    /// Un frame de retroceso en tierra.
+    ///
+    /// Equivalente a `common_ground_knockback_action`.
+    ///
+    /// # El frame de animación va por el temporizador
+    ///
+    /// La referencia usa el frame de la animación que está sonando para decidir cuándo Mario
+    /// deja de resbalar. Sin sistema de animación se usa el temporizador de la acción, que
+    /// avanza igual —uno por frame desde que empieza la acción— y por tanto coincide
+    /// mientras la animación no se reinicie ni salte.
+    ///
+    /// **Es un sustituto, no una equivalencia.** Cuando haya animaciones, este es el sitio
+    /// donde hay que leer el frame de verdad; y el salto a reposo al terminar la animación
+    /// sigue pendiente por lo mismo.
+    fn step_ground_knockback(
+        &mut self,
+        grid: &SpatialCollisionGrid,
+        kb: knockback::GroundKnockback,
+    ) -> bool {
+        self.action_timer = self.action_timer.saturating_add(1);
+        let anim_frame = i32::from(self.action_timer);
+
+        let mut mv = self.to_move_state();
+        knockback::ground_knockback_speed(&mut mv, &self.floor_info, anim_frame, kb.slide_until);
+        self.apply_move_state(mv);
+
+        let mut st = self.to_step_state();
+        let result = step::perform_ground_step(&mut st, grid);
+        self.apply_step_state(st);
+
+        if result == step::GroundStep::LeftGround {
+            // El sentido lo decide el signo que la velocidad tenga AHORA, no el que tenía al
+            // recibir el golpe: un rebote contra una pared puede haberlo invertido.
+            self.set_action(knockback::air_knockback_for(self.forward_vel));
+            return true;
+        }
+
+        // Morir durante el retroceso tiene acción propia en las variantes fuertes.
+        if self.health < knockback::DEATH_HEALTH {
+            self.set_action(kb.death.unwrap_or(knockback::ids::STANDING_DEATH));
+            return true;
+        }
+
+        false
+    }
+
+    /// Un frame de retroceso en el aire.
+    ///
+    /// Equivalente a `common_air_knockback_step`.
+    ///
+    /// Chocar con una pared **invierte la velocidad**: Mario sale rebotado en el sentido
+    /// contrario y el retroceso continúa. Es lo que hace que salir despedido contra una
+    /// pared estrecha lo mande de vuelta.
+    fn step_air_knockback(
+        &mut self,
+        grid: &SpatialCollisionGrid,
+        kb: knockback::AirKnockback,
+    ) -> bool {
+        // Los retrocesos por golpe imponen su velocidad cada frame; los de haber sido
+        // lanzado conservan la que traigan.
+        let speed = kb.speed.unwrap_or(self.forward_vel);
+        let mut mv = self.to_move_state();
+        moving::set_forward_vel(&mut mv, speed);
+        self.apply_move_state(mv);
+
+        let mut st = self.to_step_state();
+        let result = air::perform_air_step(&mut st, grid, 0);
+        self.apply_step_state(st);
+
+        if self.vel.y >= 0.0 {
+            self.peak_height = self.pos.y;
+        }
+
+        let gravity_ctx = step::GravityContext {
+            action: self.action,
+            a_down: false,
+            unknown_08: false,
+            wing_cap: false,
+            getting_blown_gravity: 0.0,
+        };
+        self.vel.y = step::apply_gravity(&gravity_ctx, self.vel.y);
+
+        match result {
+            step::AirStep::Landed => {
+                let ctx = knockback::FallContext {
+                    peak_height: self.peak_height,
+                    pos_y: self.pos.y,
+                    vel_y: self.vel.y,
+                    floor_normal_y: self.floor_info.normal_y,
+                    floor_is_slippery: moving::floor_is_slippery(
+                        self.floor_info.class,
+                        self.floor_info.normal_y,
+                        self.terrain_is_slide,
+                    ),
+                    ..knockback::FallContext::default()
+                };
+                let (desenlace, dano) = knockback::check_fall_damage(&ctx);
+                self.hurt_counter = self.hurt_counter.saturating_add(dano);
+
+                let destino = match desenlace {
+                    knockback::FallOutcome::Stuck => knockback::ids::FEET_STUCK_IN_GROUND,
+                    knockback::FallOutcome::HardFall => kb.hard_fall,
+                    // El daño leve no cambia el destino: solo resta salud.
+                    knockback::FallOutcome::Damaged | knockback::FallOutcome::None => kb.land,
+                };
+                self.set_action(destino);
+                self.vel.y = 0.0;
+                true
+            }
+            step::AirStep::HitWall => {
+                let st = self.to_step_state();
+                // Con `false`: da media vuelta al rumbo y conserva la velocidad.
+                let (yaw, _) =
+                    physics::bonk_reflection(&st, self.wall_normal(grid), self.forward_vel, false);
+                self.face_angle.0 = Angle(yaw);
+
+                if self.vel.y > 0.0 {
+                    self.vel.y = 0.0;
+                }
+
+                // La velocidad se invierte: el retroceso sigue, en sentido contrario.
+                let mut mv = self.to_move_state();
+                moving::set_forward_vel(&mut mv, -speed);
+                self.apply_move_state(mv);
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Un frame deslizándose.
@@ -756,6 +907,11 @@ impl MarioState {
     /// velocidad con la que el paso sondea la colisión, y con ella el frame exacto en que
     /// Mario aterriza.
     fn step_airborne(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // Los retrocesos aéreos no tienen control: velocidad impuesta y a esperar el suelo.
+        if let Some(kb) = knockback::air_knockback(self.action) {
+            return self.step_air_knockback(grid, *kb);
+        }
+
         let jump = jumps::jump_action(self.action);
 
         // 1. Control aéreo. Las acciones que fijan la orientación usan el modo sin giro.
@@ -784,6 +940,14 @@ impl MarioState {
         let mut st = self.to_step_state();
         let result = air::perform_air_step(&mut st, grid, step_flags);
         self.apply_step_state(st);
+
+        // La cima se registra **mientras Mario no baje**, así que al empezar a caer se queda
+        // congelada en el punto más alto. Es la referencia contra la que se mide el daño por
+        // caída, y va justo aquí —tras los cuartos de paso, antes de la gravedad— porque en
+        // la referencia vive dentro de `perform_air_step`.
+        if self.vel.y >= 0.0 {
+            self.peak_height = self.pos.y;
+        }
 
         // 3. Gravedad. Va AQUÍ, entre el paso y el desenlace, no al final.
         //
@@ -1230,6 +1394,86 @@ mod tests {
             sliding::slide_config(mario.action).is_some(),
             "debería haber caído en un deslizamiento real, quedó {:#010x}",
             mario.action
+        );
+    }
+
+    /// **El retroceso aéreo aterriza en su versión de tierra.**
+    ///
+    /// Los dos se pasan a Mario el uno al otro. Aquí se comprueba el sentido aire → tierra,
+    /// y que el sentido —adelante o atrás— se conserva al cruzar.
+    #[test]
+    fn el_retroceso_aereo_aterriza_en_el_de_tierra() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for (aereo, tierra) in [
+            (
+                knockback::ids::BACKWARD_AIR_KB,
+                knockback::ids::BACKWARD_GROUND_KB,
+            ),
+            (
+                knockback::ids::FORWARD_AIR_KB,
+                knockback::ids::FORWARD_GROUND_KB,
+            ),
+        ] {
+            let mut mario = MarioState::new(Vec3f::new(0.0, 60.0, 0.0));
+            mario.set_action(aereo);
+
+            for _ in 0..30 {
+                mario.step(&grid);
+                if mario.action != aereo {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                mario.action, tierra,
+                "{aereo:#010x} debería aterrizar en {tierra:#010x}"
+            );
+        }
+    }
+
+    /// **Una caída larguísima estampa a Mario y le resta salud.**
+    ///
+    /// Por encima de tres mil unidades el retroceso pasa a su versión fuerte en vez de a la
+    /// normal, y el daño se acumula en el contador.
+    #[test]
+    fn una_caida_muy_larga_estampa_y_duele() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-8000.0, 0.0, -8000.0),
+            Vec3f::new(0.0, 0.0, 8000.0),
+            Vec3f::new(8000.0, 0.0, -8000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 6000.0, 0.0));
+        mario.set_action(knockback::ids::FORWARD_AIR_KB);
+        mario.peak_height = 6000.0;
+
+        for _ in 0..300 {
+            mario.step(&grid);
+            if mario.action != knockback::ids::FORWARD_AIR_KB {
+                break;
+            }
+        }
+
+        assert_eq!(
+            mario.action,
+            knockback::ids::HARD_FORWARD_GROUND_KB,
+            "debería estamparse, no aterrizar suave"
+        );
+        assert!(
+            mario.hurt_counter > 0,
+            "y haber acumulado daño, lleva {}",
+            mario.hurt_counter
         );
     }
 
