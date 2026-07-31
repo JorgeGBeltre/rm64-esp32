@@ -67,6 +67,7 @@ pub mod profiler {
     }
 }
 
+pub mod save_flash;
 pub mod spsc;
 pub use spsc::DualCoreFrameQueue;
 

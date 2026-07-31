@@ -2,6 +2,9 @@
 //!
 //! Reimplementación en `no_std` conformada a ADR-024 (120 estrellas en NVS Flash del ESP32-S3).
 
+pub mod journal;
+pub mod store;
+
 use bytemuck::{Pod, Zeroable};
 
 /// Firma del archivo de guardado: "RM64".
@@ -47,7 +50,7 @@ pub const CASTLE_SECRET_STARS_SHIFT: u32 = 24;
 
 /// Estructura binaria zero-copy del archivo de guardado (64 bytes alineados a 4 bytes).
 #[repr(C, align(4))]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct SaveFile {
     /// Mágica de validación "RM64".
     pub magic: [u8; 4],
