@@ -5,7 +5,11 @@
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
 pub mod area;
+pub mod ids;
+pub mod spawn;
 pub mod warp;
+
+pub use ids::LevelId;
 
 /// Identificadores de cursos de SM64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -111,7 +115,18 @@ impl CourseId {
 /// Estado y configuración del nivel activo en el motor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ActiveLevel {
-    /// Curso activo.
+    /// Nivel activo.
+    ///
+    /// **Esto y no [`course_id`] es lo que comparan los avisos.** Un curso puede
+    /// corresponder a dos niveles —el recorrido de Bowser y su pelea— y cuatro niveles no
+    /// tienen curso ninguno. Comparando cursos, ir del recorrido a la pelea parecería
+    /// quedarse donde está.
+    ///
+    /// [`course_id`]: ActiveLevel::course_id
+    pub level: LevelId,
+    /// Curso activo, si el nivel tiene uno.
+    ///
+    /// Se deriva del nivel. Lo usan las estrellas y el marcador, no los avisos.
     pub course_id: CourseId,
     /// Área / Sub-mapa activo (1..=8).
     pub area_index: u8,
@@ -122,16 +137,50 @@ pub struct ActiveLevel {
 }
 
 impl ActiveLevel {
-    /// Crea una nueva instancia de nivel activo.
+    /// Crea una nueva instancia de nivel activo, sin cargar sus nodos.
     #[must_use]
-    pub fn new(course_id: CourseId) -> Self {
+    pub fn new(level: LevelId) -> Self {
+        let course_id = level.course().unwrap_or_default();
         let stars_count = if course_id.is_main_course() { 7 } else { 1 };
         Self {
+            level,
             course_id,
             area_index: 1,
             stars_count,
             warp_nodes: area::WarpNodeTable::new(),
         }
+    }
+
+    /// Entra en un área y carga los nodos de destino que declara.
+    ///
+    /// Devuelve cuántos cargó. Un área sin nodos declarados es legítima —los niveles de
+    /// gorra no tienen a dónde mandar salvo su salida— y devuelve cero, no un error.
+    ///
+    /// **Los nodos se cargan aquí y no al resolver un aviso** porque son propiedad del área
+    /// de origen, no del aviso: cambiar de área los cambia todos de golpe.
+    pub fn enter_area(&mut self, level: LevelId, area: u8) -> usize {
+        self.level = level;
+        self.course_id = level.course().unwrap_or_default();
+        self.stars_count = if self.course_id.is_main_course() {
+            7
+        } else {
+            1
+        };
+        self.area_index = area;
+        self.warp_nodes = area::WarpNodeTable::new();
+
+        for (l, a, id, dl, da, dn, _flags) in rm64_assets::warps::WARP_NODES {
+            if l == level as u8 && a == area {
+                self.warp_nodes.push(area::WarpNodeEntry {
+                    id,
+                    dest_level: dl,
+                    dest_area: da,
+                    dest_node: dn,
+                });
+            }
+        }
+
+        self.warp_nodes.len()
     }
 
     /// Resuelve un aviso pendiente contra los nodos de esta área.
@@ -160,9 +209,22 @@ impl ActiveLevel {
             entrada.dest_area,
             entrada.dest_node,
             w.arg,
-            self.course_id as u8,
+            self.level as u8,
             self.area_index,
         ))
+    }
+
+    /// El punto donde aparece Mario al servir un destino.
+    ///
+    /// # Los dos datos viven en áreas distintas
+    ///
+    /// El destino dice a qué nodo va; **las coordenadas están en el área de llegada**, en el
+    /// objeto plantado allí con ese número. Por eso esto se consulta contra el destino y no
+    /// contra el nivel activo: al resolver un aviso de muerte en Bob-omb Battlefield, el
+    /// punto de aparición está en el castillo, que todavía no se ha cargado.
+    #[must_use]
+    pub fn spawn_for(dest: &area::WarpDest) -> Option<rm64_assets::warps::SpawnPointData> {
+        rm64_assets::warps::spawn_point(dest.level, dest.area, dest.node)
     }
 }
 
@@ -172,12 +234,12 @@ mod tests {
 
     #[test]
     fn test_cursos_principales_tienen_7_estrellas() {
-        let bob = ActiveLevel::new(CourseId::Bob);
+        let bob = ActiveLevel::new(LevelId::Bob);
         assert!(bob.course_id.is_main_course());
         assert_eq!(bob.stars_count, 7);
         assert_eq!(bob.course_id.name(), "Bob-omb Battlefield");
 
-        let castle = ActiveLevel::new(CourseId::Castle);
+        let castle = ActiveLevel::new(LevelId::CastleInside);
         assert!(!castle.course_id.is_main_course());
         assert_eq!(castle.stars_count, 1);
     }
@@ -188,10 +250,10 @@ mod tests {
     /// sitio.
     #[test]
     fn un_aviso_de_muerte_resuelve_su_nodo() {
-        let mut nivel = ActiveLevel::new(CourseId::Bob);
+        let mut nivel = ActiveLevel::new(LevelId::Bob);
         nivel.warp_nodes.push(area::WarpNodeEntry {
             id: area::nodes::DEATH,
-            dest_level: CourseId::Bob as u8,
+            dest_level: LevelId::Bob as u8,
             dest_area: 1,
             dest_node: 0x0A,
         });
@@ -211,10 +273,10 @@ mod tests {
     /// **Un aviso a otra area pide recargar geometria.**
     #[test]
     fn un_aviso_a_otra_area_pide_recarga() {
-        let mut nivel = ActiveLevel::new(CourseId::Bob);
+        let mut nivel = ActiveLevel::new(LevelId::Bob);
         nivel.warp_nodes.push(area::WarpNodeEntry {
             id: 5,
-            dest_level: CourseId::Bob as u8,
+            dest_level: LevelId::Bob as u8,
             dest_area: 2,
             dest_node: 0x0B,
         });
@@ -234,7 +296,7 @@ mod tests {
     /// Mario a un sitio arbitrario.
     #[test]
     fn un_aviso_sin_nodo_no_resuelve() {
-        let nivel = ActiveLevel::new(CourseId::Bob);
+        let nivel = ActiveLevel::new(LevelId::Bob);
 
         let mut w = warp::DelayedWarp::default();
         w.trigger(warp::WarpOp::WarpFloor, 3);
@@ -249,9 +311,133 @@ mod tests {
     /// Sin aviso pendiente no hay nada que resolver.
     #[test]
     fn sin_aviso_no_hay_destino() {
-        let nivel = ActiveLevel::new(CourseId::Bob);
+        let nivel = ActiveLevel::new(LevelId::Bob);
         let w = warp::DelayedWarp::default();
 
         assert!(nivel.resolve_warp(&w).is_none());
+    }
+
+    /// **Morir en Bob-omb Battlefield deja a Mario en el castillo, en el sitio de verdad.**
+    ///
+    /// Es la cadena entera de una vez: el nodo de muerte de BoB manda al castillo, el
+    /// castillo tiene ahí un objeto, y de ese objeto salen las coordenadas. Las tres piezas
+    /// viven en ficheros distintos de la referencia y ninguna sirve sin las otras dos.
+    #[test]
+    fn morir_en_bob_deja_a_mario_en_el_castillo() {
+        use crate::level::{ActiveLevel, LevelId};
+
+        let mut nivel = ActiveLevel::new(LevelId::Bob);
+        let cargados = nivel.enter_area(LevelId::Bob, 1);
+        assert!(cargados > 0, "BoB declara nodos, cargó {cargados}");
+
+        let mut w = crate::level::warp::DelayedWarp::default();
+        w.trigger(crate::level::warp::WarpOp::Death, 3);
+
+        let destino = nivel.resolve_warp(&w).expect("BoB declara nodo de muerte");
+        assert_eq!(
+            destino.level,
+            LevelId::CastleInside as u8,
+            "morir manda al castillo"
+        );
+        assert_eq!(destino.kind, area::WarpType::ChangeLevel);
+
+        let punto = ActiveLevel::spawn_for(&destino).expect("el castillo tiene ese objeto");
+        assert_ne!(
+            punto.pos,
+            (0, 0, 0),
+            "las coordenadas deberían ser las del objeto, no el origen"
+        );
+    }
+
+    /// **Todos los destinos declarados por el juego tienen dónde aparecer.**
+    ///
+    /// Es la comprobación que dice que la extracción está completa. Un destino sin objeto es
+    /// un aviso que deja a Mario donde estaba, y son trescientos dos: encontrarlo a mano
+    /// jugando sería cuestión de suerte.
+    #[test]
+    fn todos_los_destinos_del_juego_tienen_punto_de_aparicion() {
+        let mut huerfanos = 0;
+
+        for (_, _, _, dl, da, dn, _) in rm64_assets::warps::WARP_NODES {
+            if rm64_assets::warps::spawn_point(dl, da, dn).is_none() {
+                huerfanos += 1;
+            }
+        }
+        for (_, _, _, dl, da, dn, _) in rm64_assets::warps::PAINTING_WARP_NODES {
+            if rm64_assets::warps::spawn_point(dl, da, dn).is_none() {
+                huerfanos += 1;
+            }
+        }
+
+        assert_eq!(huerfanos, 0, "{huerfanos} destinos sin objeto de aparición");
+    }
+
+    /// **El área más poblada cabe con holgura.**
+    ///
+    /// La primera planta del castillo declara treinta y un nodos. El dato va fijado aquí
+    /// porque el tope del array se eligió a partir de él.
+    #[test]
+    fn el_area_mas_poblada_cabe_con_holgura() {
+        use crate::level::{ActiveLevel, LevelId};
+
+        let mut nivel = ActiveLevel::new(LevelId::CastleInside);
+        let n = nivel.enter_area(LevelId::CastleInside, 1);
+
+        assert_eq!(
+            n, 31,
+            "la primera planta del castillo declara treinta y uno"
+        );
+        assert!(
+            n < area::MAX_WARP_NODES,
+            "y debería sobrar sitio, no caber justo"
+        );
+    }
+
+    /// **Un curso con dos niveles entra por el primero.**
+    #[test]
+    fn un_curso_con_dos_niveles_entra_por_el_primero() {
+        use crate::level::LevelId;
+
+        // El recorrido de Bowser y su pelea comparten curso.
+        assert_eq!(LevelId::Bitdw.course(), LevelId::Bowser1.course());
+        // Y se entra por el recorrido.
+        assert_eq!(
+            LevelId::entry_for_course(CourseId::Bitdw),
+            Some(LevelId::Bitdw)
+        );
+
+        // El curso sin nivel propio no devuelve ninguno.
+        assert_eq!(LevelId::entry_for_course(CourseId::Castle), None);
+    }
+
+    /// **Ir del recorrido de Bowser a su pelea recarga el nivel.**
+    ///
+    /// Es lo que se perdería comparando cursos en vez de niveles: los dos son `COURSE_BITDW`,
+    /// así que la comparación por curso diría «misma área» y no cargaría nada.
+    #[test]
+    fn cambiar_de_nivel_dentro_de_un_curso_recarga() {
+        use crate::level::LevelId;
+
+        let d = area::initiate_warp(LevelId::Bowser1 as u8, 1, 0x0A, 0, LevelId::Bitdw as u8, 1);
+
+        assert_eq!(d.kind, area::WarpType::ChangeLevel);
+        assert!(d.kind.needs_area_load());
+    }
+
+    /// La tabla de comportamientos del extractor y la del core dicen lo mismo.
+    ///
+    /// Están duplicadas por fuerza —`build.rs` no puede depender del crate que compila—, y
+    /// esto es lo que impide que se separen. Se comprueba contra los datos ya extraídos: si
+    /// el extractor usara otra tabla, saldrían tipos que el core no reconoce.
+    #[test]
+    fn los_tipos_extraidos_son_los_que_el_core_conoce() {
+        use crate::level::spawn;
+
+        for (.., tipo) in rm64_assets::warps::SPAWN_POINTS {
+            assert!(
+                spawn::SPAWN_BEHAVIORS.iter().any(|(_, t)| *t == tipo),
+                "el tipo {tipo:#04x} no está en la tabla del core"
+            );
+        }
     }
 }

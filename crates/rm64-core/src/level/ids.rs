@@ -1,0 +1,282 @@
+//! Identidad de nivel: la que usan los avisos.
+//!
+//! Valores de `enum LevelNum` (`include/level_table.h`, expandido desde
+//! `levels/level_defines.h`). Ver ADR-002.
+//!
+//! # Por qué esto no es [`CourseId`]
+//!
+//! Un curso y un nivel **no son lo mismo, y la correspondencia no es uno a uno**:
+//!
+//! - Cuatro niveles no tienen curso: el interior del castillo, sus terrenos, el patio, y los
+//!   huecos que la referencia dejó sin usar. Todos comparten `COURSE_NONE`.
+//! - Tres pares de niveles comparten curso. El recorrido de Bowser y su pelea son dos
+//!   niveles distintos con el mismo curso, y lo mismo las otras dos peleas.
+//!
+//! Un aviso dice **a qué nivel** va, y `initiate_warp` compara ese identificador con el
+//! actual para decidir si hay que recargarlo todo. Comparando cursos, salir del recorrido de
+//! Bowser hacia su pelea parecería quedarse donde está y no se recargaría nada.
+//!
+//! [`CourseId`]: super::CourseId
+
+use super::CourseId;
+
+/// Un nivel del juego.
+///
+/// Los huecos sin usar de la referencia se conservan **con su número**: quitarlos correría
+/// los siguientes y ningún identificador de aviso volvería a caer donde debe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum LevelId {
+    /// Sin nivel. Centinela.
+    #[default]
+    None = 0,
+    /// Hueco de la referencia.
+    Unknown1 = 1,
+    /// Hueco de la referencia.
+    Unknown2 = 2,
+    /// Hueco de la referencia.
+    Unknown3 = 3,
+    /// Big Boo's Haunt.
+    Bbh = 4,
+    /// Cool, Cool Mountain.
+    Ccm = 5,
+    /// El interior del castillo.
+    CastleInside = 6,
+    /// Hazy Maze Cave.
+    Hmc = 7,
+    /// Shifting Sand Land.
+    Ssl = 8,
+    /// Bob-omb Battlefield.
+    Bob = 9,
+    /// Snowman's Land.
+    Sl = 10,
+    /// Wet-Dry World.
+    Wdw = 11,
+    /// Jolly Roger Bay.
+    Jrb = 12,
+    /// Tiny, Huge Island.
+    Thi = 13,
+    /// Tick Tock Clock.
+    Ttc = 14,
+    /// Rainbow Ride.
+    Rr = 15,
+    /// Los terrenos del castillo.
+    CastleGrounds = 16,
+    /// Bowser in the Dark World: el recorrido.
+    Bitdw = 17,
+    /// Vanish Cap under the Moat.
+    Vcutm = 18,
+    /// Bowser in the Fire Sea: el recorrido.
+    Bitfs = 19,
+    /// Secret Aquarium.
+    Sa = 20,
+    /// Bowser in the Sky: el recorrido.
+    Bits = 21,
+    /// Lethal Lava Land.
+    Lll = 22,
+    /// Dire, Dire Docks.
+    Ddd = 23,
+    /// Whomp's Fortress.
+    Wf = 24,
+    /// La escena del pastel.
+    Ending = 25,
+    /// El patio del castillo.
+    CastleCourtyard = 26,
+    /// The Princess's Secret Slide.
+    Pss = 27,
+    /// Cavern of the Metal Cap.
+    Cotmc = 28,
+    /// Tower of the Wing Cap.
+    Totwc = 29,
+    /// Bowser in the Dark World: la pelea.
+    Bowser1 = 30,
+    /// Wing Mario over the Rainbow.
+    Wmotr = 31,
+    /// Hueco de la referencia.
+    Unknown32 = 32,
+    /// Bowser in the Fire Sea: la pelea.
+    Bowser2 = 33,
+    /// Bowser in the Sky: la pelea.
+    Bowser3 = 34,
+    /// Hueco de la referencia.
+    Unknown35 = 35,
+    /// Tall, Tall Mountain.
+    Ttm = 36,
+    /// Hueco de la referencia.
+    Unknown37 = 37,
+    /// Hueco de la referencia.
+    Unknown38 = 38,
+}
+
+/// Cuántos niveles declara la referencia, contando el centinela y los huecos.
+pub const LEVEL_COUNT: usize = 39;
+
+impl LevelId {
+    /// Traduce un número de nivel de la referencia.
+    ///
+    /// Devuelve `None` fuera de rango en vez de recortar: un aviso a un nivel que no existe
+    /// es un dato corrupto, y mandar a Mario al nivel 38 por haberlo recortado sería mucho
+    /// más difícil de encontrar que un aviso que no resuelve.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::None,
+            1 => Self::Unknown1,
+            2 => Self::Unknown2,
+            3 => Self::Unknown3,
+            4 => Self::Bbh,
+            5 => Self::Ccm,
+            6 => Self::CastleInside,
+            7 => Self::Hmc,
+            8 => Self::Ssl,
+            9 => Self::Bob,
+            10 => Self::Sl,
+            11 => Self::Wdw,
+            12 => Self::Jrb,
+            13 => Self::Thi,
+            14 => Self::Ttc,
+            15 => Self::Rr,
+            16 => Self::CastleGrounds,
+            17 => Self::Bitdw,
+            18 => Self::Vcutm,
+            19 => Self::Bitfs,
+            20 => Self::Sa,
+            21 => Self::Bits,
+            22 => Self::Lll,
+            23 => Self::Ddd,
+            24 => Self::Wf,
+            25 => Self::Ending,
+            26 => Self::CastleCourtyard,
+            27 => Self::Pss,
+            28 => Self::Cotmc,
+            29 => Self::Totwc,
+            30 => Self::Bowser1,
+            31 => Self::Wmotr,
+            32 => Self::Unknown32,
+            33 => Self::Bowser2,
+            34 => Self::Bowser3,
+            35 => Self::Unknown35,
+            36 => Self::Ttm,
+            37 => Self::Unknown37,
+            38 => Self::Unknown38,
+            _ => return None,
+        })
+    }
+
+    /// La carpeta de la referencia donde vive su geometría.
+    ///
+    /// Es la clave con la que se busca el área en el blob de colisión. Los huecos sin usar no
+    /// tienen carpeta y devuelven `None`.
+    #[must_use]
+    pub const fn folder(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Bbh => "bbh",
+            Self::Ccm => "ccm",
+            Self::CastleInside => "castle_inside",
+            Self::Hmc => "hmc",
+            Self::Ssl => "ssl",
+            Self::Bob => "bob",
+            Self::Sl => "sl",
+            Self::Wdw => "wdw",
+            Self::Jrb => "jrb",
+            Self::Thi => "thi",
+            Self::Ttc => "ttc",
+            Self::Rr => "rr",
+            Self::CastleGrounds => "castle_grounds",
+            Self::Bitdw => "bitdw",
+            Self::Vcutm => "vcutm",
+            Self::Bitfs => "bitfs",
+            Self::Sa => "sa",
+            Self::Bits => "bits",
+            Self::Lll => "lll",
+            Self::Ddd => "ddd",
+            Self::Wf => "wf",
+            Self::Ending => "ending",
+            Self::CastleCourtyard => "castle_courtyard",
+            Self::Pss => "pss",
+            Self::Cotmc => "cotmc",
+            Self::Totwc => "totwc",
+            Self::Bowser1 => "bowser_1",
+            Self::Wmotr => "wmotr",
+            Self::Bowser2 => "bowser_2",
+            Self::Bowser3 => "bowser_3",
+            Self::Ttm => "ttm",
+            _ => return None,
+        })
+    }
+
+    /// El curso al que pertenece, si tiene.
+    ///
+    /// **Varios niveles comparten curso y cuatro no tienen ninguno**, así que esto va en un
+    /// sentido y no en el otro: de un curso no se puede sacar el nivel.
+    #[must_use]
+    pub const fn course(self) -> Option<CourseId> {
+        Some(match self {
+            Self::Bbh => CourseId::Bbh,
+            Self::Ccm => CourseId::Ccm,
+            Self::Hmc => CourseId::Hmc,
+            Self::Ssl => CourseId::Ssl,
+            Self::Bob => CourseId::Bob,
+            Self::Sl => CourseId::Sl,
+            Self::Wdw => CourseId::Wdw,
+            Self::Jrb => CourseId::Jrb,
+            Self::Thi => CourseId::Thi,
+            Self::Ttc => CourseId::Ttc,
+            Self::Rr => CourseId::Rr,
+            Self::Bitdw => CourseId::Bitdw,
+            Self::Vcutm => CourseId::Vcutm,
+            Self::Bitfs => CourseId::Bitfs,
+            Self::Sa => CourseId::Sa,
+            Self::Bits => CourseId::Bits,
+            Self::Lll => CourseId::Lll,
+            Self::Ddd => CourseId::Ddd,
+            Self::Wf => CourseId::Wf,
+            Self::Ending => CourseId::CakeEnd,
+            Self::Pss => CourseId::Pss,
+            Self::Cotmc => CourseId::Cotmc,
+            Self::Totwc => CourseId::Totwc,
+            Self::Bowser1 => CourseId::Bitdw,
+            Self::Wmotr => CourseId::Wmotr,
+            Self::Bowser2 => CourseId::Bitfs,
+            Self::Bowser3 => CourseId::Bits,
+            Self::Ttm => CourseId::Ttm,
+            _ => return None,
+        })
+    }
+
+    /// El nivel por el que se entra a un curso.
+    ///
+    /// # Es un inverso parcial, y por eso no está en [`CourseId`]
+    ///
+    /// La correspondencia nivel → curso es de muchos a uno, así que al revés hay que elegir.
+    /// Se elige el **primero en el orden de la referencia**, que es el nivel al que lleva el
+    /// cuadro o la puerta: entrar a Bowser in the Dark World lleva a su recorrido, no a la
+    /// sala de la pelea, aunque las dos compartan curso.
+    ///
+    /// `COURSE_NONE` devuelve `None`: cuatro niveles lo comparten y ninguno es «el» suyo.
+    #[must_use]
+    pub fn entry_for_course(course: CourseId) -> Option<Self> {
+        if matches!(course, CourseId::Castle) {
+            return None;
+        }
+
+        let mut v = 0_u8;
+        while (v as usize) < LEVEL_COUNT {
+            if let Some(nivel) = Self::from_u8(v) {
+                if nivel.course() == Some(course) {
+                    return Some(nivel);
+                }
+            }
+            v += 1;
+        }
+        None
+    }
+
+    /// Si es un nivel jugable de verdad.
+    ///
+    /// Los huecos de la referencia y el centinela no lo son.
+    #[must_use]
+    pub const fn is_playable(self) -> bool {
+        self.folder().is_some()
+    }
+}

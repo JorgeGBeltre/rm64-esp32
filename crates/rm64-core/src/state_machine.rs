@@ -7,7 +7,7 @@
 
 use crate::audio::{AudioEngine, MusicTrack};
 use crate::hud::HudState;
-use crate::level::{ActiveLevel, CourseId};
+use crate::level::{ActiveLevel, CourseId, LevelId};
 use crate::mario::MarioState;
 use crate::save::SaveFile;
 use rm64_math::Vec3f;
@@ -48,7 +48,7 @@ impl Default for GameStateMachine {
     fn default() -> Self {
         Self {
             current_state: GameState::TitleScreen,
-            active_level: ActiveLevel::new(CourseId::Castle),
+            active_level: ActiveLevel::new(LevelId::CastleInside),
             save_file: SaveFile::new(),
             hud: HudState::new(),
         }
@@ -74,7 +74,7 @@ impl GameStateMachine {
     pub fn select_file(&mut self, file_idx: usize, audio: &mut AudioEngine) {
         if self.current_state == GameState::FileSelect && file_idx < 4 {
             self.current_state = GameState::CastleHub;
-            self.active_level = ActiveLevel::new(CourseId::Castle);
+            self.active_level = ActiveLevel::new(LevelId::CastleInside);
             self.hud.stars = self.save_file.total_stars();
             audio.play_music(MusicTrack::MainTheme);
         }
@@ -112,7 +112,9 @@ impl GameStateMachine {
 
         if stars >= required_stars {
             self.current_state = GameState::InCourse(course);
-            self.active_level = ActiveLevel::new(course);
+            // Un curso puede tener dos niveles; se entra por el primero.
+            self.active_level =
+                ActiveLevel::new(LevelId::entry_for_course(course).unwrap_or_default());
             mario.pos = Vec3f::new(0.0, 100.0, 0.0);
 
             let track = match course {

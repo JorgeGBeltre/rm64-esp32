@@ -21,7 +21,9 @@ pub mod step;
 pub mod water;
 
 use crate::collision::{SpatialCollisionGrid, SurfaceRef};
+use crate::level::spawn::{self, ids as spawn_ids};
 use crate::{buttons, ControllerState};
+use rm64_assets::warps::SpawnPointData;
 use rm64_math::{atan2s, Angle, Vec3f};
 
 use self::step::StepState;
@@ -155,6 +157,11 @@ pub struct MarioState {
     pub prev_action: u32,
     /// Temporizador de la acción actual en frames.
     pub action_timer: u16,
+    /// Argumento con el que se entró en la acción actual.
+    ///
+    /// No es decorativo: volar con argumento 2 y con argumento 1 **no es lo mismo**. El 2
+    /// carga el texto de inicio de nivel al acabar la animación y se degrada él solo a 1.
+    pub action_arg: u32,
 
     /// Posición en coordenadas de mundo.
     pub pos: Vec3f,
@@ -191,6 +198,14 @@ pub struct MarioState {
     /// cuarenta y ocho frames más antes de que el nivel reaccione. Vive aquí para que ese
     /// estado intermedio salga en el golden trace.
     pub warp: crate::level::warp::DelayedWarp,
+
+    /// El aviso que acaba de dispararse, esperando a que alguien lo sirva.
+    ///
+    /// Existe porque **quien cuenta los frames y quien conoce los destinos son capas
+    /// distintas**: el temporizador vive con Mario y los nodos con el área. Al llegar a cero
+    /// el aviso se borra de `warp`, y sin este relevo el nodo se perdería antes de que la
+    /// capa de nivel pudiera mirarlo.
+    pub warp_fired: Option<crate::level::warp::DelayedWarp>,
 
     /// Vidas restantes. Morir sin ninguna termina la partida.
     pub num_lives: i8,
@@ -285,6 +300,7 @@ impl Default for MarioState {
     fn default() -> Self {
         Self {
             action: actions::ACT_IDLE,
+            action_arg: 0,
             prev_action: actions::ACT_UNINITIALIZED,
             action_timer: 0,
             input: 0,
@@ -296,6 +312,7 @@ impl Default for MarioState {
             stick_y: 0.0,
             held: None,
             warp: crate::level::warp::DelayedWarp::default(),
+            warp_fired: None,
             num_lives: 4,
             cap_on_head: true,
             metal_cap: false,
@@ -572,6 +589,31 @@ impl MarioState {
                     self.forward_vel *= salto.launch_forward_mul;
                 }
             }
+
+            self.cutscene_launch(action);
+        }
+    }
+
+    /// El impulso que da entrar en una acción de escena.
+    ///
+    /// Equivalente a `set_mario_action_cutscene`. Son cuatro acciones y ninguna comparte
+    /// valor, así que va como una lista y no como una tabla.
+    ///
+    /// **Salir de una tubería sube a 52 y salir lanzado a 64**, y esas dos velocidades son lo
+    /// único que distingue las dos animaciones de salida: sin ellas Mario emergería de la
+    /// tubería sin despegar.
+    fn cutscene_launch(&mut self, action: u32) {
+        match action {
+            spawn_ids::ACT_EMERGE_FROM_PIPE => self.vel.y = 52.0,
+            spawn_ids::ACT_SPAWN_SPIN_AIRBORNE => {
+                let mut mv = self.to_move_state();
+                moving::set_forward_vel(&mut mv, 2.0);
+                self.apply_move_state(mv);
+            }
+            spawn_ids::ACT_SPECIAL_EXIT_AIRBORNE | spawn_ids::ACT_SPECIAL_DEATH_EXIT => {
+                self.vel.y = 64.0;
+            }
+            _ => {}
         }
     }
 
@@ -708,37 +750,7 @@ impl MarioState {
 
         // El suelo se resuelve antes de decidir el grupo: la normal escala el avance en
         // pendientes y el paso de tierra la necesita ya cargada.
-        match grid.find_floor(self.pos) {
-            Some(hit) => {
-                self.floor_height = hit.height;
-                self.floor = Some(hit.surface);
-
-                // Todo lo derivado del suelo se calcula AQUÍ y solo aquí.
-                //
-                // El rumbo de máxima pendiente sale de las componentes horizontales de la
-                // normal — `atan2s(z, x)`, el mismo orden que en el resto del proyecto — y
-                // la inclinación es su módulo. Cuanto más tumbada la normal, más empuja.
-                self.floor_info = moving::FloorInfo {
-                    class: moving::floor_class(hit.surface_type, self.terrain_is_slide),
-                    normal_y: hit.normal.y,
-                    steepness: libm::sqrtf(
-                        hit.normal.x * hit.normal.x + hit.normal.z * hit.normal.z,
-                    ),
-                    angle: atan2s(hit.normal.z, hit.normal.x),
-                    is_slow: hit.surface_type == crate::collision::SurfaceType::Slow,
-                    terrain_is_slide: self.terrain_is_slide,
-                };
-            }
-            None => {
-                self.floor_height = step::FLOOR_LOWER_LIMIT;
-                self.floor = None;
-                self.floor_info = moving::FloorInfo {
-                    normal_y: 0.0,
-                    terrain_is_slide: self.terrain_is_slide,
-                    ..moving::FloorInfo::default()
-                };
-            }
-        }
+        self.refresh_floor(grid);
 
         // La geometría cierra los flags de entrada: los botones y el stick ya entraron en
         // `update_inputs`, pero esto necesitaba el suelo del párrafo anterior.
@@ -770,7 +782,7 @@ impl MarioState {
         if death::death_action(self.action).is_some() {
             self.step_death();
             self.update_health();
-            self.warp.tick();
+            self.warp_fired = self.warp.tick();
             return;
         }
 
@@ -786,11 +798,149 @@ impl MarioState {
         // referencia. Es lo que gasta los contadores de daño y curación: sin esto un golpe
         // subía el contador y nadie lo bajaba nunca.
         self.update_health();
-        self.warp.tick();
+        self.warp_fired = self.warp.tick();
 
         if self.invinc_timer > 0 {
             self.invinc_timer -= 1;
         }
+    }
+
+    /// Resuelve el suelo bajo Mario y todo lo que se deriva de él.
+    ///
+    /// Va en un método propio porque hay **dos** sitios que lo necesitan: el principio de
+    /// cada frame y la colocación tras un aviso. Duplicarlo dejaría a Mario apareciendo con
+    /// la clase de suelo del sitio de donde venía, y resbalando en tierra firme.
+    fn refresh_floor(&mut self, grid: &SpatialCollisionGrid) {
+        match grid.find_floor(self.pos) {
+            Some(hit) => {
+                self.floor_height = hit.height;
+                self.floor = Some(hit.surface);
+
+                // Todo lo derivado del suelo se calcula AQUÍ y solo aquí.
+                //
+                // El rumbo de máxima pendiente sale de las componentes horizontales de la
+                // normal — `atan2s(z, x)`, el mismo orden que en el resto del proyecto — y
+                // la inclinación es su módulo. Cuanto más tumbada la normal, más empuja.
+                self.floor_info = moving::FloorInfo {
+                    class: moving::floor_class(hit.surface_type, self.terrain_is_slide),
+                    normal_y: hit.normal.y,
+                    steepness: libm::sqrtf(
+                        hit.normal.x * hit.normal.x + hit.normal.z * hit.normal.z,
+                    ),
+                    angle: atan2s(hit.normal.z, hit.normal.x),
+                    is_slow: hit.surface_type == crate::collision::SurfaceType::Slow,
+                    terrain_is_slide: self.terrain_is_slide,
+                };
+            }
+            None => {
+                self.floor_height = step::FLOOR_LOWER_LIMIT;
+                self.floor = None;
+                self.floor_info = moving::FloorInfo {
+                    normal_y: 0.0,
+                    terrain_is_slide: self.terrain_is_slide,
+                    ..moving::FloorInfo::default()
+                };
+            }
+        }
+    }
+
+    /// Cuánto tiene que estar Mario por debajo del agua para aparecer nadando.
+    ///
+    /// Cien unidades, y **enteras**: la referencia resta un literal `100` a un flotante. Es la
+    /// misma constante que usa el resto del código de agua, pero aquí se compara con `<=` y
+    /// no con `<`.
+    const SPAWN_WATER_MARGIN: f32 = 100.0;
+
+    /// Coloca a Mario en un punto de aparición.
+    ///
+    /// Equivalente a `init_mario_after_warp` seguido de `init_mario` y
+    /// `set_mario_initial_action`. Devuelve si llegó a colocarlo.
+    ///
+    /// # El orden es la semántica, tres veces
+    ///
+    /// **La puerta gira antes de apartarse.** Si el aviso trae el bit de vuelta, primero se
+    /// le da media vuelta a Mario y el desplazamiento de trescientas unidades usa el ángulo
+    /// ya girado. Al revés saldría del mismo lado de la puerta, dentro de ella.
+    ///
+    /// **El suelo se busca con la posición ya escrita, y luego sube a Mario.** La altura del
+    /// nodo no es necesariamente la altura final: si el objeto está enterrado, Mario aparece
+    /// sobre el suelo y no dentro. Buscar el suelo antes de mover dejaría el de donde venía.
+    ///
+    /// **El agua decide antes que el tipo de aparición.** La inicialización pone reposo o
+    /// reposo acuático mirando la altura, y solo después el tipo de aparición pisa esa
+    /// decisión —si tiene con qué—. Por eso un comportamiento que no está en la tabla deja a
+    /// Mario flotando en vez de de pie: la acción provisional se queda.
+    ///
+    /// # Lo que no se reinicia
+    ///
+    /// Salud, vidas, monedas y estrellas **sobreviven al aviso**. Cruzar una puerta con dos
+    /// sectores de vida deja a Mario con dos sectores de vida. La referencia solo los toca al
+    /// cargar una partida.
+    pub fn place_at_spawn(
+        &mut self,
+        spawn: &SpawnPointData,
+        warp_arg: u32,
+        grid: &SpatialCollisionGrid,
+        water_level: f32,
+    ) -> bool {
+        // Sin inicializar, la referencia se salta el bloque entero. Es lo que impide que
+        // cargar una partida coloque a Mario dos veces.
+        if self.action == spawn_ids::ACT_UNINITIALIZED {
+            return false;
+        }
+
+        let (pos, yaw) = if spawn.spawn_type == spawn::types::DOOR_WARP {
+            spawn::door_adjust(spawn.pos, spawn.yaw, warp_arg)
+        } else {
+            (spawn.pos, spawn.yaw)
+        };
+
+        // --- Inicialización, en el orden de la referencia. ---
+        self.face_angle = (Angle(yaw), Angle(0), Angle(0));
+        self.angle_vel_pitch = 0;
+        self.angle_vel_yaw = 0;
+
+        self.pos = Vec3f::new(f32::from(pos.0), f32::from(pos.1), f32::from(pos.2));
+        self.vel = Vec3f::ZERO;
+        self.forward_vel = 0.0;
+
+        self.refresh_floor(grid);
+        if self.pos.y < self.floor_height {
+            self.pos.y = self.floor_height;
+        }
+
+        self.water_level = water_level;
+
+        self.action_timer = 0;
+        self.invinc_timer = 0;
+        self.hurt_counter = 0;
+        self.heal_counter = 0;
+        self.held = None;
+        self.peak_height = self.pos.y;
+
+        // La gorra vuelve a la cabeza y las especiales se pierden. Es **asignación**, no
+        // unión: aparecer con la gorra metálica puesta al salir de su caverna sería
+        // permanente, porque nada más la quita.
+        self.cap_on_head = true;
+        self.metal_cap = false;
+
+        // Acción provisional por agua, asignada directa y sin pasar por `set_action`: la
+        // referencia escribe el campo. Pasando por el fijador se dispararían los efectos de
+        // grupo, que aquí no toca.
+        self.action = if self.pos.y <= water_level - Self::SPAWN_WATER_MARGIN {
+            actions::ACT_WATER_IDLE
+        } else {
+            actions::ACT_IDLE
+        };
+        self.action_arg = 0;
+
+        // --- Y ahora sí, la acción del tipo de aparición, si la tiene. ---
+        if let Some((accion, arg)) = spawn::initial_action(spawn.spawn_type, warp_arg) {
+            self.set_action(accion);
+            self.action_arg = arg;
+        }
+
+        true
     }
 
     /// Un frame de muerte.
@@ -3112,5 +3262,316 @@ mod tests {
             None,
             "muriendose no se le puede volver a dar"
         );
+    }
+
+    /// Un suelo plano a la altura pedida, grande de sobra.
+    fn suelo_a(altura: f32) -> [Surface; 1] {
+        [Surface::from_f32(
+            Vec3f::new(-4000.0, altura, -4000.0),
+            Vec3f::new(0.0, altura, 4000.0),
+            Vec3f::new(4000.0, altura, -4000.0),
+            SurfaceType::Default,
+        )]
+    }
+
+    /// **La aparición deja a Mario en las coordenadas y el rumbo del objeto.**
+    #[test]
+    fn la_aparicion_usa_las_coordenadas_del_objeto() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(999.0, 999.0, 999.0));
+        let punto = SpawnPointData {
+            pos: (1500, 200, -800),
+            yaw: 0x4000,
+            // Tipo aéreo: no toca la posición al entrar en la acción.
+            spawn_type: spawn::types::AIRBORNE,
+        };
+
+        assert!(mario.place_at_spawn(&punto, 0, &grid, -11000.0));
+
+        assert_eq!(mario.pos.x, 1500.0);
+        assert_eq!(mario.pos.y, 200.0);
+        assert_eq!(mario.pos.z, -800.0);
+        assert_eq!(
+            mario.face_angle.0 .0, 0x4000,
+            "mira hacia donde mira el objeto"
+        );
+        assert_eq!(mario.action, spawn_ids::ACT_SPAWN_NO_SPIN_AIRBORNE);
+    }
+
+    /// **Un objeto un poco enterrado no deja a Mario dentro del suelo.**
+    ///
+    /// La altura del nodo no es la altura final: se busca el suelo con la posición ya escrita
+    /// y Mario sube si hacía falta.
+    ///
+    /// **Pero solo alcanza hasta el búfer de setenta y ocho unidades.** Un objeto enterrado
+    /// más hondo que eso no ve el suelo que tiene encima, se queda sin suelo, y Mario no
+    /// sube: la corrección depende de que la búsqueda encuentre algo. Las dos mitades van en
+    /// el mismo test porque la segunda es la que sorprende.
+    #[test]
+    fn un_objeto_enterrado_sube_al_suelo_hasta_el_bufer() {
+        let surfaces = suelo_a(150.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        let punto = SpawnPointData {
+            pos: (0, 100, 0), // cincuenta por debajo: dentro del búfer
+            yaw: 0,
+            spawn_type: spawn::types::AIRBORNE,
+        };
+        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+        assert_eq!(mario.pos.y, 150.0, "debería subir al suelo");
+
+        // Y ahora el mismo objeto cuatrocientas unidades por debajo del suelo: fuera del
+        // búfer, la búsqueda no lo encuentra y Mario se queda donde el objeto dice.
+        let hondo = suelo_a(500.0);
+        let grid_hondo = SpatialCollisionGrid::new(&hondo);
+        let mut enterrado = MarioState::new(Vec3f::ZERO);
+        enterrado.place_at_spawn(&punto, 0, &grid_hondo, -11000.0);
+
+        assert_eq!(
+            enterrado.pos.y, 100.0,
+            "fuera del búfer no hay suelo que encontrar"
+        );
+        assert!(enterrado.floor.is_none());
+    }
+
+    /// Un objeto por encima del suelo deja a Mario donde dice el objeto.
+    #[test]
+    fn un_objeto_en_alto_no_baja_a_mario() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        let punto = SpawnPointData {
+            pos: (0, 1200, 0),
+            yaw: 0,
+            spawn_type: spawn::types::AIRBORNE,
+        };
+
+        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+        assert_eq!(mario.pos.y, 1200.0, "la corrección es solo hacia arriba");
+    }
+
+    /// **Aparecer bajo el agua deja a Mario nadando, sin que el tipo diga nada.**
+    ///
+    /// La decisión por agua va **antes** que la del tipo de aparición, y un tipo que no está
+    /// en la tabla no la pisa. Es lo que hace que un comportamiento desconocido deje a Mario
+    /// flotando en vez de de pie dentro del agua.
+    #[test]
+    fn aparecer_bajo_el_agua_deja_a_mario_nadando() {
+        let surfaces = suelo_a(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        let punto = SpawnPointData {
+            pos: (0, 0, 0),
+            yaw: 0,
+            // Un tipo que no está en la tabla: no impone acción.
+            spawn_type: spawn::types::NONE,
+        };
+
+        // Superficie del agua a 500: Mario aparece a 0, muy por debajo del margen.
+        mario.place_at_spawn(&punto, 0, &grid, 500.0);
+        assert_eq!(mario.action, actions::ACT_WATER_IDLE);
+
+        // Y con el agua justo encima de él, no: el margen son cien unidades.
+        mario.place_at_spawn(&punto, 0, &grid, 50.0);
+        assert_eq!(mario.action, actions::ACT_IDLE);
+    }
+
+    /// **El margen de agua se compara con `<=`, no con `<`.**
+    ///
+    /// Justo a cien unidades bajo la superficie ya se nada. Un frontera mal puesta aquí deja
+    /// a Mario de pie dentro del agua durante un frame.
+    #[test]
+    fn el_margen_de_agua_incluye_su_borde() {
+        let surfaces = suelo_a(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        let punto = SpawnPointData {
+            pos: (0, 0, 0),
+            yaw: 0,
+            spawn_type: spawn::types::NONE,
+        };
+
+        // Mario a 0, agua a 100: la diferencia es exactamente el margen.
+        mario.place_at_spawn(&punto, 0, &grid, 100.0);
+        assert_eq!(mario.action, actions::ACT_WATER_IDLE, "el borde cuenta");
+    }
+
+    /// **Salir de una tubería despega a Mario.**
+    ///
+    /// Los 52 de velocidad vertical son lo único que distingue emerger de una tubería de
+    /// aparecer de pie encima de ella.
+    #[test]
+    fn salir_de_una_tuberia_despega() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        let punto = SpawnPointData {
+            pos: (0, 0, 0),
+            yaw: 0,
+            spawn_type: spawn::types::UNKNOWN_03,
+        };
+
+        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+
+        assert_eq!(mario.action, spawn_ids::ACT_EMERGE_FROM_PIPE);
+        assert_eq!(mario.vel.y, 52.0);
+    }
+
+    /// Aparecer girando impone velocidad hacia adelante, no vertical.
+    #[test]
+    fn aparecer_girando_impone_velocidad_hacia_adelante() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        let punto = SpawnPointData {
+            pos: (0, 1000, 0),
+            yaw: 0,
+            spawn_type: spawn::types::SPIN_AIRBORNE,
+        };
+
+        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+
+        assert_eq!(mario.action, spawn_ids::ACT_SPAWN_SPIN_AIRBORNE);
+        assert_eq!(mario.forward_vel, 2.0);
+        assert_eq!(mario.vel.y, 0.0, "girando no se despega");
+    }
+
+    /// **Cruzar una puerta con el bit de vuelta saca a Mario por el otro lado.**
+    ///
+    /// Girar antes de apartarse es lo que lo consigue. Al revés saldría del mismo lado, es
+    /// decir, dentro de la puerta.
+    #[test]
+    fn cruzar_una_puerta_saca_a_mario_por_el_otro_lado() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let punto = SpawnPointData {
+            pos: (0, 0, 0),
+            yaw: 0, // la puerta mira a +Z
+            spawn_type: spawn::types::DOOR_WARP,
+        };
+
+        let mut recto = MarioState::new(Vec3f::ZERO);
+        recto.place_at_spawn(&punto, 0, &grid, -11000.0);
+
+        let mut vuelto = MarioState::new(Vec3f::ZERO);
+        vuelto.place_at_spawn(&punto, spawn::DOOR_ARG_FLIP, &grid, -11000.0);
+
+        assert!(recto.pos.z > 0.0, "sin el bit sale hacia +Z");
+        assert!(vuelto.pos.z < 0.0, "con el bit sale hacia -Z");
+        assert_eq!(recto.action, spawn_ids::ACT_WARP_DOOR_SPAWN);
+
+        // Y el argumento del aviso llega a la acción: es de donde sale ese bit.
+        assert_eq!(vuelto.action_arg, spawn::DOOR_ARG_FLIP);
+    }
+
+    /// **La salud, las monedas y las estrellas sobreviven al aviso.**
+    ///
+    /// Solo se reinician al cargar una partida. Cruzar una puerta con dos sectores de vida
+    /// deja a Mario con dos sectores de vida.
+    #[test]
+    fn la_partida_sobrevive_a_la_aparicion() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.health = 0x300;
+        mario.num_coins = 42;
+        mario.num_stars = 7;
+        mario.num_lives = 2;
+        // Y esto sí se limpia.
+        mario.hurt_counter = 12;
+        mario.invinc_timer = 30;
+
+        let punto = SpawnPointData {
+            pos: (0, 0, 0),
+            yaw: 0,
+            spawn_type: spawn::types::AIRBORNE,
+        };
+        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+
+        assert_eq!(mario.health, 0x300, "la salud no se toca");
+        assert_eq!(mario.num_coins, 42);
+        assert_eq!(mario.num_stars, 7);
+        assert_eq!(mario.num_lives, 2);
+
+        assert_eq!(mario.hurt_counter, 0, "el daño pendiente sí se limpia");
+        assert_eq!(mario.invinc_timer, 0);
+    }
+
+    /// **Sin inicializar, la colocación no hace nada.**
+    ///
+    /// Es el centinela que impide que cargar una partida coloque a Mario dos veces.
+    #[test]
+    fn sin_inicializar_no_se_coloca() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(77.0, 88.0, 99.0));
+        mario.action = spawn_ids::ACT_UNINITIALIZED;
+
+        let punto = SpawnPointData {
+            pos: (1000, 1000, 1000),
+            yaw: 0,
+            spawn_type: spawn::types::AIRBORNE,
+        };
+
+        assert!(!mario.place_at_spawn(&punto, 0, &grid, -11000.0));
+        assert_eq!(mario.pos.x, 77.0, "no debería haberse movido");
+        assert_eq!(mario.action, spawn_ids::ACT_UNINITIALIZED);
+    }
+
+    /// La gorra vuelve a la cabeza y las especiales se pierden.
+    #[test]
+    fn la_gorra_especial_se_pierde_al_aparecer() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.metal_cap = true;
+        mario.cap_on_head = false;
+
+        let punto = SpawnPointData {
+            pos: (0, 0, 0),
+            yaw: 0,
+            spawn_type: spawn::types::AIRBORNE,
+        };
+        mario.place_at_spawn(&punto, 0, &grid, -11000.0);
+
+        assert!(!mario.metal_cap, "la metálica se pierde");
+        assert!(mario.cap_on_head, "y la normal vuelve a la cabeza");
+    }
+
+    /// **Un aviso disparado llega con su nodo, no solo con su operación.**
+    ///
+    /// Al dispararse el aviso se borra; sin el relevo, la capa de nivel no tendría a dónde
+    /// mandar a Mario.
+    #[test]
+    fn el_aviso_disparado_llega_con_su_nodo() {
+        let surfaces = suelo_a(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 0.0, 0.0));
+        mario.warp.trigger(crate::level::warp::WarpOp::StarExit, 3);
+        let frames = mario.warp.timer;
+
+        let entrada = ControllerState::default();
+        for _ in 0..frames {
+            mario.update_inputs(&entrada, Angle(0));
+            mario.step(&grid);
+        }
+
+        let disparado = mario.warp_fired.expect("debería haber disparado");
+        assert_eq!(disparado.op, crate::level::warp::WarpOp::StarExit);
+        assert_eq!(disparado.node, crate::level::warp::WarpNode::Success);
+        assert!(!mario.warp.is_pending(), "y el pendiente queda limpio");
     }
 }
