@@ -235,7 +235,10 @@ mod tests_cableado {
         r.step_simulation(ControllerState::NEUTRAL);
 
         assert!(r.mario.floor.is_some(), "debería haber suelo identificado");
-        assert_eq!(r.mario.floor_normal_y, 1.0, "el suelo de prueba es plano");
+        assert_eq!(
+            r.mario.floor_info.normal_y, 1.0,
+            "el suelo de prueba es plano"
+        );
     }
 
     /// Sin suelo bajo los pies, Mario se queda quieto.

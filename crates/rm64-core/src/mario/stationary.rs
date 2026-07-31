@@ -77,8 +77,8 @@ pub mod ids {
     pub const BRAKING_STOP: u32 = 0x0C00_023D;
     /// Empezando a deslizarse. `include/sm64.h:225`.
     pub const BEGIN_SLIDING: u32 = 0x0000_0050;
-    /// Caminando. `include/sm64.h:214`.
-    pub const WALKING: u32 = 0x0400_0440;
+    /// Caminando. Reexportado desde [`super::super::moving::ids`], su sitio natural.
+    pub use super::super::moving::ids::WALKING;
     /// Puñetazo. `include/sm64.h:409`.
     pub const PUNCHING: u32 = 0x0080_0380;
 }

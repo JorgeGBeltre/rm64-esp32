@@ -60,6 +60,14 @@ pub enum SurfaceType {
     Slippery,
     /// Muy resbaladizo.
     VerySlippery,
+    /// Nada resbaladizo. Trepable, y con él Mario frena antes y acelera menos en pendiente.
+    NotSlippery,
+    /// Frena a Mario: le baja el tope de velocidad al caminar de 32 a 24.
+    ///
+    /// La referencia lo marca como no usado en ningún nivel. Se implementa igual: el coste
+    /// es una constante, y que un tipo de superficie exista pero se comporte como otro es
+    /// justo la clase de diferencia que aparece cuando alguien añade geometría nueva.
+    Slow,
     /// Pared.
     Wall,
     /// Lava.

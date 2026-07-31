@@ -7,6 +7,7 @@
 pub mod air;
 pub mod airborne;
 pub mod jumps;
+pub mod moving;
 pub mod physics;
 pub mod stationary;
 pub mod step;
@@ -78,15 +79,12 @@ pub mod actions {
         STOP_CROUCHING as ACT_STOP_CROUCHING, WALKING as ACT_WALKING,
     };
 
-    // Acciones de Movimiento
-    /// Dar media vuelta.
-    pub const ACT_TURNING_AROUND: u32 = 0x0000_0443;
-    /// Frenar.
-    pub const ACT_BRAKING: u32 = 0x0400_0445;
-    /// Desacelerar.
-    pub const ACT_DECELERATING: u32 = 0x0400_044A;
-    /// Aterrizaje en movimiento.
-    pub const ACT_JUMP_LAND: u32 = 0x0400_0470;
+    // Acciones de movimiento, re-exportadas desde `moving::ids` por lo mismo de siempre.
+    pub use super::moving::ids::{
+        BRAKING as ACT_BRAKING, CROUCH_SLIDE as ACT_CROUCH_SLIDE, DECELERATING as ACT_DECELERATING,
+        FINISH_TURNING_AROUND as ACT_FINISH_TURNING_AROUND, JUMP_LAND as ACT_JUMP_LAND,
+        MOVE_PUNCHING as ACT_MOVE_PUNCHING, TURNING_AROUND as ACT_TURNING_AROUND,
+    };
 
     // -----------------------------------------------------------------------
     // Acciones aéreas.
@@ -170,8 +168,15 @@ pub struct MarioState {
     // -----------------------------------------------------------------------
     /// Suelo bajo Mario.
     pub floor: Option<SurfaceRef>,
-    /// Normal Y del suelo. Escala el avance horizontal en pendientes.
-    pub floor_normal_y: f32,
+    /// Todo lo que el modelo de velocidad necesita del suelo: clase, normal, inclinación
+    /// y rumbo de máxima pendiente.
+    ///
+    /// Va junto y no en campos sueltos porque se deriva **entero** del mismo `FloorHit` en
+    /// un único sitio. Tenerlo repartido invita a que una parte se actualice y otra no.
+    pub floor_info: moving::FloorInfo,
+
+    /// Si el área es de tipo tobogán. Propiedad del nivel, no de la superficie.
+    pub terrain_is_slide: bool,
     /// Última pared tocada. El paso la pone a `None` al empezar cada cuarto.
     pub wall: Option<SurfaceRef>,
     /// Techo sobre Mario.
@@ -200,7 +205,8 @@ impl Default for MarioState {
             floor_height: 0.0,
             health: 0x0800,
             floor: None,
-            floor_normal_y: 1.0,
+            floor_info: moving::FloorInfo::default(),
+            terrain_is_slide: false,
             wall: None,
             ceil: None,
             ceil_height: step::CELL_HEIGHT_LIMIT,
@@ -307,7 +313,7 @@ impl MarioState {
             vel: self.vel,
             face_yaw: self.face_angle.0 .0,
             floor_height: self.floor_height,
-            floor_normal_y: self.floor_normal_y,
+            floor_normal_y: self.floor_info.normal_y,
             floor: self.floor,
             wall: self.wall,
             ceil: self.ceil,
@@ -325,7 +331,7 @@ impl MarioState {
         self.vel = st.vel;
         self.face_angle.0 = Angle(st.face_yaw);
         self.floor_height = st.floor_height;
-        self.floor_normal_y = st.floor_normal_y;
+        self.floor_info.normal_y = st.floor_normal_y;
         self.floor = st.floor;
         self.wall = st.wall;
         self.ceil = st.ceil;
@@ -345,20 +351,43 @@ impl MarioState {
     /// consultan suelo, techo y paredes cuatro veces por frame y escriben la posición ellos
     /// mismos.
     pub fn step(&mut self, grid: &SpatialCollisionGrid) {
-        self.action_timer = self.action_timer.saturating_add(1);
+        // El temporizador de acción NO se incrementa aquí.
+        //
+        // La referencia no tiene un incremento global: lo pone a cero al cambiar de acción y
+        // cada acción lo sube cuando le hace falta. Subirlo aquí daba la misma cuenta pero
+        // dejaba el valor guardado desplazado un frame, y ese valor va al golden trace.
 
         // El suelo se resuelve antes de decidir el grupo: la normal escala el avance en
         // pendientes y el paso de tierra la necesita ya cargada.
         match grid.find_floor(self.pos) {
             Some(hit) => {
                 self.floor_height = hit.height;
-                self.floor_normal_y = hit.normal.y;
                 self.floor = Some(hit.surface);
+
+                // Todo lo derivado del suelo se calcula AQUÍ y solo aquí.
+                //
+                // El rumbo de máxima pendiente sale de las componentes horizontales de la
+                // normal — `atan2s(z, x)`, el mismo orden que en el resto del proyecto — y
+                // la inclinación es su módulo. Cuanto más tumbada la normal, más empuja.
+                self.floor_info = moving::FloorInfo {
+                    class: moving::floor_class(hit.surface_type, self.terrain_is_slide),
+                    normal_y: hit.normal.y,
+                    steepness: libm::sqrtf(
+                        hit.normal.x * hit.normal.x + hit.normal.z * hit.normal.z,
+                    ),
+                    angle: atan2s(hit.normal.z, hit.normal.x),
+                    is_slow: hit.surface_type == crate::collision::SurfaceType::Slow,
+                    terrain_is_slide: self.terrain_is_slide,
+                };
             }
             None => {
                 self.floor_height = step::FLOOR_LOWER_LIMIT;
-                self.floor_normal_y = 0.0;
                 self.floor = None;
+                self.floor_info = moving::FloorInfo {
+                    normal_y: 0.0,
+                    terrain_is_slide: self.terrain_is_slide,
+                    ..moving::FloorInfo::default()
+                };
             }
         }
 
@@ -422,7 +451,7 @@ impl MarioState {
         // tierra, que lo volvería a pegar al suelo y se comería el primer frame del salto.
         let ctx = stationary::StationaryContext {
             input: self.input,
-            floor_normal_y: self.floor_normal_y,
+            floor_normal_y: self.floor_info.normal_y,
             intended_yaw: self.intended_yaw.0,
         };
 
@@ -472,23 +501,91 @@ impl MarioState {
 
     /// Un frame moviéndose por el suelo.
     ///
-    /// El modelo de velocidad sigue siendo provisional — `mario_actions_moving.c` no está
-    /// implementado —, pero el **movimiento** ya lo resuelve `perform_ground_step`, con sus
-    /// cuartos de paso y su colisión de paredes.
+    /// El modelo de velocidad ya es el de la referencia: aceleración que se apaga sola,
+    /// giro con tope, y empuje de la pendiente según la clase del suelo. La multiplicación
+    /// por 0.8 que hacía de marcador de posición ha desaparecido.
     fn step_moving(&mut self, grid: &SpatialCollisionGrid) -> bool {
-        if self.intended_mag == 0.0 {
-            self.forward_vel *= 0.8; // Fricción provisional.
-            if self.forward_vel.abs() < 0.5 {
-                self.set_action(actions::ACT_IDLE);
+        // Los aterrizajes son su propia cadena y su propio modelo de velocidad. No pasan por
+        // las cancelaciones de caminar.
+        if let Some((la, a_press)) = moving::landing_action(self.action) {
+            let ctx = moving::LandingContext {
+                input: self.input,
+                forward_vel: self.forward_vel,
+                face_yaw: self.face_angle.0 .0,
+                wing_cap: false, // La gorra alada aún no existe.
+            };
+            if let Some(next) = moving::common_landing_cancels(
+                la,
+                *a_press,
+                &ctx,
+                &self.floor_info,
+                &mut self.action_timer,
+            ) {
+                self.set_action(next);
                 return true;
             }
-        } else {
-            self.face_angle.0 = self.intended_yaw;
-            self.forward_vel = self.intended_mag;
+
+            let mut mv = self.to_move_state();
+            moving::common_landing_speed(&mut mv, &self.floor_info, self.input);
+            self.apply_move_state(mv);
+
+            let mut st = self.to_step_state();
+            let result = step::perform_ground_step(&mut st, grid);
+            self.apply_step_state(st);
+
+            if result == step::GroundStep::LeftGround {
+                self.set_action(la.off_floor);
+                return true;
+            }
+            return false;
         }
 
-        self.vel.x = self.forward_vel * self.face_angle.0.sin();
-        self.vel.z = self.forward_vel * self.face_angle.0.cos();
+        // Cancelaciones de `act_walking`, en su orden. La primera que coincide gana, igual
+        // que en las cadenas de reposo.
+        if moving::should_begin_sliding(
+            self.input,
+            self.forward_vel,
+            self.floor_info.angle,
+            self.face_angle.0 .0,
+            self.terrain_is_slide,
+        ) {
+            self.set_action(stationary::ids::BEGIN_SLIDING);
+            return true;
+        }
+
+        let has = |f: u16| self.input & f != 0;
+
+        if has(stationary::input_flags::FIRST_PERSON) {
+            self.set_action(moving::braking_action(
+                self.forward_vel,
+                self.floor_info.normal_y,
+            ));
+            return true;
+        }
+        if has(stationary::input_flags::A_PRESSED) {
+            self.set_action(actions::ACT_JUMP);
+            return true;
+        }
+        if has(stationary::input_flags::B_PRESSED) {
+            self.set_action(actions::ACT_MOVE_PUNCHING);
+            return true;
+        }
+        // Darse la vuelta pide el stick atrás **y** ir rápido. Lento, Mario simplemente gira.
+        if moving::analog_stick_held_back(self.intended_yaw.0, self.face_angle.0 .0)
+            && self.forward_vel >= moving::BRAKE_MIN_SPEED
+        {
+            self.set_action(actions::ACT_TURNING_AROUND);
+            return true;
+        }
+
+        let mut mv = self.to_move_state();
+        moving::update_walking_speed(
+            &mut mv,
+            &self.floor_info,
+            self.intended_mag,
+            self.intended_yaw.0,
+        );
+        self.apply_move_state(mv);
 
         let mut st = self.to_step_state();
         let result = step::perform_ground_step(&mut st, grid);
@@ -500,6 +597,27 @@ impl MarioState {
         }
 
         false
+    }
+
+    /// Vuelca el estado a la forma que consume el modelo de velocidad.
+    fn to_move_state(&self) -> moving::MoveState {
+        moving::MoveState {
+            forward_vel: self.forward_vel,
+            face_yaw: self.face_angle.0 .0,
+            slide_vel_x: self.slide_vel_x,
+            slide_vel_z: self.slide_vel_z,
+            slide_yaw: self.face_angle.0 .0,
+            vel: (self.vel.x, self.vel.y, self.vel.z),
+        }
+    }
+
+    /// Recoge lo que el modelo de velocidad escribió.
+    fn apply_move_state(&mut self, mv: moving::MoveState) {
+        self.forward_vel = mv.forward_vel;
+        self.face_angle.0 = Angle(mv.face_yaw);
+        self.slide_vel_x = mv.slide_vel_x;
+        self.slide_vel_z = mv.slide_vel_z;
+        self.vel = Vec3f::new(mv.vel.0, mv.vel.1, mv.vel.2);
     }
 
     /// Un frame en el aire: control, paso de aire, desenlace y gravedad.
@@ -636,7 +754,17 @@ mod tests {
         }
 
         assert_eq!(mario.pos.y, 0.0);
-        assert_eq!(mario.action, actions::ACT_IDLE);
+
+        // Cae en la parada de aterrizaje de caída libre, no directamente en reposo.
+        //
+        // Antes este test esperaba reposo, y pasaba porque no había capa de aterrizaje: el
+        // paso aéreo saltaba a la acción final de una vez. Ahora la cadena es la de la
+        // referencia —caída → aterrizaje → parada de aterrizaje— y se detiene ahí.
+        //
+        // El último salto a reposo depende de que **termine una animación**, y no hay
+        // sistema de animación todavía. Cuando lo haya, este test debería volver a terminar
+        // en reposo; hasta entonces, quedarse aquí es lo correcto.
+        assert_eq!(mario.action, stationary::ids::FREEFALL_LAND_STOP);
     }
 
     #[test]
@@ -864,6 +992,56 @@ mod tests {
             "la gravedad debería haberse aplicado exactamente una vez"
         );
         assert_ne!(mario.vel.y, 20.0, "y no haberse saltado");
+    }
+
+    /// **Caminar ya no usa la fricción provisional.**
+    ///
+    /// El modelo real acelera con un empujón que se apaga solo, así que soltar el stick no
+    /// para a Mario en seco: sigue con la velocidad que llevaba hasta que algo la quita.
+    ///
+    /// La señal de que el marcador de posición se fue: arrancar da exactamente `WALK_ACCEL`,
+    /// no la magnitud del stick. El modelo viejo copiaba `intended_mag` a `forward_vel` de
+    /// golpe, y eso hacía que Mario llegara a velocidad de crucero en un frame.
+    #[test]
+    fn caminar_acelera_en_vez_de_copiar_la_magnitud() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+
+        let stick = ControllerState {
+            stick_y: 80,
+            ..ControllerState::NEUTRAL
+        };
+        // Cámara detrás, para que el stick pida el rumbo que Mario ya tiene.
+        let cam = Angle(i16::MIN);
+
+        mario.update_inputs(&stick, cam);
+        mario.step(&grid);
+
+        assert_eq!(
+            mario.forward_vel,
+            moving::WALK_ACCEL,
+            "el primer frame debería dar el empujón, no la magnitud entera"
+        );
+
+        // Y tras muchos frames se estanca cerca del objetivo, sin dispararse.
+        for _ in 0..200 {
+            mario.update_inputs(&stick, cam);
+            mario.step(&grid);
+        }
+        assert!(
+            mario.forward_vel > 30.0 && mario.forward_vel <= moving::WALK_MAX_TARGET_SPEED + 1.0,
+            "debería estancarse cerca de 32, quedó {}",
+            mario.forward_vel
+        );
     }
 
     /// **Cancelar re-despacha en el mismo frame.**
