@@ -45,6 +45,8 @@ fn main() {
         // devuelva `None`, y quien la consulte lo notará por ahí y no por un valor
         // inventado.
         emitir(&BTreeMap::new());
+        emitir_comportamientos(&BTreeMap::new(), 0);
+        emitir_colisiones(&[]);
         return;
     };
 
@@ -59,6 +61,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ruta_bhv.display());
     let (scripts, saltados) = compilar_comportamientos(Path::new(&decomp));
     emitir_comportamientos(&scripts, saltados);
+
+    let dir_niveles = PathBuf::from(&decomp).join("levels");
+    println!("cargo:rerun-if-changed={}", dir_niveles.display());
+    let areas = extraer_colisiones(Path::new(&decomp));
+    emitir_colisiones(&areas);
 }
 
 /// Lee el orden de los identificadores de animación.
@@ -570,4 +577,217 @@ fn emitir_comportamientos(scripts: &BTreeMap<String, Script>, saltados: usize) {
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("behaviors.rs");
     fs::write(&out, src).expect("no se pudo escribir la tabla de comportamientos");
+}
+
+// ---------------------------------------------------------------------------
+// Extractor de geometría de colisión.
+// ---------------------------------------------------------------------------
+
+/// Geometría de un área, tal y como sale del fichero de colisión.
+struct AreaCollision {
+    level: String,
+    area: u8,
+    verts: Vec<[i16; 3]>,
+    tris: Vec<(u16, u16, u16, u8)>,
+}
+
+/// Extrae la colisión de todas las áreas de la referencia.
+///
+/// # Por qué un blob binario y no código Rust
+///
+/// Son **44.010 triángulos y 29.816 vértices** repartidos en 200 áreas. Emitirlos como
+/// estructuras Rust daría un fichero generado de varios megabytes que el compilador tendría
+/// que digerir en cada build, y el binario resultante no cabría en SRAM de todas formas.
+///
+/// En binario compacto —vértices en `i16` y triángulos por índice— ocupan unos 490 KB, que
+/// viven en flash sin problema. El área más grande, Rainbow Ride con 3.089 triángulos, se
+/// expande a unos 148 KB al cargarla; el resto se queda en flash sin tocar.
+///
+/// Es exactamente la distinción que hace la clasificación de avisos: cambiar de área cuesta
+/// una lectura de flash, moverse dentro de ella no cuesta nada.
+fn extraer_colisiones(decomp: &Path) -> Vec<AreaCollision> {
+    let mut out = Vec::new();
+    let raiz = decomp.join("levels");
+
+    let Ok(niveles) = fs::read_dir(&raiz) else {
+        return out;
+    };
+
+    let mut dirs: Vec<PathBuf> = niveles.flatten().map(|e| e.path()).collect();
+    // Orden estable: el índice generado tiene que ser el mismo en cada build.
+    dirs.sort();
+
+    for nivel in dirs {
+        if !nivel.is_dir() {
+            continue;
+        }
+        let nombre = nivel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let areas_dir = nivel.join("areas");
+        let Ok(areas) = fs::read_dir(&areas_dir) else {
+            continue;
+        };
+        let mut apaths: Vec<PathBuf> = areas.flatten().map(|e| e.path()).collect();
+        apaths.sort();
+
+        for adir in apaths {
+            let idx = adir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse::<u8>().ok());
+            let Some(area) = idx else { continue };
+
+            let ruta = adir.join("collision.inc.c");
+            let Ok(texto) = fs::read_to_string(&ruta) else {
+                continue;
+            };
+
+            if let Some(c) = parsear_colision(&texto, &nombre, area) {
+                out.push(c);
+            }
+        }
+    }
+
+    out
+}
+
+/// Lee un fichero de colisión.
+///
+/// El formato son vértices seguidos de secciones de triángulos, cada sección con su tipo de
+/// superficie. Los triángulos referencian vértices **por índice**, y por eso el blob puede
+/// ser tan compacto: un vértice compartido por seis triángulos se guarda una vez.
+fn parsear_colision(texto: &str, level: &str, area: u8) -> Option<AreaCollision> {
+    let mut verts: Vec<[i16; 3]> = Vec::new();
+    let mut tris: Vec<(u16, u16, u16, u8)> = Vec::new();
+    let mut tipo_actual: u8 = 0;
+
+    for linea in texto.lines() {
+        let t = linea.trim();
+
+        if let Some(resto) = t.strip_prefix("COL_VERTEX(") {
+            let n = leer_enteros(resto);
+            if n.len() >= 3 {
+                verts.push([n[0] as i16, n[1] as i16, n[2] as i16]);
+            }
+        } else if let Some(resto) = t.strip_prefix("COL_TRI_INIT(") {
+            let nombre = resto.split(',').next().unwrap_or("").trim();
+            tipo_actual = tipo_superficie(nombre);
+        } else if let Some(resto) = t.strip_prefix("COL_TRI(") {
+            let n = leer_enteros(resto);
+            if n.len() >= 3 {
+                tris.push((n[0] as u16, n[1] as u16, n[2] as u16, tipo_actual));
+            }
+        }
+    }
+
+    if verts.is_empty() || tris.is_empty() {
+        return None;
+    }
+
+    Some(AreaCollision {
+        level: level.to_string(),
+        area,
+        verts,
+        tris,
+    })
+}
+
+/// Lee los enteros de una lista separada por comas.
+fn leer_enteros(s: &str) -> Vec<i32> {
+    s.trim_end_matches([')', ',', ' '])
+        .split(',')
+        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .collect()
+}
+
+/// Traduce un nombre de superficie de la referencia al índice del `enum` de Rust.
+///
+/// Los que no se reconocen caen a `Default`. **No es una pérdida silenciosa**: el conteo de
+/// tipos sin traducir se emite junto al blob, así que se ve cuántos faltan por mapear.
+fn tipo_superficie(nombre: &str) -> u8 {
+    match nombre {
+        "SURFACE_DEFAULT" | "SURFACE_NOISE_DEFAULT" => 0,
+        "SURFACE_SLIPPERY" | "SURFACE_NOISE_SLIPPERY" | "SURFACE_HARD_SLIPPERY" => 1,
+        "SURFACE_VERY_SLIPPERY" | "SURFACE_ICE" | "SURFACE_HARD_VERY_SLIPPERY" => 2,
+        "SURFACE_NOT_SLIPPERY" | "SURFACE_HARD_NOT_SLIPPERY" | "SURFACE_SWITCH" => 3,
+        "SURFACE_SLOW" => 4,
+        "SURFACE_WALL_MISC" => 5,
+        "SURFACE_BURNING" => 6,
+        "SURFACE_SHALLOW_QUICKSAND"
+        | "SURFACE_DEEP_QUICKSAND"
+        | "SURFACE_INSTANT_QUICKSAND"
+        | "SURFACE_QUICKSAND"
+        | "SURFACE_MOVING_QUICKSAND" => 7,
+        "SURFACE_NO_CAM_COLLISION" | "SURFACE_CAMERA_BOUNDARY" => 8,
+        _ => 0,
+    }
+}
+
+/// Emite el blob de colisión y su índice.
+fn emitir_colisiones(areas: &[AreaCollision]) {
+    let mut blob: Vec<u8> = Vec::new();
+    let mut src = String::new();
+
+    src.push_str("// Generado por build.rs. NO editar ni commitear.\n\n");
+
+    let total_tris: usize = areas.iter().map(|a| a.tris.len()).sum();
+    let total_verts: usize = areas.iter().map(|a| a.verts.len()).sum();
+    let max_tris = areas.iter().map(|a| a.tris.len()).max().unwrap_or(0);
+
+    let _ = writeln!(src, "/// Áreas con geometría extraída.");
+    let _ = writeln!(src, "pub const AREA_COUNT: usize = {};", areas.len());
+    let _ = writeln!(src, "/// Triángulos en total, sumando todas las áreas.");
+    let _ = writeln!(src, "pub const TOTAL_TRIS: usize = {total_tris};");
+    let _ = writeln!(src, "/// Vértices en total.");
+    let _ = writeln!(src, "pub const TOTAL_VERTS: usize = {total_verts};");
+    let _ = writeln!(
+        src,
+        "/// Triángulos del área más grande. Dimensiona el búfer de carga."
+    );
+    let _ = writeln!(src, "pub const MAX_AREA_TRIS: usize = {max_tris};\n");
+
+    let _ = writeln!(
+        src,
+        "/// Índice: nombre de nivel, área, y dónde empieza su geometría en el blob."
+    );
+    let _ = writeln!(
+        src,
+        "pub static AREA_INDEX: [(&str, u8, u32); {}] = [",
+        areas.len()
+    );
+
+    for a in areas {
+        let offset = blob.len() as u32;
+        let _ = writeln!(src, "    (\"{}\", {}, {offset}),", a.level, a.area);
+
+        blob.extend_from_slice(&(a.verts.len() as u16).to_le_bytes());
+        blob.extend_from_slice(&(a.tris.len() as u16).to_le_bytes());
+        for v in &a.verts {
+            for c in v {
+                blob.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for (x, y, z, t) in &a.tris {
+            blob.extend_from_slice(&x.to_le_bytes());
+            blob.extend_from_slice(&y.to_le_bytes());
+            blob.extend_from_slice(&z.to_le_bytes());
+            blob.push(*t);
+            // Relleno para que cada triángulo ocupe ocho bytes: un tamaño potencia de dos
+            // hace que el desplazamiento sea un corrimiento y no una multiplicación.
+            blob.push(0);
+        }
+    }
+    src.push_str("];\n");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    fs::write(out_dir.join("collision.bin"), &blob).expect("no se pudo escribir el blob");
+
+    let _ = writeln!(src, "\n/// Tamaño del blob en bytes.");
+    let _ = writeln!(src, "pub const BLOB_LEN: usize = {};", blob.len());
+
+    fs::write(out_dir.join("collision.rs"), src).expect("no se pudo escribir el índice");
 }

@@ -32,6 +32,20 @@ pub struct TraceWriter<W: Write> {
 }
 
 impl<W: Write> TraceWriter<W> {
+    /// Crea el escritor anotando de qué escena salió el trace.
+    ///
+    /// **La escena va escrita dentro del fichero.** Una misma secuencia de entrada corrida
+    /// en dos escenarios da dos traces distintos y los dos parecen correctos; sin esta línea,
+    /// regenerar un trace con la escena equivocada produce un fichero plausible y falso, y el
+    /// diff sale lleno de divergencias que no son de física. Con ella, la primera línea del
+    /// diff dice cuál fue el error.
+    ///
+    /// Va como comentario `#`, que el comparador ya salta.
+    pub fn with_scene(mut out: W, escena: &str) -> io::Result<Self> {
+        writeln!(out, "# escena: {escena}")?;
+        Self::new(out)
+    }
+
     /// Crea el escritor y emite la fila de cabecera.
     pub fn new(mut out: W) -> io::Result<Self> {
         let mut first = true;
@@ -87,6 +101,28 @@ pub fn trace_to_bytes(frames: &[TraceFrame]) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use rm64_math::Vec3f;
+
+    /// **La escena queda anotada en el fichero.**
+    ///
+    /// Sin ella, regenerar un trace con la escena equivocada da un fichero plausible: los
+    /// frames salen todos, los números están bien formados, y solo el contenido está mal.
+    #[test]
+    fn la_escena_queda_escrita_en_el_trace() {
+        let mut buf = Vec::new();
+        let w = TraceWriter::with_scene(&mut buf, "enemigos").expect("cabecera");
+        w.finish().expect("cierre");
+
+        let text = String::from_utf8(buf).expect("utf8");
+        let primera = text.lines().next().expect("hay primera linea");
+
+        assert_eq!(primera, "# escena: enemigos");
+        // Y la cabecera de campos sigue estando, justo detrás.
+        assert!(text
+            .lines()
+            .nth(1)
+            .expect("hay cabecera")
+            .starts_with("frame,"));
+    }
 
     #[test]
     fn la_cabecera_lleva_todos_los_campos() {

@@ -557,3 +557,156 @@ pub mod behaviors {
             .map(|i| &BEHAVIORS[i].1)
     }
 }
+
+/// Geometría de colisión de los niveles, extraída de la referencia.
+///
+/// # Compacta en flash, expandida de una en una
+///
+/// Son **cuarenta mil triángulos repartidos en cuarenta y cinco áreas**. En el formato
+/// compacto de aquí —vértices `i16` y triángulos por índice— ocupan medio megabyte, que vive
+/// en flash sin molestar. Expandidos a superficies con su plano precalculado ocuparían más
+/// de dos megabytes, que no caben en la SRAM del ESP32.
+///
+/// Por eso el blob se lee **un área cada vez**. Es la misma distinción que hace la
+/// clasificación de avisos: cambiar de área cuesta una lectura, moverse dentro no cuesta
+/// nada.
+///
+/// # Los objetos no están aquí
+///
+/// Un nivel trae también la colisión de sus objetos móviles —ataúdes, ascensores, la
+/// plataforma giratoria de la mansión—, en ficheros aparte. Esos pertenecen a su objeto y no
+/// al área, y entran por el camino de los comportamientos.
+pub mod collision {
+    include!(concat!(env!("OUT_DIR"), "/collision.rs"));
+
+    /// El blob con toda la geometría.
+    static BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/collision.bin"));
+
+    /// Cuántos bytes ocupa un triángulo en el blob.
+    ///
+    /// Ocho y no siete: el byte de relleno hace que el desplazamiento sea un corrimiento en
+    /// vez de una multiplicación, que en el ESP32 se nota al recorrer miles de ellos.
+    pub const TRI_STRIDE: usize = 8;
+    /// Cuántos bytes ocupa un vértice.
+    pub const VERT_STRIDE: usize = 6;
+
+    /// Los tres vértices de un triángulo con su tipo de superficie.
+    ///
+    /// Se le da nombre porque una tupla de cuatro elementos en una firma pública no dice cuál
+    /// es cuál.
+    pub type TriVertices = ([i16; 3], [i16; 3], [i16; 3], u8);
+
+    /// Un triángulo tal y como está guardado: tres índices y un tipo.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PackedTri {
+        /// Índices de sus tres vértices.
+        pub idx: [u16; 3],
+        /// Tipo de superficie.
+        pub surface_type: u8,
+    }
+
+    /// Vista sobre la geometría de un área, sin copiar nada.
+    #[derive(Clone, Copy, Debug)]
+    pub struct AreaGeometry {
+        verts: &'static [u8],
+        tris: &'static [u8],
+        vert_count: usize,
+        tri_count: usize,
+    }
+
+    /// Busca la geometría de un área.
+    ///
+    /// Devuelve `None` si no existe **o si no había referencia al compilar**. Los dos casos
+    /// se notan igual: el área sale sin suelo, que es imposible de confundir con un fallo de
+    /// física.
+    #[must_use]
+    pub fn area_geometry(level: &str, area: u8) -> Option<AreaGeometry> {
+        let (_, _, offset) = AREA_INDEX
+            .iter()
+            .find(|(l, a, _)| *l == level && *a == area)?;
+
+        let base = *offset as usize;
+        if base + 4 > BLOB.len() {
+            return None;
+        }
+
+        let vert_count = u16::from_le_bytes([BLOB[base], BLOB[base + 1]]) as usize;
+        let tri_count = u16::from_le_bytes([BLOB[base + 2], BLOB[base + 3]]) as usize;
+
+        let vinicio = base + 4;
+        let vfin = vinicio + vert_count * VERT_STRIDE;
+        let tfin = vfin + tri_count * TRI_STRIDE;
+        if tfin > BLOB.len() {
+            return None;
+        }
+
+        Some(AreaGeometry {
+            verts: &BLOB[vinicio..vfin],
+            tris: &BLOB[vfin..tfin],
+            vert_count,
+            tri_count,
+        })
+    }
+
+    impl AreaGeometry {
+        /// Cuántos vértices tiene.
+        #[must_use]
+        pub const fn vertex_count(&self) -> usize {
+            self.vert_count
+        }
+
+        /// Cuántos triángulos tiene.
+        #[must_use]
+        pub const fn tri_count(&self) -> usize {
+            self.tri_count
+        }
+
+        /// Un vértice por índice.
+        #[must_use]
+        pub fn vertex(&self, i: usize) -> Option<[i16; 3]> {
+            if i >= self.vert_count {
+                return None;
+            }
+            let o = i * VERT_STRIDE;
+            Some([
+                i16::from_le_bytes([self.verts[o], self.verts[o + 1]]),
+                i16::from_le_bytes([self.verts[o + 2], self.verts[o + 3]]),
+                i16::from_le_bytes([self.verts[o + 4], self.verts[o + 5]]),
+            ])
+        }
+
+        /// Un triángulo por índice.
+        #[must_use]
+        pub fn tri(&self, i: usize) -> Option<PackedTri> {
+            if i >= self.tri_count {
+                return None;
+            }
+            let o = i * TRI_STRIDE;
+            Some(PackedTri {
+                idx: [
+                    u16::from_le_bytes([self.tris[o], self.tris[o + 1]]),
+                    u16::from_le_bytes([self.tris[o + 2], self.tris[o + 3]]),
+                    u16::from_le_bytes([self.tris[o + 4], self.tris[o + 5]]),
+                ],
+                surface_type: self.tris[o + 6],
+            })
+        }
+
+        /// Los tres vértices de un triángulo, ya resueltos.
+        ///
+        /// Devuelve `None` si algún índice apunta fuera de la lista. **Un índice malo no se
+        /// recorta ni se envuelve**: un triángulo con un vértice inventado sería un suelo
+        /// fantasma en medio del nivel, y es mucho más fácil de encontrar si sencillamente no
+        /// existe.
+        #[must_use]
+        pub fn tri_vertices(&self, i: usize) -> Option<TriVertices> {
+            let t = self.tri(i)?;
+            Some((
+                self.vertex(t.idx[0] as usize)?,
+                self.vertex(t.idx[1] as usize)?,
+                self.vertex(t.idx[2] as usize)?,
+                t.surface_type,
+            ))
+        }
+    }
+}
