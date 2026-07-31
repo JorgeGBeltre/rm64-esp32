@@ -3,7 +3,11 @@
 //! Reimplementación en `no_std` conformada a ADR-024 (120 estrellas en NVS Flash del ESP32-S3).
 
 pub mod journal;
+pub mod session;
 pub mod store;
+
+pub use session::SaveSession;
+pub use store::SaveReport;
 
 use bytemuck::{Pod, Zeroable};
 

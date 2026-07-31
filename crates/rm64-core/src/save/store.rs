@@ -92,7 +92,9 @@ pub fn save<S: SaveStorage>(store: &mut S, file: &SaveFile) -> Result<SaveReport
     let mut sector = [journal::ERASED; SECTOR_SIZE];
     store.read_sector(&mut sector)?;
 
-    let bytes = journal::encode(file);
+    // La generación se saca del sector ANTES de tocar nada: si se leyera después del borrado,
+    // la cuenta se habría ido con él y el registro nuevo empataría con los supervivientes.
+    let bytes = journal::encode(file, journal::next_seq(&sector));
 
     match journal::plan_write(&sector) {
         WritePlan::Append { offset } => {
@@ -109,29 +111,52 @@ pub fn save<S: SaveStorage>(store: &mut S, file: &SaveFile) -> Result<SaveReport
     }
 }
 
+/// Una flash de mentira para las pruebas de todo el módulo `save`.
+///
+/// **Vive aquí y no dentro de un `mod tests`** porque las pruebas de [`super::session`]
+/// necesitan exactamente la misma: dos copias se separarían con el tiempo, y la que se quedara
+/// atrás dejaría pasar código que en la placa no funciona.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod prueba {
+    use super::{journal, SaveStorage, SECTOR_SIZE};
 
     /// Una flash de mentira que cumple las dos promesas de la de verdad.
     ///
     /// **Escribir solo baja bits**, como el hardware. Una que sobrescribiera sin más dejaría
     /// pasar código que en la placa no funcionaría.
-    struct FlashFalsa {
+    pub(crate) struct FlashFalsa {
         sector: [u8; SECTOR_SIZE],
         /// Cuántas veces se ha borrado. Es lo que se quiere mantener bajo.
         borrados: u32,
+        /// Cuántas veces se ha escrito un registro.
+        escrituras: u32,
         /// Si la próxima escritura debe cortarse a la mitad.
         cortar_en: Option<usize>,
     }
 
     impl FlashFalsa {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 sector: [journal::ERASED; SECTOR_SIZE],
                 borrados: 0,
+                escrituras: 0,
                 cortar_en: None,
             }
+        }
+
+        /// Cuántos borrados de sector lleva. Es el número que el cuaderno existe para bajar.
+        pub(crate) const fn borrados(&self) -> u32 {
+            self.borrados
+        }
+
+        /// Cuántos registros se han escrito.
+        pub(crate) const fn escrituras(&self) -> u32 {
+            self.escrituras
+        }
+
+        /// Corta la próxima escritura tras `n` bytes, como un corte de corriente.
+        pub(crate) const fn cortar_en(&mut self, n: usize) {
+            self.cortar_en = Some(n);
         }
     }
 
@@ -150,6 +175,7 @@ mod tests {
         }
 
         fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ()> {
+            self.escrituras += 1;
             let hasta = self.cortar_en.take().unwrap_or(bytes.len());
             for (i, &b) in bytes.iter().take(hasta).enumerate() {
                 // La flash solo baja bits.
@@ -161,6 +187,12 @@ mod tests {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prueba::FlashFalsa;
+    use super::*;
 
     /// **Una partida guardada se vuelve a cargar igual.**
     #[test]
@@ -202,7 +234,7 @@ mod tests {
             assert_eq!(r, SaveReport::Appended { slot: i });
         }
 
-        assert_eq!(flash.borrados, 0, "todavía ninguno");
+        assert_eq!(flash.borrados(), 0, "todavía ninguno");
 
         // El sesenta y cinco sí borra.
         partida.course_coin_scores[0] = 99;
@@ -210,7 +242,7 @@ mod tests {
             save(&mut flash, &partida).expect("guarda"),
             SaveReport::Rewrote
         );
-        assert_eq!(flash.borrados, 1);
+        assert_eq!(flash.borrados(), 1);
 
         // Y la partida sigue ahí.
         let cargada = load(&mut flash).expect("lee").expect("hay partida");
@@ -231,7 +263,7 @@ mod tests {
         // Y ahora se va la corriente a mitad de escribir la siguiente.
         let mut siguiente = buena;
         siguiente.collect_star(1, 0);
-        flash.cortar_en = Some(20);
+        flash.cortar_en(20);
         assert!(save(&mut flash, &siguiente).is_err(), "se cortó");
 
         let cargada = load(&mut flash).expect("lee").expect("queda la buena");
@@ -251,7 +283,7 @@ mod tests {
             save(&mut flash, &partida).expect("guarda");
         }
 
-        assert_eq!(flash.borrados, 0);
+        assert_eq!(flash.borrados(), 0);
     }
 
     /// **Tras borrar, el cuaderno vuelve a llenarse desde el principio.**
@@ -271,6 +303,6 @@ mod tests {
             save(&mut flash, &partida).expect("guarda"),
             SaveReport::Appended { slot: 1 }
         );
-        assert_eq!(flash.borrados, 1, "y no vuelve a borrar");
+        assert_eq!(flash.borrados(), 1, "y no vuelve a borrar");
     }
 }

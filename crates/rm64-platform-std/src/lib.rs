@@ -40,8 +40,10 @@
 
 pub mod replay;
 pub mod runner;
+pub mod save_disk;
 pub mod trace;
 
 pub use replay::{ReplayError, ReplayInput};
 pub use runner::{HostRunner, FRAME_RATE_HZ};
+pub use save_disk::DiskFlash;
 pub use trace::{trace_to_bytes, TraceWriter};
