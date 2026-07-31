@@ -7,6 +7,7 @@
 pub mod air;
 pub mod airborne;
 pub mod animation;
+pub mod death;
 pub mod health;
 pub mod holding;
 pub mod interaction;
@@ -184,6 +185,12 @@ pub struct MarioState {
     /// con objeto de lo que estuviera haciendo, y soltándolo vuelve a la normal.
     pub held: Option<holding::Carry>,
 
+    /// Si la muerte ya pidió el aviso de nivel.
+    ///
+    /// El aviso lo consume la capa de nivel, que aún no existe. Guardarlo como bandera hace
+    /// que la muerte sea observable en un golden trace en vez de perderse en una llamada.
+    pub death_warp_pending: bool,
+
     /// Si Mario lleva la gorra normal en la cabeza. Amortigua el daño a la mitad.
     pub cap_on_head: bool,
 
@@ -284,6 +291,7 @@ impl Default for MarioState {
             stick_x: 0.0,
             stick_y: 0.0,
             held: None,
+            death_warp_pending: false,
             cap_on_head: true,
             metal_cap: false,
             swim_strength: water::SwimStrength::default(),
@@ -751,6 +759,15 @@ impl MarioState {
         // mutuamente, y confía en que no ocurra. Aquí no se puede confiar: un cuelgue en el
         // ESP32 es un reinicio por watchdog. El límite corta el ciclo y deja a Mario en una
         // acción válida, que es degradar en vez de morir.
+        // Las muertes se despachan aparte. No tienen grupo propio y su lógica es la misma
+        // para todas —animación y frame de aviso—, así que no encajan en ninguna rama del
+        // despacho normal. Y una vez muerto, Mario no vuelve: no entra en el bucle.
+        if death::death_action(self.action).is_some() {
+            self.step_death();
+            self.update_health();
+            return;
+        }
+
         let mut vueltas = 0_u8;
         while self.dispatch_action(grid) {
             vueltas += 1;
@@ -767,6 +784,30 @@ impl MarioState {
         if self.invinc_timer > 0 {
             self.invinc_timer -= 1;
         }
+    }
+
+    /// Un frame de muerte.
+    ///
+    /// Equivalente a `common_death_handler`. Reproduce la animación, para a Mario y lo pega
+    /// al suelo, y marca el aviso de nivel en el frame exacto.
+    ///
+    /// **Mario no se mueve durante su muerte**: ni gravedad ni paso. La referencia lo fija a
+    /// la altura del suelo cada frame, así que una muerte sobre una plataforma que se mueva
+    /// lo deja flotando donde estaba.
+    fn step_death(&mut self) {
+        let Some(cfg) = death::death_action(self.action) else {
+            return;
+        };
+
+        let frame = self.set_animation(cfg.anim).unwrap_or(0);
+
+        if death::triggers_death_warp(cfg, frame) {
+            self.death_warp_pending = true;
+        }
+
+        self.forward_vel = 0.0;
+        self.vel = Vec3f::ZERO;
+        self.pos.y = self.floor_height;
     }
 
     /// Aplica un frame de salud.
@@ -2811,5 +2852,137 @@ mod tests {
             mario.pos.y, 0.0,
             "y el paso de caminar debería haberse ejecutado ya, en este mismo frame"
         );
+    }
+
+    /// **Quedarse sin salud durante un retroceso lleva a la muerte que toca.**
+    ///
+    /// Cada variante fuerte tiene la suya: boca arriba o boca abajo segun por donde saliera
+    /// despedido.
+    #[test]
+    fn quedarse_sin_salud_lleva_a_su_muerte() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Salud justo por encima del minimo y dano pendiente que la hunde: es como se
+        // muere de verdad, drenando, y no fijando la salud a mano.
+        //
+        // Primero lo escribi con la salud exactamente en el minimo y no moria: la
+        // comprobacion es «menor que», no «menor o igual».
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.health = health::MIN_ALIVE_HEALTH + health::HEALTH_PER_COUNTER;
+        mario.hurt_counter = 4;
+        mario.set_action(knockback::ids::HARD_BACKWARD_GROUND_KB);
+
+        for _ in 0..10 {
+            mario.step(&grid);
+            if death::death_action(mario.action).is_some() {
+                break;
+            }
+        }
+
+        assert_eq!(
+            mario.action,
+            death::ids::DEATH_ON_BACK,
+            "el retroceso hacia atras muere boca arriba"
+        );
+    }
+
+    /// **Muerto, Mario no se mueve.**
+    ///
+    /// Ni gravedad ni paso: la referencia lo pega al suelo cada frame.
+    #[test]
+    fn muerto_mario_no_se_mueve() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(death::ids::STANDING_DEATH);
+        mario.forward_vel = 30.0;
+        mario.vel = Vec3f::new(10.0, 20.0, 10.0);
+
+        let antes = mario.pos;
+        for _ in 0..20 {
+            mario.step(&grid);
+        }
+
+        assert_eq!(mario.pos, antes, "no deberia moverse");
+        assert_eq!(mario.forward_vel, 0.0);
+        assert_eq!(mario.vel, Vec3f::ZERO);
+    }
+
+    /// **El aviso de nivel salta en el frame que dice la tabla.**
+    ///
+    /// Es lo que conecta la muerte con el reinicio del nivel, y se guarda como bandera para
+    /// que sea observable en un golden trace.
+    #[test]
+    fn el_aviso_de_muerte_salta_en_su_frame() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let cfg = death::death_action(death::ids::DEATH_ON_STOMACH).expect("esta en la tabla");
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(death::ids::DEATH_ON_STOMACH);
+
+        let mut frames = 0;
+        for _ in 0..200 {
+            mario.step(&grid);
+            frames += 1;
+            if mario.death_warp_pending {
+                break;
+            }
+        }
+
+        assert!(mario.death_warp_pending, "deberia haber avisado");
+        assert_eq!(
+            frames,
+            i32::from(cfg.warp_frame) + 1,
+            "y en el frame que dice su tabla"
+        );
+    }
+
+    /// **Muriendose, la salud ya no se mueve ni curando.**
+    ///
+    /// Es lo que impide revertir una muerte cogiendo una moneda.
+    #[test]
+    fn muriendose_curar_ya_no_sirve() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(death::ids::STANDING_DEATH);
+        mario.health = health::DYING_HEALTH;
+        mario.heal_counter = 20;
+
+        for _ in 0..30 {
+            mario.step(&grid);
+        }
+
+        assert_eq!(mario.health, health::DYING_HEALTH, "congelada");
+        assert_eq!(mario.heal_counter, 20, "y el contador ni se gasta");
     }
 }
