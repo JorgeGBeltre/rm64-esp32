@@ -161,6 +161,39 @@ impl Default for ObjectPool {
 }
 
 impl ObjectPool {
+    /// Le pide a la puerta activa que se abra.
+    ///
+    /// **A la primera que encuentre.** Mario solo puede estar cruzando una, y la referencia se
+    /// la pasa por referencia directa; aquí, sin punteros, se busca. Si hubiera dos puertas y
+    /// se abriera la que no toca, se vería enseguida: Mario se quedaría esperando a la suya.
+    pub fn request_door_open(&mut self, flag: u32) {
+        for obj in &mut self.objects {
+            if !obj.active {
+                continue;
+            }
+            if let ObjectState::Door { ref mut state, .. } = obj.state {
+                state.interact_status |= flag;
+                return;
+            }
+        }
+    }
+
+    /// En qué acción está la puerta activa.
+    ///
+    /// Cero —cerrada— si no hay ninguna, que es lo que hace que Mario salga de la escena de
+    /// aparición en cuanto puede en vez de esperar para siempre.
+    #[must_use]
+    pub fn door_action(&self) -> u8 {
+        for obj in &self.objects {
+            if !obj.active {
+                continue;
+            }
+            if let ObjectState::Door { state, .. } = obj.state {
+                return state.action;
+            }
+        }
+        door::ACTION_CLOSED
+    }
     /// Crea un pool de objetos vacío.
     #[must_use]
     pub fn new() -> Self {

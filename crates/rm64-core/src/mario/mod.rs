@@ -16,6 +16,7 @@ pub mod jumps;
 pub mod knockback;
 pub mod moving;
 pub mod physics;
+pub mod requests;
 pub mod sliding;
 pub mod stationary;
 pub mod step;
@@ -284,13 +285,11 @@ pub struct MarioState {
     /// estado intermedio salga en el golden trace.
     pub warp: crate::level::warp::DelayedWarp,
 
-    /// El aviso que acaba de dispararse, esperando a que alguien lo sirva.
+    /// Lo que Mario le pide al mundo y no puede hacer él.
     ///
-    /// Existe porque **quien cuenta los frames y quien conoce los destinos son capas
-    /// distintas**: el temporizador vive con Mario y los nodos con el área. Al llegar a cero
-    /// el aviso se borra de `warp`, y sin este relevo el nodo se perdería antes de que la
-    /// capa de nivel pudiera mirarlo.
-    pub warp_fired: Option<crate::level::warp::DelayedWarp>,
+    /// Ver [`requests::Requests`]: **una nota y no cinco campos sueltos**, para que haya un
+    /// solo sitio donde se vacía y añadir una petición nueva no dependa de acordarse.
+    pub requests: requests::Requests,
 
     /// Vidas restantes. Morir sin ninguna termina la partida.
     pub num_lives: i8,
@@ -318,12 +317,6 @@ pub struct MarioState {
     /// de fuera la escribe y la acción la espera.
     pub save_option: crate::level::menu::MenuOption,
 
-    /// Lo que Mario le pide a la puerta que está cruzando.
-    ///
-    /// Va como petición porque **Mario no tiene los objetos**: lo escribe la escena de
-    /// aparición y lo recoge la capa que mueve la puerta, igual que el aviso de nivel.
-    pub door_open_request: Option<u32>,
-
     /// Dónde está y hacia dónde mira la puerta que Mario está cruzando.
     ///
     /// La acción de cruzar le reescribe a Mario el rumbo y las coordenadas horizontales desde
@@ -343,17 +336,6 @@ pub struct MarioState {
     /// La escena le reescribe la posición desde aquí cada frame: la animación lo balancea
     /// sobre el sitio en vez de desplazarlo.
     pub star_door_anchor: (f32, f32),
-
-    /// Bandera de partida que una puerta acaba de desbloquear.
-    ///
-    /// Otro relevo hacia quien tiene el fichero, como el aviso o el menú de guardar.
-    pub door_unlock_flag: Option<u32>,
-
-    /// Llave que se gasta al abrir una puerta con llave.
-    ///
-    /// **Abrirla la consume**: no basta con marcar la puerta. Sin esto, una llave abriría las
-    /// dos puertas.
-    pub key_spent: Option<u32>,
 
     /// El byte de parámetros de la puerta que Mario está usando.
     ///
@@ -401,11 +383,6 @@ pub struct MarioState {
     /// Lo ponen y lo quitan las escenas. En la referencia es un bit de una global; aquí basta
     /// con el bit que esas escenas tocan, porque no tocan ningún otro.
     pub time_stop: bool,
-
-    /// Lo que la escena de salida le pide a quien tenga el fichero de partida.
-    ///
-    /// Mismo relevo que [`MarioState::warp_fired`]: Mario no tiene el fichero.
-    pub save_request: Option<crate::level::menu::SaveRequest>,
 
     /// Si el curso del que se sale es uno de los dos de Bowser con llave.
     ///
@@ -514,19 +491,16 @@ impl Default for MarioState {
             stick_y: 0.0,
             held: None,
             warp: crate::level::warp::DelayedWarp::default(),
-            warp_fired: None,
+            requests: requests::Requests::default(),
             num_lives: 4,
             cap_on_head: true,
             cap_in_hand: false,
             prev_num_stars_for_dialog: 0,
             save_option: crate::level::menu::MenuOption::None,
-            door_open_request: None,
             used_door: None,
             star_door_step_x: 0.0,
             star_door_step_z: 0.0,
             star_door_anchor: (0.0, 0.0),
-            door_unlock_flag: None,
-            key_spent: None,
             used_door_param: 0,
             used_obj_action: 0,
             dialog_id: crate::dialog::DIALOG_NONE,
@@ -534,7 +508,6 @@ impl Default for MarioState {
             never_entered_castle: false,
             in_castle: false,
             time_stop: false,
-            save_request: None,
             exiting_bowser_course: false,
             metal_cap: false,
             swim_strength: water::SwimStrength::default(),
@@ -1010,7 +983,7 @@ impl MarioState {
         if death::death_action(self.action).is_some() {
             self.step_death();
             self.update_health();
-            self.warp_fired = self.warp.tick();
+            self.requests.warp = self.warp.tick();
             return;
         }
 
@@ -1026,7 +999,7 @@ impl MarioState {
         // referencia. Es lo que gasta los contadores de daño y curación: sin esto un golpe
         // subía el contador y nadie lo bajaba nunca.
         self.update_health();
-        self.warp_fired = self.warp.tick();
+        self.requests.warp = self.warp.tick();
 
         if self.invinc_timer > 0 {
             self.invinc_timer -= 1;
@@ -1496,7 +1469,7 @@ impl MarioState {
         if self.action_timer == 0 {
             // La bandera se le escribe a la puerta en el primer frame, y es apertura entera:
             // la de media apertura es la de aparecer al otro lado, no la de cruzar.
-            self.door_open_request = Some(if tirando {
+            self.requests.door_open = Some(if tirando {
                 objects::door::flags::OPEN_PULL
             } else {
                 objects::door::flags::OPEN_PUSH
@@ -1572,7 +1545,7 @@ impl MarioState {
         });
 
         if previo == 0 {
-            self.door_open_request = Some(objects::door::flags::OPEN_PULL);
+            self.requests.door_open = Some(objects::door::flags::OPEN_PULL);
 
             let mut objetivo = puerta.yaw.wrapping_add(STAR_DOOR_APPROACH_ANGLE);
             if self.action_arg & objects::door_interact::arg::PUSH != 0 {
@@ -1658,7 +1631,7 @@ impl MarioState {
             }
             _ => {
                 if self.is_anim_at_end() {
-                    self.door_unlock_flag = Some(save_flags);
+                    self.requests.set_save_flags(save_flags);
                     self.set_action(cutscene::exits::ACT_READING_AUTOMATIC_DIALOG);
                     self.action_arg = u32::from(STAR_DOOR_DIALOG);
                 }
@@ -1718,16 +1691,17 @@ impl MarioState {
         if self.is_anim_at_end() {
             // El número de la puerta decide qué se graba y **qué llave se gasta**: abrirla
             // consume la llave, no solo marca la puerta.
-            self.door_unlock_flag = Some(if self.used_door_param == 1 {
+            self.requests.set_save_flags(if self.used_door_param == 1 {
                 objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR
             } else {
                 objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR
             });
-            self.key_spent = Some(if self.used_door_param == 1 {
-                objects::door_interact::save_flags::HAVE_KEY_2
-            } else {
-                objects::door_interact::save_flags::HAVE_KEY_1
-            });
+            self.requests
+                .clear_save_flags(if self.used_door_param == 1 {
+                    objects::door_interact::save_flags::HAVE_KEY_2
+                } else {
+                    objects::door_interact::save_flags::HAVE_KEY_1
+                });
 
             self.set_action(actions::ACT_WALKING);
         }
@@ -1751,7 +1725,7 @@ impl MarioState {
             // entera: la puerta ya estaba abriéndose cuando Mario la cruzó.
             self.action_state = 1;
 
-            self.door_open_request = Some(if self.action_arg & 1 != 0 {
+            self.requests.door_open = Some(if self.action_arg & 1 != 0 {
                 objects::door::flags::WARP_PULL
             } else {
                 objects::door::flags::WARP_PUSH
@@ -1904,7 +1878,7 @@ impl MarioState {
         }
 
         if plan.save || plan.quit {
-            self.save_request = Some(menu::SaveRequest {
+            self.requests.save = Some(menu::SaveRequest {
                 write: plan.save,
                 quit: plan.quit,
             });
@@ -4664,7 +4638,7 @@ mod tests {
             mario.step(&grid);
         }
 
-        let disparado = mario.warp_fired.expect("debería haber disparado");
+        let disparado = mario.requests.warp.expect("debería haber disparado");
         assert_eq!(disparado.op, crate::level::warp::WarpOp::StarExit);
         assert_eq!(disparado.node, crate::level::warp::WarpNode::Success);
         assert!(!mario.warp.is_pending(), "y el pendiente queda limpio");
@@ -5000,7 +4974,7 @@ mod tests {
         );
         assert_eq!(mario.action_state, 1, "pero sí marca su primer frame");
         assert!(
-            mario.door_open_request.is_some(),
+            mario.requests.door_open.is_some(),
             "y deja pedida la apertura"
         );
 
@@ -5101,7 +5075,7 @@ mod tests {
             cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG,
             "sin opción elegida no sale de aquí"
         );
-        assert!(mario.save_request.is_none(), "y no pide guardar nada");
+        assert!(mario.requests.save.is_none(), "y no pide guardar nada");
     }
 
     /// **Elegir «guardar y seguir» pide guardar y deja a Mario de pie.**
@@ -5130,7 +5104,7 @@ mod tests {
             "debería acabar de pie, quedó en {:#010x}",
             mario.action
         );
-        let peticion = mario.save_request.expect("debería pedir guardar");
+        let peticion = mario.requests.save.expect("debería pedir guardar");
         assert!(peticion.write);
         assert!(!peticion.quit);
     }
@@ -5209,12 +5183,12 @@ mod tests {
 
         for _ in 0..300 {
             mario.step(&grid);
-            if mario.save_request.is_some() {
+            if mario.requests.save.is_some() {
                 break;
             }
         }
 
-        let peticion = mario.save_request.expect("debería pedir guardar y salir");
+        let peticion = mario.requests.save.expect("debería pedir guardar y salir");
         assert!(peticion.write);
         assert!(peticion.quit);
         assert_eq!(
@@ -5622,7 +5596,7 @@ mod tests {
     ) {
         mario.step(grid);
 
-        if let Some(bandera) = mario.door_open_request.take() {
+        if let Some(bandera) = mario.requests.door_open.take() {
             puerta.interact_status |= bandera;
         }
         objects::door::door_step(puerta);
@@ -5806,14 +5780,14 @@ mod tests {
         mario.step(&grid);
 
         assert_eq!(
-            mario.door_open_request,
+            mario.requests.door_open,
             Some(objects::door::flags::OPEN_PULL)
         );
 
         // Y solo en el primero.
-        mario.door_open_request = None;
+        mario.requests.door_open = None;
         mario.step(&grid);
-        assert_eq!(mario.door_open_request, None);
+        assert_eq!(mario.requests.door_open, None);
     }
 
     /// **Una puerta de aviso dispara el aviso en el frame diecisiete.**
@@ -6085,8 +6059,8 @@ mod tests {
         );
         assert_eq!(mario.action_arg, u32::from(STAR_DOOR_DIALOG));
         assert_eq!(
-            mario.door_unlock_flag,
-            Some(objects::door_interact::save_flags::UNLOCKED_BITDW_DOOR),
+            mario.requests.set_flags,
+            objects::door_interact::save_flags::UNLOCKED_BITDW_DOOR,
             "y grabar la bandera de esa puerta"
         );
     }
@@ -6155,12 +6129,12 @@ mod tests {
         }
 
         assert_eq!(
-            mario.door_unlock_flag,
-            Some(objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR)
+            mario.requests.set_flags,
+            objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR
         );
         assert_eq!(
-            mario.key_spent,
-            Some(objects::door_interact::save_flags::HAVE_KEY_2),
+            mario.requests.clear_flags,
+            objects::door_interact::save_flags::HAVE_KEY_2,
             "y gasta la llave dos"
         );
 
@@ -6183,12 +6157,12 @@ mod tests {
         }
 
         assert_eq!(
-            mario.door_unlock_flag,
-            Some(objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR)
+            mario.requests.set_flags,
+            objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR
         );
         assert_eq!(
-            mario.key_spent,
-            Some(objects::door_interact::save_flags::HAVE_KEY_1)
+            mario.requests.clear_flags,
+            objects::door_interact::save_flags::HAVE_KEY_1
         );
     }
 
