@@ -284,6 +284,74 @@ pub const fn spawn_landing(action: u32) -> Option<SpawnLanding> {
     })
 }
 
+/// Los cuatro estados de la escena de salida con estrella.
+///
+/// Valores implícitos de la referencia: el selector es sobre `actionState` y las ramas están
+/// escritas en este orden.
+pub mod exit_states {
+    /// Aterrizando: decide cuál de las otras tres toca.
+    pub const LANDING: u16 = 0;
+    /// Salida con la llave de Bowser.
+    pub const KEY: u16 = 1;
+    /// Salida sin gorra.
+    pub const NO_CAP: u16 = 2;
+    /// Salida con gorra. Es el caso normal.
+    pub const CAP: u16 = 3;
+}
+
+/// Los fotogramas de la salida con llave, en el orden del selector encadenado.
+///
+/// # Sin ningún corte entre las cuatro ramas
+///
+/// El original las encadena a propósito —tres marcas de «fallthrough» y un «no break»—, así
+/// que **entrar por el primero ejecuta las cuatro**. Como la animación arranca en menos uno,
+/// ese primer fotograma es real y alcanzable: la llave aparece y los tres sonidos suenan
+/// todos en el mismo frame.
+///
+/// Entrando por el segundo suenan tres; por el tercero, dos; por el cuarto, uno.
+pub static KEY_EXIT_FRAMES: [i16; 4] = [-1, 67, 83, 111];
+
+/// Los fotogramas de la salida con gorra.
+///
+/// El de en medio también está encadenado: el sonido de peinarse suena **en los dos**, una vez
+/// en cada uno.
+pub mod cap_exit_frames {
+    /// Mario se quita la gorra.
+    pub const TAKE_OFF: i16 = 12;
+    /// Primera mitad del encadenamiento hacia el sonido.
+    pub const BRUSH_HAIR_FALLTHROUGH: i16 = 37;
+    /// Segunda mitad: aquí es donde está el sonido.
+    pub const BRUSH_HAIR: i16 = 53;
+    /// Mario se pone la gorra.
+    pub const PUT_ON: i16 = 82;
+}
+
+/// Cuántas ramas de la salida con llave dispara un fotograma dado.
+///
+/// Cero si el fotograma no cae en ninguna. Existe porque el encadenamiento es la única parte
+/// de esta escena que no se puede leer de una tabla plana.
+#[must_use]
+pub fn key_exit_bodies(anim_frame: i16) -> usize {
+    match KEY_EXIT_FRAMES.iter().position(|&f| f == anim_frame) {
+        Some(i) => KEY_EXIT_FRAMES.len() - i,
+        None => 0,
+    }
+}
+
+/// Qué toca en la salida sin gorra en un fotograma dado: `(mano abierta, ojos entornados)`.
+///
+/// # Dos condiciones independientes, no un selector
+///
+/// Pueden cumplirse a la vez —entre el ciento doce y el ciento treinta y tres lo hacen— y los
+/// dos rangos están escritos con el extremo derecho **excluido**. El segundo además va en
+/// forma negada en el original, que es fácil de leer al revés.
+#[must_use]
+pub const fn no_cap_body_state(anim_frame: i16) -> (bool, bool) {
+    let mano = (anim_frame >= 18 && anim_frame < 55) || (anim_frame >= 112 && anim_frame < 134);
+    let ojos = anim_frame >= 109 && anim_frame < 154;
+    (mano, ojos)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +534,99 @@ mod tests {
         for a in [ids::ACT_DEATH_EXIT, ids::ACT_SPECIAL_DEATH_EXIT] {
             assert!(!launch(a).expect("está").sparkles);
         }
+    }
+
+    /// **El encadenamiento de la salida con llave: entrar por el primero dispara los cuatro.**
+    ///
+    /// Las cuatro ramas de la referencia no tienen ni un corte entre ellas. Y el primer
+    /// fotograma es **menos uno**, que es un valor real: las animaciones normales arrancan un
+    /// frame antes de su inicio. Tratarlo como «no ha empezado» perdería la aparición de la
+    /// llave y los tres sonidos.
+    #[test]
+    fn el_encadenamiento_de_la_llave_va_en_cascada() {
+        assert_eq!(key_exit_bodies(-1), 4, "la llave y los tres sonidos");
+        assert_eq!(key_exit_bodies(67), 3);
+        assert_eq!(key_exit_bodies(83), 2);
+        assert_eq!(key_exit_bodies(111), 1);
+
+        // Y cualquier otro fotograma, ninguna.
+        for f in [0, 1, 66, 68, 110, 112, 200] {
+            assert_eq!(key_exit_bodies(f), 0, "el fotograma {f} no dispara nada");
+        }
+    }
+
+    /// **Los dos rangos de la salida sin gorra se solapan a propósito.**
+    ///
+    /// Entre el ciento doce y el ciento treinta y tres se cumplen los dos: son condiciones
+    /// independientes, no ramas de un selector.
+    #[test]
+    fn los_rangos_de_la_salida_sin_gorra_se_solapan() {
+        // Solo la mano.
+        assert_eq!(no_cap_body_state(18), (true, false));
+        assert_eq!(no_cap_body_state(54), (true, false));
+
+        // Solo los ojos.
+        assert_eq!(no_cap_body_state(109), (false, true));
+        assert_eq!(no_cap_body_state(153), (false, true));
+
+        // Las dos cosas.
+        assert_eq!(no_cap_body_state(112), (true, true));
+        assert_eq!(no_cap_body_state(133), (true, true));
+
+        // Y ninguna.
+        assert_eq!(no_cap_body_state(0), (false, false));
+        assert_eq!(no_cap_body_state(200), (false, false));
+    }
+
+    /// **Los bordes derechos están excluidos.**
+    ///
+    /// Los tres rangos de la referencia se escriben con «menor que», y uno de ellos además en
+    /// forma negada, que es fácil de leer al revés.
+    #[test]
+    fn los_bordes_derechos_de_la_salida_sin_gorra_se_excluyen() {
+        assert!(!no_cap_body_state(17).0, "17 queda fuera");
+        assert!(!no_cap_body_state(55).0, "55 también");
+        assert!(!no_cap_body_state(134).0, "y 134");
+
+        assert!(!no_cap_body_state(108).1, "108 queda fuera");
+        assert!(!no_cap_body_state(154).1, "y 154");
+    }
+
+    /// Los cuatro estados y los fotogramas de la gorra son los de la referencia.
+    #[test]
+    fn los_estados_de_salida_son_los_de_la_referencia() {
+        assert_eq!(exit_states::LANDING, 0);
+        assert_eq!(exit_states::KEY, 1);
+        assert_eq!(exit_states::NO_CAP, 2);
+        assert_eq!(exit_states::CAP, 3);
+
+        assert_eq!(cap_exit_frames::TAKE_OFF, 12);
+        assert_eq!(cap_exit_frames::BRUSH_HAIR_FALLTHROUGH, 37);
+        assert_eq!(cap_exit_frames::BRUSH_HAIR, 53);
+        assert_eq!(cap_exit_frames::PUT_ON, 82);
+
+        assert_eq!(KEY_EXIT_FRAMES, [-1, 67, 83, 111]);
+    }
+
+    /// **Las ventanas de fotograma caben en sus animaciones.**
+    ///
+    /// Si una ventana cayera fuera del final de su animación, nunca se dispararía y la escena
+    /// se vería a medias sin que nada fallara.
+    #[test]
+    fn las_ventanas_caben_en_sus_animaciones() {
+        use super::super::animation::{anim_metadata, ids};
+
+        let llave = anim_metadata(ids::THROW_CATCH_KEY).expect("está");
+        assert!(
+            KEY_EXIT_FRAMES.iter().all(|&f| f < llave.loop_end),
+            "los fotogramas de la llave deberían caber en {}",
+            llave.loop_end
+        );
+
+        let gorra = anim_metadata(ids::TAKE_CAP_OFF_THEN_ON).expect("está");
+        assert!(cap_exit_frames::PUT_ON < gorra.loop_end);
+
+        let sin_gorra = anim_metadata(ids::MISSING_CAP).expect("está");
+        assert!(153 < sin_gorra.loop_end, "el rango de ojos debería caber");
     }
 }

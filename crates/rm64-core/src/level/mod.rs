@@ -6,6 +6,7 @@
 
 pub mod area;
 pub mod ids;
+pub mod menu;
 pub mod spawn;
 pub mod warp;
 

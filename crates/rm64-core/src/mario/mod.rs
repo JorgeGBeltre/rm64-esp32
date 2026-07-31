@@ -22,6 +22,7 @@ pub mod step;
 pub mod water;
 
 use crate::collision::{SpatialCollisionGrid, SurfaceRef};
+use crate::level::menu;
 use crate::level::spawn::{self, ids as spawn_ids};
 use crate::{buttons, ControllerState};
 use rm64_assets::warps::SpawnPointData;
@@ -235,6 +236,37 @@ pub struct MarioState {
     /// Si Mario lleva la gorra normal en la cabeza. Amortigua el daño a la mitad.
     pub cap_on_head: bool,
 
+    /// Si Mario lleva la gorra en la mano.
+    ///
+    /// Es un estado propio, no la negación del anterior: durante la celebración de salida de
+    /// un curso Mario se la quita y se la vuelve a poner, y entre medias no está ni en la
+    /// cabeza ni perdida.
+    pub cap_in_hand: bool,
+
+    /// Cuántas estrellas había la última vez que se consultó el diálogo por hitos.
+    ///
+    /// Sin esto, la carta de Peach de las treinta estrellas saldría cada vez que sales de un
+    /// curso con treinta o más, en vez de una sola vez al cruzar.
+    pub prev_num_stars_for_dialog: i16,
+
+    /// Qué eligió el jugador en el menú de curso completado.
+    ///
+    /// En la referencia es una global que escribe el hilo de render y lee esta acción. Aquí
+    /// va con Mario porque es lo único que el despacho ve, y la relación es la misma: alguien
+    /// de fuera la escribe y la acción la espera.
+    pub save_option: crate::level::menu::MenuOption,
+
+    /// Lo que la escena de salida le pide a quien tenga el fichero de partida.
+    ///
+    /// Mismo relevo que [`MarioState::warp_fired`]: Mario no tiene el fichero.
+    pub save_request: Option<crate::level::menu::SaveRequest>,
+
+    /// Si el curso del que se sale es uno de los dos de Bowser con llave.
+    ///
+    /// En la referencia sale de comparar el último curso completado contra los dos de Bowser.
+    /// Decide la celebración: con llave gana siempre, por delante de con gorra y sin gorra.
+    pub exiting_bowser_course: bool,
+
     /// Si Mario lleva la gorra metálica puesta.
     ///
     /// Con ella se hunde y anda por el fondo en vez de nadar. Es lo único del sistema de
@@ -339,6 +371,11 @@ impl Default for MarioState {
             warp_fired: None,
             num_lives: 4,
             cap_on_head: true,
+            cap_in_hand: false,
+            prev_num_stars_for_dialog: 0,
+            save_option: crate::level::menu::MenuOption::None,
+            save_request: None,
+            exiting_bowser_course: false,
             metal_cap: false,
             swim_strength: water::SwimStrength::default(),
             stroke: water::StrokeState::default(),
@@ -395,6 +432,12 @@ impl MarioState {
     }
 
     /// Si la animación en curso está en su último frame.
+    #[must_use]
+    pub fn is_anim_past_end(&self) -> bool {
+        self.anim.id.is_some() && self.anim.is_past_end()
+    }
+
+    /// Si la animación llegó a su último frame exacto.
     #[must_use]
     pub fn is_anim_at_end(&self) -> bool {
         self.anim.id.is_some() && self.anim.is_at_end()
@@ -1033,6 +1076,7 @@ impl MarioState {
         }
 
         match self.action {
+            cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG => self.step_exit_land_save_dialog(grid),
             spawn_ids::ACT_SPAWN_SPIN_AIRBORNE => self.step_spawn_spin_airborne(grid),
             spawn_ids::ACT_TELEPORT_FADE_IN => self.step_teleport_fade_in(),
             spawn_ids::ACT_WARP_DOOR_SPAWN => self.step_warp_door_spawn(),
@@ -1276,6 +1320,142 @@ impl MarioState {
         self.stop_and_set_height_to_floor();
 
         false
+    }
+
+    /// Un frame de la escena de salida de un curso con estrella.
+    ///
+    /// Equivalente a `act_exit_land_save_dialog`. Devuelve siempre `false`: esta acción nunca
+    /// cancela.
+    ///
+    /// # Cuatro estados y un epílogo
+    ///
+    /// El primero decide cuál de los otros tres toca y **nunca llama al menú**; los otros tres
+    /// celebran y lo consultan al final de su rama. El epílogo —darle media vuelta al modelo—
+    /// va **fuera del selector**, así que corre en los cuatro y también con cualquier estado
+    /// que no exista, porque el selector de la referencia no tiene rama por defecto.
+    ///
+    /// # Mario se queda aquí hasta que el jugador elija
+    ///
+    /// Hacen falta dos cosas: que la animación haya pasado del final **y** que haya una opción
+    /// elegida. Como «pasada del final» es un `>=`, la animación se queda colgada en su último
+    /// fotograma tantos frames como haga falta. No es un bloqueo: es la espera.
+    fn step_exit_land_save_dialog(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // El paso de suelo va primero y su resultado se descarta. Es también lo que copia el
+        // rumbo al modelo, y por eso el epílogo tiene que ir después.
+        let mut st = self.to_step_state();
+        let _ = step::perform_ground_step(&mut st, grid);
+        self.apply_step_state(st);
+
+        match self.action_state {
+            cutscene::exit_states::LANDING => {
+                // La animación depende del argumento con el que se entró: la salida lanzada
+                // lo pone a uno **después** de cambiar de acción, y es lo único que la
+                // distingue de las otras dos.
+                let anim = if self.action_arg == 0 {
+                    animation::ids::GENERAL_LAND
+                } else {
+                    animation::ids::LAND_FROM_SINGLE_JUMP
+                };
+                self.set_animation(anim);
+
+                if self.is_anim_past_end() {
+                    // Cascada de asignaciones, no ramas excluyentes: **gana la última que se
+                    // cumple**, así que la llave manda sobre la gorra.
+                    self.action_state = cutscene::exit_states::CAP;
+                    if !self.cap_on_head {
+                        self.action_state = cutscene::exit_states::NO_CAP;
+                    }
+                    if self.exiting_bowser_course {
+                        self.action_state = cutscene::exit_states::KEY;
+                    }
+                }
+            }
+
+            cutscene::exit_states::KEY => {
+                let frame = self
+                    .set_animation(animation::ids::THROW_CATCH_KEY)
+                    .unwrap_or(0);
+                let _ = cutscene::key_exit_bodies(frame);
+                self.check_save_menu();
+            }
+
+            cutscene::exit_states::NO_CAP => {
+                let frame = self.set_animation(animation::ids::MISSING_CAP).unwrap_or(0);
+                let _ = cutscene::no_cap_body_state(frame);
+                self.check_save_menu();
+            }
+
+            cutscene::exit_states::CAP => {
+                let frame = self
+                    .set_animation(animation::ids::TAKE_CAP_OFF_THEN_ON)
+                    .unwrap_or(0);
+
+                // Los dos únicos fotogramas que tocan estado de verdad. El del sonido no se
+                // reproduce porque todavía no hay audio, pero su encadenamiento sí está en la
+                // tabla de `cutscene`.
+                if frame == cutscene::cap_exit_frames::TAKE_OFF {
+                    self.cap_on_head = false;
+                    self.cap_in_hand = true;
+                }
+                if frame == cutscene::cap_exit_frames::PUT_ON {
+                    self.cap_in_hand = false;
+                    self.cap_on_head = true;
+                }
+
+                self.check_save_menu();
+            }
+
+            // Sin rama por defecto en la referencia: solo corre el epílogo.
+            _ => {}
+        }
+
+        // Epílogo: media vuelta al modelo, en los cuatro estados. Es el ángulo **gráfico**, no
+        // el de cara; el de cara lo gira el menú una sola vez al elegir. Todavía no hay ángulo
+        // gráfico que girar, así que aquí solo queda dicho.
+
+        false
+    }
+
+    /// Consulta el menú de guardar y aplica lo que diga.
+    ///
+    /// Equivalente a `handle_save_menu`. La decisión vive en [`crate::level::menu`], que es
+    /// pura; aquí solo se aplican sus efectos sobre Mario y se deja pedida la escritura de la
+    /// partida para quien tenga el fichero.
+    fn check_save_menu(&mut self) {
+        // **La guarda va antes de consultar el diálogo.** Consultarlo adelanta la marca de
+        // hitos, y en la referencia esa consulta está dentro del `if`: preguntarla mientras
+        // el jugador todavía no ha elegido se comería la carta de Peach sin mostrarla.
+        if !menu::save_menu_ready(self.is_anim_past_end(), self.save_option) {
+            return;
+        }
+
+        let dialogo = crate::dialog::star_collection_dialog(
+            &mut self.prev_num_stars_for_dialog,
+            self.num_stars,
+        );
+
+        let plan = menu::resolve_save_menu(
+            self.save_option,
+            dialogo,
+            actions::ACT_IDLE,
+            cutscene::exits::ACT_READING_AUTOMATIC_DIALOG,
+        );
+
+        if plan.flip_facing {
+            self.face_angle.0 = Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
+        }
+
+        if plan.save || plan.quit {
+            self.save_request = Some(menu::SaveRequest {
+                write: plan.save,
+                quit: plan.quit,
+            });
+        }
+
+        if let Some((accion, arg)) = plan.next_action {
+            self.set_action(accion);
+            self.action_arg = arg;
+        }
     }
 
     /// Un frame del aterrizaje tras morir por un aviso.
@@ -4272,5 +4452,274 @@ mod tests {
             "sin puerta, se queda; cuando existan los objetos puerta, esto cambiará"
         );
         assert_eq!(mario.action_state, 1, "pero sí marcó su primer frame");
+    }
+
+    /// Mario aterrizado en la escena de salida, sobre suelo plano.
+    fn en_salida() -> (MarioState, [Surface; 1]) {
+        let mut m = MarioState::new(Vec3f::new(0.0, 0.0, 0.0));
+        m.floor_height = 0.0;
+        m.water_level = -11000.0;
+        m.set_action(cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
+        (
+            m,
+            [Surface::from_f32(
+                Vec3f::new(-4000.0, 0.0, -4000.0),
+                Vec3f::new(0.0, 0.0, 4000.0),
+                Vec3f::new(4000.0, 0.0, -4000.0),
+                SurfaceType::Default,
+            )],
+        )
+    }
+
+    /// Corre frames hasta que el estado interno cambie, o se rinde.
+    fn hasta_cambiar_estado(m: &mut MarioState, grid: &SpatialCollisionGrid, tope: u32) -> bool {
+        let inicial = m.action_state;
+        for _ in 0..tope {
+            m.step(grid);
+            if m.action_state != inicial {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// **La celebración normal es la de la gorra.**
+    ///
+    /// Con gorra en la cabeza y sin ser un curso de Bowser, el estado que gana es el tres.
+    #[test]
+    fn la_celebracion_normal_es_la_de_la_gorra() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        assert_eq!(mario.action_state, cutscene::exit_states::LANDING);
+        assert!(
+            hasta_cambiar_estado(&mut mario, &grid, 300),
+            "debería decidir"
+        );
+        assert_eq!(mario.action_state, cutscene::exit_states::CAP);
+    }
+
+    /// Sin gorra, la celebración es la de buscarla.
+    #[test]
+    fn sin_gorra_la_celebracion_es_buscarla() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.cap_on_head = false;
+
+        assert!(hasta_cambiar_estado(&mut mario, &grid, 300));
+        assert_eq!(mario.action_state, cutscene::exit_states::NO_CAP);
+    }
+
+    /// **La llave gana siempre, incluso sin gorra.**
+    ///
+    /// Las tres asignaciones de la referencia son una cascada, no ramas excluyentes: la última
+    /// que se cumple es la que manda, y la de la llave va la última.
+    #[test]
+    fn la_llave_gana_incluso_sin_gorra() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.cap_on_head = false;
+        mario.exiting_bowser_course = true;
+
+        assert!(hasta_cambiar_estado(&mut mario, &grid, 300));
+        assert_eq!(
+            mario.action_state,
+            cutscene::exit_states::KEY,
+            "la llave debería ganar a la ausencia de gorra"
+        );
+    }
+
+    /// **Sin elegir opción, Mario se queda celebrando indefinidamente.**
+    ///
+    /// No es un bloqueo: la referencia espera igual. «Pasada del final» es un mayor-o-igual,
+    /// así que la animación se queda colgada en su último frame todo lo que haga falta.
+    #[test]
+    fn sin_elegir_opcion_mario_sigue_celebrando() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for _ in 0..600 {
+            mario.step(&grid);
+        }
+
+        assert_eq!(
+            mario.action,
+            cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG,
+            "sin opción elegida no sale de aquí"
+        );
+        assert!(mario.save_request.is_none(), "y no pide guardar nada");
+    }
+
+    /// **Elegir «guardar y seguir» pide guardar y deja a Mario de pie.**
+    #[test]
+    fn guardar_y_seguir_pide_guardar_y_deja_de_pie() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        // Ya tenía estrellas de sobra: no cruza ningún hito, así que no hay carta.
+        mario.num_stars = 40;
+        mario.prev_num_stars_for_dialog = 40;
+
+        hasta_cambiar_estado(&mut mario, &grid, 300);
+        mario.save_option = menu::MenuOption::SaveAndContinue;
+
+        let mut salio = false;
+        for _ in 0..300 {
+            mario.step(&grid);
+            if mario.action == actions::ACT_IDLE {
+                salio = true;
+                break;
+            }
+        }
+
+        assert!(
+            salio,
+            "debería acabar de pie, quedó en {:#010x}",
+            mario.action
+        );
+        let peticion = mario.save_request.expect("debería pedir guardar");
+        assert!(peticion.write);
+        assert!(!peticion.quit);
+    }
+
+    /// **Cruzando un hito, Mario se para a leer la carta de Peach.**
+    #[test]
+    fn cruzando_un_hito_mario_lee_la_carta() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        // Acaba de llegar a ocho estrellas viniendo de siete.
+        mario.num_stars = 8;
+        mario.prev_num_stars_for_dialog = 7;
+
+        hasta_cambiar_estado(&mut mario, &grid, 300);
+        mario.save_option = menu::MenuOption::SaveAndContinue;
+
+        let mut leyendo = false;
+        for _ in 0..300 {
+            mario.step(&grid);
+            if mario.action == cutscene::exits::ACT_READING_AUTOMATIC_DIALOG {
+                leyendo = true;
+                break;
+            }
+        }
+
+        assert!(leyendo, "debería ponerse a leer");
+        assert_eq!(
+            mario.action_arg, 143,
+            "con el diálogo de las ocho estrellas"
+        );
+    }
+
+    /// **Esperar no consume el hito.**
+    ///
+    /// Consultar el diálogo adelanta la marca, así que si se consultara cada frame mientras
+    /// Mario espera, la carta se gastaría sin mostrarse y el jugador no la vería nunca.
+    #[test]
+    fn esperar_no_consume_el_hito() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.num_stars = 8;
+        mario.prev_num_stars_for_dialog = 7;
+
+        // Doscientos frames sin elegir nada.
+        for _ in 0..200 {
+            mario.step(&grid);
+        }
+        assert_eq!(
+            mario.prev_num_stars_for_dialog, 7,
+            "la marca no debería haberse movido"
+        );
+
+        // Y al elegir, la carta sigue ahí.
+        mario.save_option = menu::MenuOption::SaveAndContinue;
+        for _ in 0..300 {
+            mario.step(&grid);
+            if mario.action == cutscene::exits::ACT_READING_AUTOMATIC_DIALOG {
+                break;
+            }
+        }
+        assert_eq!(mario.action_arg, 143);
+    }
+
+    /// **Guardar y salir pide las dos cosas y NO cambia de acción.**
+    ///
+    /// El tiempo se queda parado mientras la pantalla funde a negro.
+    #[test]
+    fn guardar_y_salir_no_cambia_de_accion() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.num_stars = 40;
+        mario.prev_num_stars_for_dialog = 40;
+
+        hasta_cambiar_estado(&mut mario, &grid, 300);
+        mario.save_option = menu::MenuOption::SaveAndQuit;
+
+        for _ in 0..300 {
+            mario.step(&grid);
+            if mario.save_request.is_some() {
+                break;
+            }
+        }
+
+        let peticion = mario.save_request.expect("debería pedir guardar y salir");
+        assert!(peticion.write);
+        assert!(peticion.quit);
+        assert_eq!(
+            mario.action,
+            cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG,
+            "y Mario se queda donde está"
+        );
+    }
+
+    /// **La celebración con gorra se la quita y se la vuelve a poner.**
+    ///
+    /// Entre medias la lleva en la mano, que es un estado propio y no la negación del otro.
+    #[test]
+    fn la_celebracion_con_gorra_se_la_quita_y_se_la_pone() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        hasta_cambiar_estado(&mut mario, &grid, 300);
+        assert_eq!(mario.action_state, cutscene::exit_states::CAP);
+
+        let mut en_mano = false;
+        let mut vuelta = false;
+        for _ in 0..200 {
+            mario.step(&grid);
+            if mario.cap_in_hand {
+                en_mano = true;
+            }
+            if en_mano && mario.cap_on_head && !mario.cap_in_hand {
+                vuelta = true;
+                break;
+            }
+        }
+
+        assert!(en_mano, "debería quitársela");
+        assert!(vuelta, "y volver a ponérsela");
+    }
+
+    /// El giro de media vuelta es del ángulo de cara, y solo ocurre al elegir.
+    #[test]
+    fn el_giro_de_media_vuelta_ocurre_una_sola_vez() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.num_stars = 40;
+        mario.prev_num_stars_for_dialog = 40;
+        mario.face_angle.0 = Angle(0);
+
+        hasta_cambiar_estado(&mut mario, &grid, 300);
+        assert_eq!(mario.face_angle.0 .0, 0, "celebrando no gira");
+
+        mario.save_option = menu::MenuOption::SaveAndContinue;
+        for _ in 0..300 {
+            mario.step(&grid);
+            if mario.action == actions::ACT_IDLE {
+                break;
+            }
+        }
+        assert_eq!(
+            mario.face_angle.0 .0, -0x8000_i32 as i16,
+            "y al elegir da media vuelta"
+        );
     }
 }

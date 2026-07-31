@@ -38,6 +38,7 @@
 pub mod audio;
 pub mod camera;
 pub mod collision;
+pub mod dialog;
 pub mod draw;
 pub mod hud;
 pub mod level;
