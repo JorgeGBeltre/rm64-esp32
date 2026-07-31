@@ -37,6 +37,12 @@ pub struct HostRunner {
     pub objects: ObjectPool,
     /// Superficies del nivel activo.
     pub level_surfaces: [Surface; 1],
+    /// Generador aleatorio del juego.
+    ///
+    /// Va en el estado del runner y no escondido en un global: es lo que decide hacia dónde
+    /// gira un Goomba, así que sin él en el estado ninguna secuencia con enemigos sería
+    /// reproducible.
+    pub rng: rm64_core::objects::random::Rng,
     /// Lista de comandos de dibujo.
     pub draw_list: DrawList,
     /// Renderizador por software.
@@ -63,6 +69,7 @@ impl Default for HostRunner {
             camera: Camera::new(),
             objects: ObjectPool::new(),
             level_surfaces: [floor],
+            rng: rm64_core::objects::random::Rng::new(0),
             draw_list: DrawList::new(),
             renderer: SoftwareRenderer::new(),
             frame: 0,
@@ -93,7 +100,7 @@ impl HostRunner {
         self.mario.update_inputs(&input, self.camera.yaw);
         self.mario.step(&grid);
         self.camera.update(self.mario.pos, self.mario.face_angle.0);
-        self.objects.step();
+        self.objects.step(&grid, self.mario.pos, &mut self.rng);
 
         self.frame += 1;
     }
