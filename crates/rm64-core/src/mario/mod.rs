@@ -219,6 +219,12 @@ pub struct MarioState {
     pub health: i16,
     /// Daño pendiente de aplicar a la salud.
     pub hurt_counter: i16,
+    /// Curación pendiente de aplicar. Las monedas lo suben.
+    pub heal_counter: i16,
+    /// Monedas del nivel actual.
+    pub num_coins: i16,
+    /// Estrellas conseguidas en total.
+    pub num_stars: i16,
     /// Frames de invulnerabilidad restantes.
     pub invinc_timer: u16,
 
@@ -289,6 +295,9 @@ impl Default for MarioState {
             floor_height: 0.0,
             health: 0x0800,
             hurt_counter: 0,
+            heal_counter: 0,
+            num_coins: 0,
+            num_stars: 0,
             invinc_timer: 0,
             anim: animation::AnimState::default(),
             peak_height: 0.0,
@@ -443,6 +452,55 @@ impl MarioState {
         self.set_action(destino);
 
         Some(dano)
+    }
+
+    /// Recoge una moneda. Devuelve si con ella aparece la estrella de las cien.
+    ///
+    /// Equivalente a `interact_coin`. La curación no es inmediata: sube un contador que el
+    /// motor va aplicando poco a poco, y por eso una moneda azul se nota curando durante
+    /// varios frames en vez de de golpe.
+    pub fn collect_coin(
+        &mut self,
+        kind: crate::objects::collectible::CoinKind,
+        main_course: bool,
+    ) -> bool {
+        let r = crate::objects::collectible::interact_coin(self.num_coins, kind, main_course);
+
+        self.num_coins += r.coins;
+        self.heal_counter = self.heal_counter.saturating_add(r.heal);
+
+        r.spawns_star
+    }
+
+    /// Coge una estrella. Devuelve si se recogió.
+    ///
+    /// Equivalente a `interact_star_or_key`. Suelta lo que Mario llevara, pone el baile que
+    /// corresponda al medio, y borra los contadores salvo que la estrella no saque del
+    /// nivel.
+    pub fn collect_star(&mut self, no_exit: bool, grand: bool) -> bool {
+        use crate::objects::collectible::{interact_star, StarGrabContext};
+
+        let ctx = StarGrabContext {
+            action: self.action,
+            health: self.health,
+            no_exit,
+            grand,
+        };
+        let Some(r) = interact_star(&ctx) else {
+            return false;
+        };
+
+        // Coger una estrella suelta lo que llevara, igual que recibir un golpe.
+        self.held = None;
+
+        if r.clears_counters {
+            self.hurt_counter = 0;
+            self.heal_counter = 0;
+        }
+
+        self.num_stars = self.num_stars.saturating_add(1);
+        self.set_action(r.action);
+        true
     }
 
     /// Si Mario tiene los brazos ocupados.
@@ -2588,6 +2646,76 @@ mod tests {
             en_agua == water::ids::BACKWARD_WATER_KB || en_agua == water::ids::FORWARD_WATER_KB,
             "en el agua quedó {en_agua:#010x}"
         );
+    }
+
+    /// **Cien monedas sueltas la estrella una sola vez.**
+    ///
+    /// Recogiendo de una en una, el aviso llega en el cruce exacto y no vuelve.
+    #[test]
+    fn cien_monedas_sueltan_la_estrella_una_sola_vez() {
+        use crate::objects::collectible::CoinKind;
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        let mut avisos = 0;
+
+        for _ in 0..150 {
+            if mario.collect_coin(CoinKind::Yellow, true) {
+                avisos += 1;
+            }
+        }
+
+        assert_eq!(avisos, 1, "la estrella debería aparecer una sola vez");
+        assert_eq!(mario.num_coins, 150);
+        assert!(mario.heal_counter > 0, "y las monedas curan");
+    }
+
+    /// **Coger una estrella suelta lo que Mario llevara.**
+    ///
+    /// Igual que recibir un golpe: no se puede terminar un nivel con algo en brazos.
+    #[test]
+    fn coger_una_estrella_suelta_el_objeto() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+        mario.pick_up(holding::Carry::Light(crate::objects::ObjectId(2)));
+        mario.hurt_counter = 8;
+
+        assert!(mario.collect_star(false, false));
+
+        assert!(!mario.is_holding());
+        assert_eq!(mario.hurt_counter, 0, "y borra los contadores");
+        assert_eq!(mario.num_stars, 1);
+    }
+
+    /// **El baile de la estrella depende de dónde esté Mario.**
+    #[test]
+    fn el_baile_de_la_estrella_depende_del_medio() {
+        use crate::objects::collectible::star_actions;
+
+        let coger_en = |accion: u32| {
+            let mut mario = MarioState::new(Vec3f::ZERO);
+            mario.set_action(accion);
+            assert!(mario.collect_star(false, false));
+            mario.action
+        };
+
+        assert_eq!(coger_en(actions::ACT_WALKING), star_actions::DANCE_EXIT);
+        assert_eq!(
+            coger_en(water::ids::BREASTSTROKE),
+            star_actions::DANCE_WATER
+        );
+        assert_eq!(coger_en(actions::ACT_JUMP), star_actions::FALL_AFTER_GRAB);
+    }
+
+    /// Moribundo, la estrella no se recoge y nada cambia.
+    #[test]
+    fn moribundo_la_estrella_no_se_recoge() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+        mario.health = 0xFF;
+
+        assert!(!mario.collect_star(false, false));
+        assert_eq!(mario.action, actions::ACT_WALKING);
+        assert_eq!(mario.num_stars, 0);
     }
 
     /// **Cancelar re-despacha en el mismo frame.**

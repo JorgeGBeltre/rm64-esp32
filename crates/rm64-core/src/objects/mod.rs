@@ -6,6 +6,7 @@
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
 pub mod behavior;
+pub mod collectible;
 
 use rm64_math::Vec3f;
 
