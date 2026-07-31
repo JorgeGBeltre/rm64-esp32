@@ -4,6 +4,8 @@
 
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
+pub mod warp;
+
 /// Identificadores de cursos de SM64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]

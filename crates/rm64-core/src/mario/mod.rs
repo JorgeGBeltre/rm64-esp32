@@ -185,11 +185,15 @@ pub struct MarioState {
     /// con objeto de lo que estuviera haciendo, y soltándolo vuelve a la normal.
     pub held: Option<holding::Carry>,
 
-    /// Si la muerte ya pidió el aviso de nivel.
+    /// Aviso de nivel en curso, si lo hay.
     ///
-    /// El aviso lo consume la capa de nivel, que aún no existe. Guardarlo como bandera hace
-    /// que la muerte sea observable en un golden trace en vez de perderse en una llamada.
-    pub death_warp_pending: bool,
+    /// Un aviso **no ocurre, se agenda**: la muerte pide uno y el juego sigue corriendo
+    /// cuarenta y ocho frames más antes de que el nivel reaccione. Vive aquí para que ese
+    /// estado intermedio salga en el golden trace.
+    pub warp: crate::level::warp::DelayedWarp,
+
+    /// Vidas restantes. Morir sin ninguna termina la partida.
+    pub num_lives: i8,
 
     /// Si Mario lleva la gorra normal en la cabeza. Amortigua el daño a la mitad.
     pub cap_on_head: bool,
@@ -291,7 +295,8 @@ impl Default for MarioState {
             stick_x: 0.0,
             stick_y: 0.0,
             held: None,
-            death_warp_pending: false,
+            warp: crate::level::warp::DelayedWarp::default(),
+            num_lives: 4,
             cap_on_head: true,
             metal_cap: false,
             swim_strength: water::SwimStrength::default(),
@@ -765,6 +770,7 @@ impl MarioState {
         if death::death_action(self.action).is_some() {
             self.step_death();
             self.update_health();
+            self.warp.tick();
             return;
         }
 
@@ -780,6 +786,7 @@ impl MarioState {
         // referencia. Es lo que gasta los contadores de daño y curación: sin esto un golpe
         // subía el contador y nadie lo bajaba nunca.
         self.update_health();
+        self.warp.tick();
 
         if self.invinc_timer > 0 {
             self.invinc_timer -= 1;
@@ -802,7 +809,14 @@ impl MarioState {
         let frame = self.set_animation(cfg.anim).unwrap_or(0);
 
         if death::triggers_death_warp(cfg, frame) {
-            self.death_warp_pending = true;
+            // Agendar pone a Mario invulnerable con un centinela negativo: durante los
+            // frames que faltan para el fundido no se le puede volver a dar.
+            if self
+                .warp
+                .trigger(crate::level::warp::WarpOp::Death, self.num_lives)
+            {
+                self.invinc_timer = 0;
+            }
         }
 
         self.forward_vel = 0.0;
@@ -2946,12 +2960,13 @@ mod tests {
         for _ in 0..200 {
             mario.step(&grid);
             frames += 1;
-            if mario.death_warp_pending {
+            if mario.warp.is_pending() {
                 break;
             }
         }
 
-        assert!(mario.death_warp_pending, "deberia haber avisado");
+        assert!(mario.warp.is_pending(), "deberia haber agendado el aviso");
+        assert_eq!(mario.warp.op, crate::level::warp::WarpOp::Death);
         assert_eq!(
             frames,
             i32::from(cfg.warp_frame) + 1,
@@ -2984,5 +2999,118 @@ mod tests {
 
         assert_eq!(mario.health, health::DYING_HEALTH, "congelada");
         assert_eq!(mario.heal_counter, 20, "y el contador ni se gasta");
+    }
+
+    /// **La cadena completa: golpe, drenaje, muerte, aviso y disparo.**
+    ///
+    /// Es el recorrido entero desde recibir el ultimo golpe hasta que el nivel se entera.
+    /// Cada eslabon existia por separado; este test comprueba que encajan.
+    #[test]
+    fn del_golpe_al_aviso_de_nivel() {
+        use crate::level::warp::WarpOp;
+
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+        mario.health = health::MIN_ALIVE_HEALTH + health::HEALTH_PER_COUNTER;
+
+        // Un golpe que lo remata.
+        mario
+            .take_damage_and_knock_back(Vec3f::new(0.0, 0.0, 100.0), 2, false)
+            .expect("no era invulnerable");
+
+        let mut disparo = None;
+        for n in 0..400 {
+            mario.step(&grid);
+            if !mario.warp.is_pending() && mario.warp.op == WarpOp::None && disparo.is_none() {
+                // Solo cuenta despues de haberse agendado.
+            }
+            if mario.warp.is_pending() {
+                disparo = Some(n);
+                break;
+            }
+        }
+
+        assert!(disparo.is_some(), "deberia haber agendado un aviso");
+        assert_eq!(mario.warp.op, WarpOp::Death);
+        assert_eq!(mario.warp.node, crate::level::warp::WarpNode::Death);
+
+        // Y el aviso se dispara pasados sus frames.
+        let restantes = mario.warp.timer;
+        for _ in 0..restantes - 1 {
+            mario.step(&grid);
+            assert!(mario.warp.is_pending(), "todavia no");
+        }
+        mario.step(&grid);
+        assert!(!mario.warp.is_pending(), "y ahora si");
+    }
+
+    /// **Sin vidas, la misma muerte termina la partida.**
+    #[test]
+    fn sin_vidas_la_muerte_termina_la_partida() {
+        use crate::level::warp::WarpOp;
+
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.num_lives = 0;
+        mario.set_action(death::ids::STANDING_DEATH);
+
+        for _ in 0..200 {
+            mario.step(&grid);
+            if mario.warp.is_pending() {
+                break;
+            }
+        }
+
+        assert_eq!(mario.warp.op, WarpOp::GameOver);
+    }
+
+    /// **Durante el aviso Mario queda invulnerable.**
+    ///
+    /// Si no, un enemigo cercano seguiria pegandole durante los cuarenta y ocho frames de su
+    /// propia muerte.
+    #[test]
+    fn durante_el_aviso_mario_es_invulnerable() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(death::ids::STANDING_DEATH);
+
+        for _ in 0..200 {
+            mario.step(&grid);
+            if mario.warp.is_pending() {
+                break;
+            }
+        }
+
+        assert!(mario.warp.is_pending());
+        assert_eq!(
+            mario.take_damage_and_knock_back(Vec3f::new(0.0, 0.0, 100.0), 4, false),
+            None,
+            "muriendose no se le puede volver a dar"
+        );
     }
 }
