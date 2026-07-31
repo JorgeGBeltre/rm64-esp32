@@ -76,6 +76,14 @@ pub mod ids {
     pub const LAND_FROM_SINGLE_JUMP: u16 = 0x4E;
     /// Girando hacia adelante. La aparición con giro.
     pub const FORWARD_SPINNING: u16 = 0x6F;
+    /// Caminar.
+    pub const WALKING: u16 = 0x48;
+    /// Abrir una puerta con llave.
+    pub const UNLOCK_DOOR: u16 = 0x61;
+    /// Invocar la estrella que abre una puerta.
+    pub const SUMMON_STAR: u16 = 0x9C;
+    /// Devolver la estrella a la puerta.
+    pub const RETURN_STAR_APPROACH_DOOR: u16 = 0x9D;
     /// Cruzar una puerta tirando de ella.
     pub const PULL_DOOR_WALK_IN: u16 = 0x5F;
     /// Cruzar una puerta empujándola.
