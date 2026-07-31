@@ -175,6 +175,12 @@ pub struct MarioState {
     /// Eje Y del stick ajustado. Ver [`MarioState::stick_x`].
     pub stick_y: f32,
 
+    /// Si Mario lleva la gorra metálica puesta.
+    ///
+    /// Con ella se hunde y anda por el fondo en vez de nadar. Es lo único del sistema de
+    /// gorras que la lógica acuática necesita saber.
+    pub metal_cap: bool,
+
     /// Fuerza de la brazada. **Sobrevive a los cambios de acción** — es lo que hace que
     /// nadar con ritmo sea más rápido que aporrear el botón.
     pub swim_strength: water::SwimStrength,
@@ -259,6 +265,7 @@ impl Default for MarioState {
             face_angle: (Angle::ZERO, Angle::ZERO, Angle::ZERO),
             stick_x: 0.0,
             stick_y: 0.0,
+            metal_cap: false,
             swim_strength: water::SwimStrength::default(),
             stroke: water::StrokeState::default(),
             angle_vel_pitch: 0,
@@ -1119,9 +1126,14 @@ impl MarioState {
     /// profundidad, la velocidad se reparte en **tres** ejes usando el cabeceo, y el giro
     /// pasa por una velocidad angular con inercia.
     fn step_submerged(&mut self, grid: &SpatialCollisionGrid) -> bool {
-        // La gorra metálica todavía no existe; sin ella la flotabilidad nunca es negativa
-        // por metal, que es la rama que falta.
-        let metal_cap = false;
+        let metal_cap = self.metal_cap;
+
+        // Con la gorra metálica Mario se hunde y anda por el lecho: esas acciones usan el
+        // paso de TIERRA, no el acuático. Es el único sitio del juego donde los dos mundos
+        // se mezclan, y por eso van por su propio camino.
+        if let Some(cambio) = self.step_metal_water(grid) {
+            return cambio;
+        }
 
         // Cada acción decide primero si sigue siendo ella. Solo entonces se mueve.
         if let Some(destino) = self.resolve_water_action(metal_cap) {
@@ -1185,6 +1197,202 @@ impl MarioState {
         }
 
         false
+    }
+
+    /// Un frame de gorra metálica bajo el agua.
+    ///
+    /// Devuelve `None` si la acción actual no es metálica, o `Some(cambió)` si lo es.
+    ///
+    /// # Todas empiezan igual
+    ///
+    /// Las seis acciones metálicas comprueban lo mismo antes que nada: **si Mario perdió la
+    /// gorra, se acabó**. Cualquiera de ellas cae a flotar quieto, sin excepción.
+    fn step_metal_water(&mut self, grid: &SpatialCollisionGrid) -> Option<bool> {
+        use water::metal;
+
+        let es_metalica = matches!(
+            self.action,
+            metal::act::STANDING
+                | metal::act::WALKING
+                | metal::act::FALLING
+                | metal::act::FALL_LAND
+                | metal::act::JUMP
+                | metal::act::JUMP_LAND
+        );
+        if !es_metalica {
+            return None;
+        }
+
+        if !self.metal_cap {
+            self.set_action(metal::without_cap());
+            return Some(true);
+        }
+
+        let has = |f: u16| self.input & f != 0;
+        let analog = has(stationary::input_flags::NONZERO_ANALOG);
+
+        match self.action {
+            metal::act::STANDING => {
+                if has(stationary::input_flags::A_PRESSED) {
+                    self.set_action(metal::act::JUMP);
+                    return Some(true);
+                }
+                if analog {
+                    self.set_action(metal::act::WALKING);
+                    return Some(true);
+                }
+                self.set_animation(animation::ids::IDLE_HEAD_LEFT);
+                self.stop_and_stick_to_floor();
+                Some(false)
+            }
+
+            metal::act::WALKING => {
+                if has(stationary::input_flags::FIRST_PERSON) {
+                    self.set_action(metal::act::STANDING);
+                    return Some(true);
+                }
+                if has(stationary::input_flags::A_PRESSED) {
+                    self.set_action(metal::act::JUMP);
+                    return Some(true);
+                }
+
+                let (v, yaw) = metal::walking_speed(
+                    self.forward_vel,
+                    self.face_angle.0 .0,
+                    self.intended_mag,
+                    self.intended_yaw.0,
+                    self.floor_info.normal_y,
+                );
+                self.forward_vel = v;
+                self.face_angle.0 = Angle(yaw);
+                self.vel = Vec3f::new(
+                    v * self.face_angle.0.sin(),
+                    0.0,
+                    v * self.face_angle.0.cos(),
+                );
+
+                let mut st = self.to_step_state();
+                let paso = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+
+                match paso {
+                    step::GroundStep::LeftGround => {
+                        self.set_action(metal::act::FALLING);
+                        Some(true)
+                    }
+                    step::GroundStep::HitWallStopQsteps
+                    | step::GroundStep::HitWallContinueQsteps => {
+                        self.forward_vel = 0.0;
+                        Some(false)
+                    }
+                    step::GroundStep::None => Some(false),
+                }
+            }
+
+            metal::act::JUMP => {
+                let mut v = self.forward_vel;
+                let mut yaw = self.face_angle.0 .0;
+                let sale = metal::jump_speed(
+                    &mut v,
+                    &mut yaw,
+                    self.pos.y,
+                    self.vel.y,
+                    self.water_level,
+                    self.intended_yaw.0,
+                    analog,
+                );
+                self.forward_vel = v;
+                self.face_angle.0 = Angle(yaw);
+
+                if sale {
+                    self.set_action(water::ids::WATER_JUMP);
+                    return Some(true);
+                }
+
+                self.vel.x = v * self.face_angle.0.sin();
+                self.vel.z = v * self.face_angle.0.cos();
+
+                let mut st = self.to_step_state();
+                let paso = air::perform_air_step(&mut st, grid, 0);
+                self.apply_step_state(st);
+
+                match paso {
+                    step::AirStep::Landed => {
+                        self.set_action(metal::act::JUMP_LAND);
+                        Some(true)
+                    }
+                    step::AirStep::HitWall => {
+                        self.forward_vel = 0.0;
+                        Some(false)
+                    }
+                    _ => Some(false),
+                }
+            }
+
+            metal::act::FALLING => {
+                if analog {
+                    self.face_angle.0 = Angle(metal::falling_turn(
+                        self.face_angle.0 .0,
+                        self.intended_yaw.0,
+                    ));
+                }
+
+                self.set_animation(animation::ids::GENERAL_FALL);
+
+                let buoyancy = water::get_buoyancy(self.action, self.water_level, self.pos.y, true);
+                let mut sw = self.to_swim_state();
+                water::stationary_slow_down(&mut sw, buoyancy);
+                self.apply_swim_state(sw);
+
+                let mut ws = water::WaterStepState {
+                    pos: self.pos,
+                    vel: self.vel,
+                    floor: self.floor,
+                    floor_height: self.floor_height,
+                };
+                let paso = water::perform_water_step(&mut ws, grid, self.water_level);
+                self.pos = ws.pos;
+                self.vel = ws.vel;
+                self.floor = ws.floor;
+                self.floor_height = ws.floor_height;
+
+                if metal::has_landed(paso) {
+                    self.set_action(metal::act::FALL_LAND);
+                    return Some(true);
+                }
+                Some(false)
+            }
+
+            // Los dos aterrizajes son la misma forma: andar los cancela, y si no, esperan a
+            // que acabe su animación.
+            metal::act::JUMP_LAND | metal::act::FALL_LAND => {
+                if analog {
+                    self.set_action(metal::act::WALKING);
+                    return Some(true);
+                }
+
+                self.stop_and_stick_to_floor();
+                self.set_animation(animation::ids::LAND_FROM_SINGLE_JUMP);
+
+                if self.is_anim_at_end() {
+                    self.set_action(metal::act::STANDING);
+                    return Some(true);
+                }
+                Some(false)
+            }
+
+            _ => None,
+        }
+    }
+
+    /// Para a Mario y lo pega a la altura del suelo.
+    ///
+    /// Equivalente a `stop_and_set_height_to_floor`, que las acciones metálicas de reposo
+    /// usan en vez del paso de tierra.
+    fn stop_and_stick_to_floor(&mut self) {
+        self.forward_vel = 0.0;
+        self.vel = Vec3f::new(0.0, 0.0, 0.0);
+        self.pos.y = self.floor_height;
     }
 
     /// Decide si la acción acuática actual cede el turno a otra.
@@ -1946,6 +2154,88 @@ mod tests {
         }
 
         assert_eq!(mario.action, water::ids::FLUTTER_KICK);
+    }
+
+    /// **Con la gorra metálica Mario anda por el fondo en vez de nadar.**
+    ///
+    /// Es la característica del bloque: la acción está en el grupo sumergido pero usa el
+    /// paso de tierra. Se comprueba que se queda pegado al lecho mientras avanza.
+    #[test]
+    fn con_gorra_metalica_mario_anda_por_el_fondo() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.water_level = 3000.0;
+        mario.metal_cap = true;
+        mario.set_action(water::metal::act::WALKING);
+
+        let stick = ControllerState {
+            stick_y: 80,
+            ..ControllerState::NEUTRAL
+        };
+        let cam = Angle(i16::MIN);
+
+        for _ in 0..40 {
+            mario.update_inputs(&stick, cam);
+            mario.step(&grid);
+        }
+
+        assert_eq!(
+            mario.action,
+            water::metal::act::WALKING,
+            "debería seguir andando"
+        );
+        assert_eq!(mario.pos.y, 0.0, "y pegado al lecho, no flotando");
+        assert!(
+            mario.forward_vel > 5.0,
+            "avanzando de verdad, va a {}",
+            mario.forward_vel
+        );
+        assert!(
+            mario.forward_vel <= water::metal::WALK_SPEED_CAP,
+            "sin pasar del tope metálico"
+        );
+    }
+
+    /// **Perder la gorra bajo el agua interrumpe cualquier acción metálica.**
+    #[test]
+    fn perder_la_gorra_bajo_el_agua_devuelve_a_flotar() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for accion in [
+            water::metal::act::STANDING,
+            water::metal::act::WALKING,
+            water::metal::act::FALLING,
+            water::metal::act::JUMP,
+            water::metal::act::JUMP_LAND,
+            water::metal::act::FALL_LAND,
+        ] {
+            let mut mario = MarioState::new(Vec3f::new(0.0, 100.0, 0.0));
+            mario.water_level = 3000.0;
+            mario.metal_cap = false; // Sin gorra.
+            mario.set_action(accion);
+            mario.step(&grid);
+
+            assert_eq!(
+                mario.action,
+                water::ids::WATER_IDLE,
+                "{accion:#010x} debería caer a flotar"
+            );
+        }
     }
 
     /// **Cancelar re-despacha en el mismo frame.**

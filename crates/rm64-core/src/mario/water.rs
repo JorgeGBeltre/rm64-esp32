@@ -349,18 +349,41 @@ pub fn update_swimming_pitch(st: &mut SwimState, stick_y: f32) {
 }
 
 /// Resultado de un paso acuático.
+///
+/// **Los valores son los de la referencia y eso importa.** `act_metal_water_falling`
+/// comprueba el resultado con un `AND` de bits contra el valor de «tocó el fondo», no con una
+/// igualdad. Como «cancelado» vale 3 y «tocó el fondo» vale 1, el `AND` atrapa los dos —y la
+/// propia referencia lo anota en un comentario, así que es deliberado.
+///
+/// Con un `enum` sin discriminantes fijos esa comprobación no se podría reproducir. Ver
+/// [`WaterStep::lands_metal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum WaterStep {
     /// Sin incidencias.
-    None,
-    /// Chocó con una pared.
-    HitWall,
+    None = 0,
     /// Tocó el fondo.
-    HitFloor,
+    HitFloor = 1,
     /// Tocó el techo.
-    HitCeiling,
+    HitCeiling = 2,
     /// El paso no se pudo dar: no cabe o no hay suelo.
-    Cancelled,
+    Cancelled = 3,
+    /// Chocó con una pared.
+    HitWall = 4,
+}
+
+impl WaterStep {
+    /// Si este resultado hace aterrizar a una caída con gorra metálica.
+    ///
+    /// Equivalente a `stepResult & WATER_STEP_HIT_FLOOR`. Es verdadero para «tocó el fondo»
+    /// **y para «cancelado»**, porque el `AND` de bits no distingue el 1 del 3.
+    ///
+    /// El efecto: un paso que no cabe deja a Mario aterrizando igual que si hubiera tocado
+    /// suelo. Escribirlo como igualdad lo dejaría atascado en el aire.
+    #[must_use]
+    pub const fn lands_metal(self) -> bool {
+        (self as u32) & (WaterStep::HitFloor as u32) != 0
+    }
 }
 
 /// Estado que el paso acuático lee y escribe.
@@ -734,6 +757,175 @@ pub fn plunge_exit(holding: bool, diving_or_a_down: bool, metal_cap: bool) -> u3
 pub fn plunge_finished(paso: WaterStep, vel_y: f32, timer: u16, near_surface: bool) -> bool {
     let corte = if near_surface { 0.0 } else { -5.0 };
     paso == WaterStep::HitFloor || vel_y >= corte || timer > PLUNGE_MAX_FRAMES
+}
+
+/// Andar por el fondo con la gorra metálica.
+///
+/// # Es agua, pero se camina
+///
+/// Con la gorra metálica Mario se hunde y anda por el lecho, así que estas acciones usan el
+/// **paso de tierra**, no el acuático — salvo la de caer, que sí es acuática. Es el único
+/// sitio del juego donde los dos mundos se mezclan.
+pub mod metal {
+    use super::{ids, WaterStep};
+    use rm64_math::{coss, sins};
+
+    /// Identificadores de acción metálica en agua, verificados contra `include/sm64.h`.
+    pub mod act {
+        /// De pie en el fondo. `include/sm64.h:323`.
+        pub const STANDING: u32 = 0x0800_42F0;
+        /// Andando por el fondo. `include/sm64.h:325`.
+        pub const WALKING: u32 = 0x0000_44F2;
+        /// Cayendo dentro del agua. `include/sm64.h:327`.
+        pub const FALLING: u32 = 0x0000_42F4;
+        /// Aterrizaje de caída. `include/sm64.h:329`.
+        pub const FALL_LAND: u32 = 0x0000_42F6;
+        /// Salto dentro del agua. `include/sm64.h:331`.
+        pub const JUMP: u32 = 0x0000_44F8;
+        /// Aterrizaje de salto. `include/sm64.h:333`.
+        pub const JUMP_LAND: u32 = 0x0000_44FA;
+    }
+
+    /// Divisor de la magnitud del stick al andar con gorra metálica.
+    ///
+    /// El objetivo de velocidad es la magnitud entre uno y medio, así que andar bajo el agua
+    /// es más lento que en tierra aunque la aceleración sea la misma.
+    pub const WALK_TARGET_DIVISOR: f32 = 1.5;
+    /// Tope de velocidad andando con gorra metálica.
+    ///
+    /// **32, no 48.** Bajo el agua no hay pendiente que regale velocidad por encima del
+    /// objetivo, así que el tope de tierra sobra.
+    pub const WALK_SPEED_CAP: f32 = 32.0;
+    /// Cuánto por debajo del nivel del agua está la superficie a efectos del salto metálico.
+    ///
+    /// **Cien, no ochenta.** Es un umbral distinto del que usa el nado, y por eso salir del
+    /// agua saltando con la gorra ocurre un poco antes de lo que uno esperaría.
+    pub const JUMP_SURFACE_OFFSET: f32 = 100.0;
+    /// Aceleración al dirigir el salto metálico.
+    pub const JUMP_ACCEL: f32 = 0.8;
+    /// Giro máximo al dirigir el salto metálico.
+    pub const JUMP_TURN: f32 = 512.0;
+    /// Frenado del salto metálico sin stick.
+    pub const JUMP_DECEL: f32 = 0.25;
+    /// Velocidad por encima de la cual el salto metálico frena.
+    pub const JUMP_HIGH_SPEED: f32 = 16.0;
+    /// Cuánto recupera por frame el salto metálico yendo hacia atrás.
+    pub const JUMP_BACKWARD_GAIN: f32 = 2.0;
+    /// Giro al caer con la gorra metálica. **Doble que el del salto.**
+    pub const FALL_TURN: f32 = 1024.0;
+
+    /// Modelo de velocidad andando por el fondo.
+    ///
+    /// Equivalente a `update_metal_water_walking_speed`. Tiene **la misma forma** que andar
+    /// en tierra —aceleración que se apaga sola, giro con tope de `0x800`— pero con el
+    /// objetivo dividido y el tope más bajo.
+    ///
+    /// Devuelve `(forward_vel, face_yaw)`.
+    #[must_use]
+    pub fn walking_speed(
+        forward_vel: f32,
+        face_yaw: i16,
+        intended_mag: f32,
+        intended_yaw: i16,
+        floor_normal_y: f32,
+    ) -> (f32, i16) {
+        let objetivo = intended_mag / WALK_TARGET_DIVISOR;
+        let mut v = forward_vel;
+
+        if v <= 0.0 {
+            v += super::super::moving::WALK_ACCEL;
+        } else if v <= objetivo {
+            v += super::super::moving::WALK_ACCEL - v / super::super::moving::WALK_ACCEL_FALLOFF;
+        } else if floor_normal_y >= super::super::moving::WALK_DECEL_MIN_NORMAL_Y {
+            v -= super::super::moving::WALK_OVERSPEED_DECEL;
+        }
+
+        if v > WALK_SPEED_CAP {
+            v = WALK_SPEED_CAP;
+        }
+
+        let delta = intended_yaw.wrapping_sub(face_yaw);
+        let restante = super::super::moving::approach_s32(
+            i32::from(delta),
+            0,
+            super::super::moving::WALK_TURN_RATE,
+            super::super::moving::WALK_TURN_RATE,
+        );
+        (v, intended_yaw.wrapping_sub(restante as i16))
+    }
+
+    /// Modelo de velocidad del salto metálico. Devuelve si Mario sale del agua.
+    ///
+    /// Equivalente a `update_metal_water_jump_speed`.
+    ///
+    /// # Se dirige por proyección, no girando
+    ///
+    /// Con el stick puesto, la velocidad gana `0.8·cos(desvío)` y el rumbo gira
+    /// `0x200·sin(desvío)`. Pedir la dirección en la que ya se va acelera y no gira; pedir
+    /// perpendicular gira y no acelera; pedir hacia atrás **frena**. Es un control mucho más
+    /// suave que el de tierra, y no se parece a ningún otro del juego.
+    #[must_use]
+    pub fn jump_speed(
+        forward_vel: &mut f32,
+        face_yaw: &mut i16,
+        pos_y: f32,
+        vel_y: f32,
+        water_level: f32,
+        intended_yaw: i16,
+        nonzero_analog: bool,
+    ) -> bool {
+        // Subiendo y por encima de la superficie: se sale del agua.
+        if vel_y > 0.0 && pos_y > water_level - JUMP_SURFACE_OFFSET {
+            return true;
+        }
+
+        if nonzero_analog {
+            let desvio = intended_yaw.wrapping_sub(*face_yaw);
+            *forward_vel += JUMP_ACCEL * coss(desvio);
+            // El producto se trunca al sumarlo al ángulo, que es entero.
+            *face_yaw = face_yaw.wrapping_add((JUMP_TURN * sins(desvio)) as i16);
+        } else {
+            *forward_vel =
+                super::super::airborne::approach_f32(*forward_vel, 0.0, JUMP_DECEL, JUMP_DECEL);
+        }
+
+        if *forward_vel > JUMP_HIGH_SPEED {
+            *forward_vel -= 1.0;
+        }
+        // Yendo hacia atrás se recupera el doble de rápido de lo que se frena.
+        if *forward_vel < 0.0 {
+            *forward_vel += JUMP_BACKWARD_GAIN;
+        }
+
+        false
+    }
+
+    /// Giro al caer con la gorra metálica.
+    ///
+    /// Equivalente a la corrección de rumbo de `act_metal_water_falling`. Es **el doble** de
+    /// ágil que la del salto: cayendo hay más control que subiendo.
+    #[must_use]
+    pub fn falling_turn(face_yaw: i16, intended_yaw: i16) -> i16 {
+        let desvio = intended_yaw.wrapping_sub(face_yaw);
+        face_yaw.wrapping_add((FALL_TURN * sins(desvio)) as i16)
+    }
+
+    /// A dónde va una acción metálica si Mario pierde la gorra.
+    ///
+    /// **Todas caen a flotar quieto**, sea cual sea la que estuviera haciendo. Perder la
+    /// gorra bajo el agua interrumpe cualquier cosa.
+    #[must_use]
+    pub const fn without_cap() -> u32 {
+        ids::WATER_IDLE
+    }
+
+    /// Si una caída metálica ha aterrizado.
+    ///
+    /// Delega en [`WaterStep::lands_metal`], que atrapa también el paso cancelado.
+    #[must_use]
+    pub const fn has_landed(paso: WaterStep) -> bool {
+        paso.lands_metal()
+    }
 }
 
 /// Si Mario puede salir del agua de un salto.
@@ -1310,6 +1502,185 @@ mod tests {
         assert_eq!(plunge_exit(false, true, false), ids::FLUTTER_KICK);
         assert_eq!(plunge_exit(false, false, false), ids::WATER_ACTION_END);
         assert_eq!(plunge_exit(false, true, true), ids::METAL_WATER_FALLING);
+    }
+
+    /// **Un paso cancelado hace aterrizar igual que tocar el fondo.**
+    ///
+    /// La referencia comprueba el resultado con un `AND` de bits, y como «cancelado» vale 3
+    /// y «tocó el fondo» vale 1, el `AND` no los distingue. Está anotado en el original, así
+    /// que es deliberado.
+    ///
+    /// El efecto práctico: un paso que no cabe deja a Mario aterrizando en vez de atascado
+    /// en el aire. Escrito como igualdad, se quedaría flotando.
+    #[test]
+    fn un_paso_cancelado_aterriza_igual_que_el_fondo() {
+        assert!(WaterStep::HitFloor.lands_metal());
+        assert!(
+            WaterStep::Cancelled.lands_metal(),
+            "cancelado también, por el AND de bits"
+        );
+
+        assert!(!WaterStep::None.lands_metal());
+        assert!(!WaterStep::HitCeiling.lands_metal());
+        assert!(!WaterStep::HitWall.lands_metal());
+    }
+
+    /// Los valores del paso acuático son los de la referencia.
+    ///
+    /// No son etiquetas cualesquiera: el `AND` de bits de arriba depende de ellos.
+    #[test]
+    fn los_valores_del_paso_acuatico_son_los_de_la_referencia() {
+        assert_eq!(WaterStep::None as u32, 0);
+        assert_eq!(WaterStep::HitFloor as u32, 1);
+        assert_eq!(WaterStep::HitCeiling as u32, 2);
+        assert_eq!(WaterStep::Cancelled as u32, 3);
+        assert_eq!(WaterStep::HitWall as u32, 4);
+    }
+
+    /// Los identificadores metálicos son los de la referencia.
+    #[test]
+    fn los_identificadores_metalicos_son_los_de_la_referencia() {
+        assert_eq!(metal::act::STANDING, 0x0800_42F0);
+        assert_eq!(metal::act::WALKING, 0x0000_44F2);
+        assert_eq!(metal::act::FALLING, 0x0000_42F4);
+        assert_eq!(metal::act::FALL_LAND, 0x0000_42F6);
+        assert_eq!(metal::act::JUMP, 0x0000_44F8);
+        assert_eq!(metal::act::JUMP_LAND, 0x0000_44FA);
+
+        // Y la de caer coincide con la que usan las acciones de nado para salir.
+        assert_eq!(metal::act::FALLING, ids::METAL_WATER_FALLING);
+    }
+
+    /// **Andar con la gorra metálica es más lento y tiene menos techo.**
+    ///
+    /// Misma forma que andar en tierra, pero el objetivo se divide entre uno y medio y el
+    /// tope baja de 48 a 32.
+    #[test]
+    fn andar_con_gorra_metalica_es_mas_lento() {
+        // Mismo stick, distinto medio: bajo el agua se llega a menos.
+        let mut v_metal = 0.0_f32;
+        let mut yaw = 0_i16;
+        for _ in 0..200 {
+            let (nv, ny) = metal::walking_speed(v_metal, yaw, 32.0, 0, 1.0);
+            v_metal = nv;
+            yaw = ny;
+        }
+
+        assert!(
+            v_metal <= 32.0 / metal::WALK_TARGET_DIVISOR + 1.0,
+            "debería estancarse cerca de 21, quedó {v_metal}"
+        );
+        assert!(v_metal < super::super::moving::WALK_MAX_TARGET_SPEED);
+    }
+
+    /// El tope metálico es 32, no el 48 de tierra.
+    #[test]
+    fn el_tope_metalico_es_treinta_y_dos() {
+        let (v, _) = metal::walking_speed(40.0, 0, 200.0, 0, 1.0);
+        assert!(v <= metal::WALK_SPEED_CAP);
+        const { assert!(metal::WALK_SPEED_CAP < super::super::moving::WALK_SPEED_CAP) };
+    }
+
+    /// **El salto metálico se dirige por proyección, no girando.**
+    ///
+    /// Pedir la dirección en la que ya se va acelera y no gira. Pedir perpendicular gira y
+    /// casi no acelera. Pedir hacia atrás frena. No se parece a ningún otro control del
+    /// juego.
+    #[test]
+    fn el_salto_metalico_se_dirige_por_proyeccion() {
+        let base = 10.0_f32;
+
+        // Hacia adelante: acelera al máximo, no gira.
+        let mut v = base;
+        let mut yaw = 0_i16;
+        let _ = metal::jump_speed(&mut v, &mut yaw, 0.0, -1.0, 10_000.0, 0, true);
+        assert!(v > base, "de frente acelera");
+        assert_eq!(yaw, 0, "y no gira");
+
+        // Perpendicular: gira, casi no acelera.
+        let mut v = base;
+        let mut yaw = 0_i16;
+        let _ = metal::jump_speed(&mut v, &mut yaw, 0.0, -1.0, 10_000.0, 0x4000, true);
+        assert_ne!(yaw, 0, "de lado gira");
+        assert!((v - base).abs() < 0.01, "y apenas acelera");
+
+        // Hacia atrás: frena.
+        let mut v = base;
+        let mut yaw = 0_i16;
+        let _ = metal::jump_speed(&mut v, &mut yaw, 0.0, -1.0, 10_000.0, i16::MIN, true);
+        assert!(v < base, "de espaldas frena");
+    }
+
+    /// Subiendo por encima de la superficie, el salto metálico sale del agua.
+    ///
+    /// El umbral son **cien** unidades bajo el nivel, no las ochenta que usa el nado.
+    #[test]
+    fn el_salto_metalico_sale_del_agua_a_cien() {
+        let nivel = 1000.0;
+        let mut v = 5.0_f32;
+        let mut yaw = 0_i16;
+
+        let justo_debajo = nivel - metal::JUMP_SURFACE_OFFSET - 1.0;
+        assert!(!metal::jump_speed(
+            &mut v,
+            &mut yaw,
+            justo_debajo,
+            5.0,
+            nivel,
+            0,
+            false
+        ));
+
+        let justo_encima = nivel - metal::JUMP_SURFACE_OFFSET + 1.0;
+        assert!(metal::jump_speed(
+            &mut v,
+            &mut yaw,
+            justo_encima,
+            5.0,
+            nivel,
+            0,
+            false
+        ));
+
+        // Pero bajando no sale, por alto que esté.
+        assert!(!metal::jump_speed(
+            &mut v,
+            &mut yaw,
+            justo_encima,
+            -5.0,
+            nivel,
+            0,
+            false
+        ));
+
+        // Y el umbral no es el del nado.
+        assert_ne!(metal::JUMP_SURFACE_OFFSET, SURFACE_DEPTH);
+    }
+
+    /// **Cayendo hay más control que subiendo.**
+    ///
+    /// El giro al caer es el doble de ágil que el del salto.
+    #[test]
+    fn cayendo_hay_mas_control_que_subiendo() {
+        assert_eq!(metal::FALL_TURN, metal::JUMP_TURN * 2.0);
+
+        // Y se nota: mismo desvío, más giro.
+        let girado_cayendo = metal::falling_turn(0, 0x4000);
+
+        let mut v = 0.0_f32;
+        let mut yaw = 0_i16;
+        let _ = metal::jump_speed(&mut v, &mut yaw, 0.0, -1.0, 10_000.0, 0x4000, true);
+
+        assert!(
+            girado_cayendo.abs() > yaw.abs(),
+            "cayendo debería girar más: {girado_cayendo} vs {yaw}"
+        );
+    }
+
+    /// Perder la gorra bajo el agua interrumpe cualquier acción metálica.
+    #[test]
+    fn perder_la_gorra_lleva_siempre_a_flotar() {
+        assert_eq!(metal::without_cap(), ids::WATER_IDLE);
     }
 
     /// El recorte a la superficie anula la velocidad vertical.
