@@ -45,6 +45,14 @@ use esp_hal::Blocking;
 use rm64_math::{SqrtCategory, SqrtSample};
 use rm64_platform_esp::profiler;
 
+// Descriptor de aplicación de ESP-IDF.
+//
+// Lo pide `esp-bootloader-esp-idf` en su ejemplo mínimo de uso: emite un estático en un sitio
+// fijo de la imagen que el gestor de arranque lee. Con arranque simple desde `factory` puede
+// que no haga falta, pero **eso no está comprobado en placa** y la línea es gratis; sin ella,
+// un fallo de arranque sería mudo y difícil de atribuir.
+esp_bootloader_esp_idf::esp_app_desc!();
+
 /// Stack del core 1.
 ///
 /// `Stack<SIZE>` exige que `SIZE` sea múltiplo de 16, y en 1.1.1 lo comprueba un

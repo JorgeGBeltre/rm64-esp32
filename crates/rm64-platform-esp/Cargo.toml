@@ -73,7 +73,18 @@ all = "warn"
 # ---------------------------------------------------------------------------
 [dependencies.esp-storage]
 version = "0.9"
-features = ["esp32s3"]
+# `critical-section` YA viene por defecto, y se declara igual a propósito.
+#
+# Es lo que enmascara las interrupciones mientras se borra o se escribe un sector, y
+# **es una de las tres condiciones que impiden que el chip se cuelgue**: la rutina de
+# borrado vive en la ROM, las interrupciones están enmascaradas, y el otro núcleo
+# está aparcado. Quita una y el núcleo que esté ejecutando desde la flash se queda
+# leyendo un sector que se está borrando.
+#
+# Las features de cargo se unifican en todo el grafo: el día que otro crate pida
+# `esp-storage` con `default-features = false`, esta se apagaría para TODOS, en
+# silencio y sin error de compilación. Declararla aquí lo impide.
+features = ["esp32s3", "critical-section"]
 
 [dependencies.embedded-storage]
 version = "0.3"

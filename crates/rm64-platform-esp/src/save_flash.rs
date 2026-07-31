@@ -26,12 +26,21 @@
 //! La familia `NorFlash` expone lo que el hardware hace de verdad: `erase` borra y `write` solo
 //! baja bits sobre zona ya borrada. Es la que cumple el contrato que `save::store` documenta.
 //!
-//! # Dos cosas más del hardware que condicionan el código
+//! # Por qué borrar la flash no cuelga el chip: son TRES cosas, no una
 //!
-//! **Borrar y escribir se ejecutan desde RAM.** No se puede leer instrucciones de la flash
-//! mientras se le borra un sector; `esp-storage` lo resuelve marcando sus rutinas con
-//! `#[link_section = ".rwtext"]`. Es suyo, no nuestro, pero explica por qué no hay que
-//! llamarlas desde una interrupción ni desde el núcleo que esté renderizando.
+//! El código del juego se ejecuta desde la flash, y mientras un sector se borra no se pueden
+//! leer instrucciones de ella. Que esto funcione no depende de un solo mecanismo:
+//!
+//! 1. **La rutina de borrado vive en la ROM**, no en la flash. `esp-storage` marca además sus
+//!    envoltorios con `#[ram]` (`.rwtext`), pero eso solo cubre los envoltorios: todos sus
+//!    llamantes —incluida esta misma función— siguen estando en flash.
+//! 2. **Las interrupciones están enmascaradas** durante la operación, por la feature
+//!    `critical-section` de `esp-storage`. Viene activada por defecto y este crate la declara
+//!    explícitamente, porque las features se unifican en todo el grafo y otro crate podría
+//!    apagarla sin que nada avisara.
+//! 3. **El otro núcleo está aparcado**, por `multicore_auto_park`. Ver [`FlashSave::new`].
+//!
+//! Quita cualquiera de las tres y el fallo no es un error devuelto: es un cuelgue.
 //!
 //! **Los búferes van alineados a palabra.** Con `NorFlash` la alineación no es cosmética: un
 //! búfer desalineado hace que `esp-storage` reserve cuatro kilobytes en la pila para copiar,
@@ -99,6 +108,15 @@ pub enum SetupError {
     MissingPartition,
     /// La partición existe pero es más pequeña que un sector.
     TooSmall,
+    /// La partición no empieza en un múltiplo del sector de borrado.
+    ///
+    /// # Por qué se comprueba aquí y no cuando falle
+    ///
+    /// Sin esta comprobación el fallo llega **sesenta y cuatro partidas después** del cambio
+    /// que lo causó: leer funciona, escribir funciona, y el primer borrado —el guardado que
+    /// llena el cuaderno— falla para siempre con `NotAligned`. Nadie relacionaría eso con una
+    /// línea de `partitions.csv` tocada semanas antes.
+    Misaligned,
 }
 
 /// La flash de la placa, mirando solo al sector de la partida.
@@ -110,6 +128,8 @@ pub struct FlashSave<'d> {
     flash: FlashStorage<'d>,
     /// Dónde empieza la partición, leído de la tabla en arranque.
     addr: u32,
+    /// Cuánto ocupa. Solo se usa para enseñarlo: el cuaderno vive en el primer sector.
+    len: u32,
 }
 
 impl<'d> FlashSave<'d> {
@@ -133,7 +153,12 @@ impl<'d> FlashSave<'d> {
     ///
     /// # Panics
     ///
-    /// El propio `esp-storage` entra en pánico si se le pide la flash dos veces.
+    /// `FlashStorage::new` deduce la capacidad del chip leyendo cuatro bytes de la cabecera
+    /// del gestor de arranque en la dirección cero, y hace `unwrap()` sobre esa lectura. Si
+    /// fallara —lo que significaría que el bus SPI no responde— esto entra en pánico.
+    ///
+    /// No hay pánico por pedir la flash dos veces: lo impide el sistema de tipos, porque el
+    /// periférico se mueve.
     pub fn new(flash: FLASH<'d>) -> Result<Self, SetupError> {
         // **`multicore_auto_park` no es una optimización: sin él no se guarda nunca.**
         //
@@ -163,17 +188,36 @@ impl<'d> FlashSave<'d> {
             return Err(SetupError::TooSmall);
         }
 
+        // El borrado exige una dirección múltiplo del sector. Ver `SetupError::Misaligned`.
+        if !entrada.offset().is_multiple_of(SECTOR_SIZE as u32) {
+            return Err(SetupError::Misaligned);
+        }
+
         // Se copia la dirección y se sueltan tabla y búfer: esos tres kilobytes de pila no
         // tienen por qué sobrevivir al arranque.
-        let addr = entrada.offset();
+        let (addr, len) = (entrada.offset(), entrada.len());
 
-        Ok(Self { flash, addr })
+        Ok(Self { flash, addr, len })
     }
 
     /// Dónde quedó la partición. Útil para enseñarlo al arrancar.
     #[must_use]
     pub const fn addr(&self) -> u32 {
         self.addr
+    }
+
+    /// Cuánto ocupa la partición.
+    #[must_use]
+    pub const fn len(&self) -> u32 {
+        self.len
+    }
+
+    /// Nunca: una partición más pequeña que un sector se rechaza en [`FlashSave::new`].
+    ///
+    /// Existe solo porque clippy exige que todo `len` tenga su `is_empty` al lado.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
     }
 }
 
