@@ -256,6 +256,32 @@ pub struct MarioState {
     /// de fuera la escribe y la acción la espera.
     pub save_option: crate::level::menu::MenuOption,
 
+    /// El diálogo abierto ahora mismo, o [`crate::dialog::DIALOG_NONE`] si ninguno.
+    ///
+    /// **Menos uno y no cero**: el cero es un identificador válido. Lo abre la acción de leer
+    /// y lo cierra quien dibuje el cuadro de texto, que es lo que decide cuándo Mario deja de
+    /// leer.
+    pub dialog_id: i16,
+
+    /// El número que imprime un cuadro de diálogo con variable.
+    ///
+    /// Solo lo usa el dibujado del texto. Va aquí porque es la otra mitad del argumento y
+    /// perderla dejaría el cuadro con el identificador correcto y el número en blanco.
+    pub dialog_var: i16,
+
+    /// Si Mario todavía no ha entrado nunca al castillo.
+    ///
+    /// En la referencia es una global que se **recalcula en cada carga de nivel** como «la
+    /// partida no existe», y la acción de leer es el único sitio que la baja. Mientras esté
+    /// puesta, la música del interior del castillo no suena.
+    pub never_entered_castle: bool,
+
+    /// Si el juego tiene el tiempo parado.
+    ///
+    /// Lo ponen y lo quitan las escenas. En la referencia es un bit de una global; aquí basta
+    /// con el bit que esas escenas tocan, porque no tocan ningún otro.
+    pub time_stop: bool,
+
     /// Lo que la escena de salida le pide a quien tenga el fichero de partida.
     ///
     /// Mismo relevo que [`MarioState::warp_fired`]: Mario no tiene el fichero.
@@ -374,6 +400,10 @@ impl Default for MarioState {
             cap_in_hand: false,
             prev_num_stars_for_dialog: 0,
             save_option: crate::level::menu::MenuOption::None,
+            dialog_id: crate::dialog::DIALOG_NONE,
+            dialog_var: 0,
+            never_entered_castle: false,
+            time_stop: false,
             save_request: None,
             exiting_bowser_course: false,
             metal_cap: false,
@@ -1077,6 +1107,7 @@ impl MarioState {
 
         match self.action {
             cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG => self.step_exit_land_save_dialog(grid),
+            cutscene::exits::ACT_READING_AUTOMATIC_DIALOG => self.step_reading_automatic_dialog(),
             spawn_ids::ACT_SPAWN_SPIN_AIRBORNE => self.step_spawn_spin_airborne(grid),
             spawn_ids::ACT_TELEPORT_FADE_IN => self.step_teleport_fade_in(),
             spawn_ids::ACT_WARP_DOOR_SPAWN => self.step_warp_door_spawn(),
@@ -1441,6 +1472,8 @@ impl MarioState {
             cutscene::exits::ACT_READING_AUTOMATIC_DIALOG,
         );
 
+        self.time_stop = !plan.resume_time && self.time_stop;
+
         if plan.flip_facing {
             self.face_angle.0 = Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
         }
@@ -1456,6 +1489,98 @@ impl MarioState {
             self.set_action(accion);
             self.action_arg = arg;
         }
+    }
+
+    /// Un frame leyendo un cartel o una carta de Peach.
+    ///
+    /// Equivalente a `act_reading_automatic_dialog`. Devuelve siempre `false`.
+    ///
+    /// # El contador de estado sube ANTES de compararse
+    ///
+    /// Por eso **el estado cero no existe**: en el primer frame ya vale uno. Y no es un
+    /// selector sino una cadena de condicionales, así que cada frame entra por una sola rama y
+    /// no hay encadenamiento posible.
+    ///
+    /// # Los cuatro tramos
+    ///
+    /// Ocho frames levantando la vista, el cuadro de texto, la espera, ocho bajándola, **seis
+    /// en los que no pasa nada** y el final. Los seis de en medio no son un descuido: ninguna
+    /// rama de la cadena casa entre el diecinueve y el veinticuatro, y son una pausa que se ve.
+    ///
+    /// # El giro de cabeza da la vuelta a propósito
+    ///
+    /// El contador es de dieciséis bits sin signo y se le resta desde cero, así que se
+    /// envuelve; el ángulo lo lee con signo y sale negativo. Mario mira **arriba**. Evitar el
+    /// desbordamiento lo dejaría mirando al suelo.
+    fn step_reading_automatic_dialog(&mut self) -> bool {
+        use crate::dialog::reading_states as st;
+
+        self.action_state += 1;
+
+        if self.action_state == st::TIME_STOP {
+            self.time_stop = true;
+        }
+
+        if self.action_state < st::LOOK_UP_END {
+            self.set_animation(
+                if self.prev_action == cutscene::exits::ACT_STAR_DANCE_WATER {
+                    animation::ids::WATER_IDLE
+                } else {
+                    animation::ids::FIRST_PERSON
+                },
+            );
+            self.action_timer = self
+                .action_timer
+                .wrapping_sub(crate::dialog::HEAD_TURN_STEP);
+        } else if self.action_state == st::OPEN_BOX {
+            // **Las dos mitades cambian de papel entre las dos ramas.** Con la alta a cero, el
+            // identificador es la baja; con la alta a otra cosa, el identificador es **la
+            // alta** y la baja pasa a ser el número que el cuadro imprime. Leerlo al revés
+            // abriría el diálogo equivocado justo en el caso que usa variable.
+            let alta = (self.action_arg >> 16) as i16;
+            let baja = (self.action_arg & 0xFFFF) as i16;
+
+            let (id, var) = if alta == 0 { (baja, 0) } else { (alta, baja) };
+
+            // Abrir es idempotente: solo escribe si no hay ninguno abierto ya.
+            if self.dialog_id == crate::dialog::DIALOG_NONE {
+                self.dialog_id = id;
+                self.dialog_var = var;
+            }
+        } else if self.action_state == st::WAIT {
+            // Mientras el cuadro siga abierto, el estado retrocede uno; al frame siguiente el
+            // incremento lo devuelve aquí. **Se queda clavado**, y el cuadro no se vuelve a
+            // abrir porque el estado nueve ya no se alcanza.
+            if self.dialog_id >= 0 {
+                self.action_state -= 1;
+            }
+        } else if self.action_state < st::LOOK_DOWN_END {
+            self.action_timer = self
+                .action_timer
+                .wrapping_add(crate::dialog::HEAD_TURN_STEP);
+        } else if self.action_state == st::FINISH {
+            self.time_stop = false;
+
+            // **Este es el único sitio de todo el juego que baja esa bandera.** Mientras esté
+            // puesta, la música del interior del castillo queda suprimida: leer el mensaje de
+            // entrada es lo que la desbloquea.
+            self.never_entered_castle = false;
+
+            let siguiente = if self.prev_action == cutscene::exits::ACT_STAR_DANCE_WATER {
+                actions::ACT_WATER_IDLE
+            } else if self.prev_action == cutscene::exits::ACT_UNLOCKING_STAR_DOOR {
+                // Tras el diálogo de la puerta de estrella, Mario entra andando solo.
+                actions::ACT_WALKING
+            } else {
+                actions::ACT_IDLE
+            };
+            self.set_action(siguiente);
+        }
+
+        // El ángulo de cabeza es el contador tal cual, cada frame y en los cuatro tramos. No
+        // se guarda aparte: es el mismo número, y copiarlo sería estado que mantener a mano.
+
+        false
     }
 
     /// Un frame del aterrizaje tras morir por un aviso.
@@ -4721,5 +4846,323 @@ mod tests {
             mario.face_angle.0 .0, -0x8000_i32 as i16,
             "y al elegir da media vuelta"
         );
+    }
+
+    /// Mario leyendo un diálogo, sobre suelo plano.
+    fn leyendo(dialogo: u32) -> (MarioState, [Surface; 1]) {
+        let mut m = MarioState::new(Vec3f::ZERO);
+        m.floor_height = 0.0;
+        m.water_level = -11000.0;
+        m.set_action(cutscene::exits::ACT_READING_AUTOMATIC_DIALOG);
+        m.action_arg = dialogo;
+        (
+            m,
+            [Surface::from_f32(
+                Vec3f::new(-4000.0, 0.0, -4000.0),
+                Vec3f::new(0.0, 0.0, 4000.0),
+                Vec3f::new(4000.0, 0.0, -4000.0),
+                SurfaceType::Default,
+            )],
+        )
+    }
+
+    /// **El estado cero no existe: en el primer frame ya vale uno.**
+    ///
+    /// El contador sube antes de compararse. Empezando en cero, el tiempo se pararía un frame
+    /// tarde y toda la escena iría desplazada.
+    #[test]
+    fn el_estado_cero_no_existe() {
+        let (mut mario, surfaces) = leyendo(143);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        assert_eq!(mario.action_state, 0, "antes de nada");
+        mario.step(&grid);
+        assert_eq!(mario.action_state, 1, "y en el primer frame ya es uno");
+        assert!(!mario.time_stop, "el tiempo se para en el segundo");
+
+        mario.step(&grid);
+        assert_eq!(mario.action_state, 2);
+        assert!(mario.time_stop, "aquí sí");
+    }
+
+    /// **Mario levanta la vista ocho frames y la baja otros ocho.**
+    ///
+    /// El contador da la vuelta al restarle desde cero, y el ángulo se lee con signo: por eso
+    /// sale negativo y Mario mira arriba. Evitar el desbordamiento lo dejaría mirando al suelo.
+    #[test]
+    fn mario_levanta_la_vista_y_la_baja() {
+        let (mut mario, surfaces) = leyendo(143);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Ocho frames levantándola.
+        for _ in 0..8 {
+            mario.step(&grid);
+        }
+        assert_eq!(
+            mario.action_timer as i16, -8192,
+            "ocho veces mil veinticuatro, hacia arriba"
+        );
+
+        // El cuadro se abre y se cierra enseguida.
+        mario.step(&grid);
+        assert_eq!(mario.dialog_id, 143, "y aquí se abre el cuadro");
+        mario.dialog_id = crate::dialog::DIALOG_NONE;
+
+        // Ocho más bajándola.
+        for _ in 0..10 {
+            mario.step(&grid);
+        }
+        assert_eq!(mario.action_timer, 0, "y vuelve a mirar de frente");
+    }
+
+    /// **Mientras el cuadro siga abierto, Mario espera clavado.**
+    ///
+    /// El estado retrocede uno y el incremento del frame siguiente lo devuelve. Y el cuadro
+    /// **no se vuelve a abrir**: el estado nueve ya no se alcanza.
+    #[test]
+    fn con_el_cuadro_abierto_mario_espera_clavado() {
+        let (mut mario, surfaces) = leyendo(143);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for _ in 0..300 {
+            mario.step(&grid);
+        }
+
+        assert_eq!(
+            mario.action,
+            cutscene::exits::ACT_READING_AUTOMATIC_DIALOG,
+            "sigue leyendo"
+        );
+        // **Nueve entre frames, no diez.** El decremento ocurre al final de la rama de la
+        // espera, así que el valor que queda guardado es el de antes: al frame siguiente el
+        // incremento lo devuelve a diez y se vuelve a evaluar la misma rama.
+        assert_eq!(mario.action_state, 9, "clavado en la espera");
+        assert_eq!(mario.dialog_id, 143, "y con el mismo cuadro, no otro");
+    }
+
+    /// **Cerrando el cuadro, Mario termina de leer y se queda de pie.**
+    #[test]
+    fn cerrando_el_cuadro_mario_termina() {
+        let (mut mario, surfaces) = leyendo(143);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for _ in 0..30 {
+            mario.step(&grid);
+        }
+        assert_eq!(mario.action_state, 9, "esperando");
+
+        // El jugador cierra el cuadro.
+        mario.dialog_id = crate::dialog::DIALOG_NONE;
+
+        let mut acabo = false;
+        for _ in 0..60 {
+            mario.step(&grid);
+            if mario.action == actions::ACT_IDLE {
+                acabo = true;
+                break;
+            }
+        }
+
+        assert!(
+            acabo,
+            "debería acabar de pie, quedó en {:#010x}",
+            mario.action
+        );
+        assert!(!mario.time_stop, "y el tiempo vuelve a correr");
+    }
+
+    /// **Entre el diecinueve y el veinticuatro no pasa nada, y son seis frames que se ven.**
+    ///
+    /// Ninguna rama de la cadena casa ahí. No es un descuido que convenga acortar.
+    #[test]
+    fn hay_seis_frames_en_los_que_no_pasa_nada() {
+        let (mut mario, surfaces) = leyendo(143);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Llegar a la espera y cerrar el cuadro.
+        for _ in 0..30 {
+            mario.step(&grid);
+        }
+        mario.dialog_id = crate::dialog::DIALOG_NONE;
+
+        // Avanzar hasta que baje del todo la vista.
+        while mario.action_state < 19
+            && mario.action == cutscene::exits::ACT_READING_AUTOMATIC_DIALOG
+        {
+            mario.step(&grid);
+        }
+
+        let angulo = mario.action_timer;
+        let mut quietos = 0;
+        while mario.action_state < 25
+            && mario.action == cutscene::exits::ACT_READING_AUTOMATIC_DIALOG
+        {
+            mario.step(&grid);
+            assert_eq!(mario.action_timer, angulo, "el ángulo no debería moverse");
+            quietos += 1;
+        }
+
+        assert_eq!(quietos, 6, "seis frames sin que pase nada");
+    }
+
+    /// **Tras un baile de estrella bajo el agua, Mario vuelve a flotar y no a estar de pie.**
+    #[test]
+    fn desde_el_agua_mario_vuelve_a_flotar() {
+        let (mut mario, surfaces) = leyendo(143);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.prev_action = cutscene::exits::ACT_STAR_DANCE_WATER;
+
+        for _ in 0..30 {
+            mario.step(&grid);
+        }
+        mario.dialog_id = crate::dialog::DIALOG_NONE;
+
+        let mut flotando = false;
+        for _ in 0..60 {
+            mario.step(&grid);
+            if mario.action == actions::ACT_WATER_IDLE {
+                flotando = true;
+                break;
+            }
+        }
+        assert!(flotando, "debería volver a flotar");
+    }
+
+    /// Tras abrir una puerta de estrella, Mario entra andando solo.
+    #[test]
+    fn desde_la_puerta_de_estrella_mario_entra_andando() {
+        let (mut mario, surfaces) = leyendo(143);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.prev_action = cutscene::exits::ACT_UNLOCKING_STAR_DOOR;
+
+        for _ in 0..30 {
+            mario.step(&grid);
+        }
+        mario.dialog_id = crate::dialog::DIALOG_NONE;
+
+        let mut andando = false;
+        for _ in 0..60 {
+            mario.step(&grid);
+            if mario.action == actions::ACT_WALKING {
+                andando = true;
+                break;
+            }
+        }
+        assert!(andando, "debería entrar andando");
+    }
+
+    /// **La cadena completa: salir de un curso cruzando un hito acaba con Mario de pie.**
+    ///
+    /// Celebración, menú, carta de Peach, y de vuelta al juego. Es la unión de las tres piezas
+    /// y ninguna de ellas por separado la vería entera.
+    #[test]
+    fn salir_con_un_hito_acaba_leyendo_y_de_pie() {
+        let (mut mario, surfaces) = en_salida();
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.num_stars = 8;
+        mario.prev_num_stars_for_dialog = 7;
+
+        hasta_cambiar_estado(&mut mario, &grid, 300);
+        mario.save_option = menu::MenuOption::SaveAndContinue;
+
+        // Hasta que se ponga a leer.
+        let mut leyendo = false;
+        for _ in 0..300 {
+            mario.step(&grid);
+            if mario.action == cutscene::exits::ACT_READING_AUTOMATIC_DIALOG {
+                leyendo = true;
+                break;
+            }
+        }
+        assert!(leyendo, "debería ponerse a leer");
+
+        // El jugador lee y cierra.
+        for _ in 0..30 {
+            mario.step(&grid);
+        }
+        assert_eq!(mario.dialog_id, 143, "la carta de las ocho estrellas");
+        mario.dialog_id = crate::dialog::DIALOG_NONE;
+
+        let mut de_pie = false;
+        for _ in 0..60 {
+            mario.step(&grid);
+            if mario.action == actions::ACT_IDLE {
+                de_pie = true;
+                break;
+            }
+        }
+        assert!(de_pie, "y acabar de pie, quedó en {:#010x}", mario.action);
+        assert!(!mario.time_stop, "con el tiempo corriendo otra vez");
+    }
+
+    /// **Con la mitad alta puesta, el identificador es esa y no la baja.**
+    ///
+    /// Las dos mitades cambian de papel entre las dos ramas. Leerlo siempre igual abriría el
+    /// diálogo equivocado justo en el caso que lleva variable.
+    #[test]
+    fn con_variable_el_identificador_es_la_mitad_alta() {
+        let surfaces = [Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        )];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Sin mitad alta: el identificador es la baja y no hay número.
+        let (mut simple, _) = leyendo(143);
+        for _ in 0..9 {
+            simple.step(&grid);
+        }
+        assert_eq!(simple.dialog_id, 143);
+        assert_eq!(simple.dialog_var, 0);
+
+        // Con mitad alta: el identificador es ella, y la baja es el número.
+        let (mut con_var, _) = leyendo((17 << 16) | 42);
+        for _ in 0..9 {
+            con_var.step(&grid);
+        }
+        assert_eq!(con_var.dialog_id, 17, "el identificador es la mitad alta");
+        assert_eq!(con_var.dialog_var, 42, "y la baja es el número que imprime");
+    }
+
+    /// **Abrir un cuadro es idempotente: con uno ya abierto no se pisa.**
+    #[test]
+    fn abrir_un_cuadro_no_pisa_el_que_haya() {
+        let (mut mario, surfaces) = leyendo(143);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.dialog_id = 99;
+
+        for _ in 0..9 {
+            mario.step(&grid);
+        }
+
+        assert_eq!(mario.dialog_id, 99, "el que ya estaba se queda");
+    }
+
+    /// **Leer el mensaje de entrada al castillo desbloquea su música.**
+    ///
+    /// Es el único sitio de todo el juego que baja esa bandera; mientras esté puesta, el tema
+    /// del interior del castillo queda suprimido.
+    #[test]
+    fn leer_el_mensaje_de_entrada_desbloquea_la_musica() {
+        let (mut mario, surfaces) = leyendo(21);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        mario.never_entered_castle = true;
+
+        for _ in 0..30 {
+            mario.step(&grid);
+        }
+        assert!(mario.never_entered_castle, "leyendo todavía sigue puesta");
+
+        mario.dialog_id = crate::dialog::DIALOG_NONE;
+        for _ in 0..60 {
+            mario.step(&grid);
+            if mario.action == actions::ACT_IDLE {
+                break;
+            }
+        }
+
+        assert!(!mario.never_entered_castle, "y al acabar de leer, se baja");
     }
 }

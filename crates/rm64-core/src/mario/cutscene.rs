@@ -44,6 +44,10 @@ pub mod exits {
     pub const ACT_EXIT_LAND_SAVE_DIALOG: u32 = 0x0000_1327;
     /// Diálogo automático. Sigue en el grupo de escena.
     pub const ACT_READING_AUTOMATIC_DIALOG: u32 = 0x2000_1305;
+    /// El baile de estrella bajo el agua. Decide con qué animación se lee y a dónde se sale.
+    pub const ACT_STAR_DANCE_WATER: u32 = 0x0000_1303;
+    /// Abrir una puerta de estrella. Tras su diálogo, Mario entra andando solo.
+    pub const ACT_UNLOCKING_STAR_DOOR: u32 = 0x0000_132F;
 }
 
 /// Curación que dejan todas las salidas y muertes por aviso al aterrizar.
