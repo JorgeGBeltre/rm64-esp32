@@ -7,6 +7,7 @@
 pub mod air;
 pub mod airborne;
 pub mod animation;
+pub mod holding;
 pub mod jumps;
 pub mod knockback;
 pub mod moving;
@@ -175,6 +176,12 @@ pub struct MarioState {
     /// Eje Y del stick ajustado. Ver [`MarioState::stick_x`].
     pub stick_y: f32,
 
+    /// Qué lleva Mario en brazos, si algo.
+    ///
+    /// No es solo decorativo: **cambia de acción**. Cogiendo algo, Mario pasa a la variante
+    /// con objeto de lo que estuviera haciendo, y soltándolo vuelve a la normal.
+    pub held: Option<holding::Carry>,
+
     /// Si Mario lleva la gorra metálica puesta.
     ///
     /// Con ella se hunde y anda por el fondo en vez de nadar. Es lo único del sistema de
@@ -265,6 +272,7 @@ impl Default for MarioState {
             face_angle: (Angle::ZERO, Angle::ZERO, Angle::ZERO),
             stick_x: 0.0,
             stick_y: 0.0,
+            held: None,
             metal_cap: false,
             swim_strength: water::SwimStrength::default(),
             stroke: water::StrokeState::default(),
@@ -323,6 +331,48 @@ impl MarioState {
         self.anim.id.is_some() && self.anim.is_at_end()
     }
 
+    /// Coge un objeto y pasa a la variante con brazos ocupados.
+    ///
+    /// Si la acción actual no tiene gemela con objeto, Mario cae a la de reposo que
+    /// corresponda — que **no es la misma** para un objeto ligero que para uno pesado.
+    pub fn pick_up(&mut self, carry: holding::Carry) {
+        self.held = Some(carry);
+
+        let destino = if carry.is_heavy() {
+            holding::idle_for(self.held)
+        } else {
+            holding::held_variant(self.action).unwrap_or_else(|| holding::idle_for(self.held))
+        };
+        self.set_action(destino);
+    }
+
+    /// Suelta lo que Mario lleve y vuelve a la acción sin objeto.
+    ///
+    /// Equivalente a `mario_drop_held_object` más el regreso a la acción normal. Devuelve
+    /// dónde cae el objeto, o `None` si no llevaba nada.
+    ///
+    /// # El bug de clonado
+    ///
+    /// La posición de caída toma la X y la Z del objeto pero **la Y de Mario**. Ver
+    /// [`holding::drop_position`].
+    pub fn drop_held(&mut self, held_last_pos: Vec3f) -> Option<Vec3f> {
+        let carry = self.held.take()?;
+        let _ = carry;
+
+        // Volver a la acción equivalente sin objeto. Si la actual no tenía gemela —las
+        // pesadas, por ejemplo— se cae a reposo.
+        let destino = holding::bare_variant(self.action).unwrap_or(stationary::ids::IDLE);
+        self.set_action(destino);
+
+        Some(holding::drop_position(held_last_pos, self.pos.y))
+    }
+
+    /// Si Mario tiene los brazos ocupados.
+    #[must_use]
+    pub const fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// Cambia la acción de Mario.
     ///
     /// Algunas acciones son **marcadores** que se resuelven aquí y nunca llegan a
@@ -331,6 +381,23 @@ impl MarioState {
     pub fn set_action(&mut self, action: u32) {
         let action = if action == stationary::ids::BEGIN_SLIDING {
             sliding::resolve_begin_sliding(self.floor_info.angle, self.face_angle.0 .0)
+        } else {
+            action
+        };
+
+        // Con los brazos ocupados, el destino se traduce a su variante con objeto.
+        //
+        // La referencia NO hace esto: cada acción con objeto nombra explícitamente sus
+        // destinos con objeto, treinta veces. La tabla de parejas se construyó leyendo
+        // justamente esos destinos, así que traducir aquí da el mismo resultado con una
+        // trigésima parte del código.
+        //
+        // Lo que se pierde es la posibilidad de que una pareja fuera asimétrica —que una
+        // acción con objeto saltara a algo que no es la variante de su destino normal—. No
+        // ocurre en ninguna de las treinta, y si apareciera al implementar las que faltan,
+        // el sitio para tratarla es este.
+        let action = if self.is_holding() {
+            holding::held_variant(action).unwrap_or(action)
         } else {
             action
         };
@@ -540,6 +607,18 @@ impl MarioState {
         }
     }
 
+    /// La acción cuya configuración física corresponde a la actual.
+    ///
+    /// Las variantes con objeto **usan la misma física** que su gemela: cambian la animación
+    /// y los destinos, no el movimiento. Así que para buscar en las tablas de configuración
+    /// —paradas, deslizamientos, aterrizajes— se consulta por la acción sin objeto.
+    ///
+    /// Los destinos vuelven a traducirse solos al pasar por `set_action`.
+    #[must_use]
+    fn config_action(&self) -> u32 {
+        holding::bare_variant(self.action).unwrap_or(self.action)
+    }
+
     /// Despacha un turno de la acción actual. Devuelve si la acción cambió.
     fn dispatch_action(&mut self, grid: &SpatialCollisionGrid) -> bool {
         match self.action & actions::ACT_GROUP_MASK {
@@ -572,7 +651,7 @@ impl MarioState {
         };
 
         // Aterrizar y estar parado no usan la misma cadena, y no son intercambiables.
-        let cancel = match stationary::land_stop(self.action) {
+        let cancel = match stationary::land_stop(self.config_action()) {
             Some(s) => stationary::check_common_landing_cancels(&ctx, s.jump),
             None => stationary::check_common_idle_cancels(&ctx),
         };
@@ -583,7 +662,7 @@ impl MarioState {
 
         // La animación decide cuándo acaba la parada. Antes esto no podía cerrarse y Mario
         // se quedaba en la parada de aterrizaje para siempre.
-        if let Some(parada) = stationary::land_stop(self.action) {
+        if let Some(parada) = stationary::land_stop(self.config_action()) {
             self.set_animation(parada.anim);
             if let stationary::StationaryOutcome::AnimationEnded(siguiente) =
                 stationary::stopping_step(parada.next, self.is_anim_at_end())
@@ -635,19 +714,19 @@ impl MarioState {
     fn step_moving(&mut self, grid: &SpatialCollisionGrid) -> bool {
         // Los retrocesos en tierra no se controlan: Mario resbala hasta que la animación
         // llega a su frame de corte.
-        if let Some(kb) = knockback::ground_knockback(self.action) {
+        if let Some(kb) = knockback::ground_knockback(self.config_action()) {
             return self.step_ground_knockback(grid, *kb);
         }
 
         // Los deslizamientos tienen su propio modelo: no hay velocidad hacia adelante que se
         // integre, hay un vector que la pendiente empuja y el rozamiento encoge.
-        if let Some(cfg) = sliding::slide_config(self.action) {
+        if let Some(cfg) = sliding::slide_config(self.config_action()) {
             return self.step_sliding(grid, *cfg);
         }
 
         // Los aterrizajes son su propia cadena y su propio modelo de velocidad. No pasan por
         // las cancelaciones de caminar.
-        if let Some((la, a_press)) = moving::landing_action(self.action) {
+        if let Some((la, a_press)) = moving::landing_action(self.config_action()) {
             let ctx = moving::LandingContext {
                 input: self.input,
                 forward_vel: self.forward_vel,
@@ -1410,7 +1489,7 @@ impl MarioState {
         let mut fuerza = self.swim_strength;
         let mut ritmo = self.stroke;
 
-        let resultado = match self.action {
+        let resultado = match self.config_action() {
             water::ids::BREASTSTROKE => {
                 water::breaststroke(&mut ritmo, &mut fuerza, &mut vel, self.input, metal_cap)
             }
@@ -2236,6 +2315,97 @@ mod tests {
                 "{accion:#010x} debería caer a flotar"
             );
         }
+    }
+
+    /// **Con los brazos ocupados, Mario se mueve igual pero cambia de acción.**
+    ///
+    /// La física es la misma —mismo modelo de velocidad, mismo paso— y lo que cambia es en
+    /// qué acción está. Es lo que permite que las variantes sean configuración y no treinta
+    /// copias del movimiento.
+    #[test]
+    fn con_objeto_la_fisica_es_la_misma_pero_la_accion_no() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let stick = ControllerState {
+            stick_y: 80,
+            ..ControllerState::NEUTRAL
+        };
+        let cam = Angle(i16::MIN);
+
+        let correr = |con_objeto: bool| {
+            let mut mario = MarioState::new(Vec3f::ZERO);
+            if con_objeto {
+                mario.held = Some(holding::Carry::Light(crate::objects::ObjectId(0)));
+                mario.set_action(holding::ids::WALKING);
+            } else {
+                mario.set_action(actions::ACT_WALKING);
+            }
+            for _ in 0..30 {
+                mario.update_inputs(&stick, cam);
+                mario.step(&grid);
+            }
+            (mario.action, mario.forward_vel, mario.pos.z)
+        };
+
+        let (accion_libre, vel_libre, z_libre) = correr(false);
+        let (accion_ocupada, vel_ocupada, z_ocupada) = correr(true);
+
+        assert_eq!(vel_libre, vel_ocupada, "la velocidad debería ser idéntica");
+        assert_eq!(z_libre, z_ocupada, "y el avance también");
+
+        assert_eq!(accion_libre, actions::ACT_WALKING);
+        assert_eq!(
+            accion_ocupada,
+            holding::ids::WALKING,
+            "pero la acción es la variante con objeto"
+        );
+    }
+
+    /// **Coger y soltar mueve a Mario entre las dos versiones de su acción.**
+    #[test]
+    fn coger_y_soltar_cambia_de_version() {
+        let mut mario = MarioState::new(Vec3f::new(0.0, 42.0, 0.0));
+        mario.set_action(actions::ACT_WALKING);
+
+        mario.pick_up(holding::Carry::Light(crate::objects::ObjectId(7)));
+        assert_eq!(mario.action, holding::ids::WALKING);
+        assert!(mario.is_holding());
+
+        let caida = mario
+            .drop_held(Vec3f::new(100.0, 999.0, 200.0))
+            .expect("llevaba algo");
+
+        assert_eq!(mario.action, actions::ACT_WALKING, "vuelve a la normal");
+        assert!(!mario.is_holding());
+
+        // El bug de clonado: la Y del objeto es la de Mario, no la suya.
+        assert_eq!(caida.y, 42.0);
+        assert_eq!(caida.x, 100.0);
+    }
+
+    /// **Un objeto pesado manda a Mario a su propia acción, no a la del ligero.**
+    ///
+    /// Y con él no hay variante de caminar normal: solo la pesada.
+    #[test]
+    fn un_objeto_pesado_va_a_sus_propias_acciones() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_WALKING);
+
+        mario.pick_up(holding::Carry::Heavy(crate::objects::ObjectId(3)));
+
+        assert_eq!(
+            mario.action,
+            holding::ids::HEAVY_IDLE,
+            "con algo pesado se para, no sigue andando"
+        );
+        assert_ne!(mario.action, holding::ids::IDLE);
     }
 
     /// **Cancelar re-despacha en el mismo frame.**
