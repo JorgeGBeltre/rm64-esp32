@@ -14,6 +14,7 @@ pub mod physics;
 pub mod sliding;
 pub mod stationary;
 pub mod step;
+pub mod water;
 
 use crate::collision::{SpatialCollisionGrid, SurfaceRef};
 use crate::{buttons, ControllerState};
@@ -120,13 +121,25 @@ pub mod actions {
     /// llamada con `action != ACT_FLYING`.
     pub const ACT_FLYING: u32 = 0x1088_0899;
 
-    // Acciones Acuáticas
-    /// Flotar en el agua.
-    pub const ACT_WATER_IDLE: u32 = 0x3800_00C1;
-    /// Nadar estático / brazada.
-    pub const ACT_SWIMMING_ENDLESS: u32 = 0x3000_00C2;
-    /// Pataleo constante (Flutter kick).
-    pub const ACT_FLUTTER_KICK: u32 = 0x3000_00C3;
+    // -----------------------------------------------------------------------
+    // Acciones acuáticas.
+    //
+    // Se RE-EXPORTAN desde `water::ids`. Aquí había copias propias y las TRES estaban
+    // inventadas: `ACT_WATER_IDLE` decía `0x380000C1` cuando la referencia pone
+    // `0x380022C0`, y lo mismo con las otras dos.
+    //
+    // Nadie lo notó porque lo único que se miraba de ellas era el grupo de acción, que
+    // sale de los bits 6-8 — y esos coincidían por casualidad. En cuanto una acción se
+    // compare por identificador completo, la diferencia importa.
+    //
+    // Es el tercer sitio donde pasa lo mismo, después de los cuatro saltos y el par de
+    // agacharse. Por eso ya no queda ninguna lista paralela de constantes.
+    // -----------------------------------------------------------------------
+    pub use super::water::ids::{
+        BREASTSTROKE as ACT_BREASTSTROKE, FLUTTER_KICK as ACT_FLUTTER_KICK,
+        SWIMMING_END as ACT_SWIMMING_END, WATER_ACTION_END as ACT_WATER_ACTION_END,
+        WATER_IDLE as ACT_WATER_IDLE, WATER_PLUNGE as ACT_WATER_PLUNGE,
+    };
 }
 
 /// Estado numérico de Mario durante un frame.
@@ -153,6 +166,24 @@ pub struct MarioState {
     ///
     /// No es solo el mando: mezcla botones y geometría, y se reconstruye entero cada frame.
     pub input: u16,
+
+    /// Ejes del stick ya ajustados: zona muerta aplicada y magnitud recortada.
+    ///
+    /// Nadar los usa **directamente** en vez de pasar por el rumbo pretendido: bajo el agua
+    /// el stick controla giro y cabeceo por separado, no una dirección de mundo.
+    pub stick_x: f32,
+    /// Eje Y del stick ajustado. Ver [`MarioState::stick_x`].
+    pub stick_y: f32,
+
+    /// Velocidad angular de cabeceo. Solo la usa el nado.
+    pub angle_vel_pitch: i16,
+    /// Velocidad angular de rumbo. Solo la usa el nado, y es lo que le da inercia al giro.
+    pub angle_vel_yaw: i16,
+
+    /// Altura de la superficie del agua en la posición de Mario.
+    ///
+    /// Muy por debajo significa que no hay agua. Lo fija el nivel; aquí solo se consume.
+    pub water_level: f32,
 
     /// Magnitud pretendida del stick (-80..=80).
     pub intended_mag: f32,
@@ -220,6 +251,11 @@ impl Default for MarioState {
             vel: Vec3f::ZERO,
             forward_vel: 0.0,
             face_angle: (Angle::ZERO, Angle::ZERO, Angle::ZERO),
+            stick_x: 0.0,
+            stick_y: 0.0,
+            angle_vel_pitch: 0,
+            angle_vel_yaw: 0,
+            water_level: step::FLOOR_LOWER_LIMIT,
             intended_mag: 0.0,
             intended_yaw: Angle::ZERO,
             floor_height: 0.0,
@@ -300,6 +336,8 @@ impl MarioState {
         self.update_button_flags(input);
 
         let (stick_x, stick_y, stick_mag) = input.analog();
+        self.stick_x = stick_x;
+        self.stick_y = stick_y;
 
         // La respuesta del stick es CUADRÁTICA, no lineal: se normaliza a 64, se eleva al
         // cuadrado y se reescala. Con el stick a medias eso da un cuarto de la magnitud, no
@@ -489,7 +527,7 @@ impl MarioState {
         match self.action & actions::ACT_GROUP_MASK {
             actions::ACT_GROUP_MOVING => self.step_moving(grid),
             actions::ACT_GROUP_AIRBORNE => self.step_airborne(grid),
-            actions::ACT_GROUP_SUBMERGED => self.step_submerged(),
+            actions::ACT_GROUP_SUBMERGED => self.step_submerged(grid),
             // Estacionario y cualquier grupo aún no implementado.
             _ => self.step_stationary(grid),
         }
@@ -1061,21 +1099,94 @@ impl MarioState {
         cambio
     }
 
-    fn step_submerged(&mut self) -> bool {
-        // Flotabilidad y fricción del agua de SM64
-        self.forward_vel *= 0.92;
-        self.vel.y = (self.vel.y * 0.90) + 1.0; // Flotabilidad hacia arriba
+    /// Un frame bajo el agua.
+    ///
+    /// Equivalente a `common_idle_step` y `common_swimming_step` según la acción.
+    ///
+    /// El modelo anterior era inventado —fricción de 0.92 y flotabilidad constante de 1.0—
+    /// y no se parecía al original en nada: aquí la flotabilidad cambia de signo según la
+    /// profundidad, la velocidad se reparte en **tres** ejes usando el cabeceo, y el giro
+    /// pasa por una velocidad angular con inercia.
+    fn step_submerged(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // La gorra metálica todavía no existe; sin ella la flotabilidad nunca es negativa
+        // por metal, que es la rama que falta.
+        let metal_cap = false;
 
-        if self.intended_mag > 0.0 {
-            self.face_angle.0 = self.intended_yaw;
-            self.forward_vel = (self.forward_vel + 2.0).min(16.0);
+        let buoyancy = water::get_buoyancy(self.action, self.water_level, self.pos.y, metal_cap);
+        let mut sw = self.to_swim_state();
+
+        // Las acciones quietas frenan; las de nado se controlan.
+        let quieta = self.action & water::action_flags::STATIONARY != 0;
+        if quieta {
+            water::stationary_slow_down(&mut sw, buoyancy);
+        } else {
+            water::update_swimming_yaw(&mut sw, self.stick_x);
+            water::update_swimming_pitch(&mut sw, self.stick_y);
+            water::update_swimming_speed(&mut sw, self.action, buoyancy, water::MIN_SWIM_SPEED);
+        }
+        self.apply_swim_state(sw);
+
+        let mut ws = water::WaterStepState {
+            pos: self.pos,
+            vel: self.vel,
+            floor: self.floor,
+            floor_height: self.floor_height,
+        };
+        let resultado = water::perform_water_step(&mut ws, grid, self.water_level);
+        self.pos = ws.pos;
+        self.vel = ws.vel;
+        self.floor = ws.floor;
+        self.floor_height = ws.floor_height;
+
+        if !quieta {
+            let mut sw = self.to_swim_state();
+            // La inclinación del suelo pide consultar la pendiente bajo Mario; sin ella se
+            // usa el plano, que es el caso de casi todos los fondos.
+            water::adjust_pitch_after_step(&mut sw, resultado, 0, self.stick_y);
+            self.apply_swim_state(sw);
         }
 
-        self.vel.x = self.forward_vel * self.face_angle.0.sin();
-        self.vel.z = self.forward_vel * self.face_angle.0.cos();
+        // Salir del agua de un salto es la única transición acuática cableada por ahora: el
+        // resto de acciones —brazada, pataleo, ahogarse— necesitan animación y temporizador
+        // propios, y van después.
+        if self.input & stationary::input_flags::A_PRESSED != 0
+            && water::check_water_jump(
+                self.pos.y,
+                self.water_level,
+                self.face_angle.1 .0,
+                self.stick_y,
+            )
+        {
+            self.vel.y = water::WATER_JUMP_VEL_Y;
+            self.set_action(water::ids::WATER_JUMP);
+            return true;
+        }
 
-        // El agua todavía no tiene transiciones de acción propias.
         false
+    }
+
+    /// Vuelca el estado a la forma que consume la lógica acuática.
+    fn to_swim_state(&self) -> water::SwimState {
+        water::SwimState {
+            forward_vel: self.forward_vel,
+            vel: (self.vel.x, self.vel.y, self.vel.z),
+            pitch: self.face_angle.1 .0,
+            yaw: self.face_angle.0 .0,
+            roll: self.face_angle.2 .0,
+            angle_vel_pitch: self.angle_vel_pitch,
+            angle_vel_yaw: self.angle_vel_yaw,
+        }
+    }
+
+    /// Recoge lo que la lógica acuática escribió.
+    fn apply_swim_state(&mut self, sw: water::SwimState) {
+        self.forward_vel = sw.forward_vel;
+        self.vel = Vec3f::new(sw.vel.0, sw.vel.1, sw.vel.2);
+        self.face_angle.1 = Angle(sw.pitch);
+        self.face_angle.0 = Angle(sw.yaw);
+        self.face_angle.2 = Angle(sw.roll);
+        self.angle_vel_pitch = sw.angle_vel_pitch;
+        self.angle_vel_yaw = sw.angle_vel_yaw;
     }
 }
 
@@ -1116,26 +1227,90 @@ mod tests {
         assert_eq!(mario.action, actions::ACT_IDLE);
     }
 
+    /// **La flotabilidad sube cerca de la superficie y hunde en el fondo.**
+    ///
+    /// El mismo número hace dos cosas opuestas según la profundidad, y de ahí sale que Mario
+    /// emerja solo al acercarse arriba y se hunda al quedarse quieto abajo.
+    ///
+    /// Este test ha necesitado dos correcciones de montaje, y las dos por lo mismo: le
+    /// faltaba mundo. Primero nadaba **sin fondo**, y sin suelo no se ejecuta ninguna acción.
+    /// Luego nadaba **sin nivel de agua**, así que la superficie quedaba a once mil unidades
+    /// bajo tierra y Mario chocaba contra ella. Un montaje que no existe en el juego no
+    /// prueba nada.
     #[test]
     fn test_mario_flota_en_el_agua() {
-        let mut mario = MarioState::new(Vec3f::new(0.0, 50.0, 0.0));
-        mario.set_action(actions::ACT_WATER_IDLE);
-
-        // El agua necesita fondo. Antes este test nadaba sin ninguna superficie, y eso es
-        // un montaje que no existe en el juego: toda masa de agua tiene lecho. Sin suelo
-        // Mario está fuera de los límites y NINGUNA acción se ejecuta —tampoco nadar—,
-        // así que la flotabilidad no llegaba a aplicarse.
         let lecho = Surface::from_f32(
-            Vec3f::new(-1000.0, 0.0, -1000.0),
-            Vec3f::new(0.0, 0.0, 1000.0),
-            Vec3f::new(1000.0, 0.0, -1000.0),
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
             SurfaceType::Default,
         );
         let surfaces = [lecho];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
-        mario.step(&grid);
-        assert!(mario.vel.y > 0.0); // Flotabilidad positiva en el agua
+        // Masa de agua de dos mil unidades sobre el lecho.
+        const NIVEL: f32 = 2000.0;
+
+        // Cerca de la superficie: sube.
+        let mut arriba = MarioState::new(Vec3f::new(0.0, NIVEL - 200.0, 0.0));
+        arriba.water_level = NIVEL;
+        arriba.set_action(actions::ACT_WATER_IDLE);
+        arriba.step(&grid);
+        assert!(
+            arriba.vel.y > 0.0,
+            "cerca de la superficie debería subir, va a {}",
+            arriba.vel.y
+        );
+
+        // En el fondo y quieto: se hunde.
+        let mut abajo = MarioState::new(Vec3f::new(0.0, 100.0, 0.0));
+        abajo.water_level = NIVEL;
+        abajo.set_action(actions::ACT_WATER_IDLE);
+        abajo.step(&grid);
+        assert!(
+            abajo.vel.y < 0.0,
+            "en el fondo y quieto debería hundirse, va a {}",
+            abajo.vel.y
+        );
+    }
+
+    /// **No se puede nadar por encima de la superficie.**
+    ///
+    /// El paso recorta la posición a ochenta unidades bajo el nivel del agua y anula la
+    /// subida. Es lo que mantiene a Mario dentro del volumen sin necesitar una acción de
+    /// «estoy en el borde».
+    #[test]
+    fn no_se_puede_nadar_por_encima_de_la_superficie() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        const NIVEL: f32 = 2000.0;
+        let techo = NIVEL - water::SURFACE_DEPTH;
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, techo - 5.0, 0.0));
+        mario.water_level = NIVEL;
+        mario.set_action(actions::ACT_WATER_IDLE);
+
+        for _ in 0..30 {
+            mario.step(&grid);
+            assert!(
+                mario.pos.y <= techo,
+                "no debería pasar del techo del agua, está en {}",
+                mario.pos.y
+            );
+        }
+
+        assert!(
+            (mario.pos.y - techo).abs() < 0.01,
+            "y debería haberse pegado a él, está en {}",
+            mario.pos.y
+        );
     }
 
     /// **Fuera de los límites no se ejecuta ninguna acción.**

@@ -1,0 +1,733 @@
+//! Acciones bajo el agua: nado, flotabilidad y paso acuático.
+//!
+//! Reimplementación del comportamiento de `game/mario_actions_submerged.c`. Ver ADR-002.
+//!
+//! # El agua no reutiliza nada de tierra ni de aire
+//!
+//! Tiene su propio paso —[`perform_water_step`]—, su propio modelo de velocidad y su propia
+//! orientación. Y sobre todo: **aquí Mario tiene inclinación**. En tierra y en el aire solo
+//! importa el rumbo; nadando, el cabeceo decide hacia dónde va, así que la velocidad se
+//! descompone en tres ejes en vez de dos.
+//!
+//! # La flotabilidad no es una constante
+//!
+//! Vale `+1.25` cerca de la superficie, `-2` quieto en el fondo, y `-18` con la gorra
+//! metálica. Es lo que hace que Mario emerja solo al acercarse arriba y se hunda al parar —
+//! dos comportamientos opuestos del mismo número.
+
+#![allow(clippy::float_arithmetic)] // Coma flotante deliberada (CODING_GUIDELINES §12)
+
+use super::moving::approach_s32;
+use rm64_math::{coss, sins};
+
+/// Identificadores de acción acuática, verificados contra `include/sm64.h`.
+pub mod ids {
+    /// Flotar quieto. `include/sm64.h:303`.
+    pub const WATER_IDLE: u32 = 0x3800_22C0;
+    /// Final de una acción acuática. `include/sm64.h:305`.
+    pub const WATER_ACTION_END: u32 = 0x3000_22C2;
+    /// Ahogándose. `include/sm64.h:307`.
+    pub const DROWNING: u32 = 0x3000_32C4;
+    /// Retroceso hacia atrás en el agua. `include/sm64.h:308`.
+    pub const BACKWARD_WATER_KB: u32 = 0x3002_22C5;
+    /// Retroceso hacia adelante en el agua. `include/sm64.h:309`.
+    pub const FORWARD_WATER_KB: u32 = 0x3002_22C6;
+    /// Muerte en el agua. `include/sm64.h:310`.
+    pub const WATER_DEATH: u32 = 0x3000_32C7;
+    /// Electrocutado en el agua. `include/sm64.h:311`.
+    pub const WATER_SHOCKED: u32 = 0x3002_22C8;
+    /// Brazada. `include/sm64.h:312`.
+    pub const BREASTSTROKE: u32 = 0x3000_24D0;
+    /// Final de la brazada. `include/sm64.h:313`.
+    pub const SWIMMING_END: u32 = 0x3000_24D1;
+    /// Pataleo. `include/sm64.h:314`.
+    pub const FLUTTER_KICK: u32 = 0x3000_24D2;
+    /// Puñetazo bajo el agua. `include/sm64.h:320`.
+    pub const WATER_PUNCH: u32 = 0x3000_24E1;
+    /// Zambullida desde fuera. `include/sm64.h:321`.
+    pub const WATER_PLUNGE: u32 = 0x3000_22E2;
+    /// Atrapado en un remolino. `include/sm64.h:322`.
+    pub const CAUGHT_IN_WHIRLPOOL: u32 = 0x3002_22E3;
+    /// Salir del agua de un salto. `include/sm64.h:264`.
+    pub const WATER_JUMP: u32 = 0x0100_0889;
+    /// Caer con la gorra metálica dentro del agua. `include/sm64.h:327`.
+    pub const METAL_WATER_FALLING: u32 = 0x0000_42F4;
+}
+
+/// Banderas de acción que la lógica acuática consulta. `include/sm64.h:149-157`.
+pub mod action_flags {
+    /// La acción no mueve a Mario por sí sola.
+    pub const STATIONARY: u32 = 1 << 9;
+    /// La acción mueve a Mario.
+    pub const MOVING: u32 = 1 << 10;
+    /// La acción nada.
+    pub const SWIMMING: u32 = 1 << 13;
+    /// La acción es de gorra metálica en agua.
+    pub const METAL_WATER: u32 = 1 << 14;
+    /// Mario es invulnerable durante la acción.
+    pub const INVULNERABLE: u32 = 1 << 17;
+}
+
+/// Cuánto por debajo del nivel del agua está el techo nadable.
+///
+/// Mario no puede subir más allá de esto: es la "superficie" desde dentro. Aparece en los
+/// dos sitios que deciden si está cerca de arriba y en el recorte del paso.
+pub const SURFACE_DEPTH: f32 = 80.0;
+/// Distancia a la superficie por debajo de la cual Mario flota hacia arriba.
+pub const NEAR_SURFACE_RANGE: f32 = 400.0;
+/// Flotabilidad cerca de la superficie: empuja hacia arriba.
+pub const BUOYANCY_NEAR_SURFACE: f32 = 1.25;
+/// Flotabilidad quieto en el fondo: se hunde despacio.
+pub const BUOYANCY_STATIONARY: f32 = -2.0;
+/// Flotabilidad con la gorra metálica: se hunde como una piedra.
+pub const BUOYANCY_METAL: f32 = -18.0;
+/// Flotabilidad con la gorra metálica siendo invulnerable.
+pub const BUOYANCY_METAL_INVULNERABLE: f32 = -2.0;
+/// Velocidad máxima nadando.
+pub const MAX_SWIM_SPEED: f32 = 28.0;
+/// Velocidad mínima que se considera nadar de verdad.
+pub const MIN_SWIM_SPEED: f32 = 16.0;
+/// Fuerza mínima de brazada.
+pub const MIN_SWIM_STRENGTH: i16 = 160;
+/// Hueco vertical que Mario necesita para caber en el agua.
+pub const WATER_CLEARANCE: f32 = 160.0;
+/// Radio y altura de la sonda de paredes bajo el agua.
+pub const WATER_WALL_OFFSET: f32 = 10.0;
+/// Radio de la sonda de paredes bajo el agua.
+pub const WATER_WALL_RADIUS: f32 = 110.0;
+/// Velocidad vertical al salir del agua de un salto.
+pub const WATER_JUMP_VEL_Y: f32 = 62.0;
+/// Cabeceo mínimo para poder saltar fuera del agua.
+pub const WATER_JUMP_MIN_STICK_Y: f32 = -60.0;
+
+/// Estado de Mario que la lógica acuática lee y escribe.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SwimState {
+    /// Velocidad hacia adelante.
+    pub forward_vel: f32,
+    /// Velocidad en los tres ejes.
+    pub vel: (f32, f32, f32),
+    /// Cabeceo. **Aquí sí importa**: decide hacia dónde va Mario.
+    pub pitch: i16,
+    /// Rumbo.
+    pub yaw: i16,
+    /// Alabeo. Se deriva de la velocidad angular, no se controla.
+    pub roll: i16,
+    /// Velocidad angular de cabeceo.
+    pub angle_vel_pitch: i16,
+    /// Velocidad angular de rumbo.
+    pub angle_vel_yaw: i16,
+}
+
+/// Si Mario nada lo bastante cerca de la superficie como para flotar hacia arriba.
+///
+/// Equivalente a `swimming_near_surface`. Con la gorra metálica es siempre falso: el metal
+/// no flota por cerca que esté de arriba.
+#[must_use]
+pub fn swimming_near_surface(water_level: f32, pos_y: f32, metal_cap: bool) -> bool {
+    if metal_cap {
+        return false;
+    }
+    (water_level - SURFACE_DEPTH) - pos_y < NEAR_SURFACE_RANGE
+}
+
+/// Flotabilidad de Mario ahora mismo.
+///
+/// Equivalente a `get_buoyancy`. **Cambia de signo según dónde esté y qué haga**: sube cerca
+/// de la superficie, se hunde quieto en el fondo, y con la gorra metálica se hunde nueve
+/// veces más rápido salvo mientras es invulnerable.
+///
+/// El caso que queda en cero —nadando lejos de la superficie— es el que hace que una brazada
+/// mantenga la profundidad en vez de subir o bajar sola.
+#[must_use]
+pub fn get_buoyancy(action: u32, water_level: f32, pos_y: f32, metal_cap: bool) -> f32 {
+    if metal_cap {
+        if action & action_flags::INVULNERABLE != 0 {
+            BUOYANCY_METAL_INVULNERABLE
+        } else {
+            BUOYANCY_METAL
+        }
+    } else if swimming_near_surface(water_level, pos_y, metal_cap) {
+        BUOYANCY_NEAR_SURFACE
+    } else if action & action_flags::MOVING == 0 {
+        BUOYANCY_STATIONARY
+    } else {
+        0.0
+    }
+}
+
+/// Frena a Mario cuando no está nadando activamente.
+///
+/// Equivalente a `stationary_slow_down`.
+///
+/// La velocidad vertical se acerca a la flotabilidad **más rápido subiendo que bajando**
+/// (2 contra 1). No es simétrico a propósito: emerger es más ágil que hundirse.
+pub fn stationary_slow_down(st: &mut SwimState, buoyancy: f32) {
+    st.angle_vel_pitch = 0;
+    st.angle_vel_yaw = 0;
+
+    st.forward_vel = super::airborne::approach_f32(st.forward_vel, 0.0, 1.0, 1.0);
+    st.vel.1 = super::airborne::approach_f32(st.vel.1, buoyancy, 2.0, 1.0);
+
+    st.pitch = approach_s32(i32::from(st.pitch), 0, 0x200, 0x200) as i16;
+    st.roll = approach_s32(i32::from(st.roll), 0, 0x100, 0x100) as i16;
+
+    st.vel.0 = st.forward_vel * coss(st.pitch) * sins(st.yaw);
+    st.vel.2 = st.forward_vel * coss(st.pitch) * coss(st.yaw);
+}
+
+/// Modelo de velocidad nadando.
+///
+/// Equivalente a `update_swimming_speed`.
+///
+/// # La velocidad se reparte en tres ejes
+///
+/// A diferencia de tierra y aire, aquí el cabeceo entra en el reparto: `coss(pitch)` escala
+/// las dos componentes horizontales y `sins(pitch)` alimenta la vertical. Nadar mirando
+/// hacia arriba sube de verdad, no solo cambia la pose.
+///
+/// La flotabilidad se **suma** a la componente vertical, así que una brazada cerca de la
+/// superficie sube más que la misma brazada en el fondo.
+pub fn update_swimming_speed(st: &mut SwimState, action: u32, buoyancy: f32, decel_threshold: f32) {
+    // Las acciones que no nadan pierden velocidad rápido.
+    if action & action_flags::STATIONARY != 0 {
+        st.forward_vel -= 2.0;
+    }
+
+    // Suelo en cero —bajo el agua no se nada hacia atrás— y tope en la velocidad máxima.
+    st.forward_vel = st.forward_vel.clamp(0.0, MAX_SWIM_SPEED);
+    // Por encima del umbral de la brazada, se pierde velocidad poco a poco: es lo que
+    // obliga a seguir dando brazadas para mantener el ritmo.
+    if st.forward_vel > decel_threshold {
+        st.forward_vel -= 0.5;
+    }
+
+    st.vel.0 = st.forward_vel * coss(st.pitch) * sins(st.yaw);
+    st.vel.1 = st.forward_vel * sins(st.pitch) + buoyancy;
+    st.vel.2 = st.forward_vel * coss(st.pitch) * coss(st.yaw);
+}
+
+/// Actualiza el rumbo y el alabeo nadando.
+///
+/// Equivalente a `update_swimming_yaw`.
+///
+/// # Cambiar de sentido cuesta más que acelerar
+///
+/// Girando ya en un sentido y pidiendo el contrario, la velocidad angular se corrige de
+/// golpe en pasos de `0x40` hasta cruzar el cero. Y cuando ya va en el sentido pedido, las
+/// tasas de subida y bajada **están cruzadas** entre los dos lados: `0x10`/`0x20` a la
+/// derecha y `0x20`/`0x10` a la izquierda. La asimetría es del original.
+///
+/// El alabeo no se controla: sale de la velocidad angular multiplicada por ocho, y por eso
+/// Mario se escora al girar.
+pub fn update_swimming_yaw(st: &mut SwimState, stick_x: f32) {
+    let objetivo = -((10.0 * stick_x) as i16);
+
+    if objetivo > 0 {
+        if st.angle_vel_yaw < 0 {
+            st.angle_vel_yaw += 0x40;
+            if st.angle_vel_yaw > 0x10 {
+                st.angle_vel_yaw = 0x10;
+            }
+        } else {
+            st.angle_vel_yaw =
+                approach_s32(i32::from(st.angle_vel_yaw), i32::from(objetivo), 0x10, 0x20) as i16;
+        }
+    } else if objetivo < 0 {
+        if st.angle_vel_yaw > 0 {
+            st.angle_vel_yaw -= 0x40;
+            if st.angle_vel_yaw < -0x10 {
+                st.angle_vel_yaw = -0x10;
+            }
+        } else {
+            st.angle_vel_yaw =
+                approach_s32(i32::from(st.angle_vel_yaw), i32::from(objetivo), 0x20, 0x10) as i16;
+        }
+    } else {
+        st.angle_vel_yaw = approach_s32(i32::from(st.angle_vel_yaw), 0, 0x40, 0x40) as i16;
+    }
+
+    st.yaw = st.yaw.wrapping_add(st.angle_vel_yaw);
+    st.roll = st.angle_vel_yaw.wrapping_mul(-8);
+}
+
+/// Actualiza el cabeceo nadando.
+///
+/// Equivalente a `update_swimming_pitch`.
+///
+/// **Enderezarse cuesta el doble que encorvarse**: mirando hacia abajo el cabeceo cambia a
+/// `0x100` por frame, y mirando hacia arriba a `0x200`. Es lo que hace que salir de un
+/// picado se sienta más lento que entrar en él.
+pub fn update_swimming_pitch(st: &mut SwimState, stick_y: f32) {
+    let objetivo = -((252.0 * stick_y) as i16);
+
+    let velocidad: i16 = if st.pitch < 0 { 0x100 } else { 0x200 };
+
+    if st.pitch < objetivo {
+        st.pitch += velocidad;
+        if st.pitch > objetivo {
+            st.pitch = objetivo;
+        }
+    } else if st.pitch > objetivo {
+        st.pitch -= velocidad;
+        if st.pitch < objetivo {
+            st.pitch = objetivo;
+        }
+    }
+}
+
+/// Resultado de un paso acuático.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaterStep {
+    /// Sin incidencias.
+    None,
+    /// Chocó con una pared.
+    HitWall,
+    /// Tocó el fondo.
+    HitFloor,
+    /// Tocó el techo.
+    HitCeiling,
+    /// El paso no se pudo dar: no cabe o no hay suelo.
+    Cancelled,
+}
+
+/// Estado que el paso acuático lee y escribe.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaterStepState {
+    /// Posición.
+    pub pos: rm64_math::Vec3f,
+    /// Velocidad.
+    pub vel: rm64_math::Vec3f,
+    /// Suelo bajo Mario.
+    pub floor: Option<crate::collision::SurfaceRef>,
+    /// Altura del suelo.
+    pub floor_height: f32,
+}
+
+/// Un paso bajo el agua.
+///
+/// Equivalente a `perform_water_step` más `perform_water_full_step`.
+///
+/// # No hay cuartos de paso
+///
+/// A diferencia de tierra y aire, el movimiento acuático se aplica **de una vez**. Mario se
+/// mueve despacio bajo el agua, así que el original no se molesta en subdividir — y eso
+/// significa que la protección contra atravesar geometría fina que dan los cuartos de paso
+/// aquí no existe.
+///
+/// # El desplome contra el techo
+///
+/// Si el destino no tiene hueco suficiente pero el hueco entre suelo y techo sí lo tiene,
+/// Mario es **teletransportado** a ras de techo en lugar de quedarse donde estaba. La
+/// referencia lo marca como *water ceiling downwarp*. Se conserva.
+pub fn perform_water_step(
+    st: &mut WaterStepState,
+    grid: &crate::collision::SpatialCollisionGrid,
+    water_level: f32,
+) -> WaterStep {
+    let mut next = st.pos + st.vel;
+
+    // Tope en la superficie: no se puede nadar por encima de ella.
+    let (y, tope) = clamp_to_surface(next.y, water_level);
+    next.y = y;
+    if tope {
+        st.vel.y = 0.0;
+    }
+
+    let paredes = grid.find_wall_collisions(next, WATER_WALL_OFFSET, WATER_WALL_RADIUS);
+    let next = paredes.pos;
+    let hay_pared = paredes.num_walls > 0;
+
+    let Some(suelo) = grid.find_floor(next) else {
+        // Sin suelo el paso no se da. Igual que fuera del agua, es la guarda que permite al
+        // resto del código dar por hecho que hay suelo.
+        return WaterStep::Cancelled;
+    };
+    let floor_height = suelo.height;
+
+    let ceil_height = grid
+        .find_ceil(next)
+        .map_or(super::step::CELL_HEIGHT_LIMIT, |c| c.height);
+
+    if next.y >= floor_height {
+        if ceil_height - next.y >= WATER_CLEARANCE {
+            st.pos = next;
+            st.floor = Some(suelo.surface);
+            st.floor_height = floor_height;
+            return if hay_pared {
+                WaterStep::HitWall
+            } else {
+                WaterStep::None
+            };
+        }
+
+        if ceil_height - floor_height < WATER_CLEARANCE {
+            return WaterStep::Cancelled;
+        }
+
+        // Desplome contra el techo: se coloca a ras en vez de quedarse donde estaba.
+        st.pos = rm64_math::Vec3f::new(next.x, ceil_height - WATER_CLEARANCE, next.z);
+        st.floor = Some(suelo.surface);
+        st.floor_height = floor_height;
+        WaterStep::HitCeiling
+    } else {
+        if ceil_height - floor_height < WATER_CLEARANCE {
+            return WaterStep::Cancelled;
+        }
+
+        st.pos = rm64_math::Vec3f::new(next.x, floor_height, next.z);
+        st.floor = Some(suelo.surface);
+        st.floor_height = floor_height;
+        WaterStep::HitFloor
+    }
+}
+
+/// Corrige el cabeceo según con qué chocó el paso.
+///
+/// Equivalente a la parte de `common_swimming_step` que reacciona al resultado.
+///
+/// Chocar con una pared **solo corrige si el stick está en reposo**: pidiendo cabeceo a
+/// mano, Mario obedece al jugador y se queda contra la pared.
+pub fn adjust_pitch_after_step(
+    st: &mut SwimState,
+    paso: WaterStep,
+    floor_pitch: i16,
+    stick_y: f32,
+) {
+    match paso {
+        WaterStep::HitFloor => {
+            // Tocar el fondo endereza a Mario hasta la inclinación del suelo, no más.
+            if st.pitch < floor_pitch {
+                st.pitch = floor_pitch;
+            }
+        }
+        WaterStep::HitCeiling => {
+            if st.pitch > -0x3000 {
+                st.pitch -= 0x100;
+            }
+        }
+        WaterStep::HitWall => {
+            if stick_y == 0.0 {
+                // Contra la pared, Mario se escurre hacia arriba o hacia abajo según hacia
+                // dónde mirara ya. Nunca se queda de frente.
+                if st.pitch > 0 {
+                    st.pitch += 0x200;
+                    if st.pitch > 0x3F00 {
+                        st.pitch = 0x3F00;
+                    }
+                } else {
+                    st.pitch -= 0x200;
+                    if st.pitch < -0x3F00 {
+                        st.pitch = -0x3F00;
+                    }
+                }
+            }
+        }
+        WaterStep::None | WaterStep::Cancelled => {}
+    }
+}
+
+/// Si Mario puede salir del agua de un salto.
+///
+/// Equivalente a `check_water_jump`. Pide tres cosas a la vez: estar arriba del todo, mirar
+/// hacia arriba, y **empujar el stick hacia abajo**. Lo último es contraintuitivo y es lo
+/// que impide salirse sin querer al nadar por la superficie.
+#[must_use]
+pub fn check_water_jump(pos_y: f32, water_level: f32, pitch: i16, stick_y: f32) -> bool {
+    // La sonda suma 1.5 antes de truncar a entero, que es lo que da el margen justo en la
+    // superficie.
+    let sonda = (pos_y + 1.5) as i32;
+    sonda >= (water_level - SURFACE_DEPTH) as i32 && pitch >= 0 && stick_y < WATER_JUMP_MIN_STICK_Y
+}
+
+/// Recorta la posición de destino para que no pase de la superficie.
+///
+/// Equivalente al recorte de `perform_water_step`. Devuelve la Y recortada y si hubo tope:
+/// cuando lo hay, la velocidad vertical se anula.
+#[must_use]
+pub fn clamp_to_surface(next_y: f32, water_level: f32) -> (f32, bool) {
+    let techo = water_level - SURFACE_DEPTH;
+    if next_y > techo {
+        (techo, true)
+    } else {
+        (next_y, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Los identificadores son los de la referencia.
+    ///
+    /// Tres de estos estaban **fabricados** en el módulo de acciones —`WATER_IDLE`,
+    /// `SWIMMING_END` y `FLUTTER_KICK`— y nadie lo notó porque el grupo de acción, que es lo
+    /// único que se miraba, salía bien por casualidad.
+    #[test]
+    fn los_identificadores_son_los_de_la_referencia() {
+        assert_eq!(ids::WATER_IDLE, 0x3800_22C0);
+        assert_eq!(ids::WATER_ACTION_END, 0x3000_22C2);
+        assert_eq!(ids::BREASTSTROKE, 0x3000_24D0);
+        assert_eq!(ids::SWIMMING_END, 0x3000_24D1);
+        assert_eq!(ids::FLUTTER_KICK, 0x3000_24D2);
+        assert_eq!(ids::WATER_PLUNGE, 0x3000_22E2);
+        assert_eq!(ids::DROWNING, 0x3000_32C4);
+    }
+
+    /// Todas las acciones acuáticas caen en el grupo sumergido.
+    #[test]
+    fn las_acciones_acuaticas_estan_en_su_grupo() {
+        const MASCARA: u32 = 0x0000_01C0;
+        const SUMERGIDO: u32 = 3 << 6;
+
+        for id in [
+            ids::WATER_IDLE,
+            ids::WATER_ACTION_END,
+            ids::BREASTSTROKE,
+            ids::SWIMMING_END,
+            ids::FLUTTER_KICK,
+            ids::WATER_PUNCH,
+            ids::WATER_PLUNGE,
+            ids::DROWNING,
+        ] {
+            assert_eq!(id & MASCARA, SUMERGIDO, "{id:#010x} fuera de su grupo");
+        }
+    }
+
+    /// **La flotabilidad cambia de signo según dónde esté Mario.**
+    ///
+    /// Cerca de la superficie sube; quieto en el fondo baja. Es el mismo número haciendo dos
+    /// cosas opuestas, y de ahí sale que Mario emerja solo y se hunda al parar.
+    #[test]
+    fn la_flotabilidad_cambia_de_signo() {
+        let nivel = 1000.0;
+
+        // Cerca de arriba: sube.
+        let arriba = get_buoyancy(action_flags::STATIONARY, nivel, 900.0, false);
+        assert_eq!(arriba, BUOYANCY_NEAR_SURFACE);
+        assert!(arriba > 0.0);
+
+        // Hondo y quieto: baja.
+        let hondo = get_buoyancy(action_flags::STATIONARY, nivel, 0.0, false);
+        assert_eq!(hondo, BUOYANCY_STATIONARY);
+        assert!(hondo < 0.0);
+    }
+
+    /// Nadando lejos de la superficie la flotabilidad es cero.
+    ///
+    /// Es lo que hace que una brazada mantenga la profundidad en vez de subir o bajar sola.
+    #[test]
+    fn nadando_hondo_la_flotabilidad_es_cero() {
+        assert_eq!(get_buoyancy(action_flags::MOVING, 1000.0, 0.0, false), 0.0);
+    }
+
+    /// **El metal no flota por cerca que esté de la superficie.**
+    #[test]
+    fn el_metal_no_flota() {
+        let nivel = 1000.0;
+
+        assert!(!swimming_near_surface(nivel, 900.0, true));
+        assert_eq!(get_buoyancy(0, nivel, 900.0, true), BUOYANCY_METAL);
+
+        // Salvo mientras es invulnerable, que se hunde nueve veces más despacio.
+        assert_eq!(
+            get_buoyancy(action_flags::INVULNERABLE, nivel, 900.0, true),
+            BUOYANCY_METAL_INVULNERABLE
+        );
+    }
+
+    /// **La velocidad se reparte en tres ejes usando el cabeceo.**
+    ///
+    /// Nadar mirando hacia arriba sube de verdad. En tierra y en aire el cabeceo no entra en
+    /// el reparto; aquí sí, y es la diferencia de fondo entre los tres medios.
+    #[test]
+    fn el_cabeceo_entra_en_el_reparto_de_velocidad() {
+        let mut recto = SwimState {
+            forward_vel: 20.0,
+            pitch: 0,
+            ..SwimState::default()
+        };
+        update_swimming_speed(&mut recto, action_flags::MOVING, 0.0, 100.0);
+
+        let mut subiendo = SwimState {
+            forward_vel: 20.0,
+            pitch: 0x2000, // 45° hacia arriba.
+            ..SwimState::default()
+        };
+        update_swimming_speed(&mut subiendo, action_flags::MOVING, 0.0, 100.0);
+
+        assert_eq!(recto.vel.1, 0.0, "recto no sube");
+        assert!(
+            subiendo.vel.1 > 0.0,
+            "inclinado sí, quedó {}",
+            subiendo.vel.1
+        );
+        assert!(
+            subiendo.vel.2 < recto.vel.2,
+            "y avanza menos en horizontal a cambio"
+        );
+    }
+
+    /// La flotabilidad se suma a la velocidad vertical del nado.
+    #[test]
+    fn la_flotabilidad_se_suma_al_nado() {
+        let mut st = SwimState {
+            forward_vel: 10.0,
+            ..SwimState::default()
+        };
+        update_swimming_speed(&mut st, action_flags::MOVING, BUOYANCY_NEAR_SURFACE, 100.0);
+
+        assert_eq!(st.vel.1, BUOYANCY_NEAR_SURFACE);
+    }
+
+    /// La velocidad nadando tiene tope y suelo.
+    #[test]
+    fn la_velocidad_nadando_tiene_tope_y_suelo() {
+        let mut rapido = SwimState {
+            forward_vel: 100.0,
+            ..SwimState::default()
+        };
+        update_swimming_speed(&mut rapido, action_flags::MOVING, 0.0, 1000.0);
+        assert_eq!(rapido.forward_vel, MAX_SWIM_SPEED);
+
+        let mut atras = SwimState {
+            forward_vel: -5.0,
+            ..SwimState::default()
+        };
+        update_swimming_speed(&mut atras, action_flags::MOVING, 0.0, 1000.0);
+        assert_eq!(atras.forward_vel, 0.0, "no se nada hacia atrás");
+    }
+
+    /// **Emerger es más ágil que hundirse.**
+    ///
+    /// La velocidad vertical se acerca a la flotabilidad al doble de ritmo subiendo que
+    /// bajando. La asimetría es deliberada.
+    #[test]
+    fn emerger_es_mas_agil_que_hundirse() {
+        // Desde parado hacia una flotabilidad positiva: sube a 2 por frame.
+        let mut subiendo = SwimState::default();
+        stationary_slow_down(&mut subiendo, 10.0);
+        assert_eq!(subiendo.vel.1, 2.0);
+
+        // Hacia una negativa: baja a 1 por frame.
+        let mut bajando = SwimState::default();
+        stationary_slow_down(&mut bajando, -10.0);
+        assert_eq!(bajando.vel.1, -1.0);
+    }
+
+    /// **Enderezar el cabeceo cuesta el doble que encorvarlo.**
+    #[test]
+    fn enderezar_el_cabeceo_cuesta_el_doble() {
+        // Mirando hacia abajo, corrige a 0x100.
+        let mut abajo = SwimState {
+            pitch: -0x1000,
+            ..SwimState::default()
+        };
+        update_swimming_pitch(&mut abajo, 0.0);
+        assert_eq!(abajo.pitch, -0x1000 + 0x100);
+
+        // Mirando hacia arriba, a 0x200.
+        let mut arriba = SwimState {
+            pitch: 0x1000,
+            ..SwimState::default()
+        };
+        update_swimming_pitch(&mut arriba, 0.0);
+        assert_eq!(arriba.pitch, 0x1000 - 0x200);
+    }
+
+    /// El cabeceo no se pasa de lo que pide el stick.
+    #[test]
+    fn el_cabeceo_no_se_pasa_del_objetivo() {
+        let mut st = SwimState {
+            pitch: 0,
+            ..SwimState::default()
+        };
+        // Objetivo minúsculo, más pequeño que un paso.
+        update_swimming_pitch(&mut st, -0.5);
+
+        let objetivo = -((252.0 * -0.5) as i16);
+        assert_eq!(st.pitch, objetivo);
+    }
+
+    /// **Cambiar de sentido de giro cuesta más que acelerar.**
+    ///
+    /// Girando a un lado y pidiendo el contrario, la corrección va en pasos de `0x40` hasta
+    /// cruzar el cero — más del doble que las tasas normales.
+    #[test]
+    fn cambiar_de_sentido_de_giro_cuesta_mas() {
+        let mut st = SwimState {
+            angle_vel_yaw: -0x100,
+            ..SwimState::default()
+        };
+        // Stick a la izquierda: objetivo positivo, giro actual negativo.
+        update_swimming_yaw(&mut st, -10.0);
+
+        assert_eq!(st.angle_vel_yaw, -0x100 + 0x40, "corrección de golpe");
+    }
+
+    /// Sin stick, el giro se frena hacia cero.
+    #[test]
+    fn sin_stick_el_giro_se_frena() {
+        let mut st = SwimState {
+            angle_vel_yaw: 0x100,
+            ..SwimState::default()
+        };
+        update_swimming_yaw(&mut st, 0.0);
+        assert_eq!(st.angle_vel_yaw, 0x100 - 0x40);
+    }
+
+    /// **El alabeo no se controla: sale del giro.**
+    ///
+    /// Es lo que hace que Mario se escore al virar bajo el agua.
+    #[test]
+    fn el_alabeo_sale_del_giro() {
+        let mut st = SwimState {
+            angle_vel_yaw: 0,
+            ..SwimState::default()
+        };
+        update_swimming_yaw(&mut st, -8.0);
+
+        assert_ne!(st.angle_vel_yaw, 0, "debería estar girando");
+        assert_eq!(st.roll, st.angle_vel_yaw.wrapping_mul(-8));
+    }
+
+    /// **Salir del agua de un salto pide empujar el stick hacia ABAJO.**
+    ///
+    /// Es contraintuitivo y es lo que impide salirse sin querer al nadar por la superficie.
+    #[test]
+    fn salir_del_agua_pide_el_stick_hacia_abajo() {
+        let nivel = 1000.0;
+        let arriba = nivel - SURFACE_DEPTH;
+
+        assert!(
+            check_water_jump(arriba, nivel, 0, -70.0),
+            "en la superficie, mirando al frente y con el stick abajo"
+        );
+        assert!(
+            !check_water_jump(arriba, nivel, 0, 70.0),
+            "con el stick arriba, no"
+        );
+        assert!(
+            !check_water_jump(arriba, nivel, -0x1000, -70.0),
+            "mirando hacia abajo, tampoco"
+        );
+        assert!(
+            !check_water_jump(0.0, nivel, 0, -70.0),
+            "y desde el fondo, tampoco"
+        );
+    }
+
+    /// El recorte a la superficie anula la velocidad vertical.
+    #[test]
+    fn el_recorte_a_la_superficie_anula_la_subida() {
+        let nivel = 1000.0;
+
+        let (y, tope) = clamp_to_surface(2000.0, nivel);
+        assert_eq!(y, nivel - SURFACE_DEPTH);
+        assert!(tope);
+
+        let (y, tope) = clamp_to_surface(500.0, nivel);
+        assert_eq!(y, 500.0);
+        assert!(!tope, "por debajo no hay tope");
+    }
+}
