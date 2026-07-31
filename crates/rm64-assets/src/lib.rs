@@ -454,3 +454,46 @@ mod tests {
         assert_eq!(archive.vertices().unwrap().len(), 2);
     }
 }
+
+/// Metadatos de animación: el reloj, no la pose.
+///
+/// Una animación de la referencia son dos cosas pegadas. Los **metadatos** —cinco enteros—
+/// son lo único que mira la lógica del juego: de ellos dependen las transiciones que
+/// esperan a que una animación termine. Los **datos de pose** son las tablas de ángulos por
+/// hueso, cientos de kilobytes, y solo hacen falta para dibujar.
+///
+/// Aquí vive lo primero. Está en este crate y no en `rm64-core` por lo mismo que el
+/// `DrawList`: es vocabulario de datos, y el reloj de animación que lo consume vive del otro
+/// lado de la frontera.
+pub mod anim {
+    /// Lo que la lógica del juego necesita saber de una animación.
+    ///
+    /// Equivalente a los cinco primeros campos de `struct Animation` de la referencia.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub struct AnimMetadata {
+        /// Banderas: sin bucle, hacia atrás, congelada, traslaciones.
+        pub flags: i16,
+        /// Divisor de la traslación vertical.
+        pub y_trans_divisor: i16,
+        /// Frame en el que empieza.
+        pub start_frame: i16,
+        /// Frame al que vuelve al llegar al final.
+        pub loop_start: i16,
+        /// Frame **posterior** al último. Una animación de 34 frames tiene `loop_end` 34.
+        pub loop_end: i16,
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/anim_metadata.rs"));
+
+    /// Metadatos de una animación por su identificador.
+    ///
+    /// Devuelve `None` si el identificador no existe **o si la referencia no estaba
+    /// disponible al compilar**. Los dos casos se notan en cuanto alguien intenta esperar a
+    /// que la animación termine, que es preferible a devolver valores inventados: una
+    /// animación con `loop_end` falso terminaría en el frame equivocado y el fallo saldría
+    /// como una transición a destiempo tres subsistemas más allá.
+    #[must_use]
+    pub fn anim_metadata(id: u16) -> Option<AnimMetadata> {
+        ANIM_METADATA.get(id as usize).copied().flatten()
+    }
+}

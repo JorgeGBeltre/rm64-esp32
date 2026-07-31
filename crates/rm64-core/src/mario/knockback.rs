@@ -93,6 +93,8 @@ pub struct GroundKnockback {
     ///
     /// `None` significa que esta variante no tiene muerte propia y usa la genérica.
     pub death: Option<u32>,
+    /// Animación que se reproduce. Es la que decide cuándo termina el retroceso.
+    pub anim: u16,
 }
 
 /// Los retrocesos en tierra.
@@ -106,6 +108,7 @@ pub const GROUND_KNOCKBACKS: [GroundKnockback; 7] = [
         slide_until: 43,
         heavy_landing: true,
         death: Some(ids::DEATH_ON_BACK),
+        anim: super::animation::ids::FALL_OVER_BACKWARDS,
     },
     GroundKnockback {
         id: ids::HARD_FORWARD_GROUND_KB,
@@ -114,18 +117,21 @@ pub const GROUND_KNOCKBACKS: [GroundKnockback; 7] = [
         // Ojo: la comprobación de muerte usa el frame 23, no el 21 en el que deja de
         // deslizarse. Los dos números son distintos en el original.
         death: Some(ids::DEATH_ON_STOMACH),
+        anim: super::animation::ids::LAND_ON_STOMACH,
     },
     GroundKnockback {
         id: ids::BACKWARD_GROUND_KB,
         slide_until: 22,
         heavy_landing: true,
         death: None,
+        anim: super::animation::ids::BACKWARD_KB,
     },
     GroundKnockback {
         id: ids::FORWARD_GROUND_KB,
         slide_until: 20,
         heavy_landing: true,
         death: None,
+        anim: super::animation::ids::FORWARD_KB,
     },
     GroundKnockback {
         id: ids::SOFT_BACKWARD_GROUND_KB,
@@ -133,18 +139,21 @@ pub const GROUND_KNOCKBACKS: [GroundKnockback; 7] = [
         slide_until: 100,
         heavy_landing: false,
         death: None,
+        anim: super::animation::ids::SOFT_BACK_KB,
     },
     GroundKnockback {
         id: ids::SOFT_FORWARD_GROUND_KB,
         slide_until: 100,
         heavy_landing: false,
         death: None,
+        anim: super::animation::ids::SOFT_FRONT_KB,
     },
     GroundKnockback {
         id: ids::GROUND_BONK,
         slide_until: 32,
         heavy_landing: true,
         death: None,
+        anim: super::animation::ids::GROUND_BONK,
     },
 ];
 

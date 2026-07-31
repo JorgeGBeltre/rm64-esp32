@@ -280,6 +280,8 @@ pub struct LandStop {
     pub jump: Option<u32>,
     /// Acción a la que se pasa cuando termina la animación.
     pub next: u32,
+    /// Animación que se reproduce. Es la que decide cuándo acaba la parada.
+    pub anim: u16,
 }
 
 /// Las paradas tras aterrizar.
@@ -291,32 +293,38 @@ pub const LAND_STOPS: [LandStop; 6] = [
         id: ids::JUMP_LAND_STOP,
         jump: None,
         next: ids::IDLE,
+        anim: super::animation::ids::LAND_FROM_SINGLE_JUMP,
     },
     LandStop {
         id: ids::DOUBLE_JUMP_LAND_STOP,
         jump: None,
         next: ids::IDLE,
+        anim: super::animation::ids::LAND_FROM_DOUBLE_JUMP,
     },
     LandStop {
         id: ids::FREEFALL_LAND_STOP,
         jump: None,
         next: ids::IDLE,
+        anim: super::animation::ids::GENERAL_LAND,
     },
     LandStop {
         id: ids::SIDE_FLIP_LAND_STOP,
         jump: None,
         next: ids::IDLE,
+        anim: super::animation::ids::SLIDEFLIP_LAND,
     },
     LandStop {
         id: ids::TRIPLE_JUMP_LAND_STOP,
         // Tras un triple salto, pulsar A da un salto simple: la cadena se reinicia.
         jump: Some(super::jumps::ids::JUMP),
         next: ids::IDLE,
+        anim: super::animation::ids::TRIPLE_JUMP_LAND,
     },
     LandStop {
         id: ids::BACKFLIP_LAND_STOP,
         jump: Some(super::jumps::ids::BACKFLIP),
         next: ids::IDLE,
+        anim: super::animation::ids::TRIPLE_JUMP_LAND,
     },
 ];
 

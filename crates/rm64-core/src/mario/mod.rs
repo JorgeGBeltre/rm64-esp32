@@ -6,6 +6,7 @@
 
 pub mod air;
 pub mod airborne;
+pub mod animation;
 pub mod jumps;
 pub mod knockback;
 pub mod moving;
@@ -167,6 +168,12 @@ pub struct MarioState {
     /// Frames de invulnerabilidad restantes.
     pub invinc_timer: u16,
 
+    /// Reloj de animación. Ver [`animation::AnimState`].
+    ///
+    /// No dibuja nada: lleva la cuenta de qué frame toca y de cuándo termina, que es de lo
+    /// que dependen las transiciones que esperan al final de una animación.
+    pub anim: animation::AnimState,
+
     /// Altura máxima alcanzada mientras Mario sube.
     ///
     /// Es lo que mide el daño por caída: la diferencia entre esto y la altura de aterrizaje.
@@ -219,6 +226,7 @@ impl Default for MarioState {
             health: 0x0800,
             hurt_counter: 0,
             invinc_timer: 0,
+            anim: animation::AnimState::default(),
             peak_height: 0.0,
             floor: None,
             floor_info: moving::FloorInfo::default(),
@@ -240,6 +248,28 @@ impl MarioState {
             pos,
             ..Self::default()
         }
+    }
+
+    /// Fija la animación de Mario y avanza su reloj. Devuelve el frame resultante.
+    ///
+    /// Equivalente a `set_mario_animation` seguido del avance que la referencia hace en otro
+    /// sitio. Se juntan porque toda acción que fija animación quiere el frame ya avanzado —
+    /// el reloj se protege solo contra avanzar dos veces en el mismo frame.
+    ///
+    /// Si la animación no está en la tabla extraída devuelve `None` y el reloj no se toca.
+    /// Eso deja las transiciones que esperan al final sin disparar, que es un fallo visible;
+    /// inventar un `loop_end` daría transiciones a destiempo, que no lo sería.
+    pub fn set_animation(&mut self, id: u16) -> Option<i16> {
+        let meta = animation::anim_metadata(id)?;
+        self.anim.set(id, meta);
+        self.anim.advance();
+        Some(self.anim.frame)
+    }
+
+    /// Si la animación en curso está en su último frame.
+    #[must_use]
+    pub fn is_anim_at_end(&self) -> bool {
+        self.anim.id.is_some() && self.anim.is_at_end()
     }
 
     /// Cambia la acción de Mario.
@@ -377,6 +407,10 @@ impl MarioState {
     /// consultan suelo, techo y paredes cuatro veces por frame y escriben la posición ellos
     /// mismos.
     pub fn step(&mut self, grid: &SpatialCollisionGrid) {
+        // El reloj de animación se abre una vez por frame. Avanzarlo es cosa de cada acción,
+        // que fija la suya; esto solo permite que el avance vuelva a ocurrir.
+        self.anim.begin_frame();
+
         // El temporizador de acción NO se incrementa aquí.
         //
         // La referencia no tiene un incremento global: lo pone a cero al cambiar de acción y
@@ -489,6 +523,18 @@ impl MarioState {
 
         if self.apply_cancel(cancel) {
             return true;
+        }
+
+        // La animación decide cuándo acaba la parada. Antes esto no podía cerrarse y Mario
+        // se quedaba en la parada de aterrizaje para siempre.
+        if let Some(parada) = stationary::land_stop(self.action) {
+            self.set_animation(parada.anim);
+            if let stationary::StationaryOutcome::AnimationEnded(siguiente) =
+                stationary::stopping_step(parada.next, self.is_anim_at_end())
+            {
+                self.set_action(siguiente);
+                return true;
+            }
         }
 
         let mut st = self.to_step_state();
@@ -656,8 +702,11 @@ impl MarioState {
         grid: &SpatialCollisionGrid,
         kb: knockback::GroundKnockback,
     ) -> bool {
-        self.action_timer = self.action_timer.saturating_add(1);
-        let anim_frame = i32::from(self.action_timer);
+        // El frame sale del reloj de animación, que es de donde lo saca la referencia.
+        // Antes era el temporizador de la acción, como sustituto.
+        let anim_frame = self
+            .set_animation(kb.anim)
+            .map_or_else(|| i32::from(self.action_timer), i32::from);
 
         let mut mv = self.to_move_state();
         knockback::ground_knockback_speed(&mut mv, &self.floor_info, anim_frame, kb.slide_until);
@@ -677,6 +726,15 @@ impl MarioState {
         // Morir durante el retroceso tiene acción propia en las variantes fuertes.
         if self.health < knockback::DEATH_HEALTH {
             self.set_action(kb.death.unwrap_or(knockback::ids::STANDING_DEATH));
+            return true;
+        }
+
+        // Y al terminar la animación, Mario se levanta.
+        if self.is_anim_at_end() {
+            if self.hurt_counter > 0 {
+                self.invinc_timer = knockback::INVINCIBILITY_FRAMES;
+            }
+            self.set_action(actions::ACT_IDLE);
             return true;
         }
 
@@ -1047,16 +1105,15 @@ mod tests {
 
         assert_eq!(mario.pos.y, 0.0);
 
-        // Cae en la parada de aterrizaje de caída libre, no directamente en reposo.
+        // La cadena completa de la referencia: caída → aterrizaje → parada de aterrizaje →
+        // reposo.
         //
-        // Antes este test esperaba reposo, y pasaba porque no había capa de aterrizaje: el
-        // paso aéreo saltaba a la acción final de una vez. Ahora la cadena es la de la
-        // referencia —caída → aterrizaje → parada de aterrizaje— y se detiene ahí.
-        //
-        // El último salto a reposo depende de que **termine una animación**, y no hay
-        // sistema de animación todavía. Cuando lo haya, este test debería volver a terminar
-        // en reposo; hasta entonces, quedarse aquí es lo correcto.
-        assert_eq!(mario.action, stationary::ids::FREEFALL_LAND_STOP);
+        // Este test ha pasado por tres estados. Primero esperaba reposo y acertaba por el
+        // motivo equivocado —no había capa de aterrizaje y el paso aéreo saltaba al final de
+        // una vez—. Luego, con la capa puesta, se quedaba en la parada de aterrizaje, porque
+        // el último salto necesita que **termine una animación**. Ahora el reloj de
+        // animación existe y la cadena se cierra entera.
+        assert_eq!(mario.action, actions::ACT_IDLE);
     }
 
     #[test]
@@ -1474,6 +1531,56 @@ mod tests {
             mario.hurt_counter > 0,
             "y haber acumulado daño, lleva {}",
             mario.hurt_counter
+        );
+    }
+
+    /// **La parada de aterrizaje dura lo que dura su animación.**
+    ///
+    /// No es un contador de frames inventado: sale de los metadatos extraídos de la
+    /// referencia. Que el número coincida con la tabla demuestra que el reloj está
+    /// conduciendo la transición y no un temporizador cualquiera.
+    ///
+    /// # La duración no es `loop_end`
+    ///
+    /// Es `loop_end - start_frame`. **Las animaciones no empiezan todas en cero**: la de
+    /// aterrizaje genérico arranca en el frame 9 y acaba en el 24, así que dura quince, no
+    /// veinticuatro. Escribí este test esperando `loop_end` y falló; el error era mío.
+    #[test]
+    fn la_parada_de_aterrizaje_dura_lo_que_su_animacion() {
+        let suelo = Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [suelo];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let parada =
+            stationary::land_stop(stationary::ids::FREEFALL_LAND_STOP).expect("está en la tabla");
+        let meta = animation::anim_metadata(parada.anim).expect("la animación existe");
+
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(stationary::ids::FREEFALL_LAND_STOP);
+
+        let mut frames = 0;
+        for _ in 0..200 {
+            mario.step(&grid);
+            frames += 1;
+            if mario.action != stationary::ids::FREEFALL_LAND_STOP {
+                break;
+            }
+        }
+
+        assert_eq!(mario.action, actions::ACT_IDLE, "debería acabar en reposo");
+        assert_eq!(
+            frames,
+            i32::from(meta.loop_end - meta.start_frame),
+            "y durar exactamente los frames de su animación"
+        );
+        assert!(
+            meta.start_frame > 0,
+            "y esta en concreto no empieza en cero, que es lo que hace el test interesante"
         );
     }
 
