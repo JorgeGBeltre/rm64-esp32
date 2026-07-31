@@ -153,6 +153,23 @@ pub mod actions {
     };
 }
 
+/// El frame en el que cruzar una puerta de aviso dispara el aviso de nivel.
+///
+/// **Diecisiete, y no al acabar la animación.** Con el bit de aviso puesto la rama del final
+/// ni se evalúa, así que este número es lo único que termina la acción.
+pub const DOOR_WARP_FRAME: u16 = 16;
+
+/// Lo que la acción de cruzar necesita saber de la puerta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsedDoor {
+    /// Coordenada X del objeto.
+    pub x: f32,
+    /// Coordenada Z del objeto.
+    pub z: f32,
+    /// Su rumbo.
+    pub yaw: i16,
+}
+
 /// El diálogo de bienvenida al castillo.
 ///
 /// Sale una sola vez, al cruzar la puerta principal sin haber entrado nunca.
@@ -267,6 +284,12 @@ pub struct MarioState {
     /// Va como petición porque **Mario no tiene los objetos**: lo escribe la escena de
     /// aparición y lo recoge la capa que mueve la puerta, igual que el aviso de nivel.
     pub door_open_request: Option<u32>,
+
+    /// Dónde está y hacia dónde mira la puerta que Mario está cruzando.
+    ///
+    /// La acción de cruzar le reescribe a Mario el rumbo y las coordenadas horizontales desde
+    /// aquí **cada frame**: no camina, la animación lo lleva.
+    pub used_door: Option<UsedDoor>,
 
     /// En qué acción está la puerta que Mario está usando.
     ///
@@ -428,6 +451,7 @@ impl Default for MarioState {
             prev_num_stars_for_dialog: 0,
             save_option: crate::level::menu::MenuOption::None,
             door_open_request: None,
+            used_door: None,
             used_obj_action: 0,
             dialog_id: crate::dialog::DIALOG_NONE,
             dialog_var: 0,
@@ -1141,6 +1165,9 @@ impl MarioState {
             spawn_ids::ACT_SPAWN_SPIN_AIRBORNE => self.step_spawn_spin_airborne(grid),
             spawn_ids::ACT_TELEPORT_FADE_IN => self.step_teleport_fade_in(),
             spawn_ids::ACT_WARP_DOOR_SPAWN => self.step_warp_door_spawn(),
+            cutscene::door_ids::ACT_PULLING_DOOR | cutscene::door_ids::ACT_PUSHING_DOOR => {
+                self.step_going_through_door()
+            }
             // Una acción de escena que aún no existe deja a Mario quieto en el suelo en vez
             // de caer al despacho estacionario, que lo mandaría a caída libre. La referencia
             // lee una variable sin inicializar en este caso, así que no hay nada que copiar:
@@ -1361,6 +1388,71 @@ impl MarioState {
         // Y esto se ejecuta igual, **sobre la acción nueva**, incluso si acaba de pasar a
         // flotar: la referencia no sale de la función tras cambiar.
         self.stop_and_set_height_to_floor();
+
+        false
+    }
+
+    /// Un frame cruzando una puerta.
+    ///
+    /// Equivalente a `act_going_through_door`. Devuelve siempre `false`.
+    ///
+    /// # Mario queda clavado en el centro de la puerta
+    ///
+    /// Cada frame se le reescriben el rumbo y las coordenadas horizontales **desde el objeto
+    /// puerta**, y solo después se le suma el desplazamiento de la animación. No camina: la
+    /// animación lo lleva.
+    ///
+    /// # Y el aviso se dispara en el frame diecisiete, no al acabar
+    ///
+    /// Con el bit de aviso puesto, la rama del final de animación **ni se evalúa** —es una
+    /// cadena `if`/`else`— y la acción no termina por sí misma: se la lleva el aviso.
+    fn step_going_through_door(&mut self) -> bool {
+        let tirando = self.action_arg & objects::door_interact::arg::PULL != 0;
+
+        if self.action_timer == 0 {
+            // La bandera se le escribe a la puerta en el primer frame, y es apertura entera:
+            // la de media apertura es la de aparecer al otro lado, no la de cruzar.
+            self.door_open_request = Some(if tirando {
+                objects::door::flags::OPEN_PULL
+            } else {
+                objects::door::flags::OPEN_PUSH
+            });
+        }
+
+        // **La animación se fija cada frame, no solo en el primero.** La referencia la fija
+        // una vez porque allí el reloj avanza en el dibujado; aquí avanza al fijarla, así que
+        // fijarla una sola vez la dejaría clavada y la acción no terminaría nunca. Volver a
+        // fijar la misma es inocuo: solo reinicia si cambia el identificador.
+        self.set_animation(if tirando {
+            animation::ids::PULL_DOOR_WALK_IN
+        } else {
+            animation::ids::PUSH_DOOR_WALK_IN
+        });
+
+        if let Some(puerta) = self.used_door {
+            self.face_angle.0 = Angle(puerta.yaw);
+            self.pos.x = puerta.x;
+            self.pos.z = puerta.z;
+        }
+
+        self.stop_and_set_height_to_floor();
+
+        if self.action_arg & objects::door_interact::arg::WARP != 0 {
+            if self.action_timer == DOOR_WARP_FRAME {
+                self.warp
+                    .trigger(crate::level::warp::WarpOp::WarpDoor, self.num_lives);
+                self.warp.arg = self.action_arg;
+            }
+        } else if self.is_anim_at_end() {
+            // **El bit de empujar da media vuelta aquí también.** Cruzando una puerta normal
+            // Mario acaba mirando al otro lado, sin que haya aviso ninguno de por medio.
+            if self.action_arg & objects::door_interact::arg::PUSH != 0 {
+                self.face_angle.0 = Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
+            }
+            self.set_action(actions::ACT_IDLE);
+        }
+
+        self.action_timer += 1;
 
         false
     }
@@ -5372,5 +5464,215 @@ mod tests {
             assert_eq!(mario.pos.y, 0.0, "ni despegarse del suelo");
         }
         assert_eq!(mario.pos.x, 100.0, "ni desplazarse");
+    }
+
+    /// Mario cruzando una puerta plantada en el origen.
+    fn cruzando(arg: u32) -> (MarioState, [Surface; 1]) {
+        let mut m = MarioState::new(Vec3f::new(0.0, 0.0, -200.0));
+        m.floor_height = 0.0;
+        m.water_level = -11000.0;
+        m.used_door = Some(UsedDoor {
+            x: 0.0,
+            z: 0.0,
+            yaw: 0,
+        });
+        m.set_action(if arg & objects::door_interact::arg::PULL != 0 {
+            cutscene::door_ids::ACT_PULLING_DOOR
+        } else {
+            cutscene::door_ids::ACT_PUSHING_DOOR
+        });
+        m.action_arg = arg;
+        (
+            m,
+            [Surface::from_f32(
+                Vec3f::new(-4000.0, 0.0, -4000.0),
+                Vec3f::new(0.0, 0.0, 4000.0),
+                Vec3f::new(4000.0, 0.0, -4000.0),
+                SurfaceType::Default,
+            )],
+        )
+    }
+
+    /// **Cruzar una puerta clava a Mario en su centro.**
+    ///
+    /// El rumbo y las coordenadas horizontales se reescriben desde el objeto cada frame: Mario
+    /// no camina, la animación lo lleva.
+    #[test]
+    fn cruzar_clava_a_mario_en_el_centro_de_la_puerta() {
+        let (mut mario, surfaces) = cruzando(objects::door_interact::arg::PULL);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        mario.pos = Vec3f::new(500.0, 0.0, -900.0);
+        mario.face_angle.0 = Angle(0x3000);
+
+        mario.step(&grid);
+
+        assert_eq!(mario.pos.x, 0.0, "lo lleva al centro");
+        assert_eq!(mario.pos.z, 0.0);
+        assert_eq!(
+            mario.face_angle.0 .0, 0,
+            "y le impone el rumbo de la puerta"
+        );
+    }
+
+    /// **El primer frame le pide a la puerta que se abra del todo.**
+    ///
+    /// Apertura entera, no la de media: la de media es la de aparecer al otro lado.
+    #[test]
+    fn cruzar_pide_apertura_entera() {
+        let (mut mario, surfaces) = cruzando(objects::door_interact::arg::PULL);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        mario.step(&grid);
+
+        assert_eq!(
+            mario.door_open_request,
+            Some(objects::door::flags::OPEN_PULL)
+        );
+
+        // Y solo en el primero.
+        mario.door_open_request = None;
+        mario.step(&grid);
+        assert_eq!(mario.door_open_request, None);
+    }
+
+    /// **Una puerta de aviso dispara el aviso en el frame diecisiete.**
+    ///
+    /// No al acabar la animación: con el bit de aviso puesto esa rama ni se evalúa.
+    #[test]
+    fn la_puerta_de_aviso_dispara_en_el_diecisiete() {
+        let (mut mario, surfaces) =
+            cruzando(objects::door_interact::arg::PULL + objects::door_interact::arg::WARP);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for i in 0..DOOR_WARP_FRAME {
+            mario.step(&grid);
+            assert!(!mario.warp.is_pending(), "todavía no, va por el {i}");
+        }
+
+        mario.step(&grid);
+        assert!(mario.warp.is_pending(), "y en el diecisiete, sí");
+        assert_eq!(mario.warp.op, crate::level::warp::WarpOp::WarpDoor);
+        assert_eq!(
+            mario.warp.arg & objects::door_interact::arg::WARP,
+            objects::door_interact::arg::WARP,
+            "el argumento viaja entero con el aviso"
+        );
+    }
+
+    /// **Una puerta normal termina al acabar la animación y no dispara nada.**
+    #[test]
+    fn una_puerta_normal_no_dispara_aviso() {
+        let (mut mario, surfaces) = cruzando(objects::door_interact::arg::PULL);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut frames = 0;
+        while mario.action == cutscene::door_ids::ACT_PULLING_DOOR {
+            mario.step(&grid);
+            frames += 1;
+            assert!(frames <= 300, "debería terminar");
+        }
+
+        assert_eq!(mario.action, actions::ACT_IDLE);
+        assert!(!mario.warp.is_pending(), "sin aviso ninguno");
+    }
+
+    /// **Empujando una puerta normal, Mario acaba mirando al otro lado.**
+    ///
+    /// El bit de empujar da media vuelta también aquí, sin que haya aviso de por medio.
+    #[test]
+    fn empujando_mario_acaba_mirando_al_otro_lado() {
+        let (mut mario, surfaces) = cruzando(objects::door_interact::arg::PUSH);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        while mario.action == cutscene::door_ids::ACT_PUSHING_DOOR {
+            mario.step(&grid);
+        }
+
+        assert_eq!(
+            mario.face_angle.0 .0, -0x8000_i32 as i16,
+            "media vuelta respecto al rumbo de la puerta"
+        );
+    }
+
+    /// Tirando, Mario conserva el rumbo de la puerta.
+    #[test]
+    fn tirando_mario_conserva_el_rumbo() {
+        let (mut mario, surfaces) = cruzando(objects::door_interact::arg::PULL);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        while mario.action == cutscene::door_ids::ACT_PULLING_DOOR {
+            mario.step(&grid);
+        }
+
+        assert_eq!(mario.face_angle.0 .0, 0);
+    }
+
+    /// **La cadena entera de una puerta de aviso: tocar, cruzar, avisar.**
+    ///
+    /// Une la interacción con la acción: el argumento que produce la comprobación geométrica
+    /// es el que acaba viajando con el aviso.
+    #[test]
+    fn tocar_una_puerta_de_aviso_acaba_avisando() {
+        use objects::door_interact::{self, DoorActions, DoorInfo, DoorOutcome};
+
+        let puerta = DoorInfo {
+            pos: (0.0, 0.0, 0.0),
+            yaw: 0,
+            param: 0,
+            star_door: false,
+            warp: true,
+        };
+        let acciones = DoorActions {
+            pulling: cutscene::door_ids::ACT_PULLING_DOOR,
+            pushing: cutscene::door_ids::ACT_PUSHING_DOOR,
+            entering_star_door: cutscene::door_ids::ACT_ENTERING_STAR_DOOR,
+            unlocking_star_door: cutscene::door_ids::ACT_UNLOCKING_STAR_DOOR,
+            unlocking_key_door: cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR,
+        };
+
+        // Mario llega andando desde -Z: está del lado hacia el que mira la puerta.
+        let save = crate::save::SaveFile::new();
+        let r = door_interact::interact_door(
+            &puerta,
+            &save,
+            (0.0, 0.0, -200.0),
+            true,
+            false,
+            false,
+            &acciones,
+        );
+
+        let DoorOutcome::Enter { action, arg } = r else {
+            panic!("debería cruzarla");
+        };
+        assert_eq!(action, cutscene::door_ids::ACT_PULLING_DOOR, "tirando");
+        assert_eq!(arg, door_interact::arg::PULL + door_interact::arg::WARP);
+
+        // Y esa acción con ese argumento acaba disparando el aviso.
+        let surfaces = [Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        )];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 0.0, -200.0));
+        mario.floor_height = 0.0;
+        mario.water_level = -11000.0;
+        mario.used_door = Some(UsedDoor {
+            x: 0.0,
+            z: 0.0,
+            yaw: 0,
+        });
+        mario.set_action(action);
+        mario.action_arg = arg;
+
+        for _ in 0..=DOOR_WARP_FRAME {
+            mario.step(&grid);
+        }
+
+        assert!(mario.warp.is_pending(), "la cadena entera debería avisar");
     }
 }

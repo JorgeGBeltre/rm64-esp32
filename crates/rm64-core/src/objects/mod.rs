@@ -8,6 +8,7 @@
 pub mod behavior;
 pub mod collectible;
 pub mod door;
+pub mod door_interact;
 pub mod enemies;
 pub mod random;
 pub mod step;

@@ -50,6 +50,20 @@ pub mod exits {
     pub const ACT_UNLOCKING_STAR_DOOR: u32 = 0x0000_132F;
 }
 
+/// Las acciones de cruzar una puerta. Valores de `include/sm64.h`.
+pub mod door_ids {
+    /// Cruzar tirando.
+    pub const ACT_PULLING_DOOR: u32 = 0x0000_1320;
+    /// Cruzar empujando.
+    pub const ACT_PUSHING_DOOR: u32 = 0x0000_1321;
+    /// Abrir una puerta con llave.
+    pub const ACT_UNLOCKING_KEY_DOOR: u32 = 0x0000_132E;
+    /// Abrir una puerta de estrella por primera vez.
+    pub const ACT_UNLOCKING_STAR_DOOR: u32 = 0x0000_132F;
+    /// Entrar por una puerta de estrella.
+    pub const ACT_ENTERING_STAR_DOOR: u32 = 0x0000_1331;
+}
+
 /// Curación que dejan todas las salidas y muertes por aviso al aterrizar.
 ///
 /// Treinta y uno, no treinta y dos: es un literal de la referencia y se gasta a razón de uno
