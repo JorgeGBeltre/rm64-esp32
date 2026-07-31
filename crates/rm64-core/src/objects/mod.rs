@@ -516,6 +516,13 @@ impl ObjectPool {
     ) {
         let _ = rng;
 
+        // Las acciones intangibles no tocan nada. La referencia guarda con esto el bucle
+        // entero, no cada objeto.
+        const INTANGIBLE: u32 = 1 << 12;
+        if mario.action & INTANGIBLE != 0 {
+            return;
+        }
+
         for obj in self.objects.iter_mut() {
             if !obj.active {
                 continue;

@@ -7,6 +7,7 @@
 pub mod air;
 pub mod airborne;
 pub mod animation;
+pub mod health;
 pub mod holding;
 pub mod interaction;
 pub mod jumps;
@@ -399,7 +400,13 @@ impl MarioState {
         damage: i16,
         big_knockback: bool,
     ) -> Option<i16> {
-        if self.invinc_timer > 0 {
+        // Invulnerable por temporizador **o por acción**.
+        //
+        // Todas las acciones de retroceso llevan la bandera de invulnerable, y esa es la
+        // razón de que un golpe no se pueda encadenar: mientras Mario sale despedido no se
+        // le puede volver a dar. Mirando solo el temporizador, el mismo Goomba le pegaba
+        // una vez por frame y lo mataba en un segundo — lo destapó el golden trace.
+        if self.invinc_timer > 0 || self.action & water::action_flags::INVULNERABLE != 0 {
             return None;
         }
 
@@ -751,6 +758,42 @@ impl MarioState {
                 break;
             }
         }
+
+        // La salud se actualiza al FINAL del frame, tras el bucle de despacho, como en la
+        // referencia. Es lo que gasta los contadores de daño y curación: sin esto un golpe
+        // subía el contador y nadie lo bajaba nunca.
+        self.update_health();
+
+        if self.invinc_timer > 0 {
+            self.invinc_timer -= 1;
+        }
+    }
+
+    /// Aplica un frame de salud.
+    ///
+    /// Los datos de entorno que aún no existen —gas venenoso, terreno nevado— entran a
+    /// falso. Su rama no dispara, que es preferible a inventarse la condición.
+    fn update_health(&mut self) {
+        let ctx = health::HealthContext {
+            action: self.action,
+            input: self.input,
+            pos_y: self.pos.y,
+            water_level: self.water_level,
+            terrain_is_snow: false,
+            metal_cap: self.metal_cap,
+            in_poison_gas: false,
+        };
+
+        let mut st = health::HealthState {
+            health: self.health,
+            heal_counter: self.heal_counter,
+            hurt_counter: self.hurt_counter,
+        };
+        health::update_mario_health(&mut st, &ctx);
+
+        self.health = st.health;
+        self.heal_counter = st.heal_counter;
+        self.hurt_counter = st.hurt_counter;
     }
 
     /// La acción cuya configuración física corresponde a la actual.
