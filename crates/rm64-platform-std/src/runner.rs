@@ -101,6 +101,10 @@ impl HostRunner {
         self.mario.step(&grid);
         self.camera.update(self.mario.pos, self.mario.face_angle.0);
         self.objects.step(&grid, self.mario.pos, &mut self.rng);
+        // El contacto va DESPUÉS de mover a los dos: si fuera antes, se resolvería contra
+        // posiciones del frame anterior y un enemigo podría atravesar a Mario sin tocarlo.
+        self.objects
+            .process_mario_interactions(&mut self.mario, &mut self.rng);
 
         self.frame += 1;
     }

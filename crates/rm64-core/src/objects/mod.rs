@@ -459,6 +459,141 @@ fn approach_yaw(current: i16, target: i16, rate: i32) -> i16 {
     target.wrapping_sub(paso as i16)
 }
 
+/// Radio de la caja de Mario.
+///
+/// De `sMarioHitbox` en la referencia.
+pub const MARIO_HITBOX_RADIUS: f32 = 37.0;
+/// Altura de la caja de Mario.
+pub const MARIO_HITBOX_HEIGHT: f32 = 160.0;
+
+impl ObjectPool {
+    /// Resuelve el contacto de Mario con todos los objetos activos.
+    ///
+    /// Equivalente a `mario_process_interactions`.
+    ///
+    /// # Un objeto por frame, no todos
+    ///
+    /// En cuanto una interacción cambia la acción de Mario, el resto del frame se descarta.
+    /// Es lo que impide que dos Goombas pegados le hagan daño dos veces en el mismo frame.
+    pub fn process_mario_interactions(
+        &mut self,
+        mario: &mut crate::mario::MarioState,
+        rng: &mut random::Rng,
+    ) {
+        let _ = rng;
+
+        for obj in self.objects.iter_mut() {
+            if !obj.active {
+                continue;
+            }
+
+            // Solo los enemigos tienen caja por ahora. Los demás objetos entran cuando se
+            // implemente su comportamiento.
+            let (radio, altura, dano) = match obj.state {
+                ObjectState::Goomba { size, .. } => (
+                    enemies::GOOMBA_HITBOX.radius,
+                    enemies::GOOMBA_HITBOX.height,
+                    size.properties().damage,
+                ),
+                ObjectState::Bobomb { .. } => (
+                    enemies::GOOMBA_HITBOX.radius,
+                    enemies::GOOMBA_HITBOX.height,
+                    1,
+                ),
+                ObjectState::None => continue,
+            };
+
+            let caja_mario = crate::mario::interaction::Cylinder {
+                pos: mario.pos,
+                radius: MARIO_HITBOX_RADIUS,
+                height: MARIO_HITBOX_HEIGHT,
+                down_offset: 0.0,
+            };
+            let caja_obj = crate::mario::interaction::Cylinder {
+                pos: obj.pos,
+                radius: radio,
+                height: altura,
+                down_offset: 0.0,
+            };
+            if !crate::mario::interaction::hitbox_overlap(&caja_mario, &caja_obj) {
+                continue;
+            }
+
+            let delta = obj.pos - mario.pos;
+            let ctx = crate::mario::interaction::InteractionContext {
+                action: mario.action,
+                attack: crate::mario::interaction::AttackFlags::default(),
+                action_state: 0,
+                face_yaw: mario.face_angle.0 .0,
+                angle_to_object: rm64_math::atan2s(delta.z, delta.x),
+                forward_vel: mario.forward_vel,
+                vel_y: mario.vel.y,
+                pos_y: mario.pos.y,
+                object_y: obj.pos.y,
+            };
+
+            match crate::mario::interaction::interact_bounce_top(&ctx, mario.metal_cap) {
+                crate::mario::interaction::BounceTop::Attacked {
+                    interaction,
+                    bounces_off,
+                } => {
+                    obj.take_attack();
+
+                    // El retroceso del golpe cuerpo a cuerpo, si lo hay.
+                    let en_aire = mario.action & crate::mario::actions::ACT_FLAG_AIR != 0;
+                    if let Some(v) = crate::mario::interaction::attack_recoil(interaction, en_aire)
+                    {
+                        mario.forward_vel = v;
+                    }
+
+                    if bounces_off {
+                        let (y, vel_y) =
+                            crate::mario::interaction::bounce_off_object(obj.pos.y, altura, false);
+                        mario.pos.y = y;
+                        mario.vel.y = vel_y;
+                    }
+
+                    // Atacar no cambia la acción de Mario, así que sigue mirando objetos.
+                }
+
+                crate::mario::interaction::BounceTop::Damaged => {
+                    if mario
+                        .take_damage_and_knock_back(obj.pos, dano, false)
+                        .is_some()
+                    {
+                        // Recibir un golpe SÍ cambia la acción: se acaba el frame aquí.
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl GameObject {
+    /// El objeto recibe un ataque de Mario.
+    ///
+    /// Un Goomba diminuto muere en el acto; los grandes pasan a su acción de contestar, que
+    /// los deja saltando hacia Mario. El Bob-omb estalla.
+    fn take_attack(&mut self) {
+        match self.state {
+            ObjectState::Goomba {
+                size, ref mut act, ..
+            } => {
+                if enemies::goomba_dies_from_weak_attack(size) {
+                    self.active = false;
+                } else {
+                    *act = enemies::GoombaAct::AttackedMario;
+                }
+            }
+            ObjectState::Bobomb { ref mut act, .. } => {
+                *act = enemies::BobombAct::Explode;
+            }
+            ObjectState::None => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +741,228 @@ mod tests {
 
         assert!(g.gravity < 0.0, "la del Goomba es negativa");
         assert!(b.gravity > 0.0, "la del Bob-omb es positiva");
+    }
+
+    /// **Caer encima de un Goomba lo mata y rebota a Mario.**
+    ///
+    /// Es la mitad del contacto que va de Mario al enemigo.
+    #[test]
+    fn caer_encima_de_un_goomba_lo_mata() {
+        let mut rng = random::Rng::new(1);
+        let mut pool = ObjectPool::new();
+        pool.objects[0] = GameObject::goomba(Vec3f::ZERO, enemies::GoombaSize::Tiny);
+        pool.active_count = 1;
+
+        let mut mario = crate::mario::MarioState::new(Vec3f::new(0.0, 40.0, 0.0));
+        mario.set_action(crate::mario::actions::ACT_FREEFALL);
+        mario.vel.y = -20.0;
+
+        pool.process_mario_interactions(&mut mario, &mut rng);
+
+        assert!(!pool.objects[0].active, "el diminuto muere de un pisoton");
+        assert!(mario.vel.y > 0.0, "y Mario rebota, va a {}", mario.vel.y);
+    }
+
+    /// **Tocar un Goomba desde el suelo hace dano a Mario.**
+    ///
+    /// Es la otra mitad: sin ataque, el enemigo gana.
+    #[test]
+    fn tocar_un_goomba_de_pie_hace_dano() {
+        let mut rng = random::Rng::new(1);
+        let mut pool = ObjectPool::new();
+        pool.objects[0] = GameObject::goomba(Vec3f::ZERO, enemies::GoombaSize::Regular);
+        pool.active_count = 1;
+
+        let mut mario = crate::mario::MarioState::new(Vec3f::ZERO);
+        mario.set_action(crate::mario::actions::ACT_IDLE);
+
+        pool.process_mario_interactions(&mut mario, &mut rng);
+
+        assert!(pool.objects[0].active, "el Goomba sobrevive");
+        assert!(mario.hurt_counter > 0, "y Mario recibe dano");
+    }
+
+    /// **Golpear un Goomba desde abajo no lo mata.**
+    ///
+    /// La mascara de ataque excluye ese caso a proposito.
+    ///
+    /// Escribi este test con un Goomba diminuto y el dano salio cero. No era un fallo: el
+    /// diminuto tiene dano cero en su tabla, asi que **no puede herir a nadie**. Hace falta
+    /// uno normal para que el golpe se note.
+    #[test]
+    fn desde_abajo_el_goomba_no_muere() {
+        let mut rng = random::Rng::new(1);
+        let mut pool = ObjectPool::new();
+        pool.objects[0] =
+            GameObject::goomba(Vec3f::new(0.0, 60.0, 0.0), enemies::GoombaSize::Regular);
+        pool.active_count = 1;
+
+        let mut mario = crate::mario::MarioState::new(Vec3f::new(0.0, 0.0, 0.0));
+        mario.set_action(crate::mario::actions::ACT_JUMP);
+        mario.vel.y = 20.0;
+
+        pool.process_mario_interactions(&mut mario, &mut rng);
+
+        assert!(pool.objects[0].active, "sigue vivo");
+        assert!(mario.hurt_counter > 0, "y encima duele");
+    }
+
+    /// **El Goomba diminuto no puede herir a nadie.**
+    ///
+    /// Su dano es cero en la tabla de propiedades, asi que empuja pero no quita salud.
+    #[test]
+    fn el_goomba_diminuto_no_puede_herir() {
+        let mut rng = random::Rng::new(1);
+        let mut pool = ObjectPool::new();
+        pool.objects[0] = GameObject::goomba(Vec3f::ZERO, enemies::GoombaSize::Tiny);
+        pool.active_count = 1;
+
+        let mut mario = crate::mario::MarioState::new(Vec3f::ZERO);
+        mario.set_action(crate::mario::actions::ACT_IDLE);
+
+        pool.process_mario_interactions(&mut mario, &mut rng);
+
+        assert_eq!(mario.hurt_counter, 0, "sin dano");
+        assert!(
+            crate::mario::knockback::ground_knockback(mario.action).is_some(),
+            "pero si empuja, quedo en {:#010x}",
+            mario.action
+        );
+    }
+
+    /// **La gorra metalica convierte cualquier roce en ataque.**
+    ///
+    /// Ni siquiera hace falta moverse: tocar mata.
+    #[test]
+    fn con_gorra_metalica_tocar_mata() {
+        let mut rng = random::Rng::new(1);
+        let mut pool = ObjectPool::new();
+        pool.objects[0] = GameObject::goomba(Vec3f::ZERO, enemies::GoombaSize::Tiny);
+        pool.active_count = 1;
+
+        let mut mario = crate::mario::MarioState::new(Vec3f::ZERO);
+        mario.set_action(crate::mario::actions::ACT_IDLE);
+        mario.metal_cap = true;
+
+        pool.process_mario_interactions(&mut mario, &mut rng);
+
+        assert!(!pool.objects[0].active, "muere aunque Mario este quieto");
+        assert_eq!(mario.hurt_counter, 0, "y sin danar a Mario");
+    }
+
+    /// **Un Goomba grande contesta en vez de morir.**
+    ///
+    /// Un golpe flojo lo deja saltando hacia Mario, mas peligroso que antes.
+    #[test]
+    fn un_goomba_grande_contesta_en_vez_de_morir() {
+        let mut rng = random::Rng::new(1);
+        let mut pool = ObjectPool::new();
+        pool.objects[0] = GameObject::goomba(Vec3f::ZERO, enemies::GoombaSize::Huge);
+        pool.active_count = 1;
+
+        let mut mario = crate::mario::MarioState::new(Vec3f::new(0.0, 40.0, 0.0));
+        mario.set_action(crate::mario::actions::ACT_FREEFALL);
+        mario.vel.y = -20.0;
+
+        pool.process_mario_interactions(&mut mario, &mut rng);
+
+        assert!(pool.objects[0].active, "sobrevive");
+        assert!(matches!(
+            pool.objects[0].state,
+            ObjectState::Goomba {
+                act: enemies::GoombaAct::AttackedMario,
+                ..
+            }
+        ));
+    }
+
+    /// **Lejos del enemigo no pasa nada.**
+    ///
+    /// El solape es un cilindro: fuera de el, ni ataque ni dano.
+    #[test]
+    fn lejos_del_enemigo_no_pasa_nada() {
+        let mut rng = random::Rng::new(1);
+        let mut pool = ObjectPool::new();
+        pool.objects[0] = GameObject::goomba(Vec3f::ZERO, enemies::GoombaSize::Regular);
+        pool.active_count = 1;
+
+        let mut mario = crate::mario::MarioState::new(Vec3f::new(0.0, 0.0, 1000.0));
+        mario.set_action(crate::mario::actions::ACT_IDLE);
+
+        pool.process_mario_interactions(&mut mario, &mut rng);
+
+        assert!(pool.objects[0].active);
+        assert_eq!(mario.hurt_counter, 0);
+    }
+
+    /// **El solape es un cilindro, no una esfera.**
+    ///
+    /// Justo encima y a la misma distancia horizontal, la esfera diria que no y el cilindro
+    /// que si. Es donde se decide si pisas al Goomba o te da el.
+    #[test]
+    fn el_solape_es_un_cilindro() {
+        use crate::mario::interaction::{hitbox_overlap, Cylinder};
+
+        let mario = |p: Vec3f| Cylinder {
+            pos: p,
+            radius: 37.0,
+            height: 160.0,
+            down_offset: 0.0,
+        };
+        let goomba = |p: Vec3f| Cylinder {
+            pos: p,
+            radius: 72.0,
+            height: 50.0,
+            down_offset: 0.0,
+        };
+
+        // A la misma altura y dentro del radio: contacto.
+        assert!(hitbox_overlap(
+            &mario(Vec3f::ZERO),
+            &goomba(Vec3f::new(50.0, 0.0, 0.0))
+        ));
+
+        // Justo fuera del radio: no.
+        assert!(!hitbox_overlap(
+            &mario(Vec3f::ZERO),
+            &goomba(Vec3f::new(200.0, 0.0, 0.0))
+        ));
+
+        // Dentro del radio pero muy por encima: tampoco.
+        assert!(!hitbox_overlap(
+            &mario(Vec3f::ZERO),
+            &goomba(Vec3f::new(0.0, -500.0, 0.0))
+        ));
+    }
+
+    /// La comparacion horizontal es estricta.
+    #[test]
+    fn a_distancia_exacta_no_hay_contacto() {
+        use crate::mario::interaction::{hitbox_overlap, Cylinder};
+
+        let mario = |p: Vec3f| Cylinder {
+            pos: p,
+            radius: 37.0,
+            height: 160.0,
+            down_offset: 0.0,
+        };
+        let goomba = |p: Vec3f| Cylinder {
+            pos: p,
+            radius: 72.0,
+            height: 50.0,
+            down_offset: 0.0,
+        };
+
+        // Distancia exactamente igual a la suma de radios: 37 + 72 = 109.
+        assert!(!hitbox_overlap(
+            &mario(Vec3f::ZERO),
+            &goomba(Vec3f::new(109.0, 0.0, 0.0))
+        ));
+
+        // Y un pelo mas cerca si toca.
+        assert!(hitbox_overlap(
+            &mario(Vec3f::ZERO),
+            &goomba(Vec3f::new(108.0, 0.0, 0.0))
+        ));
     }
 }
