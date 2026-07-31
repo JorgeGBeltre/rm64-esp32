@@ -20,6 +20,13 @@
 use super::moving::approach_s32;
 use rm64_math::{coss, sins};
 
+/// Cuánto por debajo de la superficie se considera que Mario está sumergido.
+///
+/// Cien unidades, y **entero en la referencia**: se resta un literal `100` a un flotante. Es
+/// el mismo número en tres sitios que comparan distinto —la zambullida con `<`, la aparición
+/// con `<=`— y por eso vive aquí una sola vez.
+pub const PLUNGE_DEPTH: f32 = 100.0;
+
 /// Identificadores de acción acuática, verificados contra `include/sm64.h`.
 pub mod ids {
     /// Flotar quieto. `include/sm64.h:303`.

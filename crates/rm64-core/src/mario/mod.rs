@@ -7,6 +7,7 @@
 pub mod air;
 pub mod airborne;
 pub mod animation;
+pub mod cutscene;
 pub mod death;
 pub mod health;
 pub mod holding;
@@ -72,6 +73,8 @@ pub mod actions {
     pub const ACT_FLAG_AIR: u32 = 1 << 11;
     /// Flag: Acción de ataque.
     pub const ACT_FLAG_ATTACKING: u32 = 1 << 23;
+    /// Buceando: conserva el cabeceo al zambullirse.
+    pub const ACT_FLAG_DIVING: u32 = 1 << 19;
 
     // -----------------------------------------------------------------------
     // Acciones estacionarias.
@@ -148,6 +151,12 @@ pub mod actions {
     };
 }
 
+/// Rozamiento del aterrizaje tras morir por un aviso.
+///
+/// Es el mismo `0.9` que usan otros aterrizajes, pero va con nombre porque el número está
+/// escrito en la propia acción de la referencia y no sale de ninguna tabla.
+pub const DEATH_EXIT_LAND_FRICTION: f32 = 0.9;
+
 /// Estado numérico de Mario durante un frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarioState {
@@ -157,6 +166,19 @@ pub struct MarioState {
     pub prev_action: u32,
     /// Temporizador de la acción actual en frames.
     pub action_timer: u16,
+    /// Fase interna de la acción actual.
+    ///
+    /// No es un contador: las acciones lo usan como pestillo. El giro de la aparición se para
+    /// poniéndolo a uno y **no se reanuda** aunque Mario vuelva a separarse del suelo.
+    pub action_state: u16,
+
+    /// Si Mario se dibuja.
+    ///
+    /// Las tres escenas que esconden a Mario once frames lo apagan. No es solo estética:
+    /// durante esos frames la acción **no ejecuta nada más**, así que es el único indicio
+    /// externo de que están corriendo.
+    pub visible: bool,
+
     /// Argumento con el que se entró en la acción actual.
     ///
     /// No es decorativo: volar con argumento 2 y con argumento 1 **no es lo mismo**. El 2
@@ -301,6 +323,8 @@ impl Default for MarioState {
         Self {
             action: actions::ACT_IDLE,
             action_arg: 0,
+            action_state: 0,
+            visible: true,
             prev_action: actions::ACT_UNINITIALIZED,
             action_timer: 0,
             input: 0,
@@ -579,6 +603,7 @@ impl MarioState {
             self.prev_action = self.action;
             self.action = action;
             self.action_timer = 0;
+            self.action_state = 0;
 
             // Entrar en un salto le da su impulso. La referencia lo hace aquí y no en la
             // acción, y por eso es un efecto de **cambiar** de acción y no de estar en ella:
@@ -844,13 +869,6 @@ impl MarioState {
         }
     }
 
-    /// Cuánto tiene que estar Mario por debajo del agua para aparecer nadando.
-    ///
-    /// Cien unidades, y **enteras**: la referencia resta un literal `100` a un flotante. Es la
-    /// misma constante que usa el resto del código de agua, pero aquí se compara con `<=` y
-    /// no con `<`.
-    const SPAWN_WATER_MARGIN: f32 = 100.0;
-
     /// Coloca a Mario en un punto de aparición.
     ///
     /// Equivalente a `init_mario_after_warp` seguido de `init_mario` y
@@ -937,7 +955,7 @@ impl MarioState {
         // Acción provisional por agua, asignada directa y sin pasar por `set_action`: la
         // referencia escribe el campo. Pasando por el fijador se dispararían los efectos de
         // grupo, que aquí no toca.
-        self.action = if self.pos.y <= water_level - Self::SPAWN_WATER_MARGIN {
+        self.action = if self.pos.y <= water_level - water::PLUNGE_DEPTH {
             actions::ACT_WATER_IDLE
         } else {
             actions::ACT_IDLE
@@ -951,6 +969,335 @@ impl MarioState {
         }
 
         true
+    }
+
+    /// Para a Mario en seco y lo pega al suelo.
+    ///
+    /// Equivalente a `stop_and_set_height_to_floor`. El orden es el de la referencia: la
+    /// velocidad se anula **antes** de reposicionar.
+    ///
+    /// **Pega la altura al suelo sin comprobar nada**, y el propio original lo señala como
+    /// causa de hundimientos: sobre una plataforma que se mueve hacia abajo, Mario la sigue
+    /// atravesando. Es un bug de 1996 y hay que replicarlo.
+    fn stop_and_set_height_to_floor(&mut self) {
+        let mut mv = self.to_move_state();
+        moving::set_forward_vel(&mut mv, 0.0);
+        self.apply_move_state(mv);
+
+        self.vel.y = 0.0;
+        self.pos.y = self.floor_height;
+    }
+
+    /// Zambulle a Mario. Equivalente a `set_water_plunge_action`.
+    ///
+    /// # Divide, no reinicia
+    ///
+    /// La velocidad hacia adelante se parte en cuatro y la vertical en dos: entrar rápido en
+    /// el agua deja a Mario bajando rápido. Ponerlas a cero haría que zambullirse desde
+    /// cualquier altura se sintiera igual.
+    ///
+    /// El cabeceo se conserva **solo buceando**; en cualquier otra acción se endereza.
+    fn set_water_plunge_action(&mut self) {
+        self.forward_vel /= 4.0;
+        self.vel.y /= 2.0;
+        self.pos.y = self.water_level - water::PLUNGE_DEPTH;
+
+        self.face_angle.2 = Angle(0);
+        self.angle_vel_pitch = 0;
+        self.angle_vel_yaw = 0;
+
+        if self.action & actions::ACT_FLAG_DIVING == 0 {
+            self.face_angle.1 = Angle(0);
+        }
+
+        self.set_action(actions::ACT_WATER_PLUNGE);
+    }
+
+    /// Un frame del grupo de escena.
+    ///
+    /// Equivalente a `mario_execute_cutscene_action`. Devuelve si hay que volver a despachar.
+    ///
+    /// # Lo que este grupo NO comprueba
+    ///
+    /// Ni hundimiento, ni aplastamiento, ni salud, ni viento vertical, ni pendiente. El
+    /// despachador de la referencia solo tiene una guarda propia —la arena movediza
+    /// instantánea— y ninguna de las que llevan los demás grupos. Es lo que permite que una
+    /// escena de salida atraviese un suelo de muerte sin volver a morirse.
+    fn step_cutscene(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        if let Some(cfg) = cutscene::launch(self.action) {
+            return self.step_launch(grid, *cfg);
+        }
+
+        if let Some(cfg) = cutscene::spawn_landing(self.action) {
+            return self.step_spawn_landing(cfg);
+        }
+
+        match self.action {
+            spawn_ids::ACT_SPAWN_SPIN_AIRBORNE => self.step_spawn_spin_airborne(grid),
+            spawn_ids::ACT_TELEPORT_FADE_IN => self.step_teleport_fade_in(),
+            spawn_ids::ACT_WARP_DOOR_SPAWN => self.step_warp_door_spawn(),
+            // Una acción de escena que aún no existe deja a Mario quieto en el suelo en vez
+            // de caer al despacho estacionario, que lo mandaría a caída libre. La referencia
+            // lee una variable sin inicializar en este caso, así que no hay nada que copiar:
+            // quedarse quieto es lo que menos daño hace.
+            _ => {
+                self.stop_and_set_height_to_floor();
+                false
+            }
+        }
+    }
+
+    /// Lanza a Mario y espera a que aterrice.
+    ///
+    /// Equivalente a `launch_mario_until_land` con los efectos que cada acción le cuelga.
+    ///
+    /// # El orden dentro del frame
+    ///
+    /// La espera corta esconde a Mario y **termina el frame ahí**; la larga lo deja visible y
+    /// congelado pero deja correr todo lo demás. Después: velocidad, animación, paso aéreo, y
+    /// solo si aterrizó, el cambio de acción y sus efectos. Los efectos por frame van al
+    /// final, **sobre la acción ya cambiada** si hubo cambio.
+    fn step_launch(&mut self, grid: &SpatialCollisionGrid, cfg: cutscene::Launch) -> bool {
+        // La espera escondida sale del frame antes que nada.
+        if cfg.hidden_wait {
+            if self.action_timer < cfg.wait {
+                self.action_timer += 1;
+                self.visible = false;
+                return false;
+            }
+            self.action_timer += 1;
+        }
+
+        let lanzando = if cfg.hidden_wait {
+            true
+        } else if self.action_timer < cfg.wait {
+            // La espera visible cuenta pero no lanza. El cortocircuito de la referencia hace
+            // que durante esos frames no haya ni velocidad, ni animación, ni gravedad: Mario
+            // se queda literalmente parado en el aire.
+            self.action_timer += 1;
+            false
+        } else {
+            self.action_timer += 1;
+            true
+        };
+
+        let mut aterrizo = false;
+        if lanzando {
+            let mut mv = self.to_move_state();
+            moving::set_forward_vel(&mut mv, cfg.forward_vel);
+            self.apply_move_state(mv);
+
+            self.set_animation(cfg.anim);
+
+            let mut st = self.to_step_state();
+            let resultado = air::perform_air_step(&mut st, grid, 0);
+            self.apply_step_state(st);
+
+            if self.vel.y >= 0.0 {
+                self.peak_height = self.pos.y;
+            }
+            let gravedad = step::GravityContext {
+                action: self.action,
+                a_down: false,
+                unknown_08: false,
+                wing_cap: false,
+                getting_blown_gravity: 0.0,
+            };
+            self.vel.y = step::apply_gravity(&gravedad, self.vel.y);
+
+            aterrizo = resultado == step::AirStep::Landed;
+            if aterrizo {
+                self.set_action(cfg.end_action);
+            }
+        }
+
+        if aterrizo {
+            if cfg.costs_life {
+                self.num_lives -= 1;
+            }
+            if cfg.heal_on_land != 0 {
+                self.heal_counter = cfg.heal_on_land;
+            }
+            if cfg.arg_one_on_land {
+                // Después del cambio de acción, que ya puso el argumento a cero.
+                self.action_arg = 1;
+            }
+            if cfg.stop_on_land {
+                let mut mv = self.to_move_state();
+                moving::set_forward_vel(&mut mv, 0.0);
+                self.apply_move_state(mv);
+            }
+        }
+
+        // Efectos por frame, fuera del bloque de aterrizaje.
+        if cfg.dying {
+            self.health = cutscene::DYING_HEALTH;
+        }
+        if cfg.hidden_wait {
+            self.visible = true;
+        }
+
+        // El agua se mira **después** del paso en la única acción que la mira aquí, y
+        // sobrescribe el aterrizaje si los dos ocurren el mismo frame.
+        if cfg.water_after && self.pos.y < self.water_level - water::PLUNGE_DEPTH {
+            self.set_water_plunge_action();
+        }
+
+        false
+    }
+
+    /// Un frame de aterrizaje de aparición.
+    ///
+    /// Las dos variantes hacen las mismas tres cosas en órdenes distintos. Ver
+    /// [`cutscene::SpawnLanding`].
+    fn step_spawn_landing(&mut self, cfg: cutscene::SpawnLanding) -> bool {
+        if cfg.settle_first {
+            self.stop_and_set_height_to_floor();
+        }
+
+        self.set_animation(animation::ids::GENERAL_LAND);
+
+        if !cfg.settle_first {
+            self.stop_and_set_height_to_floor();
+        }
+
+        if self.is_anim_at_end() {
+            self.set_action(actions::ACT_IDLE);
+        }
+
+        false
+    }
+
+    /// Un frame de aparición cayendo con giro.
+    ///
+    /// # El agua va primero, y es lo único de todo el grupo que cancela
+    ///
+    /// Apareciendo sobre agua, esta acción se corta antes del paso y devuelve a la zambullida
+    /// **volviendo a despachar el mismo frame**. Las otras trece terminan siempre el frame.
+    ///
+    /// # Y el giro se para de una vez para siempre
+    ///
+    /// Mario gira mientras esté a más de trescientas unidades del suelo. En cuanto baja de
+    /// ahí, el estado queda marcado y **no vuelve a girar aunque suba**: es un pestillo de un
+    /// solo sentido, no una comprobación de altura por frame.
+    fn step_spawn_spin_airborne(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        if self.pos.y < self.water_level - water::PLUNGE_DEPTH {
+            self.set_water_plunge_action();
+            return true;
+        }
+
+        let mut mv = self.to_move_state();
+        moving::set_forward_vel(&mut mv, self.forward_vel);
+        self.apply_move_state(mv);
+
+        let mut st = self.to_step_state();
+        let resultado = air::perform_air_step(&mut st, grid, 0);
+        self.apply_step_state(st);
+
+        if self.vel.y >= 0.0 {
+            self.peak_height = self.pos.y;
+        }
+        let gravedad = step::GravityContext {
+            action: self.action,
+            a_down: false,
+            unknown_08: false,
+            wing_cap: false,
+            getting_blown_gravity: 0.0,
+        };
+        self.vel.y = step::apply_gravity(&gravedad, self.vel.y);
+
+        // Al aterrizar cambia de acción **sin salir de la función**: el bloque de animación de
+        // abajo se ejecuta sobre la acción nueva y con su estado ya reseteado.
+        if resultado == step::AirStep::Landed {
+            self.set_action(spawn_ids::ACT_SPAWN_SPIN_LANDING);
+        }
+
+        if self.action_state == 0 && self.pos.y - self.floor_height > cutscene::SPIN_MIN_HEIGHT {
+            self.set_animation(animation::ids::FORWARD_SPINNING);
+        } else {
+            self.action_state = 1;
+            self.set_animation(animation::ids::GENERAL_FALL);
+        }
+
+        false
+    }
+
+    /// Un frame de aparición por teletransporte.
+    ///
+    /// # Treinta y tres frames, no treinta y dos
+    ///
+    /// El contador se compara **antes** de incrementarse, así que la transición cae en el
+    /// frame en que entra valiendo treinta y dos: el trigésimo tercero. Y es una **igualdad**:
+    /// un contador que se saltara ese valor no terminaría nunca.
+    ///
+    /// La opacidad sube de ocho en ocho durante los treinta y dos primeros —cero, ocho,
+    /// dieciséis… hasta doscientos cuarenta y ocho—; en el frame de la transición ya no se
+    /// toca. Es función del contador, así que no hace falta guardarla.
+    fn step_teleport_fade_in(&mut self) -> bool {
+        self.set_animation(animation::ids::FIRST_PERSON);
+
+        // La opacidad del fundido no se guarda: es `contador << 3` y quien dibuje puede
+        // calcularla cuando exista la capa de render. Guardarla ahora sería estado que nadie
+        // lee y que habría que mantener sincronizado a mano.
+
+        let previo = self.action_timer;
+        self.action_timer += 1;
+
+        if previo == cutscene::TELEPORT_FADE_FRAMES {
+            // **No usa la zambullida**: solo cambia de acción. Ni reposiciona, ni divide
+            // velocidades. Aparecer nadando por teletransporte no se siente como caer al agua.
+            if self.pos.y < self.water_level - water::PLUNGE_DEPTH {
+                self.set_action(actions::ACT_WATER_IDLE);
+            } else {
+                self.set_action(actions::ACT_IDLE);
+            }
+        }
+
+        // Y esto se ejecuta igual, **sobre la acción nueva**, incluso si acaba de pasar a
+        // flotar: la referencia no sale de la función tras cambiar.
+        self.stop_and_set_height_to_floor();
+
+        false
+    }
+
+    /// Un frame de aparición tras cruzar una puerta.
+    ///
+    /// # Se queda hasta que la puerta termine
+    ///
+    /// La referencia sale de aquí cuando el objeto puerta vuelve a su acción cero. **Todavía
+    /// no hay objetos puerta**, así que Mario se quedaría aquí para siempre; esperar es lo
+    /// fiel, y el aviso de puerta no lo dispara nada del juego aún.
+    fn step_warp_door_spawn(&mut self) -> bool {
+        if self.action_state == 0 {
+            self.action_state = 1;
+        }
+
+        self.set_animation(animation::ids::FIRST_PERSON);
+        self.stop_and_set_height_to_floor();
+
+        false
+    }
+
+    /// Un frame del aterrizaje tras morir por un aviso.
+    ///
+    /// Equivalente a `act_death_exit_land`. Mario cae de espaldas, se frena por rozamiento y
+    /// al acabar la animación se levanta.
+    ///
+    /// **El rozamiento no es constante**: se aplica el empuje de la pendiente primero y solo
+    /// si el suelo NO es cuesta se multiplica la velocidad por `0.9`. Morir en una rampa deja
+    /// a Mario deslizándose mientras se levanta.
+    fn step_death_exit_land(&mut self) -> bool {
+        let mut mv = self.to_move_state();
+        moving::apply_landing_accel(&mut mv, &self.floor_info, DEATH_EXIT_LAND_FRICTION);
+        self.apply_move_state(mv);
+
+        self.set_animation(animation::ids::FALL_OVER_BACKWARDS);
+
+        if self.is_anim_at_end() {
+            self.set_action(actions::ACT_IDLE);
+        }
+
+        false
     }
 
     /// Un frame de muerte.
@@ -1029,6 +1376,7 @@ impl MarioState {
             actions::ACT_GROUP_MOVING => self.step_moving(grid),
             actions::ACT_GROUP_AIRBORNE => self.step_airborne(grid),
             actions::ACT_GROUP_SUBMERGED => self.step_submerged(grid),
+            actions::ACT_GROUP_CUTSCENE => self.step_cutscene(grid),
             // Estacionario y cualquier grupo aún no implementado.
             _ => self.step_stationary(grid),
         }
@@ -1116,6 +1464,13 @@ impl MarioState {
     /// giro con tope, y empuje de la pendiente según la clase del suelo. La multiplicación
     /// por 0.8 que hacía de marcador de posición ha desaparecido.
     fn step_moving(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // El aterrizaje de la muerte por aviso es de movimiento, no de escena: la referencia
+        // lo despacha desde aquí aunque la caída venga del grupo de escena. Es lo que devuelve
+        // el control al despacho normal al final de una muerte.
+        if self.action == cutscene::exits::ACT_DEATH_EXIT_LAND {
+            return self.step_death_exit_land();
+        }
+
         // Los retrocesos en tierra no se controlan: Mario resbala hasta que la animación
         // llega a su frame de corte.
         if let Some(kb) = knockback::ground_knockback(self.config_action()) {
@@ -3616,5 +3971,306 @@ mod tests {
             "debería haber leído la caja de su posición final, leyó {}",
             mario.water_level
         );
+    }
+
+    /// Suelo plano de prueba a la altura pedida.
+    fn suelo_escena(altura: f32) -> [Surface; 1] {
+        [Surface::from_f32(
+            Vec3f::new(-4000.0, altura, -4000.0),
+            Vec3f::new(0.0, altura, 4000.0),
+            Vec3f::new(4000.0, altura, -4000.0),
+            SurfaceType::Default,
+        )]
+    }
+
+    /// Mario en el aire, en la acción pedida, sobre suelo a cero.
+    fn en_escena(action: u32) -> MarioState {
+        let mut m = MarioState::new(Vec3f::new(0.0, 2000.0, 0.0));
+        m.floor_height = 0.0;
+        m.water_level = -11000.0;
+        m.set_action(action);
+        m
+    }
+
+    /// **La espera visible congela a Mario: ni gravedad ni animación.**
+    ///
+    /// El cortocircuito de la referencia hace que durante los dieciséis primeros frames no se
+    /// llame en absoluto al lanzamiento. Aplicar gravedad «porque está en el aire» rompería
+    /// justo el efecto: Mario tiene que quedarse flotando donde salió del cuadro.
+    #[test]
+    fn la_espera_visible_congela_a_mario() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        let mut mario = en_escena(spawn_ids::ACT_EXIT_AIRBORNE);
+
+        let altura = mario.pos.y;
+        for _ in 0..16 {
+            mario.step(&grid);
+            assert_eq!(mario.pos.y, altura, "no debería moverse durante la espera");
+            assert_eq!(mario.vel.y, 0.0, "ni acumular gravedad");
+            assert!(mario.visible, "y debería verse");
+        }
+
+        // En el diecisiete sí lanza.
+        mario.step(&grid);
+        assert!(mario.vel.y < 0.0, "el frame 17 ya cae");
+    }
+
+    /// **La espera corta esconde a Mario y no ejecuta nada más.**
+    ///
+    /// Once frames, y en el doce reaparece y empieza a moverse. Es lo que hace que salir de
+    /// una tubería no muestre a Mario dentro de ella.
+    #[test]
+    fn la_espera_corta_esconde_a_mario() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        let mut mario = en_escena(spawn_ids::ACT_EMERGE_FROM_PIPE);
+        mario.pos.y = 0.0;
+
+        for i in 0..11 {
+            mario.step(&grid);
+            assert!(!mario.visible, "debería estar oculto en el frame {}", i + 1);
+        }
+
+        mario.step(&grid);
+        assert!(mario.visible, "y verse en el doce");
+    }
+
+    /// **Salir de una tubería empuja hacia adelante; salir de un cuadro, hacia atrás.**
+    #[test]
+    fn el_signo_de_la_salida_separa_tuberia_de_cuadro() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut tuberia = en_escena(spawn_ids::ACT_EMERGE_FROM_PIPE);
+        tuberia.pos.y = 0.0;
+        for _ in 0..12 {
+            tuberia.step(&grid);
+        }
+        assert!(
+            tuberia.forward_vel > 0.0,
+            "la tubería empuja hacia adelante"
+        );
+
+        let mut cuadro = en_escena(spawn_ids::ACT_FALLING_EXIT_AIRBORNE);
+        cuadro.step(&grid);
+        assert_eq!(cuadro.forward_vel, 0.0, "esta sale sin velocidad");
+
+        let mut lanzado = en_escena(spawn_ids::ACT_SPECIAL_EXIT_AIRBORNE);
+        for _ in 0..12 {
+            lanzado.step(&grid);
+        }
+        assert!(lanzado.forward_vel < 0.0, "la lanzada sale de espaldas");
+    }
+
+    /// **Morir por un aviso deja a Mario con un sector de vida, no con cero.**
+    ///
+    /// Es lo que evita que la muerte se vuelva a disparar al aterrizar.
+    #[test]
+    fn morir_por_aviso_deja_un_sector_de_vida() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        let mut mario = en_escena(spawn_ids::ACT_DEATH_EXIT);
+        mario.health = 0;
+
+        mario.step(&grid);
+
+        assert_eq!(mario.health, cutscene::DYING_HEALTH);
+        assert_eq!(mario.action, spawn_ids::ACT_DEATH_EXIT, "y sigue cayendo");
+    }
+
+    /// **El giro de la aparición se para de una vez para siempre.**
+    ///
+    /// En cuanto Mario baja de trescientas unidades sobre el suelo, el pestillo se echa y no
+    /// vuelve a girar aunque vuelva a subir. Comprobar la altura cada frame daría un Mario
+    /// que gira a rachas.
+    #[test]
+    fn el_giro_de_la_aparicion_es_un_pestillo() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = en_escena(spawn_ids::ACT_SPAWN_SPIN_AIRBORNE);
+        mario.pos.y = 1000.0;
+        mario.step(&grid);
+        assert_eq!(mario.action_state, 0, "arriba del todo, gira");
+
+        // Se le baja a menos de trescientas: el pestillo se echa.
+        mario.pos.y = 100.0;
+        mario.step(&grid);
+        assert_eq!(mario.action_state, 1);
+
+        // Y aunque vuelva a subir, no gira.
+        mario.pos.y = 2000.0;
+        mario.step(&grid);
+        assert_eq!(mario.action_state, 1, "el pestillo no se abre");
+    }
+
+    /// **Apareciendo sobre agua, la aparición con giro cancela y zambulle.**
+    ///
+    /// Es la única de las catorce acciones del grupo que cancela y vuelve a despachar el mismo
+    /// frame. Y la zambullida **divide** las velocidades en vez de anularlas.
+    #[test]
+    fn la_aparicion_con_giro_zambulle_y_cancela() {
+        let surfaces = suelo_escena(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = en_escena(spawn_ids::ACT_SPAWN_SPIN_AIRBORNE);
+        mario.pos.y = 0.0;
+        mario.water_level = 500.0;
+        mario.vel.y = -40.0;
+        mario.forward_vel = 20.0;
+
+        mario.step(&grid);
+
+        assert_eq!(
+            mario.action,
+            actions::ACT_WATER_PLUNGE,
+            "debería zambullirse"
+        );
+
+        // Y **ya ha corrido un frame de zambullida en este mismo frame**: cancelar significa
+        // volver a despachar, así que Mario está por debajo de donde lo dejó la colocación.
+        assert!(
+            mario.pos.y < 500.0 - water::PLUNGE_DEPTH,
+            "el re-despacho debería haberlo hundido más, quedó en {}",
+            mario.pos.y
+        );
+    }
+
+    /// **La aparición sin giro mira el agua DESPUÉS del paso, y el agua gana.**
+    ///
+    /// Aterrizando y quedando bajo el agua el mismo frame, la zambullida sobrescribe el
+    /// aterrizaje. Mirar el agua antes daría el resultado contrario.
+    #[test]
+    fn en_la_aparicion_sin_giro_gana_el_agua() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = en_escena(spawn_ids::ACT_SPAWN_NO_SPIN_AIRBORNE);
+        mario.pos.y = 5.0;
+        mario.vel.y = -10.0;
+        // Agua muy por encima: al aterrizar seguirá sumergido.
+        mario.water_level = 900.0;
+
+        mario.step(&grid);
+
+        assert_eq!(
+            mario.action,
+            actions::ACT_WATER_PLUNGE,
+            "el agua debería sobrescribir el aterrizaje"
+        );
+    }
+
+    /// **El teletransporte termina en el frame treinta y tres, ni antes ni después.**
+    ///
+    /// El contador se compara antes de incrementarse y con una igualdad: treinta y dos frames
+    /// de fundido y la transición en el siguiente.
+    #[test]
+    fn el_teletransporte_termina_en_el_frame_treinta_y_tres() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        let mut mario = en_escena(spawn_ids::ACT_TELEPORT_FADE_IN);
+        mario.pos.y = 0.0;
+
+        for i in 0..32 {
+            mario.step(&grid);
+            assert_eq!(
+                mario.action,
+                spawn_ids::ACT_TELEPORT_FADE_IN,
+                "todavía no, va por el frame {}",
+                i + 1
+            );
+        }
+
+        mario.step(&grid);
+        assert_eq!(
+            mario.action,
+            actions::ACT_IDLE,
+            "y en el treinta y tres, sí"
+        );
+    }
+
+    /// Bajo el agua, el teletransporte deja a Mario flotando en vez de de pie.
+    #[test]
+    fn el_teletransporte_bajo_el_agua_deja_flotando() {
+        let surfaces = suelo_escena(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        let mut mario = en_escena(spawn_ids::ACT_TELEPORT_FADE_IN);
+        mario.pos.y = 0.0;
+        mario.water_level = 500.0;
+
+        for _ in 0..33 {
+            mario.step(&grid);
+        }
+
+        assert_eq!(mario.action, actions::ACT_WATER_IDLE);
+    }
+
+    /// **Los aterrizajes de aparición acaban levantando a Mario.**
+    #[test]
+    fn los_aterrizajes_de_aparicion_acaban_de_pie() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for accion in [
+            spawn_ids::ACT_SPAWN_SPIN_LANDING,
+            spawn_ids::ACT_SPAWN_NO_SPIN_LANDING,
+        ] {
+            let mut mario = en_escena(accion);
+            mario.pos.y = 0.0;
+
+            let mut de_pie = false;
+            for _ in 0..120 {
+                mario.step(&grid);
+                if mario.action == actions::ACT_IDLE {
+                    de_pie = true;
+                    break;
+                }
+            }
+            assert!(de_pie, "{accion:#010x} debería acabar de pie");
+        }
+    }
+
+    /// **La escena pega a Mario al suelo sin comprobar nada.**
+    ///
+    /// Es la causa conocida de hundimientos de la referencia: sobre una plataforma que baja,
+    /// Mario la atraviesa. Se replica a propósito.
+    #[test]
+    fn la_escena_pega_a_mario_al_suelo_sin_comprobar() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = en_escena(spawn_ids::ACT_SPAWN_SPIN_LANDING);
+        mario.pos.y = 800.0;
+
+        mario.step(&grid);
+
+        assert_eq!(mario.pos.y, 0.0, "lo teletransporta al suelo de golpe");
+        assert_eq!(mario.vel.y, 0.0);
+        assert_eq!(mario.forward_vel, 0.0);
+    }
+
+    /// **Hueco declarado: la aparición por puerta espera a un objeto que no existe.**
+    ///
+    /// La referencia sale de ahí cuando el objeto puerta vuelve a su acción cero. Sin objetos
+    /// puerta, esperar es lo fiel — y ningún aviso de puerta se dispara todavía, así que el
+    /// camino es inalcanzable. Este test fija ese estado para que se vea cuándo deja de valer.
+    #[test]
+    fn hueco_la_puerta_espera_a_un_objeto_que_no_existe() {
+        let surfaces = suelo_escena(0.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+        let mut mario = en_escena(spawn_ids::ACT_WARP_DOOR_SPAWN);
+        mario.pos.y = 0.0;
+
+        for _ in 0..120 {
+            mario.step(&grid);
+        }
+
+        assert_eq!(
+            mario.action,
+            spawn_ids::ACT_WARP_DOOR_SPAWN,
+            "sin puerta, se queda; cuando existan los objetos puerta, esto cambiará"
+        );
+        assert_eq!(mario.action_state, 1, "pero sí marcó su primer frame");
     }
 }

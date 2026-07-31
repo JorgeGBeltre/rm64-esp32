@@ -452,32 +452,71 @@ mod tests_ciclo_de_aviso {
         );
     }
 
-    /// **Hueco conocido: el grupo de escena todavía no se despacha.**
+    /// **Morir en un curso lleva a Mario del cuadro al suelo del castillo, entero.**
     ///
-    /// Las acciones de aparición pertenecen al grupo de escena (`acción & 0x1C0 == 0x100`),
-    /// que aún no tiene rama propia en el despacho: caen en la de estacionario, el paso de
-    /// tierra ve que no hay suelo debajo y las convierte en caída libre al frame siguiente.
-    ///
-    /// El respaldo es benigno —Mario cae y aterriza donde tocaba— pero **no es la referencia**:
-    /// allí cada acción de aparición tiene su animación, su velocidad y su transición. Este
-    /// test fija el comportamiento actual para que se vea cuándo deja de hacer falta.
+    /// Es la cadena completa: agonía, aviso, recarga, aparición cayendo del cuadro,
+    /// aterrizaje, y de pie. Antes se cortaba en la aparición porque el grupo de escena no se
+    /// despachaba y Mario caía al respaldo.
     #[test]
-    fn hueco_las_acciones_de_aparicion_caen_al_respaldo() {
+    fn morir_lleva_a_mario_del_cuadro_al_suelo() {
         let mut r = en_bob();
         r.mario.warp.trigger(WarpOp::Death, 3);
+        let vidas = r.mario.num_lives;
 
+        // Hasta el frame de la colocación.
         for _ in 0..49 {
             r.step_simulation(ControllerState::NEUTRAL);
         }
-
         assert_eq!(
             r.mario.action,
-            rm64_core::mario::actions::ACT_FREEFALL,
-            "hoy cae al respaldo; cuando el grupo de escena exista, esto cambiará"
+            rm64_core::level::spawn::ids::ACT_DEATH_EXIT,
+            "cae del cuadro"
         );
 
-        // Y el respaldo no lo pierde: sigue en el sitio del castillo.
-        assert!((r.mario.pos.x - (-5422.0)).abs() < 1.0);
+        // Dieciséis frames congelado en el aire, y ni un frame antes.
+        for _ in 0..15 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+        assert_eq!(r.mario.vel.y, 0.0, "durante la espera no hay ni gravedad");
+
+        // Y luego cae hasta tocar suelo.
+        let mut aterrizo = false;
+        for _ in 0..240 {
+            r.step_simulation(ControllerState::NEUTRAL);
+            if r.mario.action == rm64_core::mario::cutscene::exits::ACT_DEATH_EXIT_LAND {
+                aterrizo = true;
+                break;
+            }
+        }
+        assert!(
+            aterrizo,
+            "debería aterrizar, quedó en {:#010x}",
+            r.mario.action
+        );
+
+        assert_eq!(r.mario.num_lives, vidas - 1, "morir cuesta una vida");
+        // Treinta, no treinta y uno: la acción lo pone a treinta y uno y la actualización
+        // de salud, que corre al final del MISMO frame, ya gasta el primero.
+        assert_eq!(
+            r.mario.heal_counter,
+            rm64_core::mario::cutscene::EXIT_HEAL_COUNTER - 1,
+            "y deja curación pendiente"
+        );
+
+        // Y acaba levantándose.
+        let mut de_pie = false;
+        for _ in 0..240 {
+            r.step_simulation(ControllerState::NEUTRAL);
+            if r.mario.action == rm64_core::mario::actions::ACT_IDLE {
+                de_pie = true;
+                break;
+            }
+        }
+        assert!(
+            de_pie,
+            "debería levantarse, quedó en {:#010x}",
+            r.mario.action
+        );
     }
 
     /// **El aviso se sirve el frame siguiente al que dispara, no el mismo.**
