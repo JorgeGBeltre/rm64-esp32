@@ -9,6 +9,7 @@ pub mod airborne;
 pub mod jumps;
 pub mod moving;
 pub mod physics;
+pub mod sliding;
 pub mod stationary;
 pub mod step;
 
@@ -227,7 +228,17 @@ impl MarioState {
     }
 
     /// Cambia la acción de Mario.
+    ///
+    /// Algunas acciones son **marcadores** que se resuelven aquí y nunca llegan a
+    /// ejecutarse. Es lo que hace la referencia en `mario.c:918`: `BEGIN_SLIDING` se traduce
+    /// a sentarse o a caer de bruces según hacia dónde mire Mario, y nadie la ve puesta.
     pub fn set_action(&mut self, action: u32) {
+        let action = if action == stationary::ids::BEGIN_SLIDING {
+            sliding::resolve_begin_sliding(self.floor_info.angle, self.face_angle.0 .0)
+        } else {
+            action
+        };
+
         if self.action != action {
             self.prev_action = self.action;
             self.action = action;
@@ -505,6 +516,12 @@ impl MarioState {
     /// giro con tope, y empuje de la pendiente según la clase del suelo. La multiplicación
     /// por 0.8 que hacía de marcador de posición ha desaparecido.
     fn step_moving(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // Los deslizamientos tienen su propio modelo: no hay velocidad hacia adelante que se
+        // integre, hay un vector que la pendiente empuja y el rozamiento encoge.
+        if let Some(cfg) = sliding::slide_config(self.action) {
+            return self.step_sliding(grid, *cfg);
+        }
+
         // Los aterrizajes son su propia cadena y su propio modelo de velocidad. No pasan por
         // las cancelaciones de caminar.
         if let Some((la, a_press)) = moving::landing_action(self.action) {
@@ -597,6 +614,117 @@ impl MarioState {
         }
 
         false
+    }
+
+    /// Un frame deslizándose.
+    ///
+    /// Equivalente a `common_slide_action_with_jump` más `common_slide_action`.
+    ///
+    /// La salida con botones está **cerrada los primeros cinco frames** en todos los
+    /// deslizamientos menos la zambullida. El temporizador deja de subir al llegar a cinco,
+    /// así que a partir de ahí la salida queda abierta para siempre: es una espera inicial,
+    /// no una ventana.
+    fn step_sliding(&mut self, grid: &SpatialCollisionGrid, cfg: sliding::SlideConfig) -> bool {
+        let has = |f: u16| self.input & f != 0;
+        let abierto = !cfg.gated || self.action_timer >= sliding::SLIDE_EXIT_GATE;
+
+        if abierto {
+            match cfg.exit {
+                sliding::SlideExit::Jump(a) if has(stationary::input_flags::A_PRESSED) => {
+                    self.set_action(a);
+                    return true;
+                }
+                sliding::SlideExit::Rollout
+                    if !has(stationary::input_flags::ABOVE_SLIDE)
+                        && (has(stationary::input_flags::A_PRESSED)
+                            || has(stationary::input_flags::B_PRESSED)) =>
+                {
+                    // El deslizamiento boca abajo cuenta el cero como ir hacia adelante; la
+                    // zambullida no. Con velocidad exactamente cero salen volteretas
+                    // opuestas.
+                    let cero_adelante = cfg.id != sliding::ids::DIVE_SLIDE;
+                    self.set_action(sliding::rollout_action(self.forward_vel, cero_adelante));
+                    return true;
+                }
+                _ => {}
+            }
+        } else {
+            self.action_timer += 1;
+        }
+
+        let mut mv = self.to_move_state();
+        let parado = sliding::update_sliding(
+            &mut mv,
+            &self.floor_info,
+            self.intended_yaw.0,
+            self.intended_mag,
+            cfg.stop_speed,
+        );
+        self.apply_move_state(mv);
+
+        if parado {
+            self.set_action(cfg.stop);
+            return true;
+        }
+
+        let mut st = self.to_step_state();
+        let result = step::perform_ground_step(&mut st, grid);
+        self.apply_step_state(st);
+
+        match result {
+            step::GroundStep::LeftGround => {
+                self.set_action(cfg.air);
+                true
+            }
+            step::GroundStep::HitWallStopQsteps | step::GroundStep::HitWallContinueQsteps => {
+                // Contra un suelo que no resbala, chocar duele. Contra uno que sí, el
+                // deslizamiento rebota y sigue.
+                if moving::floor_is_slippery(
+                    self.floor_info.class,
+                    self.floor_info.normal_y,
+                    self.terrain_is_slide,
+                ) {
+                    if let Some(n) = self.wall_normal(grid) {
+                        let mut mv = self.to_move_state();
+                        sliding::slide_wall_reflect(&mut mv, atan2s(n.z, n.x));
+                        self.apply_move_state(mv);
+                    }
+                    false
+                } else {
+                    match sliding::slide_bonk(self.forward_vel, sliding::ids::GROUND_BONK, cfg.stop)
+                    {
+                        sliding::SlideBonk::Hard(a) => {
+                            // Con `true`: conserva el rumbo reflejado e invierte la
+                            // velocidad, que es como sale despedido de un choque fuerte.
+                            let st = self.to_step_state();
+                            let (yaw, vel) = physics::bonk_reflection(
+                                &st,
+                                self.wall_normal(grid),
+                                self.forward_vel,
+                                true,
+                            );
+                            self.face_angle.0 = Angle(yaw);
+                            self.forward_vel = vel;
+                            self.set_action(a);
+                        }
+                        sliding::SlideBonk::Soft(a) => {
+                            let mut mv = self.to_move_state();
+                            moving::set_forward_vel(&mut mv, 0.0);
+                            self.apply_move_state(mv);
+                            self.set_action(a);
+                        }
+                    }
+                    true
+                }
+            }
+            step::GroundStep::None => false,
+        }
+    }
+
+    /// Normal de la última pared tocada, si la hay.
+    fn wall_normal(&self, grid: &SpatialCollisionGrid) -> Option<Vec3f> {
+        let w = self.wall?;
+        grid.surfaces().get(w.0 as usize).map(|s| s.normal)
     }
 
     /// Vuelca el estado a la forma que consume el modelo de velocidad.
@@ -1041,6 +1169,67 @@ mod tests {
             mario.forward_vel > 30.0 && mario.forward_vel <= moving::WALK_MAX_TARGET_SPEED + 1.0,
             "debería estancarse cerca de 32, quedó {}",
             mario.forward_vel
+        );
+    }
+
+    /// **Un deslizamiento en cuesta acelera y no se para solo.**
+    ///
+    /// La comprobación de parada solo entra en llano, así que en pendiente Mario sigue
+    /// bajando indefinidamente. Es lo que hace que los toboganes no tengan puntos muertos.
+    #[test]
+    fn deslizarse_en_cuesta_acelera_y_no_se_para() {
+        // Rampa que baja hacia +Z: se inclina bajando la altura conforme crece Z.
+        let rampa = Surface::from_f32(
+            Vec3f::new(-4000.0, 4000.0, -4000.0),
+            Vec3f::new(0.0, -4000.0, 4000.0),
+            Vec3f::new(4000.0, 4000.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [rampa];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 0.0, 0.0));
+        mario.step(&grid); // Un frame para asentar el suelo.
+        mario.set_action(sliding::ids::STOMACH_SLIDE);
+
+        let mut anterior = 0.0_f32;
+        for _ in 0..20 {
+            mario.step(&grid);
+            let v = libm::sqrtf(
+                mario.slide_vel_x * mario.slide_vel_x + mario.slide_vel_z * mario.slide_vel_z,
+            );
+            assert!(
+                v >= anterior - 0.001,
+                "la cuesta no debería dejar que frene: {anterior} → {v}"
+            );
+            anterior = v;
+        }
+
+        assert!(
+            anterior > 1.0,
+            "debería haber cogido velocidad, lleva {anterior}"
+        );
+        assert_eq!(
+            mario.action,
+            sliding::ids::STOMACH_SLIDE,
+            "y seguir deslizándose"
+        );
+    }
+
+    /// **Empezar a deslizarse nunca se queda puesto.**
+    ///
+    /// Es un marcador que `set_action` traduce en el acto. Si alguien lo viera en el trace,
+    /// sería un fallo.
+    #[test]
+    fn empezar_a_deslizarse_nunca_queda_como_accion() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(stationary::ids::BEGIN_SLIDING);
+
+        assert_ne!(mario.action, stationary::ids::BEGIN_SLIDING);
+        assert!(
+            sliding::slide_config(mario.action).is_some(),
+            "debería haber caído en un deslizamiento real, quedó {:#010x}",
+            mario.action
         );
     }
 
