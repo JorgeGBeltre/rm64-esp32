@@ -9,38 +9,97 @@
 //! Está partido así porque **esto es lo único que no se puede probar sin una placa delante**.
 //! Cuanto menos decida, menos hay que probar a mano.
 //!
-//! # Dos cosas del hardware que condicionan el código
+//! # `NorFlash`, y NO `Storage`: la diferencia rompe el cuaderno entero
+//!
+//! `embedded_storage` ofrece dos familias de traits y `FlashStorage` implementa las dos. La
+//! fácil, [`embedded_storage::Storage`], **hace lectura-modificación-BORRADO-escritura del
+//! sector completo en cada llamada**: lee los cuatro kilobytes, cambia los bytes que le pides,
+//! borra el sector y lo vuelve a escribir.
+//!
+//! Usarla aquí destruiría las dos propiedades por las que existe el cuaderno de registros:
+//!
+//! - Un borrado por guardado en vez de uno por cada sesenta y cuatro. Peor que sobrescribir en
+//!   el sitio, que era justo lo que se quería evitar.
+//! - Un corte de corriente a mitad de añadir un registro dejaría el sector recién borrado: **se
+//!   perdería la partida anterior**, que es exactamente el fallo contra el que se diseñó todo.
+//!
+//! La familia `NorFlash` expone lo que el hardware hace de verdad: `erase` borra y `write` solo
+//! baja bits sobre zona ya borrada. Es la que cumple el contrato que `save::store` documenta.
+//!
+//! # Dos cosas más del hardware que condicionan el código
 //!
 //! **Borrar y escribir se ejecutan desde RAM.** No se puede leer instrucciones de la flash
 //! mientras se le borra un sector; `esp-storage` lo resuelve marcando sus rutinas con
 //! `#[link_section = ".rwtext"]`. Es suyo, no nuestro, pero explica por qué no hay que
 //! llamarlas desde una interrupción ni desde el núcleo que esté renderizando.
 //!
-//! **Los búferes van alineados a palabra.** Un búfer desalineado hace que `esp-storage`
-//! reserve cuatro kilobytes en la pila para copiar. Nuestro registro son sesenta y cuatro
-//! bytes alineados a cuatro, así que se toma la ruta directa.
+//! **Los búferes van alineados a palabra.** Con `NorFlash` la alineación no es cosmética: un
+//! búfer desalineado hace que `esp-storage` reserve cuatro kilobytes en la pila para copiar,
+//! mientras que uno alineado se lee y se escribe directamente.
 
-use embedded_storage::{ReadStorage, Storage};
+use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
+use esp_bootloader_esp_idf::partitions::{read_partition_table, PARTITION_TABLE_MAX_LEN};
 use esp_hal::peripherals::FLASH;
 use esp_storage::FlashStorage;
 use rm64_core::save::journal::SECTOR_SIZE;
 use rm64_core::save::store::SaveStorage;
 
-/// Dónde vive la partida dentro de la flash.
+/// Cómo se llama la partición de la partida en `partitions.csv`.
 ///
-/// # Por qué una dirección fija y no una tabla de particiones
+/// **Se busca por nombre y no por tipo.** Buscar por tipo cogería la primera partición de
+/// datos que hubiera, y el día que aparezca otra —una de recursos, por ejemplo— la partida se
+/// escribiría encima de ella sin que nada avisara.
+pub const SAVE_PARTITION_LABEL: &str = "savegame";
+
+/// Que el nombre de arriba siga estando en la tabla que se flashea.
 ///
-/// La vía del ecosistema es declarar una partición de datos y leerla en arranque. Eso trae un
-/// crate más y un fichero de configuración que hay que mantener sincronizado con el gestor de
-/// arranque, y **no aporta nada mientras haya una sola región**.
+/// Es la única costura entre un fichero de texto y el código, y equivocarse no daría error de
+/// compilación: la placa arrancaría y diría [`SetupError::MissingPartition`] al guardar.
+const _: () = assert!(
+    csv_declara(include_str!("../partitions.csv"), SAVE_PARTITION_LABEL),
+    "partitions.csv no declara la partición de la partida"
+);
+
+/// Busca una etiqueta al principio de alguna línea no comentada del CSV.
 ///
-/// La dirección va aquí, con nombre, y el día que haya tabla de particiones se sustituye por
-/// su búsqueda sin tocar nada más.
-///
-/// **No se ha comprobado contra un mapa de flash real.** Es la primera cosa que hay que
-/// verificar al enchufar la placa: si cae encima del binario, el juego se corrompe a sí mismo
-/// al guardar.
-pub const SAVE_SECTOR_ADDR: u32 = 0x0090_0000;
+/// Comprueba el nombre y no el resto de la fila: el desplazamiento y el tamaño se leen de la
+/// tabla en arranque, así que cambiarlos no rompe nada. Cambiar el nombre sí.
+const fn csv_declara(csv: &str, etiqueta: &str) -> bool {
+    let (csv, etq) = (csv.as_bytes(), etiqueta.as_bytes());
+
+    let mut i = 0;
+    let mut inicio_de_linea = true;
+    while i < csv.len() {
+        if inicio_de_linea && i + etq.len() < csv.len() {
+            let mut j = 0;
+            while j < etq.len() && csv[i + j] == etq[j] {
+                j += 1;
+            }
+            // La coma evita que «savegame2» cuele como «savegame».
+            if j == etq.len() && csv[i + j] == b',' {
+                return true;
+            }
+        }
+        inicio_de_linea = csv[i] == b'\n';
+        i += 1;
+    }
+    false
+}
+
+/// Por qué no se pudo preparar el guardado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupError {
+    /// La tabla de particiones no se pudo leer o no valida.
+    ///
+    /// Con la comprobación de MD5 activada —lo está—, esto incluye una tabla corrupta.
+    PartitionTable,
+    /// La tabla se leyó bien pero no declara la partición de la partida.
+    ///
+    /// Casi siempre significa que se flasheó sin pasar `partitions.csv`.
+    MissingPartition,
+    /// La partición existe pero es más pequeña que un sector.
+    TooSmall,
+}
 
 /// La flash de la placa, mirando solo al sector de la partida.
 ///
@@ -49,26 +108,63 @@ pub const SAVE_SECTOR_ADDR: u32 = 0x0090_0000;
 /// sector».
 pub struct FlashSave<'d> {
     flash: FlashStorage<'d>,
+    /// Dónde empieza la partición, leído de la tabla en arranque.
+    addr: u32,
 }
 
 impl<'d> FlashSave<'d> {
-    /// Toma la flash.
+    /// Toma la flash y busca la partición de la partida.
+    ///
+    /// # Se llama UNA vez, en arranque
+    ///
+    /// Leer la tabla cuesta tres kilobytes de pila para el texto más otros cuatro que
+    /// `esp-storage` reserva por dentro. Eso es aceptable arrancando y no lo es en medio del
+    /// juego, así que la dirección se resuelve aquí y se guarda.
+    ///
+    /// # Falla en vez de adivinar
+    ///
+    /// Sin partición no hay dirección por defecto a la que caer. Una dirección inventada no
+    /// daría error: escribiría encima de lo que hubiera —posiblemente el propio binario— y el
+    /// juego se corrompería a sí mismo al guardar. Es mejor no poder guardar.
+    ///
+    /// # Errors
+    ///
+    /// Si la tabla no se lee, no declara la partición, o la declara más pequeña que un sector.
     ///
     /// # Panics
     ///
-    /// El propio `esp-storage` entra en pánico si se le pide dos veces.
-    #[must_use]
-    pub fn new(flash: FLASH<'d>) -> Self {
-        Self {
-            flash: FlashStorage::new(flash),
+    /// El propio `esp-storage` entra en pánico si se le pide la flash dos veces.
+    pub fn new(flash: FLASH<'d>) -> Result<Self, SetupError> {
+        let mut flash = FlashStorage::new(flash);
+
+        let mut buf = [0_u8; PARTITION_TABLE_MAX_LEN];
+        let tabla =
+            read_partition_table(&mut flash, &mut buf).map_err(|_| SetupError::PartitionTable)?;
+
+        let entrada = tabla
+            .iter()
+            .find(|e| e.label_as_str() == SAVE_PARTITION_LABEL)
+            .ok_or(SetupError::MissingPartition)?;
+
+        if (entrada.len() as usize) < SECTOR_SIZE {
+            return Err(SetupError::TooSmall);
         }
+
+        // Se copia la dirección y se sueltan tabla y búfer: esos tres kilobytes de pila no
+        // tienen por qué sobrevivir al arranque.
+        let addr = entrada.offset();
+
+        Ok(Self { flash, addr })
+    }
+
+    /// Dónde quedó la partición. Útil para enseñarlo al arrancar.
+    #[must_use]
+    pub const fn addr(&self) -> u32 {
+        self.addr
     }
 }
 
 /// Un búfer del tamaño de un sector, alineado a palabra.
-///
-/// La alineación **no es cosmética**: sin ella `esp-storage` copia a un búfer temporal de
-/// cuatro kilobytes en la pila, que es justo lo que no hay.
 #[repr(align(4))]
 struct SectorBuf([u8; SECTOR_SIZE]);
 
@@ -76,28 +172,45 @@ impl SaveStorage for FlashSave<'_> {
     type Error = esp_storage::FlashStorageError;
 
     fn read_sector(&mut self, out: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        // `out` viene de quien llame y no hay forma de exigirle alineación en el tipo, así que
+        // se lee a uno alineado de aquí y se copia. La copia son cuatro kilobytes de memcpy;
+        // la alternativa es que `esp-storage` reserve otros cuatro en la pila.
         let mut buf = SectorBuf([0; SECTOR_SIZE]);
-        self.flash.read(SAVE_SECTOR_ADDR, &mut buf.0)?;
+        self.flash.read(self.addr, &mut buf.0)?;
         out.copy_from_slice(&buf.0);
         Ok(())
     }
 
     fn erase_sector(&mut self) -> Result<(), Self::Error> {
-        // `Storage::write` de esp-storage ya borra el sector que toca antes de escribir, así
-        // que borrar «a mano» es escribir un sector de unos. Es lo que deja el hardware al
-        // borrar, así que el resultado es el mismo y no hace falta bajar a la API cruda.
-        let buf = SectorBuf([0xFF; SECTOR_SIZE]);
-        self.flash.write(SAVE_SECTOR_ADDR, &buf.0)
+        self.flash.erase(self.addr, self.addr + SECTOR_SIZE as u32)
     }
 
     fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Self::Error> {
-        // Un registro entra alineado porque su tamaño es múltiplo de cuatro y el
-        // desplazamiento también, por construcción del cuaderno.
-        let mut buf = [0_u8; 64];
-        let n = bytes.len().min(buf.len());
-        buf[..n].copy_from_slice(&bytes[..n]);
+        // El registro entra alineado porque su tamaño y su desplazamiento son múltiplos de
+        // cuatro por construcción del cuaderno. El relleno a 0xFF es por si algún día dejan de
+        // serlo: en NOR, escribir unos no cambia ningún bit.
+        let mut buf = SectorBuf([0xFF; SECTOR_SIZE]);
+        let n = bytes.len().min(buf.0.len());
+        buf.0[..n].copy_from_slice(&bytes[..n]);
 
-        self.flash
-            .write(SAVE_SECTOR_ADDR + offset as u32, &buf[..n])
+        let n = n.next_multiple_of(4);
+        self.flash.write(self.addr + offset as u32, &buf.0[..n])
     }
 }
+
+/// Que `csv_declara` no diga que sí a cualquier cosa.
+///
+/// **Van como aserciones constantes y no como `#[test]`.** Este crate solo compila para
+/// Xtensa, así que sus pruebas nunca se ejecutarían; así se comprueban al construir, que es
+/// cuando importa, y en la misma pasada que la comprobación de arriba.
+const _: () = {
+    const EJEMPLO: &str = "# comentario\nsavegame,   data, undefined, 0x9000, 0x7000,\n";
+
+    assert!(csv_declara(EJEMPLO, "savegame"));
+    // Un prefijo no vale: se exige la coma detrás.
+    assert!(!csv_declara(EJEMPLO, "save"));
+    assert!(!csv_declara(EJEMPLO, "savegame2"));
+    assert!(!csv_declara(EJEMPLO, "factory"));
+    // Y una etiqueta que solo sale en un comentario no está declarada.
+    assert!(!csv_declara("# savegame, data, ...\n", "savegame"));
+};

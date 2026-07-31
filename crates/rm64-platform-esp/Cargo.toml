@@ -77,3 +77,17 @@ features = ["esp32s3"]
 
 [dependencies.embedded-storage]
 version = "0.3"
+
+# ---------------------------------------------------------------------------
+# Lectura de la tabla de particiones en arranque.
+#
+# Sustituye a una dirección fija escrita a mano. La diferencia importa: una
+# dirección equivocada no da error, escribe encima del binario y el juego se
+# corrompe a sí mismo al guardar la partida.
+#
+# La feature de chip es obligatoria: sin ella el build.rs del crate falla.
+# `validation` viene por defecto y comprueba el MD5 de la tabla — se deja.
+# ---------------------------------------------------------------------------
+[dependencies.esp-bootloader-esp-idf]
+version = "0.5"
+features = ["esp32s3"]

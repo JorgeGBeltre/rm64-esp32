@@ -1,0 +1,32 @@
+# Configuración de espflash para esta placa.
+#
+# ---------------------------------------------------------------------------
+# POR QUÉ ESTE FICHERO VIVE AQUÍ Y NO EN LA RAÍZ DEL WORKSPACE
+#
+# espflash busca su configuración en el directorio actual y en su padre
+# INMEDIATO, un solo nivel. Se flashea desde este crate —así lo pide su propio
+# .cargo/config.toml, porque `build-std` es una clave global—, y desde aquí el
+# padre es `crates/`, no la raíz. Un espflash.toml en la raíz no se encontraría.
+#
+# Y las claves mal escritas se ignoran EN SILENCIO, sin aviso: `partition_table`
+# es el nombre exacto, no `partition_table_path`.
+# ---------------------------------------------------------------------------
+partition_table = "partitions.csv"
+
+# ---------------------------------------------------------------------------
+# EL TAMAÑO DE FLASH NO ES OPCIONAL, Y POR DOS MOTIVOS DISTINTOS
+#
+# 1. Sin él, espflash dimensiona la partición de aplicación a UN megabyte para
+#    el ESP32-S3, sin mirar el tamaño real del chip. El juego lleva medio mega
+#    solo de geometría de colisión: fallaría con «ELF image too big» mucho antes
+#    de estar terminado.
+#
+# 2. Escribe además el tamaño en la cabecera del gestor de arranque, y ahí el
+#    valor por defecto son CUATRO megabytes. Con esta tabla, que llega a los
+#    dieciséis, el gestor rechazaría la partición de aplicación por salirse del
+#    chip — y ese fallo ocurre en la placa, no aquí.
+#
+# La mayúscula importa: «16MB» sí, «16mb» no.
+# ---------------------------------------------------------------------------
+[flash]
+size = "16MB"

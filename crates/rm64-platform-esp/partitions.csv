@@ -1,0 +1,39 @@
+# Tabla de particiones de la flash del ESP32-S3.
+#
+# La placa es un ESP32-S3-WROOM-1U-N16R8: dieciséis megabytes de flash.
+#
+# ---------------------------------------------------------------------------
+# POR QUÉ «savegame» VA PRIMERA, Y NO ES UNA CUESTIÓN DE GUSTO
+#
+# espflash NO escribe la tabla en 0x8000 sin más: calcula el sitio como
+# «offset de la primera partición menos 0x1000». Con la aplicación primera en
+# 0x10000, la tabla acabaría en 0xF000 — pero el gestor de arranque la busca en
+# 0x8000, que es donde lo compilaron. La placa no arrancaría, y espflash no
+# avisa de nada.
+#
+# Poniendo aquí una partición de datos en 0x9000, la cuenta da 0x8000 y todo
+# encaja sin pasar --partition-table-offset a mano.
+# ---------------------------------------------------------------------------
+#
+# POR QUÉ EL SUBTIPO ES «undefined»
+#
+# La partida se lee y se escribe como bytes crudos con esp-storage: no es NVS ni
+# un sistema de ficheros. Y hay una razón más dura: un subtipo NUMÉRICO en una
+# partición de datos hace que espflash entre en PÁNICO, no que dé un error. Los
+# nombres válidos son una lista cerrada y «undefined» es el que corresponde.
+#
+# POR QUÉ 0x7000 SI SOBRA CON 0x1000
+#
+# El cuaderno de guardado usa UN sector de cuatro kilobytes. Pero la aplicación
+# tiene que empezar en un múltiplo de 64 KB, así que el hueco entre 0x9000 y
+# 0x10000 se desperdiciaría de todas formas. Ocuparlo entero sale gratis y deja
+# sitio para un segundo sector el día que haga falta.
+#
+# ---------------------------------------------------------------------------
+# Los tamaños se escriben «0xFF0000» o «16M», nunca «16MB»: el sufijo es de UNA
+# letra y «MB» se rechaza con un error que no dice cuál es el problema.
+# ---------------------------------------------------------------------------
+#
+# Name,     Type, SubType,   Offset,   Size,      Flags
+savegame,   data, undefined, 0x9000,   0x7000,
+factory,    app,  factory,   0x10000,  0xFF0000,
