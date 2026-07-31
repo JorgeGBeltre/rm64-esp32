@@ -182,7 +182,7 @@ impl ObjectPool {
             }
 
             match obj.state {
-                ObjectState::Goomba { .. } => obj.step_goomba(mario_pos, rng),
+                ObjectState::Goomba { .. } => obj.step_goomba(grid, mario_pos, rng),
                 ObjectState::Bobomb { .. } => obj.step_bobomb(grid, mario_pos),
                 // Sin comportamiento propio: se limita a moverse con lo que lleve.
                 ObjectState::None => {
@@ -192,6 +192,21 @@ impl ObjectPool {
                 }
             }
         }
+    }
+
+    /// Coloca un objeto ya montado en una ranura concreta.
+    ///
+    /// Existe para montar escenas de prueba de forma reproducible: `spawn` busca la primera
+    /// ranura libre, y eso hace que el orden dependa de qué haya pasado antes. Un golden
+    /// trace necesita que la misma escena dé siempre los mismos índices.
+    pub fn replace(&mut self, index: usize, obj: GameObject) {
+        if index >= MAX_OBJECTS {
+            return;
+        }
+        if !self.objects[index].active && obj.active {
+            self.active_count += 1;
+        }
+        self.objects[index] = obj;
     }
 
     /// Devuelve un slice de los objetos activos para renderizado.
@@ -273,7 +288,12 @@ impl GameObject {
     ///
     /// Usa el paso **simple**: sin colisión y sin velocidad terminal. Lo que lo detiene al
     /// tocar el suelo no es el paso, es su propia comprobación de estar en tierra.
-    fn step_goomba(&mut self, mario_pos: Vec3f, rng: &mut random::Rng) {
+    fn step_goomba(
+        &mut self,
+        grid: &crate::collision::SpatialCollisionGrid,
+        mario_pos: Vec3f,
+        rng: &mut random::Rng,
+    ) {
         let ObjectState::Goomba {
             size,
             ref mut act,
@@ -287,7 +307,10 @@ impl GameObject {
 
         let escala = size.properties().scale;
         let delta = mario_pos - self.pos;
-        let distancia = delta.length_squared();
+        // Distancia LINEAL, no al cuadrado: el umbral de persecución son 500 unidades de
+        // verdad. Comparando cuadrados, el Goomba solo perseguía a 22 unidades y Mario le
+        // pasaba por delante sin que reaccionara.
+        let distancia = libm::sqrtf(delta.length_squared());
         let angulo_a_mario = rm64_math::atan2s(delta.z, delta.x);
 
         match *act {
@@ -367,13 +390,24 @@ impl GameObject {
         step::simple_step(&mut st);
         self.apply_step_state(st);
 
-        // Aterrizar devuelve al Goomba a andar. El paso simple no colisiona, así que la
-        // altura de su casa hace de suelo.
-        if let ObjectState::Goomba { ref mut act, .. } = self.state {
-            if *act == enemies::GoombaAct::Jump && self.pos.y <= self.home.y {
-                self.pos.y = self.home.y;
-                self.vel.y = 0.0;
-                *act = enemies::GoombaAct::Walk;
+        // El suelo se resuelve **en cualquier acción**, no solo saltando.
+        //
+        // El paso simple no colisiona, así que sin esto el Goomba se hunde para siempre
+        // mientras anda. La referencia lo evita llamando a su actualización de suelo y
+        // paredes antes de decidir la acción; aquí va después del movimiento, que es donde
+        // hace falta.
+        //
+        // Lo destapó el primer golden trace: Mario atravesaba a los tres enemigos sin
+        // tocarlos porque ya estaban muy por debajo del suelo.
+        let suelo = grid.find_floor(self.pos).map_or(self.home.y, |h| h.height);
+        if self.pos.y <= suelo {
+            self.pos.y = suelo;
+            self.vel.y = 0.0;
+
+            if let ObjectState::Goomba { ref mut act, .. } = self.state {
+                if *act == enemies::GoombaAct::Jump {
+                    *act = enemies::GoombaAct::Walk;
+                }
             }
         }
     }
