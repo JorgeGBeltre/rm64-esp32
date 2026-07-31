@@ -199,7 +199,14 @@ pub const KEY_DOOR_STAND_DIST: f32 = 75.0;
 /// ni se evalúa, así que este número es lo único que termina la acción.
 pub const DOOR_WARP_FRAME: u16 = 16;
 
-/// Lo que la acción de cruzar necesita saber de la puerta.
+/// La puerta que Mario está usando, tal y como la ve él.
+///
+/// # Los cinco datos van juntos porque los escribe uno solo
+///
+/// Empezaron siendo tres campos sueltos —posición, parámetro y acción— y tenían que estar de
+/// acuerdo entre sí: si el parámetro era de una puerta y la acción de otra, Mario abría una y
+/// esperaba a la otra. Juntos hay **un solo escritor** —la capa que resuelve el contacto— y no
+/// hay forma de dejarlos a medias.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UsedDoor {
     /// Coordenada X del objeto.
@@ -208,6 +215,13 @@ pub struct UsedDoor {
     pub z: f32,
     /// Su rumbo.
     pub yaw: i16,
+    /// El byte alto de sus parámetros: estrellas que pide, o número de llave.
+    pub param: u8,
+    /// En qué acción está ahora mismo.
+    ///
+    /// **Espejo refrescado al final de cada frame.** Es lo que Mario mira para saber si la
+    /// puerta ya se cerró y puede dejar la escena de aparición.
+    pub action: u8,
 }
 
 /// El diálogo de bienvenida al castillo.
@@ -336,21 +350,6 @@ pub struct MarioState {
     /// La escena le reescribe la posición desde aquí cada frame: la animación lo balancea
     /// sobre el sitio en vez de desplazarlo.
     pub star_door_anchor: (f32, f32),
-
-    /// El byte de parámetros de la puerta que Mario está usando.
-    ///
-    /// Uno es la de arriba y cualquier otra cosa la del sótano, que es exactamente lo que
-    /// comprueba la referencia — sin caso por defecto, por descarte.
-    pub used_door_param: u8,
-
-    /// En qué acción está la puerta que Mario está usando.
-    ///
-    /// Espejo que refresca la capa de objetos **al final de cada frame**. La referencia lee el
-    /// objeto directamente, y allí las puertas se actualizan **antes** que Mario; aquí el
-    /// orden está invertido pero el resultado sale igual, porque la puerta consume la bandera
-    /// en el mismo frame en que Mario la escribe en vez de en el siguiente. La espera total
-    /// —cuarenta frames— es idéntica.
-    pub used_obj_action: u8,
 
     /// El diálogo abierto ahora mismo, o [`crate::dialog::DIALOG_NONE`] si ninguno.
     ///
@@ -501,8 +500,6 @@ impl Default for MarioState {
             star_door_step_x: 0.0,
             star_door_step_z: 0.0,
             star_door_anchor: (0.0, 0.0),
-            used_door_param: 0,
-            used_obj_action: 0,
             dialog_id: crate::dialog::DIALOG_NONE,
             dialog_var: 0,
             never_entered_castle: false,
@@ -1220,7 +1217,7 @@ impl MarioState {
             cutscene::door_ids::ACT_ENTERING_STAR_DOOR => self.step_entering_star_door(),
             cutscene::door_ids::ACT_UNLOCKING_STAR_DOOR => {
                 let bandera = self.used_door.map_or(0, |p| {
-                    objects::door_interact::door_save_flag(self.used_door_param, p.x, self.pos.y)
+                    objects::door_interact::door_save_flag(p.param, p.x, self.pos.y)
                 });
                 self.step_unlocking_star_door(bandera)
             }
@@ -1542,6 +1539,8 @@ impl MarioState {
             x: self.pos.x,
             z: self.pos.z,
             yaw: self.face_angle.0 .0,
+            param: 0,
+            action: 0,
         });
 
         if previo == 0 {
@@ -1691,13 +1690,14 @@ impl MarioState {
         if self.is_anim_at_end() {
             // El número de la puerta decide qué se graba y **qué llave se gasta**: abrirla
             // consume la llave, no solo marca la puerta.
-            self.requests.set_save_flags(if self.used_door_param == 1 {
-                objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR
-            } else {
-                objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR
-            });
             self.requests
-                .clear_save_flags(if self.used_door_param == 1 {
+                .set_save_flags(if self.used_door.is_some_and(|p| p.param == 1) {
+                    objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR
+                } else {
+                    objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR
+                });
+            self.requests
+                .clear_save_flags(if self.used_door.is_some_and(|p| p.param == 1) {
                     objects::door_interact::save_flags::HAVE_KEY_2
                 } else {
                     objects::door_interact::save_flags::HAVE_KEY_1
@@ -1730,7 +1730,11 @@ impl MarioState {
             } else {
                 objects::door::flags::WARP_PUSH
             });
-        } else if self.used_obj_action == objects::door::ACTION_CLOSED {
+        } else if self
+            .used_door
+            .map_or(objects::door::ACTION_CLOSED, |p| p.action)
+            == objects::door::ACTION_CLOSED
+        {
             // **No puede salir en su primer frame**: la comprobación va en el `else`, así que
             // ni se evalúa. Lo más pronto que sale es el segundo, y en la práctica son los
             // cuarenta que tarda la puerta en volver a cerrarse.
@@ -5576,6 +5580,15 @@ mod tests {
         m.water_level = -11000.0;
         m.set_action(spawn_ids::ACT_WARP_DOOR_SPAWN);
         m.action_arg = arg;
+        // La puerta que Mario usa: los tres datos van juntos, así que el escenario tiene que
+        // darlos los tres.
+        m.used_door = Some(UsedDoor {
+            x: 0.0,
+            z: 0.0,
+            yaw: 0,
+            param: 0,
+            action: 0,
+        });
         (
             m,
             objects::door::DoorState::default(),
@@ -5602,7 +5615,9 @@ mod tests {
         objects::door::door_step(puerta);
 
         // El espejo se refresca al final del frame. Ver `MarioState::used_obj_action`.
-        mario.used_obj_action = puerta.action;
+        if let Some(p) = mario.used_door.as_mut() {
+            p.action = puerta.action;
+        }
     }
 
     /// **Cruzar una puerta deja a Mario esperando exactamente cuarenta frames.**
@@ -5729,6 +5744,8 @@ mod tests {
             x: 0.0,
             z: 0.0,
             yaw: 0,
+            param: 0,
+            action: 0,
         });
         m.set_action(if arg & objects::door_interact::arg::PULL != 0 {
             cutscene::door_ids::ACT_PULLING_DOOR
@@ -5919,6 +5936,8 @@ mod tests {
             x: 0.0,
             z: 0.0,
             yaw: 0,
+            param: 0,
+            action: 0,
         });
         mario.set_action(action);
         mario.action_arg = arg;
@@ -5939,6 +5958,8 @@ mod tests {
             x: 0.0,
             z: 0.0,
             yaw: 0,
+            param: 0,
+            action: 0,
         });
         m.set_action(accion);
         m.action_arg = arg;
@@ -6040,7 +6061,9 @@ mod tests {
             objects::door_interact::arg::PULL,
         );
         let grid = SpatialCollisionGrid::new(&surfaces);
-        mario.used_door_param = 8;
+        if let Some(p) = mario.used_door.as_mut() {
+            p.param = 8;
+        }
 
         let mut vistos = [false; 4];
         let mut frames = 0;
@@ -6119,7 +6142,9 @@ mod tests {
             objects::door_interact::arg::PULL + objects::door_interact::arg::WARP,
         );
         let grid = SpatialCollisionGrid::new(&surfaces);
-        mario.used_door_param = 1; // la de arriba
+        if let Some(p) = mario.used_door.as_mut() {
+            p.param = 1;
+        } // la de arriba
 
         let mut frames = 0;
         while mario.action == cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
@@ -6150,7 +6175,9 @@ mod tests {
             objects::door_interact::arg::PULL,
         );
         let grid = SpatialCollisionGrid::new(&surfaces);
-        mario.used_door_param = 2;
+        if let Some(p) = mario.used_door.as_mut() {
+            p.param = 2;
+        }
 
         while mario.action == cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
             mario.step(&grid);

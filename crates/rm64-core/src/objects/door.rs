@@ -58,6 +58,15 @@ pub static DOOR_ACTIONS: [(u32, u8); 4] = [
     (flags::OPEN_PUSH, 2),
 ];
 
+/// Radio de la caja de contacto de una puerta.
+///
+/// Ochenta de radio y cien de alto, iguales en las tres clases de puerta. Es una caja pequeña:
+/// hay que estar prácticamente encima para que se abra.
+pub const HITBOX_RADIUS: f32 = 80.0;
+
+/// Altura de la caja de contacto de una puerta.
+pub const HITBOX_HEIGHT: f32 = 100.0;
+
 /// La acción de reposo: cerrada.
 ///
 /// **Es la única con colisión cargada.** Una puerta abriéndose no tiene colisión, y por eso se

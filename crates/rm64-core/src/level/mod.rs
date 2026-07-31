@@ -297,9 +297,8 @@ impl ActiveLevel {
             self.enter_area(nivel_destino, destino.area);
         }
 
-        // El terreno es del área, y Mario tiene que enterarse: es lo que hace que los cinco
-        // toboganes del juego resbalen.
-        mario.terrain_is_slide = self.terrain_is_slide();
+        // El área nueva le cuenta a Mario lo que sabe: si resbala y si es el castillo.
+        self.inform_mario(mario);
 
         // El punto de aparición se busca **después** de cargar el área, igual que en la
         // referencia: allí los nodos se enlazan con sus objetos durante la carga, así que
@@ -312,6 +311,23 @@ impl ActiveLevel {
         }
 
         Some(destino)
+    }
+
+    /// Le cuenta a Mario lo que el nivel sabe y él no.
+    ///
+    /// # Un solo sitio que las escribe
+    ///
+    /// Son datos del área —si es un tobogán, si estamos en el castillo— que las acciones de
+    /// Mario consultan pero no pueden averiguar. Escribirlas aquí, al entrar en un área, es lo
+    /// que impide que se queden con el valor del área anterior: es exactamente el fallo que
+    /// tuvo el tobogán antes de que el terreno se extrajera.
+    ///
+    /// **La de haber entrado al castillo no se toca aquí.** La referencia la recalcula al
+    /// cargar el nivel, no el área, y además Mario la baja él mismo al leer el mensaje de
+    /// bienvenida: pisarla en cada cambio de área haría que el mensaje saliera una y otra vez.
+    pub fn inform_mario(&self, mario: &mut crate::mario::MarioState) {
+        mario.terrain_is_slide = self.terrain_is_slide();
+        mario.in_castle = self.level == LevelId::CastleInside;
     }
 
     /// Si el área activa es de tobogán.

@@ -66,6 +66,12 @@ pub struct GameObject {
     pub home: Vec3f,
     /// Estado propio del comportamiento.
     pub state: ObjectState,
+
+    /// El byte alto de sus parámetros de comportamiento.
+    ///
+    /// En una puerta son las estrellas que pide o el número de llave; en otros objetos
+    /// significa otra cosa. El objeto no lo interpreta: lo hace quien lo toca.
+    pub behavior_param: u8,
 }
 
 /// Estado que solo tiene sentido para un comportamiento concreto.
@@ -129,12 +135,19 @@ impl Default for GameObject {
             friction: 0.0,
             home: Vec3f::ZERO,
             state: ObjectState::None,
+            behavior_param: 0,
         }
     }
 }
 
 /// Pool de objetos de capacidad fija sin heap (ADR-011).
 pub struct ObjectPool {
+    /// Si el texto de «te faltan estrellas» sigue en pantalla.
+    ///
+    /// Antirrebote: se limpia **solo** el frame en que Mario no toca ninguna puerta. Limpiarlo
+    /// al dejar de tocar *esta* haría que dos puertas juntas se pisaran el mensaje.
+    pub showing_door_text: bool,
+
     objects: [GameObject; MAX_OBJECTS],
     active_count: usize,
 }
@@ -152,15 +165,139 @@ impl Default for ObjectPool {
             friction: 0.0,
             home: Vec3f::ZERO,
             state: ObjectState::None,
+            behavior_param: 0,
         };
         Self {
             objects: [EMPTY_OBJ; MAX_OBJECTS],
             active_count: 0,
+            showing_door_text: false,
         }
     }
 }
 
 impl ObjectPool {
+    /// Resuelve el contacto de Mario con las puertas.
+    ///
+    /// Equivalente al despacho de `INTERACT_DOOR` e `INTERACT_WARP_DOOR`. Va aparte del resto
+    /// de contactos porque una puerta **no hace daño ni se puede atacar**: lo único que hace
+    /// es cambiar a Mario de acción.
+    ///
+    /// # El antirrebote es del frame, no de la puerta
+    ///
+    /// El texto de «te faltan estrellas» solo se limpia el frame en que Mario **no toca
+    /// ninguna** puerta. Limpiarlo al dejar de tocar *esta* haría que dos puertas juntas se
+    /// pisaran el mensaje una a otra.
+    pub fn process_door_interactions(
+        &mut self,
+        mario: &mut crate::mario::MarioState,
+        save: &crate::save::SaveFile,
+    ) {
+        let acciones = door_interact::DoorActions {
+            pulling: crate::mario::cutscene::door_ids::ACT_PULLING_DOOR,
+            pushing: crate::mario::cutscene::door_ids::ACT_PUSHING_DOOR,
+            entering_star_door: crate::mario::cutscene::door_ids::ACT_ENTERING_STAR_DOOR,
+            unlocking_star_door: crate::mario::cutscene::door_ids::ACT_UNLOCKING_STAR_DOOR,
+            unlocking_key_door: crate::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR,
+        };
+
+        let andando = mario.action == crate::mario::actions::ACT_WALKING
+            || mario.action == crate::mario::actions::ACT_DECELERATING;
+        let parado = mario.action == crate::mario::actions::ACT_IDLE;
+
+        let mut tocando_alguna = false;
+
+        for obj in self.objects.iter_mut() {
+            if !obj.active {
+                continue;
+            }
+            let ObjectState::Door { kind, ref state } = obj.state else {
+                continue;
+            };
+
+            let caja_mario = crate::mario::interaction::Cylinder {
+                pos: mario.pos,
+                radius: MARIO_HITBOX_RADIUS,
+                height: MARIO_HITBOX_HEIGHT,
+                down_offset: 0.0,
+            };
+            let caja_puerta = crate::mario::interaction::Cylinder {
+                pos: obj.pos,
+                radius: door::HITBOX_RADIUS,
+                height: door::HITBOX_HEIGHT,
+                down_offset: 0.0,
+            };
+            if !crate::mario::interaction::hitbox_overlap(&caja_mario, &caja_puerta) {
+                continue;
+            }
+
+            tocando_alguna = true;
+
+            let info = door_interact::DoorInfo {
+                pos: (obj.pos.x, obj.pos.y, obj.pos.z),
+                yaw: obj.move_yaw,
+                param: obj.behavior_param,
+                star_door: kind == door::DoorKind::Star,
+                warp: kind == door::DoorKind::Warp,
+            };
+
+            match door_interact::interact_door(
+                &info,
+                save,
+                (mario.pos.x, mario.pos.y, mario.pos.z),
+                andando,
+                parado,
+                self.showing_door_text,
+                &acciones,
+            ) {
+                door_interact::DoorOutcome::Enter { action, arg } => {
+                    // **Los cinco datos de la puerta se escriben aquí y solo aquí.** Es lo que
+                    // garantiza que el parámetro y la acción sean de la misma puerta.
+                    mario.used_door = Some(crate::mario::UsedDoor {
+                        x: obj.pos.x,
+                        z: obj.pos.z,
+                        yaw: obj.move_yaw,
+                        param: obj.behavior_param,
+                        action: state.action,
+                    });
+                    mario.set_action(action);
+                    mario.action_arg = arg;
+                    return;
+                }
+                door_interact::DoorOutcome::Blocked { dialog_arg } => {
+                    self.showing_door_text = true;
+                    mario.set_action(crate::mario::cutscene::exits::ACT_READING_AUTOMATIC_DIALOG);
+                    mario.action_arg = dialog_arg;
+                    return;
+                }
+                door_interact::DoorOutcome::Nothing => {}
+            }
+        }
+
+        if !tocando_alguna {
+            self.showing_door_text = false;
+        }
+    }
+
+    /// Refresca lo que Mario ve de la puerta que está usando.
+    ///
+    /// Se llama al final del frame: es el espejo que le dice si ya se cerró.
+    pub fn refresh_used_door(&self, mario: &mut crate::mario::MarioState) {
+        let Some(usada) = mario.used_door.as_mut() else {
+            return;
+        };
+
+        for obj in &self.objects {
+            if !obj.active {
+                continue;
+            }
+            if let ObjectState::Door { state, .. } = obj.state {
+                if obj.pos.x == usada.x && obj.pos.z == usada.z {
+                    usada.action = state.action;
+                    return;
+                }
+            }
+        }
+    }
     /// Le pide a la puerta activa que se abra.
     ///
     /// **A la primera que encuentre.** Mario solo puede estar cruzando una, y la referencia se
