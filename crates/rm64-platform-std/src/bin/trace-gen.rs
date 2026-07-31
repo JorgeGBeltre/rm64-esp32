@@ -26,6 +26,13 @@ use rm64_math::Vec3f;
 use rm64_platform_std::{HostRunner, ReplayInput, TraceWriter};
 use std::process::ExitCode;
 
+/// Los escenarios que se saben montar.
+///
+/// Existe para que un nombre mal escrito **falle** en vez de caer a la escena vacía: un trace
+/// generado sin los objetos que la secuencia espera sale entero, con sus 722 frames y sus
+/// números bien formados, y no se parece en nada al que debía salir.
+const ESCENAS: [&str; 2] = ["vacia", "enemigos"];
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -40,6 +47,12 @@ fn main() -> ExitCode {
         .position(|a| a == "--escena")
         .and_then(|i| args.get(i + 1))
         .map_or("vacia", String::as_str);
+
+    if !ESCENAS.contains(&escena) {
+        eprintln!("escena desconocida: «{escena}»");
+        eprintln!("las que hay: {}", ESCENAS.join(", "));
+        return ExitCode::FAILURE;
+    }
 
     let mut input = match ReplayInput::from_file(entrada) {
         Ok(i) => i,
@@ -63,7 +76,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut w = match TraceWriter::new(std::io::BufWriter::new(fichero)) {
+    let mut w = match TraceWriter::with_scene(std::io::BufWriter::new(fichero), escena) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("no se pudo escribir la cabecera: {e}");

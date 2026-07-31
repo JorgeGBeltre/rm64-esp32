@@ -529,6 +529,124 @@ impl Surface {
     }
 }
 
+/// Cuántas superficies de nivel caben en memoria a la vez.
+///
+/// Dimensionado por el área más grande de la referencia —Rainbow Ride, con 3.089
+/// triángulos—, redondeado hacia arriba. Un área no cabe dos veces: se carga una y se
+/// descarta la anterior.
+pub const MAX_LEVEL_SURFACES: usize = 3200;
+
+/// Las superficies de un área ya expandidas.
+///
+/// # Por qué esto no vive en flash
+///
+/// Una [`Surface`] lleva su plano precalculado: normal, término independiente y los rangos
+/// verticales. Son unos cuarenta y ocho bytes frente a los ocho del formato compacto, así
+/// que las cuarenta mil del juego entero ocuparían más de dos megabytes.
+///
+/// Expandir al cargar cuesta una raíz cuadrada por triángulo y se hace una vez por área;
+/// guardarlas expandidas costaría memoria que el ESP32 no tiene.
+pub struct LevelSurfaces {
+    surfaces: [Surface; MAX_LEVEL_SURFACES],
+    count: usize,
+}
+
+impl Default for LevelSurfaces {
+    fn default() -> Self {
+        const VACIA: Surface = Surface {
+            surface_type: SurfaceType::Default,
+            vertex1: [0; 3],
+            vertex2: [0; 3],
+            vertex3: [0; 3],
+            normal: Vec3f::ZERO,
+            origin_offset: 0.0,
+            lower_y: 0.0,
+            upper_y: 0.0,
+            x_projection: false,
+        };
+        Self {
+            surfaces: [VACIA; MAX_LEVEL_SURFACES],
+            count: 0,
+        }
+    }
+}
+
+impl LevelSurfaces {
+    /// Contenedor vacío.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Carga la geometría de un área. Devuelve cuántas superficies entraron.
+    ///
+    /// # Un área que no cabe se trunca, y se sabe
+    ///
+    /// El valor devuelto es el número real de superficies cargadas. Si es menor que el que
+    /// declara el área, sobró geometría — y eso significa suelos que no existen, que es un
+    /// fallo que hay que ver de inmediato y no descubrir cayéndose por ellos.
+    pub fn load_area(&mut self, level: &str, area: u8) -> usize {
+        self.count = 0;
+
+        let Some(geo) = rm64_assets::collision::area_geometry(level, area) else {
+            return 0;
+        };
+
+        for i in 0..geo.tri_count() {
+            if self.count >= MAX_LEVEL_SURFACES {
+                break;
+            }
+            let Some((a, b, c, tipo)) = geo.tri_vertices(i) else {
+                // Un triángulo con un índice malo se salta entero. Ver `tri_vertices`.
+                continue;
+            };
+
+            self.surfaces[self.count] = Surface::new(a, b, c, surface_type_from_index(tipo));
+            self.count += 1;
+        }
+
+        self.count
+    }
+
+    /// Las superficies cargadas.
+    #[must_use]
+    pub fn as_slice(&self) -> &[Surface] {
+        &self.surfaces[..self.count]
+    }
+
+    /// Cuántas hay.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Si no hay ninguna.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Traduce el índice de tipo del blob a su variante.
+///
+/// El extractor y esta función tienen que estar de acuerdo. Un desacuerdo daría niveles con
+/// el rozamiento cambiado, que se nota como «Mario resbala donde no debería» y es
+/// desagradable de rastrear.
+#[must_use]
+pub fn surface_type_from_index(i: u8) -> SurfaceType {
+    match i {
+        1 => SurfaceType::Slippery,
+        2 => SurfaceType::VerySlippery,
+        3 => SurfaceType::NotSlippery,
+        4 => SurfaceType::Slow,
+        5 => SurfaceType::Wall,
+        6 => SurfaceType::Lava,
+        7 => SurfaceType::Quicksand,
+        8 => SurfaceType::CameraBoundary,
+        _ => SurfaceType::Default,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,5 +899,153 @@ mod tests {
         let g = SpatialCollisionGrid::new(&v);
         let r = g.find_wall_collisions(Vec3f::new(0.0f32, 0.0f32, 0.0f32), 0.0f32, 200.0f32);
         assert!(r.num_walls <= MAX_WALLS_PER_QUERY);
+    }
+
+    /// **Las cuarenta y cinco areas de la referencia se extraen enteras.**
+    ///
+    /// Si la extraccion se rompiera y leyera la mitad, media docena de niveles se quedarian
+    /// sin suelo y nadie sabria por que.
+    #[test]
+    fn se_extraen_todas_las_areas() {
+        use rm64_assets::collision;
+
+        assert_eq!(collision::AREA_COUNT, 45);
+        assert_eq!(collision::TOTAL_TRIS, 40_654);
+        assert_eq!(collision::MAX_AREA_TRIS, 3089, "Rainbow Ride es la mayor");
+
+        // Y el buffer esta dimensionado para la mayor.
+        const { assert!(MAX_LEVEL_SURFACES >= collision::MAX_AREA_TRIS) };
+    }
+
+    /// **Un area real se carga y produce superficies validas.**
+    #[test]
+    fn un_area_real_se_carga_entera() {
+        let mut nivel = LevelSurfaces::new();
+        let n = nivel.load_area("bob", 1);
+
+        assert!(
+            n > 1000,
+            "Bob-omb Battlefield deberia traer mas de mil, trajo {n}"
+        );
+        assert_eq!(n, nivel.len());
+
+        // Y todas tienen plano valido: normal unitaria.
+        for s in nivel.as_slice() {
+            let modulo = libm::sqrtf(
+                s.normal.x * s.normal.x + s.normal.y * s.normal.y + s.normal.z * s.normal.z,
+            );
+            assert!(
+                (modulo - 1.0).abs() < 0.01 || modulo == 0.0,
+                "normal no unitaria: {modulo}"
+            );
+        }
+    }
+
+    /// **La geometria cargada sirve para consultar suelo de verdad.**
+    ///
+    /// Es la prueba de que el puente entre el blob y la fisica funciona: no basta con que
+    /// las superficies existan, tienen que responder a una consulta.
+    #[test]
+    fn la_geometria_cargada_responde_a_consultas() {
+        let mut nivel = LevelSurfaces::new();
+        nivel.load_area("bob", 1);
+
+        let grid = SpatialCollisionGrid::new(nivel.as_slice());
+
+        // El origen de Bob-omb Battlefield tiene suelo bajo el.
+        let suelo = grid.find_floor(Vec3f::new(0.0, 1000.0, 0.0));
+        assert!(suelo.is_some(), "deberia haber suelo en el origen");
+    }
+
+    /// **El area mayor cabe en el buffer sin truncarse.**
+    ///
+    /// Es la comprobacion que dimensiona la memoria: si Rainbow Ride no cupiera, le
+    /// faltarian suelos y Mario se caeria por ellos.
+    #[test]
+    fn el_area_mayor_cabe_sin_truncarse() {
+        use rm64_assets::collision;
+
+        let mut nivel = LevelSurfaces::new();
+        let n = nivel.load_area("rr", 1);
+
+        let geo = collision::area_geometry("rr", 1).expect("Rainbow Ride existe");
+        assert_eq!(
+            n,
+            geo.tri_count(),
+            "deberia caber entera, cupo {n} de {}",
+            geo.tri_count()
+        );
+    }
+
+    /// Un area que no existe se dice, en vez de dejar geometria vieja.
+    #[test]
+    fn un_area_que_no_existe_deja_el_nivel_vacio() {
+        let mut nivel = LevelSurfaces::new();
+        nivel.load_area("bob", 1);
+        assert!(!nivel.is_empty());
+
+        // Cargar una que no existe limpia lo anterior en vez de conservarlo.
+        let n = nivel.load_area("no_existe", 1);
+        assert_eq!(n, 0);
+        assert!(
+            nivel.is_empty(),
+            "no deberia quedar geometria del area vieja"
+        );
+    }
+
+    /// **Un indice de vertice malo salta el triangulo entero.**
+    ///
+    /// Un vertice inventado seria un suelo fantasma en medio del nivel, mucho mas dificil de
+    /// encontrar que uno que sencillamente no esta.
+    #[test]
+    fn un_indice_malo_salta_el_triangulo() {
+        use rm64_assets::collision;
+
+        let geo = collision::area_geometry("bob", 1).expect("existe");
+
+        // Todos los indices reales resuelven.
+        for i in 0..geo.tri_count() {
+            assert!(
+                geo.tri_vertices(i).is_some(),
+                "el triangulo {i} deberia resolver"
+            );
+        }
+
+        // Y uno fuera de rango no.
+        assert!(geo.tri_vertices(geo.tri_count()).is_none());
+    }
+
+    /// Los tipos de superficie del blob y los del enum estan de acuerdo.
+    #[test]
+    fn los_tipos_de_superficie_estan_de_acuerdo() {
+        assert_eq!(surface_type_from_index(0), SurfaceType::Default);
+        assert_eq!(surface_type_from_index(1), SurfaceType::Slippery);
+        assert_eq!(surface_type_from_index(2), SurfaceType::VerySlippery);
+        assert_eq!(surface_type_from_index(3), SurfaceType::NotSlippery);
+        assert_eq!(surface_type_from_index(4), SurfaceType::Slow);
+
+        // Un indice desconocido cae a lo neutro en vez de entrar en panico.
+        assert_eq!(surface_type_from_index(200), SurfaceType::Default);
+    }
+
+    /// **Un area real trae varios tipos de superficie, no solo el neutro.**
+    ///
+    /// Si todos salieran neutros, el mapeo de tipos estaria roto y Mario no resbalaria en
+    /// ninguna parte.
+    #[test]
+    fn un_area_real_trae_varios_tipos() {
+        let mut nivel = LevelSurfaces::new();
+        nivel.load_area("bob", 1);
+
+        let mut vistos = 0u32;
+        for s in nivel.as_slice() {
+            vistos |= 1 << (s.surface_type as u32);
+        }
+
+        assert!(
+            vistos.count_ones() > 1,
+            "deberia traer mas de un tipo, trajo {}",
+            vistos.count_ones()
+        );
     }
 }
