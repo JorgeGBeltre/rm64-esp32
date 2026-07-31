@@ -100,6 +100,78 @@ pub const WATER_JUMP_VEL_Y: f32 = 62.0;
 /// Cabeceo mínimo para poder saltar fuera del agua.
 pub const WATER_JUMP_MIN_STICK_Y: f32 = -60.0;
 
+/// Fuerza máxima que puede alcanzar la brazada encadenando bien el ritmo.
+pub const MAX_SWIM_STRENGTH: i16 = 280;
+/// Cuánto sube la fuerza por cada brazada bien encadenada.
+pub const SWIM_STRENGTH_GAIN: i16 = 10;
+/// Frame de la brazada en el que termina y pasa a pataleo.
+pub const BREASTSTROKE_END: u16 = 14;
+/// Antes de este frame, la brazada acelera despacio.
+pub const BREASTSTROKE_SLOW_UNTIL: u16 = 6;
+/// A partir de este frame, la brazada acelera de golpe.
+pub const BREASTSTROKE_KICK_AT: u16 = 9;
+/// Primer frame en el que se admite encadenar la siguiente brazada.
+pub const BREASTSTROKE_CHAIN_FROM: u16 = 2;
+/// Frame en el que termina el final de la brazada.
+pub const SWIMMING_END_FRAMES: u16 = 15;
+/// Frame a partir del cual el final de la brazada admite encadenar.
+pub const SWIMMING_END_CHAIN_AT: u16 = 7;
+/// Aceleración lenta de la brazada.
+pub const BREASTSTROKE_SLOW_ACCEL: f32 = 0.5;
+/// Aceleración fuerte de la brazada.
+pub const BREASTSTROKE_KICK_ACCEL: f32 = 1.5;
+/// Frenado durante el final de la brazada.
+pub const SWIMMING_END_DECEL: f32 = 0.25;
+/// Velocidad de crucero del pataleo.
+pub const FLUTTER_TARGET_SPEED: f32 = 12.0;
+/// Frames que puede durar una zambullida antes de rendirse.
+pub const PLUNGE_MAX_FRAMES: u16 = 20;
+
+/// La fuerza de la brazada.
+///
+/// # Es estado que sobrevive a la acción
+///
+/// En la referencia es una variable estática que **persiste entre acciones**: la brazada, su
+/// final y el pataleo se la van pasando. Encadenar bien el ritmo la sube de diez en diez
+/// hasta 280; fallarlo la devuelve al mínimo.
+///
+/// Ese es el mecanismo de «nadar rápido» del juego, y no se deduce de ninguna acción por
+/// separado — solo existe mirando las tres a la vez. Por eso vive aquí y no dentro de una.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwimStrength(pub i16);
+
+impl Default for SwimStrength {
+    fn default() -> Self {
+        Self(MIN_SWIM_STRENGTH)
+    }
+}
+
+impl SwimStrength {
+    /// Sube la fuerza una muesca, sin pasar del tope.
+    ///
+    /// La comprobación es **estricta contra el tope**: desde 270 sube a 280, y desde 280 ya
+    /// no sube. No se recorta después, se comprueba antes.
+    pub fn reward(&mut self) {
+        if self.0 < MAX_SWIM_STRENGTH {
+            self.0 += SWIM_STRENGTH_GAIN;
+        }
+    }
+
+    /// Devuelve la fuerza al mínimo.
+    pub fn reset(&mut self) {
+        self.0 = MIN_SWIM_STRENGTH;
+    }
+
+    /// Umbral de deceleración que esta fuerza impone al modelo de velocidad.
+    ///
+    /// Es la fuerza entre diez. Cuanto más fuerte la brazada, más velocidad puede sostener
+    /// Mario antes de empezar a perderla.
+    #[must_use]
+    pub fn decel_threshold(self) -> f32 {
+        f32::from(self.0) / 10.0
+    }
+}
+
 /// Estado de Mario que la lógica acuática lee y escribe.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SwimState {
@@ -427,6 +499,243 @@ pub fn adjust_pitch_after_step(
     }
 }
 
+/// Animaciones de las acciones acuáticas, verificadas contra la referencia.
+pub mod anims {
+    /// Ahogarse, primera parte. `0xA5`.
+    pub const DROWNING_PART1: u16 = 0xA5;
+    /// Ahogarse, segunda parte. `0xA6`.
+    pub const DROWNING_PART2: u16 = 0xA6;
+    /// Brazada, primera parte. `0xAA`.
+    pub const SWIM_PART1: u16 = 0xAA;
+    /// Brazada, segunda parte. `0xAB`.
+    pub const SWIM_PART2: u16 = 0xAB;
+    /// Pataleo. `0xAC`.
+    pub const FLUTTERKICK: u16 = 0xAC;
+    /// Final de acción acuática. `0xAD`.
+    pub const WATER_ACTION_END: u16 = 0xAD;
+    /// Flotar quieto. `0xB2`.
+    pub const WATER_IDLE: u16 = 0xB2;
+}
+
+/// Qué hacer tras evaluar una acción acuática.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaterOutcome {
+    /// Sigue en la acción actual.
+    Continue,
+    /// Pasar a otra acción.
+    To(u32),
+    /// Pasar a la brazada **encadenada**, sin reiniciar la fuerza.
+    ChainStroke,
+}
+
+/// Cancelaciones comunes a las acciones acuáticas de reposo.
+///
+/// Equivalente a la cabecera de `act_water_idle` y `act_water_action_end`, que es la misma.
+/// El orden es el de la referencia: B antes que A, así que pulsando los dos gana el puñetazo.
+#[must_use]
+pub fn check_water_idle_cancels(input: u16, metal_cap: bool) -> WaterOutcome {
+    use super::stationary::input_flags as f;
+
+    if metal_cap {
+        return WaterOutcome::To(ids::METAL_WATER_FALLING);
+    }
+    if input & f::B_PRESSED != 0 {
+        return WaterOutcome::To(ids::WATER_PUNCH);
+    }
+    if input & f::A_PRESSED != 0 {
+        return WaterOutcome::To(ids::BREASTSTROKE);
+    }
+    WaterOutcome::Continue
+}
+
+/// Estado del ritmo de la brazada.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrokeState {
+    /// Frames que lleva la acción actual.
+    pub timer: u16,
+    /// Si se ha pedido encadenar la siguiente brazada.
+    pub chain_requested: bool,
+}
+
+/// Un frame de brazada.
+///
+/// Equivalente a `act_breaststroke`.
+///
+/// # El ritmo del nado
+///
+/// Es lo que hace que nadar bien sea más rápido que aporrear el botón. La brazada dura
+/// catorce frames, pero:
+///
+/// - **Entre el frame 2 y el 5**, pulsar A apunta el encadenado.
+/// - **En el frame 9**, si estaba apuntado, la brazada **se reinicia desde el principio** en
+///   vez de seguir. El temporizador vuelve a uno y la animación al frame cero.
+///
+/// Así que la ventana útil son cuatro frames, y acertarla da un ciclo de nueve frames en vez
+/// de catorce. Fallarla devuelve la fuerza al mínimo.
+///
+/// La aceleración cambia a mitad: `0.5` por frame hasta el 5, y `1.5` desde el 9 — que es
+/// justo cuando llega la patada de la animación.
+pub fn breaststroke(
+    st: &mut StrokeState,
+    strength: &mut SwimStrength,
+    forward_vel: &mut f32,
+    input: u16,
+    metal_cap: bool,
+) -> WaterOutcome {
+    use super::stationary::input_flags as f;
+
+    if metal_cap {
+        return WaterOutcome::To(ids::METAL_WATER_FALLING);
+    }
+    if input & f::B_PRESSED != 0 {
+        return WaterOutcome::To(ids::WATER_PUNCH);
+    }
+
+    st.timer += 1;
+    if st.timer == BREASTSTROKE_END {
+        return WaterOutcome::To(ids::FLUTTER_KICK);
+    }
+
+    if st.timer < BREASTSTROKE_SLOW_UNTIL {
+        *forward_vel += BREASTSTROKE_SLOW_ACCEL;
+    }
+    if st.timer >= BREASTSTROKE_KICK_AT {
+        *forward_vel += BREASTSTROKE_KICK_ACCEL;
+    }
+
+    if st.timer >= BREASTSTROKE_CHAIN_FROM {
+        if st.timer < BREASTSTROKE_SLOW_UNTIL && input & f::A_PRESSED != 0 {
+            st.chain_requested = true;
+        }
+
+        if st.timer == BREASTSTROKE_KICK_AT && st.chain_requested {
+            // Reinicio en caliente: la brazada vuelve a empezar sin pasar por otra acción.
+            st.chain_requested = false;
+            st.timer = 1;
+            strength.reset();
+            return WaterOutcome::ChainStroke;
+        }
+    }
+
+    WaterOutcome::Continue
+}
+
+/// Un frame del final de la brazada.
+///
+/// Equivalente a `act_swimming_end`.
+///
+/// **Aquí es donde se gana fuerza.** Manteniendo A a partir del frame 7, la siguiente brazada
+/// sale con diez puntos más de fuerza — y ese es el único sitio del juego donde sube. Soltar
+/// A la devuelve al mínimo.
+pub fn swimming_end(
+    st: &mut StrokeState,
+    strength: &mut SwimStrength,
+    forward_vel: &mut f32,
+    input: u16,
+    a_down: bool,
+    metal_cap: bool,
+) -> WaterOutcome {
+    use super::stationary::input_flags as f;
+
+    if metal_cap {
+        return WaterOutcome::To(ids::METAL_WATER_FALLING);
+    }
+    if input & f::B_PRESSED != 0 {
+        return WaterOutcome::To(ids::WATER_PUNCH);
+    }
+
+    if st.timer >= SWIMMING_END_FRAMES {
+        return WaterOutcome::To(ids::WATER_ACTION_END);
+    }
+
+    if a_down && st.timer >= SWIMMING_END_CHAIN_AT {
+        // La recompensa solo se cobra en el frame exacto, no en todos los siguientes.
+        if st.timer == SWIMMING_END_CHAIN_AT {
+            strength.reward();
+        }
+        return WaterOutcome::ChainStroke;
+    }
+
+    if st.timer >= SWIMMING_END_CHAIN_AT {
+        strength.reset();
+    }
+
+    st.timer += 1;
+    *forward_vel -= SWIMMING_END_DECEL;
+
+    WaterOutcome::Continue
+}
+
+/// Un frame de pataleo.
+///
+/// Equivalente a `act_flutter_kick`.
+///
+/// El pataleo mantiene una velocidad de crucero y **no gana fuerza**: es lo que pasa cuando
+/// se deja el botón pulsado sin ritmo. Soltar A da la última recompensa y pasa al final de
+/// la brazada.
+pub fn flutter_kick(
+    st: &mut StrokeState,
+    strength: &mut SwimStrength,
+    forward_vel: &mut f32,
+    input: u16,
+    a_down: bool,
+    metal_cap: bool,
+) -> WaterOutcome {
+    use super::stationary::input_flags as f;
+
+    if metal_cap {
+        return WaterOutcome::To(ids::METAL_WATER_FALLING);
+    }
+    if input & f::B_PRESSED != 0 {
+        return WaterOutcome::To(ids::WATER_PUNCH);
+    }
+
+    if !a_down {
+        // Solo el primer frame del pataleo cobra recompensa: entrar y salir de inmediato no
+        // permite acumular.
+        if st.timer == 0 {
+            strength.reward();
+        }
+        return WaterOutcome::To(ids::SWIMMING_END);
+    }
+
+    *forward_vel = super::airborne::approach_f32(*forward_vel, FLUTTER_TARGET_SPEED, 0.1, 0.15);
+    st.timer = 1;
+    strength.reset();
+
+    WaterOutcome::Continue
+}
+
+/// A dónde va una zambullida al terminar.
+///
+/// Equivalente al `switch` final de `act_water_plunge`. La referencia lo resuelve con una
+/// máscara de bits construida a mano; aquí se expresan las dos preguntas que la componen.
+#[must_use]
+pub fn plunge_exit(holding: bool, diving_or_a_down: bool, metal_cap: bool) -> u32 {
+    if metal_cap {
+        return ids::METAL_WATER_FALLING;
+    }
+    if diving_or_a_down {
+        // Entrando de cabeza o con A, Mario sigue nadando sin frenar.
+        return ids::FLUTTER_KICK;
+    }
+    let _ = holding;
+    ids::WATER_ACTION_END
+}
+
+/// Si la zambullida ha terminado.
+///
+/// Equivalente a la condición de salida de `act_water_plunge`. Cualquiera de tres: tocar
+/// fondo, haber frenado lo suficiente, o agotar el tiempo.
+///
+/// La velocidad de corte **depende de la profundidad**: cerca de la superficie basta con
+/// dejar de bajar; en el fondo hace falta seguir bajando a menos de cinco.
+#[must_use]
+pub fn plunge_finished(paso: WaterStep, vel_y: f32, timer: u16, near_surface: bool) -> bool {
+    let corte = if near_surface { 0.0 } else { -5.0 };
+    paso == WaterStep::HitFloor || vel_y >= corte || timer > PLUNGE_MAX_FRAMES
+}
+
 /// Si Mario puede salir del agua de un salto.
 ///
 /// Equivalente a `check_water_jump`. Pide tres cosas a la vez: estar arriba del todo, mirar
@@ -715,6 +1024,292 @@ mod tests {
             !check_water_jump(0.0, nivel, 0, -70.0),
             "y desde el fondo, tampoco"
         );
+    }
+
+    /// **La fuerza de la brazada sube de diez en diez hasta 280.**
+    ///
+    /// Es el mecanismo de nadar rápido del juego, y solo se ve mirando las tres acciones de
+    /// nado a la vez: ninguna lo contiene por sí sola.
+    #[test]
+    fn la_fuerza_de_brazada_sube_hasta_su_tope() {
+        let mut s = SwimStrength::default();
+        assert_eq!(s.0, MIN_SWIM_STRENGTH);
+
+        for _ in 0..50 {
+            s.reward();
+        }
+        assert_eq!(s.0, MAX_SWIM_STRENGTH, "no debería pasar del tope");
+
+        s.reset();
+        assert_eq!(s.0, MIN_SWIM_STRENGTH);
+    }
+
+    /// El tope se comprueba **antes** de sumar, no se recorta después.
+    ///
+    /// Desde 270 sube a 280 y ahí se queda. Si se recortara después, el valor intermedio
+    /// sería el mismo pero el número de brazadas para llegar arriba cambiaría.
+    #[test]
+    fn el_tope_de_fuerza_se_comprueba_antes_de_sumar() {
+        let mut s = SwimStrength(MAX_SWIM_STRENGTH - SWIM_STRENGTH_GAIN);
+        s.reward();
+        assert_eq!(s.0, MAX_SWIM_STRENGTH);
+
+        s.reward();
+        assert_eq!(s.0, MAX_SWIM_STRENGTH, "y ya no sube más");
+    }
+
+    /// Más fuerza permite sostener más velocidad antes de perderla.
+    #[test]
+    fn mas_fuerza_sostiene_mas_velocidad() {
+        assert!(
+            SwimStrength(MAX_SWIM_STRENGTH).decel_threshold()
+                > SwimStrength(MIN_SWIM_STRENGTH).decel_threshold()
+        );
+        assert_eq!(SwimStrength(MIN_SWIM_STRENGTH).decel_threshold(), 16.0);
+    }
+
+    /// **La ventana de encadenado son cuatro frames y acorta el ciclo de 14 a 9.**
+    ///
+    /// Acertarla es la diferencia entre nadar bien y aporrear el botón.
+    #[test]
+    fn encadenar_la_brazada_acorta_el_ciclo() {
+        use super::super::stationary::input_flags::A_PRESSED;
+
+        let mut st = StrokeState::default();
+        let mut s = SwimStrength::default();
+        let mut v = 0.0_f32;
+
+        // Frame 1: fuera de la ventana todavía.
+        assert_eq!(
+            breaststroke(&mut st, &mut s, &mut v, A_PRESSED, false),
+            WaterOutcome::Continue
+        );
+        assert!(!st.chain_requested, "el frame 1 aún no apunta encadenado");
+
+        // Frames 2..5: la ventana. Basta con pulsar en uno.
+        breaststroke(&mut st, &mut s, &mut v, A_PRESSED, false);
+        assert!(st.chain_requested, "el frame 2 sí apunta");
+
+        // Hasta el 9 no pasa nada.
+        let mut ciclo = 2;
+        loop {
+            let r = breaststroke(&mut st, &mut s, &mut v, 0, false);
+            ciclo += 1;
+            if r == WaterOutcome::ChainStroke {
+                break;
+            }
+            assert!(ciclo < 14, "debería haber encadenado antes del final");
+        }
+
+        assert_eq!(ciclo, BREASTSTROKE_KICK_AT, "encadena en el frame 9");
+        assert_eq!(st.timer, 1, "y el ciclo vuelve a empezar");
+    }
+
+    /// Sin encadenar, la brazada dura sus catorce frames y pasa a pataleo.
+    #[test]
+    fn sin_encadenar_la_brazada_pasa_a_pataleo() {
+        let mut st = StrokeState::default();
+        let mut s = SwimStrength::default();
+        let mut v = 0.0_f32;
+
+        let mut frames = 0;
+        loop {
+            let r = breaststroke(&mut st, &mut s, &mut v, 0, false);
+            frames += 1;
+            if let WaterOutcome::To(a) = r {
+                assert_eq!(a, ids::FLUTTER_KICK);
+                break;
+            }
+            assert!(frames < 30, "debería terminar sola");
+        }
+        assert_eq!(frames, i32::from(BREASTSTROKE_END));
+    }
+
+    /// **La aceleración de la brazada cambia a mitad.**
+    ///
+    /// Despacio hasta el frame 5 y de golpe desde el 9, que es cuando llega la patada.
+    #[test]
+    fn la_brazada_acelera_en_dos_tiempos() {
+        let mut st = StrokeState::default();
+        let mut s = SwimStrength::default();
+        let mut v = 0.0_f32;
+
+        // Frame 1: acelera despacio.
+        breaststroke(&mut st, &mut s, &mut v, 0, false);
+        assert_eq!(v, BREASTSTROKE_SLOW_ACCEL);
+
+        // Llegar al 9 sin encadenar.
+        while st.timer < BREASTSTROKE_KICK_AT - 1 {
+            breaststroke(&mut st, &mut s, &mut v, 0, false);
+        }
+        let antes = v;
+        breaststroke(&mut st, &mut s, &mut v, 0, false);
+
+        assert_eq!(
+            v - antes,
+            BREASTSTROKE_KICK_ACCEL,
+            "en el frame de la patada acelera tres veces más"
+        );
+    }
+
+    /// **La fuerza solo se gana manteniendo A al final de la brazada.**
+    ///
+    /// Y solo en el frame exacto: mantenerlo más tiempo no acumula de más.
+    #[test]
+    fn la_fuerza_solo_se_gana_en_el_frame_exacto() {
+        let mut st = StrokeState {
+            timer: SWIMMING_END_CHAIN_AT,
+            chain_requested: false,
+        };
+        let mut s = SwimStrength::default();
+        let mut v = 0.0_f32;
+
+        let r = swimming_end(&mut st, &mut s, &mut v, 0, true, false);
+        assert_eq!(r, WaterOutcome::ChainStroke);
+        assert_eq!(s.0, MIN_SWIM_STRENGTH + SWIM_STRENGTH_GAIN, "sube una vez");
+
+        // Un frame después ya no cobra.
+        let mut st2 = StrokeState {
+            timer: SWIMMING_END_CHAIN_AT + 1,
+            chain_requested: false,
+        };
+        let antes = s.0;
+        swimming_end(&mut st2, &mut s, &mut v, 0, true, false);
+        assert_eq!(s.0, antes, "pasado el frame no vuelve a cobrar");
+    }
+
+    /// Soltar A al final de la brazada devuelve la fuerza al mínimo.
+    #[test]
+    fn soltar_el_boton_devuelve_la_fuerza_al_minimo() {
+        let mut st = StrokeState {
+            timer: SWIMMING_END_CHAIN_AT,
+            chain_requested: false,
+        };
+        let mut s = SwimStrength(MAX_SWIM_STRENGTH);
+        let mut v = 0.0_f32;
+
+        swimming_end(&mut st, &mut s, &mut v, 0, false, false);
+        assert_eq!(s.0, MIN_SWIM_STRENGTH);
+    }
+
+    /// **El pataleo no gana fuerza: es lo que pasa al dejar el botón pulsado sin ritmo.**
+    #[test]
+    fn el_pataleo_no_gana_fuerza() {
+        let mut st = StrokeState::default();
+        let mut s = SwimStrength(MAX_SWIM_STRENGTH);
+        let mut v = 0.0_f32;
+
+        flutter_kick(&mut st, &mut s, &mut v, 0, true, false);
+        assert_eq!(s.0, MIN_SWIM_STRENGTH, "pataleando se pierde la fuerza");
+    }
+
+    /// El pataleo mantiene una velocidad de crucero.
+    #[test]
+    fn el_pataleo_mantiene_velocidad_de_crucero() {
+        let mut st = StrokeState::default();
+        let mut s = SwimStrength::default();
+
+        // Desde parado sube hacia el objetivo.
+        let mut lento = 0.0_f32;
+        flutter_kick(&mut st, &mut s, &mut lento, 0, true, false);
+        assert!(lento > 0.0 && lento < FLUTTER_TARGET_SPEED);
+
+        // Desde muy rápido, baja.
+        let mut rapido = 25.0_f32;
+        flutter_kick(&mut st, &mut s, &mut rapido, 0, true, false);
+        assert!(rapido < 25.0);
+    }
+
+    /// **La brazada y el final se turnan; el puñetazo corta los dos.**
+    ///
+    /// B gana a todo lo demás en las tres acciones de nado.
+    #[test]
+    fn el_punetazo_corta_cualquier_nado() {
+        use super::super::stationary::input_flags::B_PRESSED;
+
+        let mut st = StrokeState::default();
+        let mut s = SwimStrength::default();
+        let mut v = 0.0_f32;
+
+        assert_eq!(
+            breaststroke(&mut st, &mut s, &mut v, B_PRESSED, false),
+            WaterOutcome::To(ids::WATER_PUNCH)
+        );
+        assert_eq!(
+            swimming_end(&mut st, &mut s, &mut v, B_PRESSED, true, false),
+            WaterOutcome::To(ids::WATER_PUNCH)
+        );
+        assert_eq!(
+            flutter_kick(&mut st, &mut s, &mut v, B_PRESSED, true, false),
+            WaterOutcome::To(ids::WATER_PUNCH)
+        );
+    }
+
+    /// La gorra metálica saca a Mario de cualquier acción de nado.
+    #[test]
+    fn el_metal_saca_de_cualquier_nado() {
+        let mut st = StrokeState::default();
+        let mut s = SwimStrength::default();
+        let mut v = 0.0_f32;
+
+        for r in [
+            breaststroke(&mut st, &mut s, &mut v, 0, true),
+            swimming_end(&mut st, &mut s, &mut v, 0, true, true),
+            flutter_kick(&mut st, &mut s, &mut v, 0, true, true),
+            check_water_idle_cancels(0, true),
+        ] {
+            assert_eq!(r, WaterOutcome::To(ids::METAL_WATER_FALLING));
+        }
+    }
+
+    /// Estando quieto, B gana a A.
+    #[test]
+    fn quieto_en_el_agua_b_gana_a_a() {
+        use super::super::stationary::input_flags::{A_PRESSED, B_PRESSED};
+
+        assert_eq!(
+            check_water_idle_cancels(A_PRESSED | B_PRESSED, false),
+            WaterOutcome::To(ids::WATER_PUNCH)
+        );
+        assert_eq!(
+            check_water_idle_cancels(A_PRESSED, false),
+            WaterOutcome::To(ids::BREASTSTROKE)
+        );
+    }
+
+    /// **La zambullida termina antes cerca de la superficie.**
+    ///
+    /// El corte de velocidad depende de la profundidad: arriba basta con dejar de bajar; en
+    /// el fondo hay que seguir bajando despacio.
+    #[test]
+    fn la_zambullida_termina_antes_cerca_de_la_superficie() {
+        // Bajando a -3: cerca de arriba no basta, hondo sí.
+        assert!(
+            !plunge_finished(WaterStep::None, -3.0, 0, true),
+            "arriba, bajando a -3, sigue"
+        );
+        assert!(
+            plunge_finished(WaterStep::None, -3.0, 0, false),
+            "hondo, bajando a -3, ya termina"
+        );
+
+        // Tocar fondo termina siempre.
+        assert!(plunge_finished(WaterStep::HitFloor, -100.0, 0, false));
+        // Y el tiempo también.
+        assert!(plunge_finished(
+            WaterStep::None,
+            -100.0,
+            PLUNGE_MAX_FRAMES + 1,
+            false
+        ));
+    }
+
+    /// Entrar de cabeza al agua deja a Mario nadando, no frenando.
+    #[test]
+    fn entrar_de_cabeza_deja_nadando() {
+        assert_eq!(plunge_exit(false, true, false), ids::FLUTTER_KICK);
+        assert_eq!(plunge_exit(false, false, false), ids::WATER_ACTION_END);
+        assert_eq!(plunge_exit(false, true, true), ids::METAL_WATER_FALLING);
     }
 
     /// El recorte a la superficie anula la velocidad vertical.

@@ -175,6 +175,12 @@ pub struct MarioState {
     /// Eje Y del stick ajustado. Ver [`MarioState::stick_x`].
     pub stick_y: f32,
 
+    /// Fuerza de la brazada. **Sobrevive a los cambios de acción** — es lo que hace que
+    /// nadar con ritmo sea más rápido que aporrear el botón.
+    pub swim_strength: water::SwimStrength,
+    /// Ritmo de la brazada en curso.
+    pub stroke: water::StrokeState,
+
     /// Velocidad angular de cabeceo. Solo la usa el nado.
     pub angle_vel_pitch: i16,
     /// Velocidad angular de rumbo. Solo la usa el nado, y es lo que le da inercia al giro.
@@ -253,6 +259,8 @@ impl Default for MarioState {
             face_angle: (Angle::ZERO, Angle::ZERO, Angle::ZERO),
             stick_x: 0.0,
             stick_y: 0.0,
+            swim_strength: water::SwimStrength::default(),
+            stroke: water::StrokeState::default(),
             angle_vel_pitch: 0,
             angle_vel_yaw: 0,
             water_level: step::FLOOR_LOWER_LIMIT,
@@ -375,6 +383,9 @@ impl MarioState {
 
         if input.just_pressed(buttons::A) {
             self.input |= f::A_PRESSED;
+        }
+        if input.held(buttons::A) {
+            self.input |= f::A_DOWN;
         }
         if input.just_pressed(buttons::B) {
             self.input |= f::B_PRESSED;
@@ -1112,6 +1123,12 @@ impl MarioState {
         // por metal, que es la rama que falta.
         let metal_cap = false;
 
+        // Cada acción decide primero si sigue siendo ella. Solo entonces se mueve.
+        if let Some(destino) = self.resolve_water_action(metal_cap) {
+            self.set_action(destino);
+            return true;
+        }
+
         let buoyancy = water::get_buoyancy(self.action, self.water_level, self.pos.y, metal_cap);
         let mut sw = self.to_swim_state();
 
@@ -1122,7 +1139,12 @@ impl MarioState {
         } else {
             water::update_swimming_yaw(&mut sw, self.stick_x);
             water::update_swimming_pitch(&mut sw, self.stick_y);
-            water::update_swimming_speed(&mut sw, self.action, buoyancy, water::MIN_SWIM_SPEED);
+            water::update_swimming_speed(
+                &mut sw,
+                self.action,
+                buoyancy,
+                self.swim_strength.decel_threshold(),
+            );
         }
         self.apply_swim_state(sw);
 
@@ -1163,6 +1185,90 @@ impl MarioState {
         }
 
         false
+    }
+
+    /// Decide si la acción acuática actual cede el turno a otra.
+    ///
+    /// Devuelve la acción destino, o `None` para seguir en la actual.
+    ///
+    /// # Las tres acciones de nado se pasan la fuerza
+    ///
+    /// La brazada, su final y el pataleo comparten [`MarioState::swim_strength`], que
+    /// **sobrevive a los cambios de acción**. Ese es el mecanismo de nadar rápido: no vive
+    /// en ninguna de las tres, sino en cómo se turnan.
+    fn resolve_water_action(&mut self, metal_cap: bool) -> Option<u32> {
+        let a_down = self.input & stationary::input_flags::A_DOWN != 0;
+        let mut vel = self.forward_vel;
+        let mut fuerza = self.swim_strength;
+        let mut ritmo = self.stroke;
+
+        let resultado = match self.action {
+            water::ids::BREASTSTROKE => {
+                water::breaststroke(&mut ritmo, &mut fuerza, &mut vel, self.input, metal_cap)
+            }
+            water::ids::SWIMMING_END => water::swimming_end(
+                &mut ritmo,
+                &mut fuerza,
+                &mut vel,
+                self.input,
+                a_down,
+                metal_cap,
+            ),
+            water::ids::FLUTTER_KICK => water::flutter_kick(
+                &mut ritmo,
+                &mut fuerza,
+                &mut vel,
+                self.input,
+                a_down,
+                metal_cap,
+            ),
+            water::ids::WATER_IDLE | water::ids::WATER_ACTION_END => {
+                water::check_water_idle_cancels(self.input, metal_cap)
+            }
+            _ => water::WaterOutcome::Continue,
+        };
+
+        self.forward_vel = vel;
+        self.swim_strength = fuerza;
+        self.stroke = ritmo;
+
+        match resultado {
+            water::WaterOutcome::Continue => {
+                // El final de una acción acuática espera a su animación.
+                if self.action == water::ids::WATER_ACTION_END {
+                    self.set_animation(water::anims::WATER_ACTION_END);
+                    if self.is_anim_at_end() {
+                        return Some(water::ids::WATER_IDLE);
+                    }
+                } else {
+                    self.set_animation(self.water_anim());
+                }
+                None
+            }
+            water::WaterOutcome::To(a) => Some(a),
+            water::WaterOutcome::ChainStroke => {
+                // Encadenar NO pasa por `set_action`: la brazada se reinicia en caliente y
+                // el temporizador ya lo dejó el ritmo. Pasar por la acción lo pondría a cero
+                // y se perdería el ciclo corto.
+                if self.action != water::ids::BREASTSTROKE {
+                    self.stroke.timer = 0;
+                    return Some(water::ids::BREASTSTROKE);
+                }
+                self.anim.set_to_frame(0);
+                None
+            }
+        }
+    }
+
+    /// Animación que corresponde a la acción acuática actual.
+    fn water_anim(&self) -> u16 {
+        match self.action {
+            water::ids::BREASTSTROKE => water::anims::SWIM_PART1,
+            water::ids::SWIMMING_END => water::anims::SWIM_PART2,
+            water::ids::FLUTTER_KICK => water::anims::FLUTTERKICK,
+            water::ids::DROWNING => water::anims::DROWNING_PART1,
+            _ => water::anims::WATER_IDLE,
+        }
     }
 
     /// Vuelca el estado a la forma que consume la lógica acuática.
@@ -1757,6 +1863,89 @@ mod tests {
             meta.start_frame > 0,
             "y esta en concreto no empieza en cero, que es lo que hace el test interesante"
         );
+    }
+
+    /// **Nadar con ritmo gana fuerza; aporrear el botón no.**
+    ///
+    /// Es el mecanismo de nadar rápido, y solo se ve ejercitando la cadena entera de
+    /// acciones: la fuerza no vive en ninguna de las tres, sino en cómo se turnan.
+    #[test]
+    fn nadar_con_ritmo_gana_fuerza() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        const NIVEL: f32 = 3000.0;
+
+        // Mantener A: pataleo constante, sin ritmo.
+        let mut aporreando = MarioState::new(Vec3f::new(0.0, 500.0, 0.0));
+        aporreando.water_level = NIVEL;
+        aporreando.set_action(water::ids::FLUTTER_KICK);
+        for _ in 0..60 {
+            aporreando.input = stationary::input_flags::A_DOWN;
+            aporreando.step(&grid);
+        }
+
+        assert_eq!(
+            aporreando.swim_strength.0,
+            water::MIN_SWIM_STRENGTH,
+            "pataleando sin soltar no se gana fuerza"
+        );
+
+        // Soltar A al final de la brazada sí la gana.
+        let mut con_ritmo = MarioState::new(Vec3f::new(0.0, 500.0, 0.0));
+        con_ritmo.water_level = NIVEL;
+        con_ritmo.set_action(water::ids::SWIMMING_END);
+        con_ritmo.stroke.timer = water::SWIMMING_END_CHAIN_AT;
+        con_ritmo.input = stationary::input_flags::A_DOWN;
+        con_ritmo.step(&grid);
+
+        assert!(
+            con_ritmo.swim_strength.0 > water::MIN_SWIM_STRENGTH,
+            "encadenar al final de la brazada debería subir la fuerza, quedó {}",
+            con_ritmo.swim_strength.0
+        );
+    }
+
+    /// **La brazada termina sola en pataleo si se mantiene A.**
+    ///
+    /// Escribí este test sin mantener A y acabó en el final de la brazada, no en el pataleo.
+    /// No era un fallo: el bucle de re-despacho ejecuta el pataleo **en el mismo frame**, y
+    /// sin A mantenido el pataleo cede el turno de inmediato. La cascada de tres acciones en
+    /// un frame es lo que hace la referencia.
+    ///
+    /// Destapó además un hueco: A **mantenido** y A **recién pulsado** son flags distintos, y
+    /// nadar usa los dos para cosas diferentes. Solo existía el segundo.
+    #[test]
+    fn la_brazada_termina_sola_en_pataleo() {
+        let lecho = Surface::from_f32(
+            Vec3f::new(-4000.0, 0.0, -4000.0),
+            Vec3f::new(0.0, 0.0, 4000.0),
+            Vec3f::new(4000.0, 0.0, -4000.0),
+            SurfaceType::Default,
+        );
+        let surfaces = [lecho];
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 500.0, 0.0));
+        mario.water_level = 3000.0;
+        mario.set_action(water::ids::BREASTSTROKE);
+
+        for _ in 0..40 {
+            // A mantenido pero sin flanco: no encadena la brazada, y el pataleo aguanta.
+            mario.input = stationary::input_flags::A_DOWN;
+            mario.step(&grid);
+            if mario.action != water::ids::BREASTSTROKE {
+                break;
+            }
+        }
+
+        assert_eq!(mario.action, water::ids::FLUTTER_KICK);
     }
 
     /// **Cancelar re-despacha en el mismo frame.**

@@ -35,6 +35,12 @@ pub mod input_flags {
     pub const ABOVE_SLIDE: u16 = 0x0008;
     /// Se ha pedido la vista en primera persona.
     pub const FIRST_PERSON: u16 = 0x0010;
+    /// A está **mantenido**, no recién pulsado.
+    ///
+    /// Distinto de [`A_PRESSED`], que es el flanco. Nadar usa los dos para cosas distintas:
+    /// el flanco apunta el encadenado de la brazada y el mantenido decide si se sigue
+    /// pataleando.
+    pub const A_DOWN: u16 = 0x0080;
     /// Algo ha pisoteado a Mario.
     pub const STOMPED: u16 = 0x0400;
     /// B se acaba de pulsar.
