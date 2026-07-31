@@ -76,6 +76,8 @@ pub mod ids {
     pub const LAND_FROM_SINGLE_JUMP: u16 = 0x4E;
     /// Girando hacia adelante. La aparición con giro.
     pub const FORWARD_SPINNING: u16 = 0x6F;
+    /// Flotar quieto en el agua. Se lee con ella tras un baile de estrella acuático.
+    pub const WATER_IDLE: u16 = 0xB2;
     /// Cámara en primera persona: la postura quieta de las escenas de puerta y teletransporte.
     pub const FIRST_PERSON: u16 = 0xC2;
     /// Caída genérica. `0x56`.

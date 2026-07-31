@@ -60,6 +60,46 @@ pub fn star_collection_dialog(prev_stars: &mut i16, num_stars: i16) -> u16 {
     dialogo
 }
 
+/// «No hay diálogo abierto». Valor de `DIALOG_NONE`.
+///
+/// **Menos uno, no cero.** El cero es un identificador de diálogo válido, así que la
+/// comprobación de la referencia es «mayor o igual que cero», no «distinto de cero».
+pub const DIALOG_NONE: i16 = -1;
+
+/// Cuánto gira la cabeza de Mario por frame mientras lee.
+///
+/// Se le resta ocho veces al contador de la acción y luego se le suma otras ocho: Mario
+/// levanta la vista, lee, y la baja. **El contador da la vuelta** —es de dieciséis bits sin
+/// signo y se le resta desde cero— y el resultado se interpreta con signo. Esa vuelta es la
+/// que produce el ángulo negativo; corregirla dejaría a Mario mirando al suelo.
+pub const HEAD_TURN_STEP: u16 = 1024;
+
+/// Los estados de la acción de leer.
+///
+/// # Es una cadena de condicionales, no un selector
+///
+/// No hay `switch` y por tanto no hay encadenamiento posible: cada frame entra por una sola
+/// rama. Y el contador de estado **se incrementa antes de compararse**, así que en el primer
+/// frame ya vale uno: el estado cero no existe.
+pub mod reading_states {
+    /// Aquí se para el tiempo.
+    pub const TIME_STOP: u16 = 2;
+    /// Hasta aquí Mario levanta la vista. Ocho frames: del uno al ocho.
+    pub const LOOK_UP_END: u16 = 9;
+    /// Aquí se abre el cuadro de texto.
+    pub const OPEN_BOX: u16 = 9;
+    /// Aquí se espera a que el jugador lo cierre.
+    pub const WAIT: u16 = 10;
+    /// Hasta aquí Mario baja la vista. Otros ocho frames: del once al dieciocho.
+    pub const LOOK_DOWN_END: u16 = 19;
+    /// Y aquí termina.
+    ///
+    /// **Entre el diecinueve y el veinticuatro no pasa nada**: seis frames en los que ninguna
+    /// rama de la cadena casa. No es un descuido que convenga arreglar — son seis frames de
+    /// pausa que se ven.
+    pub const FINISH: u16 = 25;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
