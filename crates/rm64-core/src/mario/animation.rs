@@ -64,6 +64,10 @@ pub mod ids {
     pub const STOP_SKID: u16 = 0x10;
     /// Aterrizar de bruces. `0x2C`.
     pub const LAND_ON_STOMACH: u16 = 0x2C;
+    /// Lanzar y recoger la llave de Bowser. La celebración de salir de su curso.
+    pub const THROW_CATCH_KEY: u16 = 0x31;
+    /// Quitarse la gorra y volver a ponérsela. La celebración normal de salida.
+    pub const TAKE_CAP_OFF_THEN_ON: u16 = 0x37;
     /// Aterrizar de un salto doble. `0x4B`.
     pub const LAND_FROM_DOUBLE_JUMP: u16 = 0x4B;
     /// Salto simple. La usan la tubería y la salida lanzada.
@@ -78,6 +82,8 @@ pub mod ids {
     pub const GENERAL_FALL: u16 = 0x56;
     /// Aterrizaje genérico. `0x57`.
     pub const GENERAL_LAND: u16 = 0x57;
+    /// Buscarse la gorra que no está. La celebración de salir sin ella.
+    pub const MISSING_CAP: u16 = 0x5E;
     /// Retroceso flojo hacia atrás. `0x74`.
     pub const SOFT_BACK_KB: u16 = 0x74;
     /// Retroceso flojo hacia adelante. `0x75`.

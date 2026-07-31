@@ -41,6 +41,16 @@ pub struct HostRunner {
     /// Es la geometría **de un área cada vez**: cargar otra descarta esta. Arranca con un
     /// suelo de prueba porque todavía no hay nada que decida por qué nivel se empieza.
     pub level_surfaces: LevelSurfaces,
+    /// La partida guardada.
+    ///
+    /// Vive aquí y no con Mario porque **el fichero no es suyo**: Mario pide que se guarde y
+    /// esta capa lo hace, igual que con los avisos de nivel.
+    pub save: rm64_core::save::SaveFile,
+    /// Si la última petición de guardado pedía además volver a la pantalla de inicio.
+    ///
+    /// Se anota y no se sirve: **no hay pantalla de inicio todavía**. Fingir que se vuelve
+    /// dejaría al juego en un sitio inventado; anotarlo deja el dato donde se ve.
+    pub quit_requested: bool,
     /// Nivel y área activos, con los nodos de destino que declaran.
     ///
     /// Va aquí y no dentro de Mario porque **los nodos son del área, no suyos**: cambiar de
@@ -81,6 +91,8 @@ impl Default for HostRunner {
             camera: Camera::new(),
             objects: ObjectPool::new(),
             level_surfaces,
+            save: rm64_core::save::SaveFile::new(),
+            quit_requested: false,
             level: ActiveLevel::new(LevelId::CastleGrounds),
             rng: rm64_core::objects::random::Rng::new(0),
             draw_list: DrawList::new(),
