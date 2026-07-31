@@ -148,6 +148,16 @@ pub struct ActiveLevel {
     pub stars_count: u8,
     /// Nodos de destino declarados por el área activa.
     pub warp_nodes: area::WarpNodeTable,
+
+    /// El aviso que Mario disparó y todavía no se ha servido.
+    ///
+    /// # Vive aquí y no con Mario, y espera un frame a propósito
+    ///
+    /// Armar un aviso es lo último de un frame y servirlo lo primero del siguiente: esa
+    /// espera es de la referencia y se nota —Mario pasa un frame más tirado en el sitio antes
+    /// de reaparecer—. Teniéndolo aquí, la espera es una asignación explícita al final del
+    /// frame en vez de un campo que sobrevive porque nadie lo toca.
+    pub pending_warp: Option<warp::DelayedWarp>,
 }
 
 impl ActiveLevel {
@@ -163,6 +173,7 @@ impl ActiveLevel {
             area_index: 1,
             stars_count,
             warp_nodes: area::WarpNodeTable::new(),
+            pending_warp: None,
         }
     }
 
@@ -262,7 +273,7 @@ impl ActiveLevel {
         mario: &mut crate::mario::MarioState,
         surfaces: &mut crate::collision::LevelSurfaces,
     ) -> Option<area::WarpDest> {
-        let disparado = mario.warp_fired.take()?;
+        let disparado = self.pending_warp.take()?;
         let destino = self.resolve_warp(&disparado)?;
 
         let nivel_destino = LevelId::from_u8(destino.level)?;
@@ -595,7 +606,7 @@ mod tests {
         assert_eq!(w.node, warp::WarpNode::Death, "pero conserva el nodo");
 
         let sitio = mario.pos;
-        mario.warp_fired = Some(w);
+        nivel.pending_warp = Some(w);
 
         assert!(
             nivel.serve_warp(&mut mario, &mut superficies).is_none(),
@@ -617,7 +628,7 @@ mod tests {
 
         let mut w = warp::DelayedWarp::default();
         w.trigger(warp::WarpOp::Death, 3);
-        mario.warp_fired = Some(w);
+        nivel.pending_warp = Some(w);
 
         let destino = nivel.serve_warp(&mut mario, &mut superficies);
         assert!(destino.is_some());

@@ -140,7 +140,46 @@ impl HostRunner {
         self.objects
             .process_mario_interactions(&mut self.mario, &mut self.rng);
 
+        self.atender_peticiones();
+
         self.frame += 1;
+    }
+
+    /// Atiende lo que Mario haya pedido este frame.
+    ///
+    /// **Un solo sitio, y lo vacía todo.** Antes eran cinco comprobaciones repartidas y
+    /// añadir una sexta obligaba a acordarse de drenarla; ahora una petición nueva es un campo
+    /// en la nota y una línea aquí.
+    ///
+    /// Va al final del frame porque las peticiones se anotan durante él. El aviso de nivel es
+    /// la excepción: se aparta para servirlo **al principio del siguiente**, que es el orden de
+    /// la referencia.
+    fn atender_peticiones(&mut self) {
+        let pedidos = self.mario.requests.take();
+
+        if let Some(bandera) = pedidos.door_open {
+            self.objects.request_door_open(bandera);
+        }
+
+        // Marcar una puerta y gastar una llave son cosas distintas, y abrir una puerta con
+        // llave hace las dos a la vez.
+        self.save.flags |= pedidos.set_flags;
+        self.save.flags &= !pedidos.clear_flags;
+
+        if let Some(peticion) = pedidos.save {
+            if peticion.write {
+                // El volcado a memoria no volátil es de la capa de plataforma; en el host la
+                // partida vive en RAM y basta con dejarla marcada como existente.
+                self.save.flags |= rm64_core::save::SAVE_FLAG_FILE_EXISTS;
+            }
+            self.quit_requested |= peticion.quit;
+        }
+
+        // Y el aviso espera al frame siguiente, en la capa que lo sirve.
+        self.level.pending_warp = pedidos.warp;
+
+        // El espejo que Mario lee para saber si la puerta ya se cerró.
+        self.mario.used_obj_action = self.objects.door_action();
     }
 
     /// Captura el estado actual como frame de trace.
@@ -453,7 +492,7 @@ mod tests_ciclo_de_aviso {
 
         let mut w = rm64_core::level::warp::DelayedWarp::default();
         w.trigger(WarpOp::Death, 3);
-        r.mario.warp_fired = Some(w);
+        r.level.pending_warp = Some(w);
 
         r.level.serve_warp(&mut r.mario, &mut r.level_surfaces);
 
@@ -545,14 +584,14 @@ mod tests_ciclo_de_aviso {
         }
 
         assert!(
-            r.mario.warp_fired.is_some(),
+            r.level.pending_warp.is_some(),
             "en el 48 ya disparó, pero todavía no se ha servido"
         );
         assert_eq!(r.level.level, LevelId::Bob, "y sigue en BoB");
 
         r.step_simulation(ControllerState::NEUTRAL);
 
-        assert!(r.mario.warp_fired.is_none(), "y en el 49 se consume");
+        assert!(r.level.pending_warp.is_none(), "y en el 49 se consume");
         assert_eq!(r.level.level, LevelId::CastleInside);
     }
 
@@ -568,7 +607,7 @@ mod tests_ciclo_de_aviso {
         let mut w = rm64_core::level::warp::DelayedWarp::default();
         w.trigger(WarpOp::WarpObject, 3);
         w.node = rm64_core::level::warp::WarpNode::Id(0x0A);
-        r.mario.warp_fired = Some(w);
+        r.level.pending_warp = Some(w);
 
         let antes = r.level_surfaces.len();
         let destino = r
@@ -604,7 +643,7 @@ mod tests_ciclo_de_aviso {
         w.trigger(WarpOp::WarpObject, 3);
         // Un nodo que BoB no declara.
         w.node = rm64_core::level::warp::WarpNode::Id(0x7E);
-        r.mario.warp_fired = Some(w);
+        r.level.pending_warp = Some(w);
 
         let sitio = r.mario.pos;
         assert!(r
@@ -613,7 +652,7 @@ mod tests_ciclo_de_aviso {
             .is_none());
 
         assert!(
-            r.mario.warp_fired.is_none(),
+            r.level.pending_warp.is_none(),
             "el aviso debería consumirse aunque no resuelva"
         );
         assert_eq!(r.mario.pos, sitio, "y Mario quedarse donde estaba");
@@ -667,6 +706,89 @@ mod tests_ciclo_de_aviso {
         assert!(
             r.mario.floor.is_some(),
             "debería haber encontrado suelo en el área nueva"
+        );
+    }
+
+    /// **Abrir una puerta con llave marca la puerta y gasta la llave en el mismo frame.**
+    ///
+    /// Es lo que la unificación del relevo hizo posible de expresar: con dos opciones
+    /// excluyentes, una de las dos se perdía. Como máscaras de activar y borrar, las dos
+    /// llegan.
+    #[test]
+    fn abrir_con_llave_marca_y_gasta_en_el_mismo_frame() {
+        let mut r = HostRunner::new();
+        r.save.flags |= rm64_core::objects::door_interact::save_flags::HAVE_KEY_2;
+
+        r.mario.used_door = Some(rm64_core::mario::UsedDoor {
+            x: 0.0,
+            z: 0.0,
+            yaw: 0,
+        });
+        r.mario.used_door_param = 1;
+        r.mario
+            .set_action(rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR);
+
+        let mut frames = 0;
+        while r.mario.action == rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
+            r.step_simulation(ControllerState::NEUTRAL);
+            frames += 1;
+            assert!(frames <= 400, "debería terminar");
+        }
+
+        let banderas = rm64_core::objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR;
+        assert_ne!(r.save.flags & banderas, 0, "la puerta queda marcada");
+        assert_eq!(
+            r.save.flags & rm64_core::objects::door_interact::save_flags::HAVE_KEY_2,
+            0,
+            "y la llave gastada"
+        );
+    }
+
+    /// **El relevo se vacía entero cada frame.**
+    ///
+    /// Es la propiedad que la unificación garantiza: si algo queda pendiente al acabar el
+    /// frame, es que nadie lo atendió.
+    #[test]
+    fn el_relevo_se_vacia_entero_cada_frame() {
+        let mut r = en_bob();
+        r.mario.warp.trigger(WarpOp::Death, 3);
+
+        for _ in 0..60 {
+            r.step_simulation(ControllerState::NEUTRAL);
+            assert!(
+                r.mario.requests.is_empty(),
+                "quedó algo sin atender en el frame {}",
+                r.frame
+            );
+        }
+    }
+
+    /// **El aviso espera un frame en la capa que lo sirve, no en Mario.**
+    ///
+    /// La espera es de la referencia y se nota. Tenerla como asignación explícita al final del
+    /// frame, en vez de un campo que sobrevive porque nadie lo toca, la hace visible.
+    #[test]
+    fn el_aviso_espera_en_la_capa_de_nivel() {
+        let mut r = en_bob();
+        r.mario.warp.trigger(WarpOp::Death, 3);
+
+        for _ in 0..48 {
+            r.step_simulation(ControllerState::NEUTRAL);
+        }
+
+        assert!(
+            r.level.pending_warp.is_some(),
+            "disparado y aparcado en el nivel"
+        );
+        assert!(
+            r.mario.requests.is_empty(),
+            "y ya no está en la nota de Mario"
+        );
+
+        r.step_simulation(ControllerState::NEUTRAL);
+        assert!(
+            r.level.pending_warp.is_none(),
+            "y al frame siguiente se sirve"
         );
     }
 }
