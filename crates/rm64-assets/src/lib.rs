@@ -710,3 +710,113 @@ pub mod collision {
         }
     }
 }
+
+/// El grafo de avisos de los niveles: nodos de destino y puntos de aparición.
+///
+/// # Dos mitades que viven en sitios distintos
+///
+/// Servir un aviso necesita dos datos y **ninguna área los tiene los dos**:
+///
+/// - El área de **origen** declara a qué nivel, área y nodo manda. Son cuatro bytes.
+/// - El área de **destino** tiene plantado un objeto con ese número en sus parámetros, y de
+///   él salen las coordenadas, el rumbo y —por su comportamiento— la postura con la que
+///   Mario aparece.
+///
+/// Morir en Bob-omb Battlefield resuelve contra un nodo declarado allí, pero las coordenadas
+/// donde Mario reaparece salen de un objeto del castillo. Por eso son dos índices y se cruzan
+/// aquí, no en tiempo de compilación.
+///
+/// # Gana el último, no el primero
+///
+/// La referencia guarda los nodos de un área en una lista **encadenada por delante**: cada
+/// declaración nueva se pone al principio. Recorrerla de frente encuentra entonces la
+/// **última** declarada. Lo mismo con los objetos: enlazarlos recorre la lista asignando sin
+/// comprobar, así que el último que reclame un número se queda con él.
+///
+/// Nueve objetos reclaman un número ya reclamado en su área. Devolver el primero les daría
+/// la vuelta a los nueve.
+pub mod warps {
+    include!(concat!(env!("OUT_DIR"), "/warps.rs"));
+
+    /// Un nodo de destino, ya leído.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct WarpNodeData {
+        /// Nivel de destino.
+        pub dest_level: u8,
+        /// Área de destino.
+        pub dest_area: u8,
+        /// Nodo de destino dentro de esa área.
+        pub dest_node: u8,
+        /// Banderas. El bit `0x80` marca punto de control.
+        pub flags: u8,
+    }
+
+    /// Un punto de aparición, ya leído.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SpawnPointData {
+        /// Posición del objeto.
+        pub pos: (i16, i16, i16),
+        /// Rumbo del objeto.
+        pub yaw: i16,
+        /// Tipo de aparición que produce su comportamiento.
+        pub spawn_type: u8,
+    }
+
+    /// Marca de punto de control en las banderas de un nodo.
+    ///
+    /// La referencia la guarda **sumada al byte del nivel de destino** y la separa con una
+    /// máscara antes de comparar. Aquí va en su propio campo, que da lo mismo salvo que no
+    /// se puede olvidar la máscara: un nivel de destino con el bit puesto nunca sería igual
+    /// al actual, y todos los avisos de punto de control recargarían el nivel entero.
+    pub const WARP_CHECKPOINT: u8 = 0x80;
+
+    /// Busca un nodo de destino declarado por un área.
+    ///
+    /// Equivalente a `area_get_warp_node`. Devuelve el **último** declarado con ese número.
+    #[must_use]
+    pub fn warp_node(level: u8, area: u8, id: u8) -> Option<WarpNodeData> {
+        buscar_nodo(&WARP_NODES, level, area, id)
+    }
+
+    /// Igual que [`warp_node`] pero sobre los avisos de cuadro.
+    ///
+    /// Son una tabla aparte en la referencia —un array de 45 posiciones indexado por número,
+    /// no una lista—, y por eso un cuadro y una puerta pueden llevar el mismo número sin
+    /// pisarse.
+    #[must_use]
+    pub fn painting_warp_node(level: u8, area: u8, id: u8) -> Option<WarpNodeData> {
+        buscar_nodo(&PAINTING_WARP_NODES, level, area, id)
+    }
+
+    fn buscar_nodo(tabla: &[WarpNodeRow], level: u8, area: u8, id: u8) -> Option<WarpNodeData> {
+        tabla
+            .iter()
+            .rev()
+            .find(|(l, a, i, ..)| *l == level && *a == area && *i == id)
+            .map(|(_, _, _, dl, da, dn, f)| WarpNodeData {
+                dest_level: *dl,
+                dest_area: *da,
+                dest_node: *dn,
+                flags: *f,
+            })
+    }
+
+    /// Busca el objeto que sirve de punto de aparición para un nodo.
+    ///
+    /// Devuelve `None` si el área de destino no tiene ninguno. **No se inventa un sitio**: un
+    /// aviso sin punto de aparición deja a Mario donde estaba, que se ve enseguida; colocarlo
+    /// en el origen del área lo dejaría dentro de la geometría o cayendo al vacío, y eso
+    /// parecería un fallo de física.
+    #[must_use]
+    pub fn spawn_point(level: u8, area: u8, node: u8) -> Option<SpawnPointData> {
+        SPAWN_POINTS
+            .iter()
+            .rev()
+            .find(|(l, a, n, ..)| *l == level && *a == area && *n == node)
+            .map(|(_, _, _, x, y, z, yaw, t)| SpawnPointData {
+                pos: (*x, *y, *z),
+                yaw: *yaw,
+                spawn_type: *t,
+            })
+    }
+}

@@ -47,6 +47,7 @@ fn main() {
         emitir(&BTreeMap::new());
         emitir_comportamientos(&BTreeMap::new(), 0);
         emitir_colisiones(&[]);
+        emitir_avisos(&[], &[]);
         return;
     };
 
@@ -66,6 +67,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", dir_niveles.display());
     let areas = extraer_colisiones(Path::new(&decomp));
     emitir_colisiones(&areas);
+
+    let (nodos, puntos) = extraer_avisos(Path::new(&decomp));
+    emitir_avisos(&nodos, &puntos);
 }
 
 /// Lee el orden de los identificadores de animación.
@@ -790,4 +794,667 @@ fn emitir_colisiones(areas: &[AreaCollision]) {
     let _ = writeln!(src, "pub const BLOB_LEN: usize = {};", blob.len());
 
     fs::write(out_dir.join("collision.rs"), src).expect("no se pudo escribir el índice");
+}
+
+// ---------------------------------------------------------------------------
+// Extractor de avisos: nodos de destino y puntos de aparición.
+// ---------------------------------------------------------------------------
+
+/// Los veinte comportamientos que producen una aparición, con su tipo.
+///
+/// Es la misma tabla que `sWarpBhvSpawnTable` / `sSpawnTypeFromWarpBhv` (`game/area.c`), y
+/// está duplicada aquí a propósito: `build.rs` no puede depender del crate que compila. Un
+/// test del core compara las dos para que no se separen.
+const COMPORTAMIENTOS_APARICION: [(&str, u8); 20] = [
+    ("bhvDoorWarp", 0x01),
+    ("bhvStar", 0x02),
+    ("bhvExitPodiumWarp", 0x03),
+    ("bhvWarp", 0x03),
+    ("bhvWarpPipe", 0x03),
+    ("bhvFadingWarp", 0x04),
+    ("bhvInstantActiveWarp", 0x10),
+    ("bhvAirborneWarp", 0x12),
+    ("bhvHardAirKnockBackWarp", 0x13),
+    ("bhvSpinAirborneCircleWarp", 0x14),
+    ("bhvDeathWarp", 0x15),
+    ("bhvSpinAirborneWarp", 0x16),
+    ("bhvFlyingWarp", 0x17),
+    ("bhvSwimmingWarp", 0x11),
+    ("bhvPaintingStarCollectWarp", 0x20),
+    ("bhvPaintingDeathWarp", 0x21),
+    ("bhvAirborneStarCollectWarp", 0x22),
+    ("bhvAirborneDeathWarp", 0x23),
+    ("bhvLaunchStarCollectWarp", 0x24),
+    ("bhvLaunchDeathWarp", 0x25),
+];
+
+/// Los niveles de la referencia, en el orden de `enum LevelNum`.
+///
+/// El índice **es** el identificador de nivel, y por eso los huecos sin usar están presentes
+/// con la cadena vacía: quitarlos correría los siguientes y ningún aviso caería donde debe.
+///
+/// El nombre es el de la carpeta, que no siempre coincide con el del nivel: `LEVEL_CASTLE`
+/// vive en `castle_inside`.
+const NIVELES: [&str; 39] = [
+    "",
+    "",
+    "",
+    "",
+    "bbh",
+    "ccm",
+    "castle_inside",
+    "hmc",
+    "ssl",
+    "bob",
+    "sl",
+    "wdw",
+    "jrb",
+    "thi",
+    "ttc",
+    "rr",
+    "castle_grounds",
+    "bitdw",
+    "vcutm",
+    "bitfs",
+    "sa",
+    "bits",
+    "lll",
+    "ddd",
+    "wf",
+    "ending",
+    "castle_courtyard",
+    "pss",
+    "cotmc",
+    "totwc",
+    "bowser_1",
+    "wmotr",
+    "",
+    "bowser_2",
+    "bowser_3",
+    "",
+    "ttm",
+    "",
+    "",
+];
+
+/// Los nombres de nivel que no coinciden con su carpeta.
+const ALIAS_NIVEL: [(&str, u8); 1] = [("castle", 6)];
+
+/// Un nodo de destino declarado por un área.
+struct NodoAviso {
+    /// Si vino de un `PAINTING_WARP_NODE`. **Son dos tablas distintas en la referencia**:
+    /// los normales van a una lista enlazada por área y estos a un array de 45 posiciones
+    /// indexado por identificador. Mezclarlos hace que un cuadro y una puerta con el mismo
+    /// número se pisen.
+    cuadro: bool,
+    nivel: u8,
+    area: u8,
+    id: u8,
+    dest_nivel: u8,
+    dest_area: u8,
+    dest_nodo: u8,
+    flags: u8,
+}
+
+/// Un objeto que sirve de punto de aparición.
+struct PuntoAparicion {
+    nivel: u8,
+    area: u8,
+    nodo: u8,
+    pos: [i16; 3],
+    yaw: i16,
+    tipo: u8,
+}
+
+/// Traduce el nombre de un nivel de la referencia a su identificador.
+fn nivel_por_nombre(nombre: &str) -> Option<u8> {
+    let sin_prefijo = nombre.trim().strip_prefix("LEVEL_")?.to_ascii_lowercase();
+    if let Some((_, id)) = ALIAS_NIVEL.iter().find(|(n, _)| *n == sin_prefijo) {
+        return Some(*id);
+    }
+    nivel_por_carpeta(&sin_prefijo)
+}
+
+/// Traduce el nombre de una carpeta de nivel a su identificador.
+fn nivel_por_carpeta(carpeta: &str) -> Option<u8> {
+    NIVELES
+        .iter()
+        .position(|n| !n.is_empty() && *n == carpeta)
+        .map(|i| i as u8)
+}
+
+/// Traduce el nombre de un nodo a su valor.
+///
+/// Los normales llevan el valor **en hexadecimal dentro del nombre** (`WARP_NODE_0A` es
+/// `0x0A`), que es una propiedad real del `enum` de la referencia: sus nombres y sus valores
+/// coinciden. Los especiales van aparte porque no siguen esa regla.
+fn nodo_por_nombre(nombre: &str) -> Option<u8> {
+    let resto = nombre.trim().strip_prefix("WARP_NODE_")?;
+    match resto {
+        "SUCCESS" => Some(0xF0),
+        "DEATH" => Some(0xF1),
+        "TOTWC" => Some(0xF2),
+        "WARP_FLOOR" => Some(0xF3),
+        "CREDITS_START" | "CREDITS_MIN" => Some(0xF8),
+        "CREDITS_NEXT" => Some(0xF9),
+        "CREDITS_END" => Some(0xFA),
+        _ => u8::from_str_radix(resto, 16).ok(),
+    }
+}
+
+/// Convierte grados a ángulo de 16 bits como la referencia.
+///
+/// `grados * 0x8000 / 180`, en aritmética entera y **truncando hacia cero**. No es lo mismo
+/// que pasar por coma flotante y redondear: −154 grados dan −28034, no −28035.
+fn grados_a_s16(grados: i32) -> i16 {
+    (grados * 0x8000 / 180) as i16
+}
+
+/// Extrae los nodos de destino y los puntos de aparición de todos los niveles.
+///
+/// # Dónde vive cada mitad
+///
+/// Un aviso necesita las dos y **están en sitios distintos**: el área de origen declara a qué
+/// nodo manda, y el objeto plantado en el área de **destino** dice las coordenadas. Morir en
+/// Bob-omb Battlefield resuelve contra un nodo declarado allí, pero las coordenadas salen de
+/// un objeto del castillo.
+///
+/// Por eso son dos índices y no uno: se cruzan en tiempo de ejecución, no aquí.
+fn extraer_avisos(decomp: &Path) -> (Vec<NodoAviso>, Vec<PuntoAparicion>) {
+    let mut nodos = Vec::new();
+    let mut puntos = Vec::new();
+
+    let raiz = decomp.join("levels");
+    let Ok(entradas) = fs::read_dir(&raiz) else {
+        return (nodos, puntos);
+    };
+    let mut dirs: Vec<PathBuf> = entradas.flatten().map(|e| e.path()).collect();
+    // Orden estable: los índices generados tienen que salir iguales en cada build.
+    dirs.sort();
+
+    for dir in dirs {
+        let carpeta = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(nivel) = nivel_por_carpeta(&carpeta) else {
+            continue;
+        };
+        let Ok(texto) = fs::read_to_string(dir.join("script.c")) else {
+            continue;
+        };
+
+        parsear_script_nivel(&texto, nivel, &mut nodos, &mut puntos);
+    }
+
+    extraer_aparaciones_especiales(decomp, &mut puntos);
+
+    (nodos, puntos)
+}
+
+/// Lee el script de un nivel.
+///
+/// # Los comandos no siempre están donde parece
+///
+/// El área activa se lleva a mano: los comandos no la dicen, la heredan del bloque `AREA` en
+/// el que están. Pero **un nivel puede declarar sus objetos en una subrutina** y enlazarla
+/// desde dentro del área con `JUMP_LINK`, y el castillo hace justo eso: de sus ciento nueve
+/// nodos, ciento seis viven fuera de todo bloque `AREA`.
+///
+/// Sin expandir esos saltos se pierde el cuarenta por ciento del grafo de avisos, y lo que se
+/// pierde no es cualquier cosa: el castillo es el destino de morir en **todos** los cursos.
+///
+/// La expansión es literal, no por referencia: una subrutina enlazada desde dos áreas aporta
+/// sus objetos a las dos, que es lo que hace la referencia al ejecutarla dos veces.
+fn parsear_script_nivel(
+    texto: &str,
+    nivel: u8,
+    nodos: &mut Vec<NodoAviso>,
+    puntos: &mut Vec<PuntoAparicion>,
+) {
+    let bloques = leer_subrutinas(texto);
+    let mut area: Option<u8> = None;
+    let mut en_subrutina = false;
+
+    for linea in texto.lines() {
+        let t = linea.trim();
+
+        // Los cuerpos de las subrutinas se saltan aquí: entran por su `JUMP_LINK`, con el
+        // área de quien las llama. Procesarlos también en su sitio los duplicaría sin área.
+        if t.starts_with("static const LevelScript script_func_local_") {
+            en_subrutina = true;
+            continue;
+        }
+        if en_subrutina {
+            if t == "};" {
+                en_subrutina = false;
+            }
+            continue;
+        }
+
+        if let Some(resto) = t.strip_prefix("AREA(") {
+            area = leer_campo_nivel(resto, 0).and_then(|v| v.parse::<u8>().ok());
+            continue;
+        }
+        if t.starts_with("END_AREA(") {
+            area = None;
+            continue;
+        }
+        let Some(a) = area else { continue };
+
+        if let Some(nombre) = nombre_de_subrutina(t) {
+            if let Some((_, cuerpo)) = bloques.iter().find(|(n, _)| n == nombre) {
+                for l in cuerpo {
+                    procesar_comando(l, nivel, a, nodos, puntos);
+                }
+            }
+            continue;
+        }
+
+        procesar_comando(t, nivel, a, nodos, puntos);
+    }
+}
+
+/// Recoge el cuerpo de cada subrutina del script.
+fn leer_subrutinas(texto: &str) -> Vec<(String, Vec<String>)> {
+    let mut fuera = Vec::new();
+    let mut actual: Option<(String, Vec<String>)> = None;
+
+    for linea in texto.lines() {
+        let t = linea.trim();
+
+        if let Some(resto) = t.strip_prefix("static const LevelScript ") {
+            if let Some(nombre) = resto.split('[').next() {
+                if nombre.starts_with("script_func_local_") {
+                    actual = Some((nombre.to_string(), Vec::new()));
+                    continue;
+                }
+            }
+        }
+
+        if let Some((_, cuerpo)) = actual.as_mut() {
+            if t == "};" {
+                fuera.push(actual.take().expect("acabamos de comprobar que hay una"));
+            } else {
+                cuerpo.push(t.to_string());
+            }
+        }
+    }
+
+    fuera
+}
+
+/// Devuelve el nombre de la subrutina que enlaza una línea, si la enlaza.
+fn nombre_de_subrutina(linea: &str) -> Option<&str> {
+    let dentro = linea.trim().strip_prefix("JUMP_LINK(")?;
+    let nombre = dentro.trim_end_matches([')', ',']).trim();
+    nombre.starts_with("script_func_local_").then_some(nombre)
+}
+
+/// Procesa un comando suelto del script.
+fn procesar_comando(
+    t: &str,
+    nivel: u8,
+    area: u8,
+    nodos: &mut Vec<NodoAviso>,
+    puntos: &mut Vec<PuntoAparicion>,
+) {
+    if let Some(resto) = t.strip_prefix("PAINTING_WARP_NODE(") {
+        if let Some(n) = parsear_nodo(resto, nivel, area, true) {
+            nodos.push(n);
+        }
+        return;
+    }
+    if let Some(resto) = t.strip_prefix("WARP_NODE(") {
+        if let Some(n) = parsear_nodo(resto, nivel, area, false) {
+            nodos.push(n);
+        }
+        return;
+    }
+
+    if let Some(resto) = t
+        .strip_prefix("OBJECT(")
+        .or_else(|| t.strip_prefix("OBJECT_WITH_ACTS("))
+    {
+        if let Some(p) = parsear_objeto(resto, nivel, area) {
+            puntos.push(p);
+        }
+    }
+}
+
+/// Lee un `WARP_NODE`.
+fn parsear_nodo(resto: &str, nivel: u8, area: u8, cuadro: bool) -> Option<NodoAviso> {
+    let campos: Vec<&str> = resto.trim_end_matches([')', ',']).split(',').collect();
+    if campos.len() < 5 {
+        return None;
+    }
+
+    Some(NodoAviso {
+        cuadro,
+        nivel,
+        area,
+        id: nodo_por_nombre(limpiar_campo(campos[0]))?,
+        dest_nivel: nivel_por_nombre(limpiar_campo(campos[1]))?,
+        dest_area: limpiar_campo(campos[2]).parse::<u8>().ok()?,
+        dest_nodo: nodo_por_nombre(limpiar_campo(campos[3]))?,
+        flags: if limpiar_campo(campos[4]).contains("WARP_CHECKPOINT") {
+            0x80
+        } else {
+            0x00
+        },
+    })
+}
+
+/// Lee un `OBJECT` y lo convierte en punto de aparición si su comportamiento produce uno.
+fn parsear_objeto(resto: &str, nivel: u8, area: u8) -> Option<PuntoAparicion> {
+    let campos: Vec<&str> = resto.trim_end_matches([')', ',']).split(',').collect();
+    if campos.len() < 9 {
+        return None;
+    }
+
+    // El comportamiento decide si esto es un punto de aparición o un objeto cualquiera.
+    let bhv = limpiar_campo(campos[8]);
+    let tipo = COMPORTAMIENTOS_APARICION
+        .iter()
+        .find(|(n, _)| *n == bhv)
+        .map(|(_, t)| *t)?;
+
+    let x = limpiar_campo(campos[1]).parse::<i32>().ok()?;
+    let y = limpiar_campo(campos[2]).parse::<i32>().ok()?;
+    let z = limpiar_campo(campos[3]).parse::<i32>().ok()?;
+    let yaw = limpiar_campo(campos[5]).parse::<i32>().ok()?;
+
+    Some(PuntoAparicion {
+        nivel,
+        area,
+        // El identificador de nodo va en el segundo byte de los parámetros. **Sin `BPARAM2`
+        // el nodo es cero, no «ninguno»**: la referencia lee `parámetros >> 16 & 0xFF` sin
+        // comprobar nada, y treinta y nueve estrellas que solo declaran `BPARAM1` acaban
+        // reclamando el nodo cero. Seis áreas lo declaran de verdad, así que descartarlas
+        // dejaría esos destinos sin sitio donde aparecer.
+        nodo: leer_bparam2(limpiar_campo(campos[7])).unwrap_or(0),
+        pos: [x as i16, y as i16, z as i16],
+        yaw: grados_a_s16(yaw),
+        tipo,
+    })
+}
+
+/// Saca el valor de `BPARAM2` de una expresión de parámetros.
+///
+/// Puede venir sola o combinada con otras con `|`. Solo interesa la segunda: es donde la
+/// referencia guarda el identificador de nodo (máscara `0x00FF0000`, desplazamiento 16). La
+/// primera lleva otras cosas —qué llave abre una puerta, o el índice de una estrella— y no se
+/// toca.
+///
+/// Devuelve `None` si no hay `BPARAM2`; quien llama lo trata como cero, que es lo que sale de
+/// la máscara de la referencia.
+fn leer_bparam2(expr: &str) -> Option<u8> {
+    for parte in expr.split('|') {
+        if let Some(dentro) = parte.trim().strip_prefix("BPARAM2(") {
+            let v = dentro.trim_end_matches(')').trim();
+            return nodo_por_nombre(v).or_else(|| parsear_entero_u8(v));
+        }
+    }
+    None
+}
+
+/// Lee un entero en decimal o en hexadecimal con prefijo.
+fn parsear_entero_u8(s: &str) -> Option<u8> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u8::from_str_radix(h, 16).ok(),
+        None => s.parse::<u8>().ok(),
+    }
+}
+
+/// Quita el comentario de anotación y los espacios de un campo del script.
+///
+/// Los scripts de la referencia anotan cada argumento con `/*nombre*/`; sin quitarlo, todos
+/// los campos empezarían por basura y ningún `parse` acertaría.
+fn limpiar_campo(campo: &str) -> &str {
+    match campo.find("*/") {
+        Some(i) => campo[i + 2..].trim(),
+        None => campo.trim(),
+    }
+}
+
+/// Devuelve el campo n-ésimo de una lista separada por comas, ya limpio.
+fn leer_campo_nivel(s: &str, n: usize) -> Option<&str> {
+    s.split(',').nth(n).map(limpiar_campo)
+}
+
+/// Emite los dos índices de avisos.
+fn emitir_avisos(nodos: &[NodoAviso], puntos: &[PuntoAparicion]) {
+    let mut src = String::new();
+    src.push_str("// Generado por build.rs. NO editar ni commitear.\n\n");
+
+    let normales: Vec<&NodoAviso> = nodos.iter().filter(|n| !n.cuadro).collect();
+    let cuadros: Vec<&NodoAviso> = nodos.iter().filter(|n| n.cuadro).collect();
+
+    let _ = writeln!(
+        src,
+        "/// Una fila de nodo: `(nivel, área, id, nivel destino, área destino, nodo destino, flags)`."
+    );
+    let _ = writeln!(src, "pub type WarpNodeRow = (u8, u8, u8, u8, u8, u8, u8);");
+    let _ = writeln!(
+        src,
+        "/// Una fila de aparición: `(nivel, área, nodo, x, y, z, rumbo, tipo)`."
+    );
+    let _ = writeln!(
+        src,
+        "pub type SpawnPointRow = (u8, u8, u8, i16, i16, i16, i16, u8);"
+    );
+
+    let _ = writeln!(src, "/// Nodos de destino declarados por las áreas.");
+    let _ = writeln!(
+        src,
+        "pub const WARP_NODE_COUNT: usize = {};",
+        normales.len()
+    );
+    let _ = writeln!(src, "/// Nodos de destino de cuadro.");
+    let _ = writeln!(
+        src,
+        "pub const PAINTING_WARP_NODE_COUNT: usize = {};",
+        cuadros.len()
+    );
+    let _ = writeln!(src, "/// Objetos que sirven de punto de aparición.");
+    let _ = writeln!(
+        src,
+        "pub const SPAWN_POINT_COUNT: usize = {};",
+        puntos.len()
+    );
+
+    let _ = writeln!(
+        src,
+        "\n/// `(nivel, área, id, nivel destino, área destino, nodo destino, flags)`."
+    );
+    let _ = writeln!(
+        src,
+        "pub static WARP_NODES: [WarpNodeRow; {}] = [",
+        normales.len()
+    );
+    for n in &normales {
+        let _ = writeln!(
+            src,
+            "    ({}, {}, {}, {}, {}, {}, {}),",
+            n.nivel, n.area, n.id, n.dest_nivel, n.dest_area, n.dest_nodo, n.flags
+        );
+    }
+    src.push_str("];\n");
+
+    let _ = writeln!(
+        src,
+        "\n/// Igual que [`WARP_NODES`], pero para los avisos de cuadro, que la referencia\n/// guarda en un array propio indexado por identificador."
+    );
+    let _ = writeln!(
+        src,
+        "pub static PAINTING_WARP_NODES: [WarpNodeRow; {}] = [",
+        cuadros.len()
+    );
+    for n in &cuadros {
+        let _ = writeln!(
+            src,
+            "    ({}, {}, {}, {}, {}, {}, {}),",
+            n.nivel, n.area, n.id, n.dest_nivel, n.dest_area, n.dest_nodo, n.flags
+        );
+    }
+    src.push_str("];\n");
+
+    let _ = writeln!(
+        src,
+        "\n/// `(nivel, área, nodo, x, y, z, rumbo, tipo de aparición)`."
+    );
+    let _ = writeln!(
+        src,
+        "pub static SPAWN_POINTS: [SpawnPointRow; {}] = [",
+        puntos.len()
+    );
+    for p in puntos {
+        let _ = writeln!(
+            src,
+            "    ({}, {}, {}, {}, {}, {}, {}, {}),",
+            p.nivel, p.area, p.nodo, p.pos[0], p.pos[1], p.pos[2], p.yaw, p.tipo
+        );
+    }
+    src.push_str("];\n");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    fs::write(out_dir.join("warps.rs"), src).expect("no se pudo escribir los avisos");
+}
+
+/// Los presets de objeto especial que producen una aparición.
+///
+/// Salen de `include/special_presets.inc.c`, donde cada preset declara su comportamiento.
+/// Solo las puertas: ningún otro preset usado en los niveles apunta a un comportamiento de
+/// la tabla de aparición.
+const PRESETS_APARICION: [(&str, u8); 6] = [
+    // Los seis van a `bhvDoorWarp`, que es el tipo 0x01.
+    ("special_castle_door_warp", 0x01),
+    ("special_wooden_door_warp", 0x01),
+    ("special_unknown1_door_warp", 0x01),
+    ("special_metal_door_warp", 0x01),
+    ("special_unknown2_door_warp", 0x01),
+    ("special_unknown3_door_warp", 0x01),
+];
+
+/// Convierte el rumbo de un objeto especial, como `convert_rotation`.
+///
+/// **No es una escala lineal a pesar de parecerlo.** El rumbo viene en unidades de byte y se
+/// sube ocho bits, pero cuatro valores concretos se ajustan al cuarto exacto: `0x3F00` pasa a
+/// `0x4000`, `0x7F00` a `0x8000`, `0xBF00` a `0xC000` y `0xFF00` a cero. Sin ese ajuste, una
+/// puerta declarada a noventa grados quedaría a 89,6 y Mario saldría de ella torcido.
+fn convertir_rotacion(entrada: i32) -> i16 {
+    let rotacion = ((entrada as u16) & 0xFF) << 8;
+
+    let ajustada = match rotacion {
+        0x3F00 => 0x4000,
+        0x7F00 => 0x8000,
+        0xBF00 => 0xC000,
+        0xFF00 => 0x0000,
+        otra => otra,
+    };
+
+    ajustada as i16
+}
+
+/// Extrae los puntos de aparición que viven en los ficheros de colisión.
+///
+/// # Por qué no están todos en el script
+///
+/// Las puertas del castillo son **objetos especiales**: no se declaran con `OBJECT` en el
+/// script del nivel sino en la lista que va al final del fichero de colisión de su área,
+/// referidas por un identificador de preset que decide su modelo y su comportamiento.
+///
+/// Son solo diez de casi doscientos, pero son las diez que conectan el castillo con sus
+/// terrenos y con el patio. Sin ellas, entrar por la puerta principal no lleva a ninguna
+/// parte.
+fn extraer_aparaciones_especiales(decomp: &Path, puntos: &mut Vec<PuntoAparicion>) {
+    let raiz = decomp.join("levels");
+    let Ok(niveles) = fs::read_dir(&raiz) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = niveles.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+
+    for dir in dirs {
+        let carpeta = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(nivel) = nivel_por_carpeta(&carpeta) else {
+            continue;
+        };
+
+        let Ok(areas) = fs::read_dir(dir.join("areas")) else {
+            continue;
+        };
+        let mut apaths: Vec<PathBuf> = areas.flatten().map(|e| e.path()).collect();
+        apaths.sort();
+
+        for adir in apaths {
+            let Some(area) = adir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse::<u8>().ok())
+            else {
+                continue;
+            };
+            let Ok(texto) = fs::read_to_string(adir.join("collision.inc.c")) else {
+                continue;
+            };
+
+            for linea in texto.lines() {
+                if let Some(p) = parsear_objeto_especial(linea.trim(), nivel, area) {
+                    puntos.push(p);
+                }
+            }
+        }
+    }
+}
+
+/// Lee un `SPECIAL_OBJECT` y lo convierte en punto de aparición si su preset produce uno.
+///
+/// Las tres variantes del macro se distinguen por cuántos campos traen: sin rumbo ni
+/// parámetro, con rumbo, o con las dos cosas. Las que no traen parámetro dejan el nodo en
+/// cero, igual que la referencia al no escribirlo.
+fn parsear_objeto_especial(linea: &str, nivel: u8, area: u8) -> Option<PuntoAparicion> {
+    let resto = linea
+        .strip_prefix("SPECIAL_OBJECT_WITH_YAW_AND_PARAM(")
+        .or_else(|| linea.strip_prefix("SPECIAL_OBJECT_WITH_YAW("))
+        .or_else(|| linea.strip_prefix("SPECIAL_OBJECT("))?;
+
+    let campos: Vec<&str> = resto.trim_end_matches([')', ',']).split(',').collect();
+    if campos.len() < 4 {
+        return None;
+    }
+
+    let preset = limpiar_campo(campos[0]);
+    let tipo = PRESETS_APARICION
+        .iter()
+        .find(|(n, _)| *n == preset)
+        .map(|(_, t)| *t)?;
+
+    let x = limpiar_campo(campos[1]).parse::<i32>().ok()?;
+    let y = limpiar_campo(campos[2]).parse::<i32>().ok()?;
+    let z = limpiar_campo(campos[3]).parse::<i32>().ok()?;
+
+    let yaw = campos
+        .get(4)
+        .and_then(|c| limpiar_campo(c).parse::<i32>().ok())
+        .unwrap_or(0);
+    let nodo = campos
+        .get(5)
+        .and_then(|c| parsear_entero_u8(limpiar_campo(c)))
+        .unwrap_or(0);
+
+    Some(PuntoAparicion {
+        nivel,
+        area,
+        nodo,
+        pos: [x as i16, y as i16, z as i16],
+        yaw: convertir_rotacion(yaw),
+        tipo,
+    })
 }

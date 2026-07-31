@@ -79,8 +79,14 @@ pub struct WarpNodeEntry {
 /// Cuántos nodos de destino admite un área.
 ///
 /// La referencia usa una lista enlazada sin tope. Aquí es un array fijo porque no hay
-/// asignación dinámica (ADR-012); treinta y dos cubre de sobra el área más poblada del juego.
-pub const MAX_WARP_NODES: usize = 32;
+/// asignación dinámica (ADR-012).
+///
+/// **Cuarenta y no treinta y dos.** El área más poblada del juego —la primera planta del
+/// castillo— declara treinta y un nodos, que caben en treinta y dos por un solo hueco. Un
+/// margen de uno no es margen: cualquier cosa que añada un nodo lo desborda, y desbordar
+/// significa que un aviso deja de resolver. Hay un test que carga esa área de verdad y fija
+/// el dato, para que se vea si algún día se acerca al tope.
+pub const MAX_WARP_NODES: usize = 40;
 
 /// Los nodos de destino de un área.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,12 +128,21 @@ impl WarpNodeTable {
 
     /// Busca un nodo por su identificador.
     ///
-    /// Equivalente a `area_get_warp_node`. Devuelve **el primero** que coincida, como la
-    /// lista enlazada de la referencia: si un área declara dos nodos con el mismo
-    /// identificador, el segundo es inalcanzable.
+    /// Equivalente a `area_get_warp_node`. Devuelve **el último** declarado con ese
+    /// identificador.
+    ///
+    /// # Por qué el último y no el primero
+    ///
+    /// La referencia encadena los nodos **por delante**: cada declaración nueva se pone al
+    /// principio de la lista. Recorrerla de frente y parar en la primera coincidencia
+    /// encuentra entonces la que se declaró la última. Aquí la tabla se llena en orden de
+    /// declaración, así que la misma semántica se consigue buscando del final hacia atrás.
+    ///
+    /// Es una diferencia real, no cosmética: si un área declara dos nodos con el mismo
+    /// número, el inalcanzable es el **primero**.
     #[must_use]
     pub fn get(&self, id: u8) -> Option<&WarpNodeEntry> {
-        self.nodes[..self.count].iter().find(|n| n.id == id)
+        self.nodes[..self.count].iter().rev().find(|n| n.id == id)
     }
 
     /// Cuántos nodos hay.
@@ -292,12 +307,13 @@ mod tests {
         assert_eq!(d.arg, 0x1234);
     }
 
-    /// **La búsqueda devuelve el primero que coincide.**
+    /// **La búsqueda devuelve el último que coincide.**
     ///
-    /// Igual que la lista enlazada de la referencia: un identificador repetido deja el
-    /// segundo inalcanzable.
+    /// La referencia encadena los nodos por delante, así que recorrer la lista de frente
+    /// encuentra el que se declaró el último. Un identificador repetido deja inalcanzable el
+    /// **primero**, no el segundo.
     #[test]
-    fn la_busqueda_devuelve_el_primero() {
+    fn la_busqueda_devuelve_el_ultimo() {
         let mut t = WarpNodeTable::new();
         t.push(WarpNodeEntry {
             id: 5,
@@ -313,7 +329,7 @@ mod tests {
         });
 
         let encontrado = t.get(5).expect("está");
-        assert_eq!(encontrado.dest_level, 9, "gana el primero");
+        assert_eq!(encontrado.dest_level, 16, "gana el último declarado");
     }
 
     /// Un nodo que no existe se dice, en vez de inventarse uno.

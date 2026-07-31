@@ -204,7 +204,14 @@ impl DelayedWarp {
     /// El decremento va **antes** de la comparación y el disparo es una igualdad con cero.
     /// Un temporizador que empezara en cero daría la vuelta a negativo y no dispararía nunca,
     /// que es por lo que ningún aviso tiene retardo nulo.
-    pub fn tick(&mut self) -> Option<WarpOp> {
+    ///
+    /// # Devuelve el aviso entero y no solo la operación
+    ///
+    /// Al dispararse, el aviso se borra. Quien lo sirve necesita **el nodo y el argumento**,
+    /// no solo qué se pidió: el nodo dice a dónde se va y el argumento lleva, entre otras
+    /// cosas, el bit que hace salir a Mario por el otro lado de una puerta. Devolviendo solo
+    /// la operación, los dos se perderían en el borrado.
+    pub fn tick(&mut self) -> Option<Self> {
         if !self.is_pending() {
             return None;
         }
@@ -214,9 +221,9 @@ impl DelayedWarp {
             return None;
         }
 
-        let op = self.op;
+        let disparado = *self;
         *self = Self::default();
-        Some(op)
+        Some(disparado)
     }
 }
 
@@ -358,7 +365,10 @@ mod tests {
             assert_eq!(w.tick(), None, "no debería disparar en el frame {n}");
         }
 
-        assert_eq!(w.tick(), Some(WarpOp::Death), "dispara en el 48");
+        let disparado = w.tick().expect("dispara en el 48");
+        assert_eq!(disparado.op, WarpOp::Death);
+        // Y llega con su nodo, que es lo que hace falta para servirlo.
+        assert_eq!(disparado.node, WarpNode::Death);
         assert!(!w.is_pending(), "y queda limpio");
     }
 
