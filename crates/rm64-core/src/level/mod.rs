@@ -4,6 +4,7 @@
 
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
+pub mod area;
 pub mod warp;
 
 /// Identificadores de cursos de SM64.
@@ -116,6 +117,8 @@ pub struct ActiveLevel {
     pub area_index: u8,
     /// Número de estrellas disponibles en este curso.
     pub stars_count: u8,
+    /// Nodos de destino declarados por el área activa.
+    pub warp_nodes: area::WarpNodeTable,
 }
 
 impl ActiveLevel {
@@ -127,7 +130,39 @@ impl ActiveLevel {
             course_id,
             area_index: 1,
             stars_count,
+            warp_nodes: area::WarpNodeTable::new(),
         }
+    }
+
+    /// Resuelve un aviso pendiente contra los nodos de esta área.
+    ///
+    /// Devuelve a dónde va Mario, o `None` si el aviso no encuentra su nodo.
+    ///
+    /// # Un nodo que falta no se inventa
+    ///
+    /// Devolver `None` es lo que permite que un suelo de aviso sin nodo declarado caiga a la
+    /// muerte en vez de mandar a Mario a un sitio arbitrario. La referencia hace lo mismo,
+    /// comprobando el nulo antes de usarlo.
+    #[must_use]
+    pub fn resolve_warp(&self, w: &warp::DelayedWarp) -> Option<area::WarpDest> {
+        let id = match w.node {
+            warp::WarpNode::None => return None,
+            warp::WarpNode::Death => area::nodes::DEATH,
+            warp::WarpNode::Success => area::nodes::SUCCESS,
+            warp::WarpNode::WarpFloor => area::nodes::WARP_FLOOR,
+            warp::WarpNode::Id(n) => n,
+        };
+
+        let entrada = self.warp_nodes.get(id)?;
+
+        Some(area::initiate_warp(
+            entrada.dest_level,
+            entrada.dest_area,
+            entrada.dest_node,
+            w.arg,
+            self.course_id as u8,
+            self.area_index,
+        ))
     }
 }
 
@@ -145,5 +180,78 @@ mod tests {
         let castle = ActiveLevel::new(CourseId::Castle);
         assert!(!castle.course_id.is_main_course());
         assert_eq!(castle.stars_count, 1);
+    }
+
+    /// **Un aviso de muerte resuelve contra el nodo de muerte del area.**
+    ///
+    /// Es la union de las dos mitades: el aviso dice «muerte» y el area dice donde esta ese
+    /// sitio.
+    #[test]
+    fn un_aviso_de_muerte_resuelve_su_nodo() {
+        let mut nivel = ActiveLevel::new(CourseId::Bob);
+        nivel.warp_nodes.push(area::WarpNodeEntry {
+            id: area::nodes::DEATH,
+            dest_level: CourseId::Bob as u8,
+            dest_area: 1,
+            dest_node: 0x0A,
+        });
+
+        let mut w = warp::DelayedWarp::default();
+        w.trigger(warp::WarpOp::Death, 3);
+
+        let destino = nivel.resolve_warp(&w).expect("el nodo existe");
+        assert_eq!(
+            destino.kind,
+            area::WarpType::SameArea,
+            "reaparece en el sitio"
+        );
+        assert_eq!(destino.node, 0x0A);
+    }
+
+    /// **Un aviso a otra area pide recargar geometria.**
+    #[test]
+    fn un_aviso_a_otra_area_pide_recarga() {
+        let mut nivel = ActiveLevel::new(CourseId::Bob);
+        nivel.warp_nodes.push(area::WarpNodeEntry {
+            id: 5,
+            dest_level: CourseId::Bob as u8,
+            dest_area: 2,
+            dest_node: 0x0B,
+        });
+
+        let mut w = warp::DelayedWarp::default();
+        w.trigger(warp::WarpOp::WarpDoor, 3);
+        w.node = warp::WarpNode::Id(5);
+
+        let destino = nivel.resolve_warp(&w).expect("el nodo existe");
+        assert_eq!(destino.kind, area::WarpType::ChangeArea);
+        assert!(destino.kind.needs_area_load());
+    }
+
+    /// **Un aviso sin su nodo declarado no resuelve.**
+    ///
+    /// Es lo que permite que un suelo de aviso sin nodo caiga a la muerte en vez de mandar a
+    /// Mario a un sitio arbitrario.
+    #[test]
+    fn un_aviso_sin_nodo_no_resuelve() {
+        let nivel = ActiveLevel::new(CourseId::Bob);
+
+        let mut w = warp::DelayedWarp::default();
+        w.trigger(warp::WarpOp::WarpFloor, 3);
+
+        assert!(nivel.resolve_warp(&w).is_none(), "el area no lo declara");
+
+        // Y ahi es donde el aviso cae a la muerte.
+        w.resolve_missing_floor_node(3);
+        assert_eq!(w.node, warp::WarpNode::Death);
+    }
+
+    /// Sin aviso pendiente no hay nada que resolver.
+    #[test]
+    fn sin_aviso_no_hay_destino() {
+        let nivel = ActiveLevel::new(CourseId::Bob);
+        let w = warp::DelayedWarp::default();
+
+        assert!(nivel.resolve_warp(&w).is_none());
     }
 }
