@@ -70,6 +70,44 @@ fn main() {
         }
     }
 
+    {
+        let bytes: u64 = geo
+            .texturas
+            .values()
+            .map(|(b, w, h)| u64::from(*w) * u64::from(*h) * u64::from(*b) / 8)
+            .sum();
+        let sin_tamano = geo.texturas.values().filter(|(_, w, _)| *w == 0).count();
+
+        println!(
+            "  [M11] Texturas: {} de {} mallas vinculadas, {} texturas distintas ({} sin tamano).",
+            geo.con_textura,
+            geo.meshes.len(),
+            geo.texturas.len(),
+            sin_tamano
+        );
+        println!(
+            "  [M11] Sus pixeles ocuparian {} KiB y NO estan: la referencia no trae datos de imagen.",
+            bytes / 1024
+        );
+
+        // El desglose importa: una malla con textura Y normales sale gris, y una con textura y
+        // sin normales sale del color plano de su primer vertice, que en las texturadas suele ser
+        // el blanco neutro. Ninguna de las dos ensena la imagen, pero se ven distinto.
+        let con_normales = geo
+            .meshes
+            .iter()
+            .filter(|m| {
+                m.flags & rm64_assets::mesh_flags::TEXTURED != 0
+                    && m.flags & rm64_assets::mesh_flags::NORMALS != 0
+            })
+            .count();
+        println!(
+            "  [M11]   de ellas {} tambien traen normales (salen grises) y {} van a color plano.",
+            con_normales,
+            geo.con_textura - con_normales
+        );
+    }
+
     println!(
         "  [M11] Compiladas {} mallas: {} vertices, {} triangulos, de {} ficheros de modelo.",
         geo.meshes.len(),
@@ -160,6 +198,16 @@ struct Geometria {
     indices: Vec<u16>,
     meshes: Vec<MeshHeader>,
     ficheros: usize,
+    /// Las texturas que las mallas piden, por simbolo: `(bits, ancho, alto)`.
+    ///
+    /// **Solo los metadatos.** Los pixeles no estan en el arbol de la referencia: los
+    /// `#include "*.rgba16.inc.c"` apuntan a ficheros que genera `extract_assets.py` a partir de
+    /// una ROM base, y aqui no hay ni ROM ni ficheros. Se recogen igual porque el vinculo
+    /// —que malla usa que textura, de que tamano y formato— si esta en el codigo, y es
+    /// exactamente la mitad del trabajo que no depende del dato que falta.
+    texturas: std::collections::BTreeMap<String, (u32, u16, u16)>,
+    /// Cuantas mallas quedaron vinculadas a una textura.
+    con_textura: usize,
     /// De nombre de display list a índice de malla.
     ///
     /// Es la costura entre los dos compiladores: el de mallas produce geometría con el nombre
@@ -183,12 +231,28 @@ impl Geometria {
                 rm64_assets::mesh_flags::NORMALS
             } else {
                 0
+            } | if m.textura.is_some() {
+                rm64_assets::mesh_flags::TEXTURED
+            } else {
+                0
             },
             vertex_start: self.vertices.len() as u32,
             vertex_count: m.vertices.len() as u32,
             index_start: self.indices.len() as u32,
             index_count: m.indices.len() as u32,
         });
+
+        if let Some(t) = m.textura.as_ref() {
+            self.con_textura += 1;
+            let bits: u32 = match t.bits.as_str() {
+                "4b" => 4,
+                "8b" => 8,
+                "32b" => 32,
+                _ => 16,
+            };
+            self.texturas
+                .insert(t.simbolo.clone(), (bits, t.ancho, t.alto));
+        }
 
         self.vertices.extend_from_slice(&m.vertices);
         self.indices.extend_from_slice(&m.indices);

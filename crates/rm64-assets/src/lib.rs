@@ -127,6 +127,23 @@ pub mod mesh_flags {
     ///
     /// Así que se marca aquí, y quien dibuje decide. Lo que no vale es no saberlo.
     pub const NORMALS: u16 = 1 << 0;
+
+    /// La malla se dibuja con una textura.
+    ///
+    /// # Marca una ausencia, no una capacidad
+    ///
+    /// Los **píxeles no están**: la referencia guarda sus texturas como
+    /// `#include "…/x.rgba16.inc.c"`, y esos ficheros los genera `extract_assets.py` a partir de
+    /// una ROM base que aquí no hay. En todo el árbol hay un solo PNG y es el logo de doxygen.
+    ///
+    /// Lo que sí está es el **vínculo**: qué malla usa qué textura, de qué formato y tamaño. Sale
+    /// de ejecutar la display list, no de leerla —una lista fija la textura y **salta** a otra que
+    /// la dibuja, así que buscando en las líneas de al lado se quedan 72 texturas sin resolver—.
+    ///
+    /// Se marca para que el renderizador pueda decir «aquí falta una imagen» en vez de pintar el
+    /// color del primer vértice y que parezca geometría acabada. De las 1.494 mallas del juego,
+    /// **1.146 llevan textura**.
+    pub const TEXTURED: u16 = 1 << 1;
 }
 
 /// Firma mágica del binario de assets: "RM64BLOB".

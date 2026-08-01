@@ -42,6 +42,10 @@ pub struct CompiledMesh {
     /// Sale del bit `G_LIGHTING` del modo de geometría vigente cuando se emitieron los
     /// triángulos, no de los vértices. Ver `rm64_assets::mesh_flags::NORMALS`.
     pub normals: bool,
+    /// Con qué textura se dibuja, si la lista puso alguna.
+    ///
+    /// **Solo los metadatos.** Los píxeles no están: ver la nota del módulo.
+    pub textura: Option<TexturaActiva>,
 }
 
 impl CompiledMesh {
@@ -70,16 +74,45 @@ const CACHE: usize = 32;
 /// comando siguiente, no aborta.
 const PILA_DL: usize = 10;
 
-/// El estado del RSP que importa para reconstruir geometría.
+/// La textura que el RDP tiene puesta en un punto de la lista.
 ///
-/// Solo dos cosas: qué vértices hay cargados y si la iluminación está encendida. Todo lo demás
-/// —texturas, combinadores, modos de mezcla— decide el aspecto, no la forma.
-#[derive(Clone, Copy)]
+/// # Es estado global, como el modo de iluminacion
+///
+/// La referencia separa las dos mitades: una lista hace `gsDPSetTextureImage` y **salta** a otra
+/// que trae el `gsDPSetTileSize` y los triangulos. Buscando el tamano en las lineas de al lado se
+/// quedan sin resolver 72 de las 883 texturas del juego —entre ellas las ocho de la salpicadura
+/// de agua—, porque su tamano esta en el destino del salto.
+///
+/// Asi que se lleva en el estado que atraviesa llamadas y saltos, igual que `iluminando`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TexturaActiva {
+    /// El simbolo C de la textura, que es su identidad.
+    pub simbolo: String,
+    /// Formato: `RGBA`, `IA`, `I`, `CI`.
+    pub formato: String,
+    /// Tamano de texel: `4b`, `8b`, `16b`, `32b`.
+    pub bits: String,
+    /// Anchura en texeles, si la lista llego a declararla.
+    pub ancho: u16,
+    /// Altura en texeles.
+    pub alto: u16,
+}
+
+/// El estado del RSP y del RDP que importa para reconstruir una malla.
+///
+/// Vértices cargados, si la iluminación está encendida, y qué textura hay puesta. Los tres
+/// atraviesan llamadas y saltos porque en la máquina real son globales: una lista puede fijar la
+/// textura y **saltar** a otra que dibuja, y de hecho es lo que hace la referencia.
+///
+/// Lo que sigue fuera —combinadores, modos de mezcla— decide el aspecto y no la forma.
+#[derive(Clone)]
 struct Estado {
     /// La caché de vértices, que es global y sobrevive a las llamadas.
     cache: [Option<Vertex>; CACHE],
     /// Si `G_LIGHTING` está encendido, y por tanto los cuatro bytes del vértice son una normal.
     iluminando: bool,
+    /// La textura puesta, si hay alguna. Ver [`TexturaActiva`].
+    textura: Option<TexturaActiva>,
 }
 
 impl Default for Estado {
@@ -89,6 +122,7 @@ impl Default for Estado {
             // Apagada: es el caso mayoritario de la geometría de nivel, que va pintada con
             // color de vértice.
             iluminando: false,
+            textura: None,
         }
     }
 }
@@ -291,6 +325,7 @@ impl MeshCompiler {
         for linea in cuerpo.lines() {
             let l = linea.trim();
             Self::aplica_modo(l, estado);
+            Self::aplica_textura(l, estado);
 
             if let Some(args) = Self::llamada(l, "gsSPVertex") {
                 Self::carga_vertices(&args, arrays, &mut estado.cache);
@@ -329,7 +364,92 @@ impl MeshCompiler {
             if !malla.indices.is_empty() && estado.iluminando {
                 malla.normals = true;
             }
+
+            // La textura se anota con el mismo criterio que las normales: la que estuviera puesta
+            // cuando se emitio geometria. Se queda la **primera**, porque una malla que cambie de
+            // textura a media lista solo puede quedarse con una hasta que el blob soporte
+            // sub-rangos, y la primera es la del grueso de sus triangulos.
+            if !malla.indices.is_empty() && malla.textura.is_none() {
+                malla.textura = estado.textura.clone();
+            }
         }
+    }
+
+    /// Aplica a `estado` un cambio de estado de textura, si la línea es uno.
+    ///
+    /// Tres comandos y cada uno trae una parte:
+    ///
+    /// - `gsDPSetTextureImage(fmt, siz, _, simbolo)` dice **cuál** es la textura y en qué formato.
+    /// - `gsDPSetTileSize(_, _, _, (W-1)<<f, (H-1)<<f)` dice **cuánto mide**. Casi siempre viene
+    ///   con la resta escrita —1.392 de las 1.393 del juego—, así que se lee el número de antes;
+    ///   la que trae el valor ya calculado se deshace dividiendo por cuatro y sumando uno.
+    /// - `gsDPLoadBlock(_, _, _, W*H-1, _)` da el número de texeles, que sirve de reserva cuando
+    ///   no hay `SetTileSize`.
+    ///
+    /// De los 2.229 vínculos del juego, 2.118 son RGBA de 16 bits, 110 IA de 16 y uno IA de 8.
+    fn aplica_textura(l: &str, estado: &mut Estado) {
+        if let Some(args) = Self::llamada(l, "gsDPSetTextureImage") {
+            let p: Vec<&str> = args.split(',').map(str::trim).collect();
+            if p.len() >= 4 {
+                estado.textura = Some(TexturaActiva {
+                    simbolo: p[3].trim_end_matches(')').trim().to_string(),
+                    formato: p[0].trim_start_matches("G_IM_FMT_").to_string(),
+                    bits: p[1].trim_start_matches("G_IM_SIZ_").to_string(),
+                    ancho: 0,
+                    alto: 0,
+                });
+            }
+            return;
+        }
+
+        // Las dos que dan tamaño solo valen si ya hay una textura puesta: sin ella no hay a quién
+        // atribuírselo, y guardarlo «para la siguiente» daría el tamaño de otra.
+        let Some(t) = estado.textura.as_mut() else {
+            return;
+        };
+
+        if let Some(args) = Self::llamada(l, "gsDPSetTileSize") {
+            if let Some((w, h)) = Self::tamano_de_tile(&args) {
+                t.ancho = w;
+                t.alto = h;
+            }
+        } else if let Some(args) = Self::llamada(l, "gsDPLoadBlock") {
+            if t.ancho == 0 {
+                if let Some((w, h)) = Self::tamano_de_bloque(&args) {
+                    t.ancho = w;
+                    t.alto = h;
+                }
+            }
+        }
+    }
+
+    /// El tamaño que declara un `gsDPSetTileSize`.
+    fn tamano_de_tile(args: &str) -> Option<(u16, u16)> {
+        let p: Vec<&str> = args.split(',').map(str::trim).collect();
+        if p.len() < 5 {
+            return None;
+        }
+
+        let lee = |campo: &str| -> Option<u16> {
+            // Forma escrita: `(32 - 1) << G_TEXTURE_IMAGE_FRAC`.
+            if let Some((antes, _)) = campo.split_once('-') {
+                return antes.trim_start_matches('(').trim().parse::<u16>().ok();
+            }
+            // Forma ya calculada: `124` es `(32-1) << 2`.
+            let n = campo.trim_end_matches(')').trim().parse::<u32>().ok()?;
+            u16::try_from(n / 4 + 1).ok()
+        };
+
+        Some((lee(p[3])?, lee(p[4])?))
+    }
+
+    /// El tamaño que se deduce de un `gsDPLoadBlock(_, _, _, W * H - 1, _)`.
+    fn tamano_de_bloque(args: &str) -> Option<(u16, u16)> {
+        let p: Vec<&str> = args.split(',').map(str::trim).collect();
+        let campo = p.get(3)?;
+        let (mul, _) = campo.split_once('-')?;
+        let (a, b) = mul.split_once('*')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
     }
 
     /// Aplica a `estado` un cambio de modo de geometría, si la línea es uno.
@@ -1022,5 +1142,71 @@ const Gfx padre[] = {
             "el triángulo del padre no se pierde"
         );
         assert_eq!(mallas[0].vertices[0].pos, [5, 0, 0]);
+    }
+    /// **La textura sobrevive al salto, que es como la referencia la pone.**
+    ///
+    /// El patron real: una display list hace `gsDPSetTextureImage` y **salta** a otra que trae el
+    /// `gsDPSetTileSize` y los triangulos. Buscando el tamano en las lineas de al lado se quedan
+    /// 72 de las 883 texturas del juego sin resolver —las ocho de la salpicadura de agua entre
+    /// ellas—, porque su tamano esta al otro lado del salto.
+    #[test]
+    fn la_textura_atraviesa_el_salto() {
+        let src = r"
+static const Vtx cuadro_vtx[] = {
+    {{{  -64,    0,    0}, 0, {    0, 2016}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{   64,    0,    0}, 0, {  992, 2016}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{   64,  256,    0}, 0, {  992,    0}, {0xff, 0xff, 0xff, 0xff}}},
+};
+
+const Gfx dibuja_dl[] = {
+    gsSPClearGeometryMode(G_LIGHTING),
+    gsDPSetTileSize(0, 0, 0, (32 - 1) << G_TEXTURE_IMAGE_FRAC, (64 - 1) << G_TEXTURE_IMAGE_FRAC),
+    gsSPVertex(cuadro_vtx, 3, 0),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+
+const Gfx raiz_dl[] = {
+    gsDPSetTextureImage(G_IM_FMT_RGBA, G_IM_SIZ_16b, 1, mi_textura_0402A5C8),
+    gsSPBranchList(dibuja_dl),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        let raiz = mallas
+            .iter()
+            .find(|m| m.name == "raiz_dl")
+            .expect("la raiz produce malla");
+
+        let t = raiz
+            .textura
+            .as_ref()
+            .expect("la textura tiene que cruzar el salto");
+        assert_eq!(t.simbolo, "mi_textura_0402A5C8");
+        assert_eq!(t.formato, "RGBA");
+        assert_eq!(t.bits, "16b");
+        assert_eq!((t.ancho, t.alto), (32, 64), "el tamano esta tras el salto");
+    }
+
+    /// **Una malla sin comandos de textura no se inventa ninguna.**
+    ///
+    /// Marcar de mas seria peor que marcar de menos: el renderizador pintaria el malva de «falta
+    /// la imagen» sobre geometria que en el juego es de color plano y esta bien asi.
+    #[test]
+    fn sin_textura_no_hay_textura() {
+        let src = r"
+static const Vtx v[] = {
+    {{{ 0, 0, 0}, 0, { 0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+    {{{ 1, 0, 0}, 0, { 0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+    {{{ 0, 1, 0}, 0, { 0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+};
+
+const Gfx llano_dl[] = {
+    gsSPVertex(v, 3, 0),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        assert!(mallas[0].textura.is_none());
     }
 }

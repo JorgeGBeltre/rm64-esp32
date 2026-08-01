@@ -88,6 +88,10 @@ pub struct FrameStats {
     pub dropped: usize,
     /// Órdenes de dibujo que no se pudieron resolver por falta del blob de assets.
     pub unresolved_cmds: usize,
+    /// Mallas dibujadas que llevan textura y se han pintado sin ella.
+    ///
+    /// Es la medida de cuánto del frame está a medias. Ver `mesh_flags::TEXTURED`.
+    pub textured_meshes: usize,
     /// Píxeles escritos de verdad, sumando los doce tiles.
     pub pixels: usize,
     /// Píxeles cubiertos por algún triángulo, antes del test de profundidad.
@@ -115,6 +119,7 @@ impl FrameStats {
             clipped_near: 0,
             dropped: 0,
             unresolved_cmds: 0,
+            textured_meshes: 0,
             pixels: 0,
             pixels_covered: 0,
             tiles_touched: 0,
@@ -324,6 +329,7 @@ impl SoftwareRenderer {
         verts: &[Vertex],
         indices: &[u16],
         normales: bool,
+        texturada: bool,
         layer: rm64_assets::Layer,
     ) {
         for tri in indices.chunks_exact(3) {
@@ -331,6 +337,12 @@ impl SoftwareRenderer {
 
             let color = if normales {
                 GRIS_SIN_LUCES
+            } else if texturada {
+                // **Sin la imagen, el color del vértice miente.** En una malla texturada esos
+                // cuatro bytes son el multiplicador del combinador, y en la mayoría es blanco
+                // neutro: pintarlo daría geometría blanca de aspecto acabado donde falta el dato
+                // más grande que le queda al proyecto. Ver `mesh_flags::TEXTURED`.
+                MALVA_SIN_TEXTURA
             } else {
                 v0.map_or(0xFFFF, |v| rgb565(v.color))
             };
@@ -529,10 +541,12 @@ impl Renderer for SoftwareRenderer {
                 continue;
             };
 
-            let normales = archive
+            let banderas = archive
                 .meshes()
                 .and_then(|m| m.get(cmd.mesh.0 as usize))
-                .is_some_and(|m| m.flags & mesh_flags::NORMALS != 0);
+                .map_or(0, |m| m.flags);
+            let normales = banderas & mesh_flags::NORMALS != 0;
+            let texturada = banderas & mesh_flags::TEXTURED != 0;
 
             let modelo = Mat4(cmd.transform);
             let mvp = if cmd.flags & rm64_assets::draw_flags::BILLBOARD == 0 {
@@ -540,7 +554,10 @@ impl Renderer for SoftwareRenderer {
             } else {
                 self.mvp_billboard(&modelo)
             };
-            self.draw_mesh_coloreada(&mvp, verts, indices, normales, cmd.layer);
+            if texturada {
+                self.stats.textured_meshes += 1;
+            }
+            self.draw_mesh_coloreada(&mvp, verts, indices, normales, texturada, cmd.layer);
         }
     }
 
@@ -557,6 +574,16 @@ impl Renderer for SoftwareRenderer {
 /// Un gris medio, y deliberadamente plano: es la señal visible de que a esa geometría le
 /// faltan las luces.
 const GRIS_SIN_LUCES: u16 = rgb565([0x80, 0x80, 0x80, 0xFF]);
+
+/// Lo que se pinta cuando una malla lleva textura y la textura no está.
+///
+/// Un malva que no aparece en ninguna paleta del juego, y a propósito: **1.146 de las 1.494
+/// mallas del juego llevan imagen**, así que si esto se pareciera a un color plausible medio
+/// juego se vería «terminado» y no lo está.
+///
+/// Es la misma idea que [`GRIS_SIN_LUCES`] y por el mismo motivo: la ausencia de un dato se
+/// enseña, no se disimula.
+const MALVA_SIN_TEXTURA: u16 = rgb565([0xC0, 0x40, 0xC0, 0xFF]);
 
 /// Empaqueta un color de vértice a RGB565, que es el formato del panel.
 ///
