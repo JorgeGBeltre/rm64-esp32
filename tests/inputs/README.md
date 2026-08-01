@@ -53,28 +53,43 @@ Los números de abajo están **medidos sobre los traces grabados**, no supuestos
 | `edge` | 700 | `bob` | 5 720 u | baja de `y=1200` a `y=0` cayéndose por el borde |
 | `slide` | 750 | `tobogan` | 12 562 u | **222 alturas de suelo distintas, v=49,2** contra 33 andando |
 | `wallkick` | 696 | `castillo` | 734 u | 696 frames contra pared: casi no avanza, y eso *es* la prueba |
-| `water` | 728 | `agua` | 5 272 u | el fondo del mar de JRB — **pero no el nado**, ver abajo |
+| `water` | 728 | `agua` | 5 990 u | **728 frames nadando**: 621 de braza, 322 alturas de suelo |
 | `enemies` | 722 | `enemigos` | 3 996 u | lo mismo que `walk` con tres enemigos, 10 acciones |
 
-### `water` todavía no ejercita el agua, y conviene decirlo
+### `water` sí ejercita el agua, desde que existe la transición
 
 Mario aparece en el fondo de Jolly Roger Bay, a `y=-5221`, con la superficie del agua a
-`y=1024`: seis mil unidades sumergido. Y **camina**. En los 728 frames no aparece ni uno solo del
-grupo de acciones sumergidas.
+`y=1024`. Antes **caminaba** por el lecho: en los 728 frames no había ni uno del grupo de
+acciones sumergidas. Ahora son los 728, con 621 de braza.
 
-La causa está localizada. La referencia marca `INPUT_IN_WATER` en `update_mario_geometry_inputs`
-(`game/mario.c:1358`) y cada despachador de grupo lo consulta nada más entrar, para llamar a
-`set_water_plunge_action`: `mario_actions_stationary.c:1158`, `_moving.c:2029`, `_object.c:484`,
-`_cutscene.c:2749`. RM64 tiene el nado implementado y tiene `set_water_plunge_action`, pero solo
-lo dispara desde dos acciones concretas; faltan el flag y la comprobación en los despachadores.
+Faltaban tres cosas y ninguna era la que parecía:
 
-Lo que sí se arregló de paso es el prerrequisito: el nivel del agua **se recalcula cada frame**,
-en `MarioState::refresh_floor`, que es donde la referencia lo hace. Antes se fijaba solo al
-aparecer, así que Mario se quedaba con el nivel del agua del punto por donde entró al área
-durante el resto de la partida.
+1. **El nivel del agua no se recalculaba.** Se fijaba solo al aparecer, así que Mario arrastraba
+   el valor del punto por donde entró al área durante el resto de la partida. La referencia lo
+   recalcula cada frame en `update_mario_geometry_inputs` (`game/mario.c:1334`), y ahí está ahora.
 
-El trace se graba igual, y no es inútil: describe la geometría real de JRB y **es el que cazará
-el cambio** el día que la transición exista, porque entonces divergirá entero.
+2. **La transición no estaba, y no está donde el nombre sugiere.** `INPUT_IN_WATER` no la hace:
+   sus cuatro únicos lectores son líneas de `particleFlags` al final de los despachadores de
+   grupo. Lo que zambulle es la **primera comprobación de las cancelaciones comunes de cada
+   grupo** — `if (m->pos[1] < m->waterLevel - 100) return set_water_plunge_action(m);` —, idéntica
+   en `check_common_stationary_cancels`, `_moving_`, `_airborne_`, `_object_` y `_automatic_`.
+   El grupo de escena **no** la tiene: sus dos acciones de aparición miran el agua por su cuenta.
+
+3. **La zambullida no terminaba nunca.** `ACT_WATER_PLUNGE` estaba definida como constante y no
+   la resolvía nadie, así que una vez implementada la transición Mario se quedaba en ella los 728
+   frames, quieto. `act_water_plunge` sale por tres caminos —tocar fondo, dejar de bajar rápido, o
+   agotar veinte frames— y a tres destinos según se entre de cabeza, con gorra metálica o de
+   ninguna de las dos formas.
+
+Los dos umbrales son distintos y a propósito: la bandera de «mojado» se enciende a **diez**
+unidades bajo la superficie y la zambullida se dispara a **cien**. Entre las dos hay una franja
+de noventa unidades donde Mario está dentro del agua y todavía no nada.
+
+Un detalle que parece un fallo y no lo es: Mario se teletransporta del lecho (`y=-5221`) a justo
+bajo la superficie (`y=924`) en el primer frame. Es el original: `set_water_plunge_action` asigna
+`pos[1] = waterLevel - 100` sin condiciones, y el punto de aparición de JRB entra en `ACT_IDLE`
+—lo elige `set_mario_initial_action` por el tipo de aparición— así que la cancelación del grupo
+estacionario lo zambulle en el frame cero.
 
 ## Cómo se comparan
 

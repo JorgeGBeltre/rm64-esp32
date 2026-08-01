@@ -41,6 +41,25 @@ pub mod input_flags {
     /// el flanco apunta el encadenado de la brazada y el mantenido decide si se sigue
     /// pataleando.
     pub const A_DOWN: u16 = 0x0080;
+    /// Mario está por debajo de la superficie del agua.
+    ///
+    /// # Con el umbral de diez, no el de cien
+    ///
+    /// Se enciende a diez unidades bajo la superficie; la zambullida se dispara a **cien**. Son
+    /// dos umbrales distintos a propósito: hay una franja de noventa unidades justo bajo la
+    /// superficie donde Mario está mojado pero todavía no nada.
+    ///
+    /// # Lo que la referencia hace con esto es solo pintar
+    ///
+    /// Sus cuatro únicos lectores son las líneas de `particleFlags` que cierran los
+    /// despachadores de grupo, y RM64 no tiene partículas. Se define igual por dos razones: el
+    /// mapa de bits de este módulo es **el de la referencia**, valor a valor, y dejar el `0x0200`
+    /// libre invita a que alguien le asigne otra cosa; y quien implemente las partículas lo
+    /// encuentra puesto en el sitio correcto en vez de tener que averiguar cuál era.
+    ///
+    /// **La transición a nado no sale de aquí**, aunque el nombre lo sugiera: la hace la primera
+    /// comprobación de las cancelaciones de cada grupo. Ver `MarioState::check_water_plunge`.
+    pub const IN_WATER: u16 = 0x0200;
     /// Algo ha pisoteado a Mario.
     pub const STOMPED: u16 = 0x0400;
     /// B se acaba de pulsar.
