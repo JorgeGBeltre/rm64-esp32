@@ -24,7 +24,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rm64_assets::Vertex;
 
@@ -61,6 +61,37 @@ impl CompiledMesh {
 /// el doble de sitio eso se manifiesta como un hueco vacío —triángulo descartado— en vez de
 /// como un vértice de otra tanda leído por error.
 const CACHE: usize = 32;
+
+/// Profundidad de la pila de display lists del microcódigo.
+///
+/// Diez niveles (`displayListStack` son 42 bytes y el tope está en el desplazamiento 36). La
+/// profundidad real de los datos de la referencia es tres, así que esto no se alcanza nunca —
+/// pero el comportamiento al pasarse importa: el RSP **descarta la llamada** y sigue con el
+/// comando siguiente, no aborta.
+const PILA_DL: usize = 10;
+
+/// El estado del RSP que importa para reconstruir geometría.
+///
+/// Solo dos cosas: qué vértices hay cargados y si la iluminación está encendida. Todo lo demás
+/// —texturas, combinadores, modos de mezcla— decide el aspecto, no la forma.
+#[derive(Clone, Copy)]
+struct Estado {
+    /// La caché de vértices, que es global y sobrevive a las llamadas.
+    cache: [Option<Vertex>; CACHE],
+    /// Si `G_LIGHTING` está encendido, y por tanto los cuatro bytes del vértice son una normal.
+    iluminando: bool,
+}
+
+impl Default for Estado {
+    fn default() -> Self {
+        Self {
+            cache: [None; CACHE],
+            // Apagada: es el caso mayoritario de la geometría de nivel, que va pintada con
+            // color de vértice.
+            iluminando: false,
+        }
+    }
+}
 
 /// Compilador de display lists a mallas.
 pub struct MeshCompiler;
@@ -116,95 +147,190 @@ impl MeshCompiler {
         fuera
     }
 
-    /// Recorre cada `Gfx[]` simulando la caché de vértices.
+    /// Compila una malla por cada raíz, ejecutando las llamadas anidadas en su sitio.
+    ///
+    /// # Una malla por raíz, y no una por display list
+    ///
+    /// La tentación es compilar cada `Gfx[]` por separado y quedarse con una malla por lista:
+    /// sale más ordenado y no duplica nada. **Y es incorrecto**, por dos motivos que solo se
+    /// ven leyendo el microcódigo:
+    ///
+    /// 1. Hay 34 display lists que emiten triángulos **sin cargar ni un vértice**: dibujan con
+    ///    los que dejó cargados quien las llamó. Como se las llama desde 64 sitios distintos,
+    ///    la misma lista produce geometría distinta según el padre. Compilarla una vez y
+    ///    reutilizar el resultado se inventa un modelo y pierde los otros.
+    /// 2. Y al revés: hay padres que llaman a una hija **para que cargue vértices** y dibujan
+    ///    con ellos al volver. Compilando el padre sin ejecutar la llamada, esos triángulos
+    ///    apuntan a una caché vacía y se descartan.
+    ///
+    /// Las dos cosas tienen la misma causa: en el RSP no hay nada que se guarde ni se restaure
+    /// —la pila de display lists solo lleva la dirección de retorno—, así que una lista solo
+    /// significa algo dentro del recorrido que la alcanza.
+    ///
+    /// El precio es duplicar la geometría de las listas compartidas. Se paga: es lo que el
+    /// hardware hace, y una geometría duplicada se ve rara solo en el tamaño del blob, mientras
+    /// que una perdida se ve como un agujero en el mundo.
     fn parse_display_lists(src: &str, arrays: &HashMap<String, Vec<Vertex>>) -> Vec<CompiledMesh> {
+        let listas = Self::cuerpos_de_listas(src);
+        let mapa: HashMap<&str, &str> = listas.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+        let llamadas = Self::destinos_llamados(&listas);
+
         let mut fuera = Vec::new();
 
-        for (inicio, _) in src.match_indices("Gfx ") {
-            let resto = &src[inicio..];
-            let Some(nombre) = Self::nombre_de_array(resto, "Gfx ") else {
+        // En orden de definición: es lo que decide el índice de cada malla en el blob, y dos
+        // ejecuciones del extractor tienen que dar el mismo fichero byte a byte.
+        for (nombre, _) in &listas {
+            if llamadas.contains(nombre) {
                 continue;
-            };
-            let Some(cuerpo) = Self::cuerpo_del_array(resto) else {
-                continue;
-            };
+            }
 
-            if let Some(m) = Self::compila_display_list(&nombre, cuerpo, arrays) {
-                fuera.push(m);
+            let mut estado = Estado::default();
+            let mut malla = CompiledMesh {
+                name: nombre.clone(),
+                ..CompiledMesh::default()
+            };
+            let mut vistos: HashMap<[u8; 16], u16> = HashMap::new();
+
+            Self::recorre(
+                nombre,
+                &mapa,
+                arrays,
+                &mut estado,
+                &mut malla,
+                &mut vistos,
+                0,
+            );
+
+            if !malla.indices.is_empty() {
+                fuera.push(malla);
             }
         }
 
         fuera
     }
 
-    /// El intérprete propiamente dicho.
-    fn compila_display_list(
-        nombre: &str,
-        cuerpo: &str,
-        arrays: &HashMap<String, Vec<Vertex>>,
-    ) -> Option<CompiledMesh> {
-        let mut cache: [Option<Vertex>; CACHE] = [None; CACHE];
-        let mut malla = CompiledMesh {
-            name: nombre.to_string(),
-            ..CompiledMesh::default()
-        };
-        // Mapa de vértice a índice, para no repetir: una malla típica reutiliza cada vértice
-        // en varios triángulos, y sin esto el blob crecería por tres.
-        let mut vistos: HashMap<[u8; 16], u16> = HashMap::new();
+    /// Todos los `Gfx[]` del fichero con su cuerpo, en orden de definición.
+    fn cuerpos_de_listas(src: &str) -> Vec<(String, &str)> {
+        let mut fuera = Vec::new();
 
-        // El bit de iluminación vigente. Empieza apagado: una display list que no lo toque
-        // dibuja con color de vértice, que es el caso mayoritario en la geometría de nivel.
-        let mut iluminando = false;
+        for (inicio, _) in src.match_indices("Gfx ") {
+            let resto = &src[inicio..];
+            let (Some(nombre), Some(cuerpo)) = (
+                Self::nombre_de_array(resto, "Gfx "),
+                Self::cuerpo_del_array(resto),
+            ) else {
+                continue;
+            };
+            fuera.push((nombre, cuerpo));
+        }
 
-        for linea in cuerpo.lines() {
-            let l = linea.trim();
+        fuera
+    }
 
-            // El modo de geometría decide qué SIGNIFICAN los cuatro bytes de color, así que hay
-            // que seguirlo aunque no cambie ni un vértice.
-            if l.starts_with("gsSPSetGeometryMode") && l.contains("G_LIGHTING") {
-                iluminando = true;
-            } else if l.starts_with("gsSPClearGeometryMode") && l.contains("G_LIGHTING") {
-                iluminando = false;
-            } else if let Some(args) = Self::llamada(l, "gsSPGeometryMode") {
-                // La forma de dos argumentos: primero lo que apaga, después lo que enciende.
-                if let Some((apaga, enciende)) = args.split_once(',') {
-                    if apaga.contains("G_LIGHTING") {
-                        iluminando = false;
-                    }
-                    if enciende.contains("G_LIGHTING") {
-                        iluminando = true;
+    /// Los nombres a los que llama alguna lista.
+    fn destinos_llamados(listas: &[(String, &str)]) -> HashSet<String> {
+        let mut fuera = HashSet::new();
+
+        for (_, cuerpo) in listas {
+            for l in cuerpo.lines() {
+                let l = l.trim();
+                for m in ["gsSPDisplayList", "gsSPBranchList"] {
+                    if let Some(args) = Self::llamada(l, m) {
+                        fuera.insert(Self::array_y_desplazamiento(&args).0);
                     }
                 }
             }
+        }
+
+        fuera
+    }
+
+    /// Ejecuta una display list, siguiendo sus llamadas y acumulando en la misma malla.
+    ///
+    /// # Nada se guarda y nada se restaura
+    ///
+    /// El estado —caché de vértices e iluminación— se pasa por referencia y sobrevive en las
+    /// dos direcciones: lo que cambie una hija se lo queda el padre. La pila del RSP solo
+    /// guarda la dirección de retorno; no hay copia de estado en ningún sitio.
+    fn recorre(
+        nombre: &str,
+        listas: &HashMap<&str, &str>,
+        arrays: &HashMap<String, Vec<Vertex>>,
+        estado: &mut Estado,
+        malla: &mut CompiledMesh,
+        vistos: &mut HashMap<[u8; 16], u16>,
+        hondura: usize,
+    ) {
+        let Some(cuerpo) = listas.get(nombre).copied() else {
+            return;
+        };
+
+        for linea in cuerpo.lines() {
+            let l = linea.trim();
+            Self::aplica_modo(l, estado);
 
             if let Some(args) = Self::llamada(l, "gsSPVertex") {
-                Self::carga_vertices(&args, arrays, &mut cache);
+                Self::carga_vertices(&args, arrays, &mut estado.cache);
             } else if let Some(args) = Self::llamada(l, "gsSP2Triangles") {
                 let n = Self::enteros(&args);
                 if n.len() >= 8 {
-                    Self::emite(&cache, &mut malla, &mut vistos, n[0], n[1], n[2]);
-                    Self::emite(&cache, &mut malla, &mut vistos, n[4], n[5], n[6]);
+                    Self::emite(&estado.cache, malla, vistos, n[0], n[1], n[2]);
+                    Self::emite(&estado.cache, malla, vistos, n[4], n[5], n[6]);
                 }
             } else if let Some(args) = Self::llamada(l, "gsSP1Triangle") {
                 let n = Self::enteros(&args);
                 if n.len() >= 3 {
-                    Self::emite(&cache, &mut malla, &mut vistos, n[0], n[1], n[2]);
+                    Self::emite(&estado.cache, malla, vistos, n[0], n[1], n[2]);
+                }
+            } else if let Some(args) = Self::llamada(l, "gsSPBranchList") {
+                // Salto sin retorno: lo que venga detrás en esta lista es inalcanzable.
+                let destino = Self::array_y_desplazamiento(&args).0;
+                if hondura < PILA_DL {
+                    Self::recorre(&destino, listas, arrays, estado, malla, vistos, hondura + 1);
+                }
+                return;
+            } else if let Some(args) = Self::llamada(l, "gsSPDisplayList") {
+                // **Pasada la pila, el RSP DESCARTA la llamada y sigue con el comando
+                // siguiente** — no aborta ni salta. Se replica: es la diferencia entre perder
+                // una rama y perder el resto del modelo.
+                if hondura < PILA_DL {
+                    let destino = Self::array_y_desplazamiento(&args).0;
+                    Self::recorre(&destino, listas, arrays, estado, malla, vistos, hondura + 1);
                 }
             }
             // Todo lo demás cambia estado de render, no geometría. Se ignora a propósito.
 
-            // Se anota en cuanto se emite algo: si la lista mezclara tramos iluminados y sin
-            // iluminar —no se ha visto, pero nada lo impide— la malla queda marcada como
-            // iluminada, que es el lado seguro: se pinta neutra en vez de con basura.
-            if !malla.indices.is_empty() && iluminando {
+            // Se marca en cuanto hay algo emitido con la luz encendida. Una malla que mezcle
+            // tramos iluminados y sin iluminar queda marcada, que es el lado seguro: sale gris
+            // en vez de con basura.
+            if !malla.indices.is_empty() && estado.iluminando {
                 malla.normals = true;
             }
         }
+    }
 
-        if malla.indices.is_empty() {
-            None
-        } else {
-            Some(malla)
+    /// Aplica a `estado` un cambio de modo de geometría, si la línea es uno.
+    ///
+    /// Hay tres formas de tocar el mismo bit y las tres aparecen en la referencia. Mirar solo
+    /// por prefijo confundiría `gsSPGeometryMode` con `gsSPSetGeometryMode`.
+    fn aplica_modo(l: &str, estado: &mut Estado) {
+        if let Some(args) = Self::llamada(l, "gsSPGeometryMode") {
+            // La forma de dos argumentos: primero lo que apaga, después lo que enciende.
+            if let Some((apaga, enciende)) = args.split_once(',') {
+                if apaga.contains("G_LIGHTING") {
+                    estado.iluminando = false;
+                }
+                if enciende.contains("G_LIGHTING") {
+                    estado.iluminando = true;
+                }
+            }
+        } else if Self::llamada(l, "gsSPSetGeometryMode").is_some_and(|a| a.contains("G_LIGHTING"))
+        {
+            estado.iluminando = true;
+        } else if Self::llamada(l, "gsSPClearGeometryMode")
+            .is_some_and(|a| a.contains("G_LIGHTING"))
+        {
+            estado.iluminando = false;
         }
     }
 
@@ -601,5 +727,277 @@ const Gfx dl[] = {
 };
 ";
         assert!(MeshCompiler::parse_content(src)[0].normals);
+    }
+
+    /// **Una hija hereda la iluminación que le puso su padre.**
+    ///
+    /// Es el fallo que motivó todo esto: compilando cada lista por su cuenta, la hija se
+    /// compilaba sin saber que sus cuatro bytes de color eran en realidad una normal.
+    #[test]
+    fn la_hija_hereda_la_iluminacion_del_padre() {
+        let src = r"
+static const Vtx v[] = {
+    {{{ 0, 0, 0}, 0, {0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+    {{{ 1, 0, 0}, 0, {0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+    {{{ 0, 1, 0}, 0, {0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+};
+const Gfx hija[] = {
+    gsSPVertex(v, 3, 0),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+const Gfx padre[] = {
+    gsSPSetGeometryMode(G_LIGHTING),
+    gsSPDisplayList(hija),
+    gsSPEndDisplayList(),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        assert_eq!(mallas.len(), 1, "una malla, la del recorrido desde la raíz");
+        assert_eq!(
+            mallas[0].name, "padre",
+            "la malla lleva el nombre de la raíz"
+        );
+        assert_eq!(
+            mallas[0].triangles(),
+            1,
+            "y los triángulos de la hija dentro"
+        );
+        assert!(
+            mallas[0].normals,
+            "la iluminación la puso el padre, y la hija dibuja con ella"
+        );
+    }
+
+    /// **Una hija dibuja con los vértices que cargó su padre.**
+    ///
+    /// La caché del RSP es global: no se vacía al llamar. Compilando la hija aislada, sus
+    /// triángulos apuntaban a huecos vacíos y se descartaban en silencio — que es exactamente
+    /// lo que estaba pasando con veintidós triángulos del juego.
+    #[test]
+    fn la_hija_usa_los_vertices_del_padre() {
+        let src = r"
+static const Vtx v[] = {
+    {{{ 7, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 8, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 9, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+};
+const Gfx hija[] = {
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+const Gfx padre[] = {
+    gsSPVertex(v, 3, 0),
+    gsSPDisplayList(hija),
+    gsSPEndDisplayList(),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        assert_eq!(mallas.len(), 1);
+        assert_eq!(mallas[0].triangles(), 1, "el triángulo no se pierde");
+        assert_eq!(mallas[0].vertices[0].pos, [7, 0, 0]);
+    }
+
+    /// **El estado que cambia una hija le queda cambiado al padre.**
+    ///
+    /// El RSP no tiene pila de estado de render. Restaurarlo al volver sería «más limpio» y
+    /// daría otro resultado.
+    #[test]
+    fn el_estado_de_la_hija_se_le_queda_al_padre() {
+        let src = r"
+static const Vtx v[] = {
+    {{{ 0, 0, 0}, 0, {0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+    {{{ 1, 0, 0}, 0, {0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+    {{{ 0, 1, 0}, 0, {0, 0}, {0x11, 0x22, 0x33, 0xff}}},
+};
+const Gfx enciende[] = {
+    gsSPSetGeometryMode(G_LIGHTING),
+    gsSPEndDisplayList(),
+};
+const Gfx despues[] = {
+    gsSPVertex(v, 3, 0),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+const Gfx padre[] = {
+    gsSPDisplayList(enciende),
+    gsSPDisplayList(despues),
+    gsSPEndDisplayList(),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        assert_eq!(mallas.len(), 1);
+        assert!(
+            mallas[0].normals,
+            "la primera hija dejó la luz encendida para la segunda"
+        );
+    }
+
+    /// **`gsSPBranchList` no vuelve: lo que hay detrás es inalcanzable.**
+    #[test]
+    fn un_salto_sin_retorno_no_ejecuta_lo_de_detras() {
+        let src = r"
+static const Vtx v[] = {
+    {{{ 0, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 1, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 0, 1, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+};
+const Gfx destino[] = {
+    gsSPVertex(v, 3, 0),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+const Gfx raiz[] = {
+    gsSPVertex(v, 3, 0),
+    gsSPBranchList(destino),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        assert_eq!(mallas.len(), 1);
+        assert_eq!(mallas[0].name, "raiz");
+        assert_eq!(
+            mallas[0].triangles(),
+            1,
+            "solo el del destino: el de detrás del salto es inalcanzable"
+        );
+    }
+
+    /// **Un ciclo entre display lists no cuelga el extractor.**
+    ///
+    /// La referencia no tiene ninguno, pero un fichero mal parseado sí podría producirlo, y
+    /// desbordar la pila es un fallo peor que dejarse una rama.
+    #[test]
+    fn un_ciclo_no_cuelga() {
+        let src = r"
+const Gfx a[] = {
+    gsSPDisplayList(b),
+    gsSPEndDisplayList(),
+};
+const Gfx b[] = {
+    gsSPDisplayList(a),
+    gsSPEndDisplayList(),
+};
+";
+        assert!(MeshCompiler::parse_content(src).is_empty());
+    }
+
+    /// **Una lista llamada desde dos sitios se ejecuta en los dos, y eso duplica geometría.**
+    ///
+    /// # Es lo correcto, aunque parezca desperdicio
+    ///
+    /// La versión anterior de este compilador emitía una sola malla por lista compartida, que
+    /// es más pequeño y está mal: hay 34 display lists en la referencia que dibujan **con los
+    /// vértices que dejó cargados quien las llamó**, y se las llama desde 64 sitios. La misma
+    /// lista produce geometría distinta según el padre, así que compartir el resultado se
+    /// inventa un modelo y pierde los demás.
+    ///
+    /// El microcódigo no deja lugar a dudas: la pila de display lists guarda la dirección de
+    /// retorno y nada más.
+    #[test]
+    fn una_lista_compartida_se_ejecuta_en_cada_llamante() {
+        let src = r"
+static const Vtx v[] = {
+    {{{ 0, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 1, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 0, 1, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+};
+const Gfx compartida[] = {
+    gsSPVertex(v, 3, 0),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+const Gfx uno[] = {
+    gsSPDisplayList(compartida),
+    gsSPEndDisplayList(),
+};
+const Gfx otro[] = {
+    gsSPDisplayList(compartida),
+    gsSPEndDisplayList(),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        assert_eq!(mallas.len(), 2, "una malla por raíz");
+        assert_eq!(mallas[0].name, "uno");
+        assert_eq!(mallas[1].name, "otro");
+        assert_eq!(mallas[0].triangles(), 1);
+        assert_eq!(mallas[1].triangles(), 1);
+    }
+
+    /// **Una lista sin vértices propios dibuja con los del padre, y da resultados distintos.**
+    ///
+    /// Es el caso que tumbó el diseño anterior: la misma display list llamada desde dos padres
+    /// que cargaron vértices distintos produce dos geometrías distintas. Compilarla una vez y
+    /// reutilizar el resultado daba una de las dos y perdía la otra.
+    #[test]
+    fn la_misma_lista_da_geometria_distinta_segun_el_padre() {
+        let src = r"
+static const Vtx a[] = {
+    {{{ 10, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 11, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 12, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+};
+static const Vtx b[] = {
+    {{{ 20, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 21, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 22, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+};
+const Gfx dibuja[] = {
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+const Gfx con_a[] = {
+    gsSPVertex(a, 3, 0),
+    gsSPDisplayList(dibuja),
+    gsSPEndDisplayList(),
+};
+const Gfx con_b[] = {
+    gsSPVertex(b, 3, 0),
+    gsSPDisplayList(dibuja),
+    gsSPEndDisplayList(),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        assert_eq!(mallas.len(), 2);
+        assert_eq!(mallas[0].vertices[0].pos, [10, 0, 0]);
+        assert_eq!(
+            mallas[1].vertices[0].pos,
+            [20, 0, 0],
+            "no es la misma malla"
+        );
+    }
+
+    /// **Un padre dibuja con los vértices que cargó su hija.**
+    ///
+    /// El caso inverso, y también real: `actors/door/model.inc.c` llama a una hija cuyo único
+    /// cometido es cargar vértices, y dibuja con ellos al volver. Sin ejecutar la llamada, esos
+    /// triángulos apuntan a una caché vacía y se pierden.
+    #[test]
+    fn el_padre_dibuja_con_los_vertices_de_la_hija() {
+        let src = r"
+static const Vtx v[] = {
+    {{{ 5, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 6, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+    {{{ 7, 0, 0}, 0, {0, 0}, {0xff, 0xff, 0xff, 0xff}}},
+};
+const Gfx carga[] = {
+    gsSPVertex(v, 3, 0),
+    gsSPEndDisplayList(),
+};
+const Gfx padre[] = {
+    gsSPDisplayList(carga),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        assert_eq!(mallas.len(), 1);
+        assert_eq!(
+            mallas[0].triangles(),
+            1,
+            "el triángulo del padre no se pierde"
+        );
+        assert_eq!(mallas[0].vertices[0].pos, [5, 0, 0]);
     }
 }
