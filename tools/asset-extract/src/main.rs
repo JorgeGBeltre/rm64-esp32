@@ -17,6 +17,7 @@ mod col_compiler;
 mod geo_compiler;
 mod level_compiler;
 mod mesh_compiler;
+mod spawn_compiler;
 
 use bhv_compiler::BehaviorCompiler;
 use blob_writer::BlobWriter;
@@ -24,7 +25,7 @@ use col_compiler::CollisionCompiler;
 use geo_compiler::{GeoCompiler, Modelo};
 use level_compiler::LevelCompiler;
 use mesh_compiler::MeshCompiler;
-use rm64_assets::{AreaHeader, MeshHeader, ModelHeader, ModelPart, MODEL_LEVEL_GLOBAL};
+use rm64_assets::{AreaHeader, MeshHeader, ModelHeader, ModelPart, Spawn, MODEL_LEVEL_GLOBAL};
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -121,6 +122,10 @@ fn main() {
         piezas.len()
     );
 
+    // Y quién aparece en cada área.
+    let spawns = recoge_spawns(decomp_path, &ids_de_modelo(decomp_path));
+    println!("  [M14] Apariciones de objeto: {}.", spawns.len());
+
     let surfaces = Vec::new();
     match BlobWriter::write_archive(
         &out_bin,
@@ -131,6 +136,7 @@ fn main() {
         &tabla,
         &piezas,
         &tabla_areas,
+        &spawns,
     ) {
         Ok(()) => {
             let bytes = std::fs::metadata(&out_bin).map(|m| m.len()).unwrap_or(0);
@@ -628,7 +634,7 @@ fn recoge_declaraciones_de_area(dir: &Path, nivel: u8, fuera: &mut Vec<(u8, u8, 
 }
 
 /// Quita los comentarios de bloque de un trozo de argumentos.
-fn sin_comentarios(s: &str) -> String {
+pub(crate) fn sin_comentarios(s: &str) -> String {
     let mut fuera = String::with_capacity(s.len());
     let mut resto = s;
 
@@ -684,4 +690,94 @@ fn cuenta_resolucion(
     }
 
     (ok, mal)
+}
+
+/// Los `MODEL_*` con su valor.
+fn ids_de_modelo(decomp: &Path) -> std::collections::HashMap<String, u16> {
+    std::fs::read_to_string(decomp.join("include/model_ids.h"))
+        .map(|s| GeoCompiler::parse_model_ids(&s))
+        .unwrap_or_default()
+}
+
+/// De comportamiento de la referencia al número de `BehaviorType` del motor.
+///
+/// Solo se reconocen los siete que el motor sabe simular. **El resto entra como estático**, que
+/// significa que se dibuja donde debe y no se mueve. Devolver «no lo conozco» y descartarlo
+/// dejaría los mundos vacíos, que es peor de todas las maneras.
+fn comportamiento_a_numero(nombre: &str) -> u8 {
+    // El orden es el de `BehaviorType`: Static, Coin, Star, Goomba, Bobomb, MovingPlatform,
+    // Door. Los números no se pueden reasignar sin tocar el motor.
+    match nombre {
+        "bhvYellowCoin" | "bhvCoinFormation" | "bhvSingleCoinGetsSpawned" => 1,
+        "bhvStar" | "bhvStarSpawnCoordinates" | "bhvHiddenRedCoinStar" => 2,
+        "bhvGoomba" | "bhvGoombaTripletSpawner" => 3,
+        "bhvBobomb" | "bhvBobombBuddy" => 4,
+        "bhvDoor" | "bhvStarDoor" => 6,
+        _ => 0,
+    }
+}
+
+/// Recorre los scripts de nivel juntando las apariciones de objeto.
+fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) -> Vec<Spawn> {
+    let mut fuera = Vec::new();
+    junta_spawns(&decomp.join("levels"), MODEL_LEVEL_GLOBAL, ids, &mut fuera);
+
+    // Ordenada por (nivel, área) para que dos ejecuciones den el mismo blob y para que quien
+    // filtre por área recorra posiciones contiguas.
+    fuera.sort_by_key(|s| (s.level, s.area));
+    fuera
+}
+
+/// La parte recursiva.
+fn junta_spawns(
+    dir: &Path,
+    nivel: u8,
+    ids: &std::collections::HashMap<String, u16>,
+    fuera: &mut Vec<Spawn>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let hijo = if nivel == MODEL_LEVEL_GLOBAL {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map_or(MODEL_LEVEL_GLOBAL, nivel_por_carpeta)
+            } else {
+                nivel
+            };
+            junta_spawns(&path, hijo, ids, fuera);
+            continue;
+        }
+
+        // Un objeto sin nivel conocido no se puede colocar en ninguna parte.
+        if nivel == MODEL_LEVEL_GLOBAL {
+            continue;
+        }
+        let Ok(contenido) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !contenido.contains("OBJECT(") && !contenido.contains("OBJECT_WITH_ACTS(") {
+            continue;
+        }
+
+        for (area, objetos) in spawn_compiler::SpawnCompiler::parse_content(&contenido) {
+            for o in objetos {
+                fuera.push(Spawn {
+                    level: nivel,
+                    area,
+                    model: ids.get(&o.modelo).copied().unwrap_or(0) as u8,
+                    behavior: comportamiento_a_numero(&o.comportamiento),
+                    pos: o.pos,
+                    yaw: o.yaw,
+                    param: 0,
+                    acts: o.actos,
+                    _pad: 0,
+                });
+            }
+        }
+    }
 }
