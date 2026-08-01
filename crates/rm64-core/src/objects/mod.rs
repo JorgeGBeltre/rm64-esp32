@@ -442,11 +442,25 @@ impl ObjectPool {
     pub fn spawn(&mut self, pos: Vec3f, behavior: BehaviorType) -> Option<ObjectId> {
         for (idx, obj) in self.objects.iter_mut().enumerate() {
             if !obj.active {
-                obj.pos = pos;
-                obj.vel = Vec3f::ZERO;
-                obj.behavior = behavior;
-                obj.model = behavior.modelo_por_defecto();
-                obj.active = true;
+                // **La ranura se limpia entera, no se rellenan cuatro campos.**
+                //
+                // Antes esto escribía posición, velocidad, comportamiento y modelo, y dejaba el
+                // resto como lo hubiera dejado el objeto anterior. El despacho de `step` va por
+                // `state`, no por `behavior`, así que una ranura liberada por un Bob-omb que
+                // estalló conservaba su `ObjectState::Bobomb` con la mecha a medias: el objeto
+                // nuevo ejecutaba `step_bobomb` y volvía a estallar.
+                //
+                // Hoy no se nota porque en producción solo se llama al entrar en un área, sobre
+                // un pool recién hecho. En cuanto algo recicle ranuras de verdad —una partícula
+                // vive unos pocos frames y muere— se nota el primer segundo.
+                *obj = GameObject {
+                    pos,
+                    behavior,
+                    model: behavior.modelo_por_defecto(),
+                    active: true,
+                    home: pos,
+                    ..GameObject::default()
+                };
                 self.active_count += 1;
                 return Some(ObjectId(idx as u16));
             }
@@ -1298,5 +1312,40 @@ mod tests {
             &mario(Vec3f::ZERO),
             &goomba(Vec3f::new(108.0, 0.0, 0.0))
         ));
+    }
+    /// **Una ranura reciclada no hereda el estado del objeto anterior.**
+    ///
+    /// `step` despacha por `state` y no por `behavior`, así que una ranura liberada por un
+    /// Bob-omb que estalló conservaba su `ObjectState::Bobomb` con la mecha a medias: el objeto
+    /// siguiente ejecutaba `step_bobomb` y volvía a estallar. No se notaba porque en producción
+    /// solo se llamaba a `spawn` al entrar en un área, sobre un pool recién hecho.
+    #[test]
+    fn una_ranura_reciclada_no_hereda_nada() {
+        let mut pool = ObjectPool::new();
+
+        let id = pool
+            .spawn(Vec3f::new(100.0, 0.0, 100.0), BehaviorType::Bobomb)
+            .expect("cabe");
+        // Se le mete estado y velocidad, como haría su comportamiento.
+        let obj = &mut pool.objects[id.0 as usize];
+        obj.vel = Vec3f::new(9.0, 9.0, 9.0);
+        obj.forward_vel = 40.0;
+        obj.active = false;
+
+        // Y la ranura se reutiliza para otra cosa.
+        let nuevo = pool
+            .spawn(Vec3f::new(-50.0, 0.0, -50.0), BehaviorType::Coin)
+            .expect("cabe");
+        assert_eq!(nuevo, id, "es la misma ranura");
+
+        let obj = &pool.objects[nuevo.0 as usize];
+        assert_eq!(obj.behavior, BehaviorType::Coin);
+        assert_eq!(obj.vel, Vec3f::ZERO, "sin la velocidad del anterior");
+        assert_eq!(obj.forward_vel, 0.0, "ni su avance");
+        assert!(
+            matches!(obj.state, ObjectState::None),
+            "ni su estado: era {:?}",
+            obj.state
+        );
     }
 }
