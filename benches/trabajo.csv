@@ -1,0 +1,3 @@
+commit,fecha,escena,frames,tris_mediana,tris_p99,px_cubiertos_mediana,px_cubiertos_p99,px_escritos_mediana,px_escritos_p99,overdraw_p99,peor_tile_p99,ms_mediana,ms_p99
+78db811,2026-07-31,muro_denso,300,72,72,55861,72017,30537,56817,2.431,13558,0.344,0.623
+78db811,2026-07-31,muro_ligero,300,12,12,10069,17158,10069,17157,1.000,5306,0.058,0.095

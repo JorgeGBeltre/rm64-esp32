@@ -71,20 +71,44 @@ fn a_profundidad(z: f32) -> u16 {
     }
 }
 
+/// Lo que costó rasterizar un triángulo, en unidades que no dependen del hardware.
+///
+/// # Por qué dos números y no uno
+///
+/// `covered` es el trabajo que el triángulo pidió; `written` el que sirvió para algo. Su
+/// cociente es el sobredibujado, y separa dos problemas que en el reloj se ven idénticos: un
+/// rasterizador lento y una escena dibujada de atrás hacia delante. El segundo no se arregla
+/// optimizando el bucle — se arregla ordenando.
+///
+/// Y son **iguales en el PC y en la placa**, así que una regresión aquí es una regresión en
+/// las dos. Los ciclos no se transfieren entre microarquitecturas (PERFORMANCE_GUIDE §6); estos
+/// números sí.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RasterStats {
+    /// Píxeles que el triángulo cubre dentro del tile, antes del test de profundidad.
+    pub covered: usize,
+    /// Píxeles que llegaron a escribirse, tras el test de profundidad.
+    pub written: usize,
+}
+
+impl RasterStats {
+    /// Suma las cuentas de otro rasterizado.
+    pub const fn add(&mut self, otro: Self) {
+        self.covered += otro.covered;
+        self.written += otro.written;
+    }
+}
+
 /// Pinta un triángulo dentro de un tile.
 ///
 /// `tile_x` y `tile_y` son la esquina del tile en coordenadas de pantalla; las del triángulo
 /// vienen en coordenadas de pantalla completas y aquí se pasan a coordenadas del tile.
-///
-/// Devuelve cuántos píxeles se escribieron de verdad, que es el número que interesa medir con
-/// el contador de ciclos: los píxeles rechazados por el Z-buffer cuestan, y saber cuántos son
-/// separa «el rasterizador es lento» de «se está dibujando de atrás hacia delante».
 pub fn rasterize(
     tile: &mut TileBuffer,
     tri: &ScreenTriangle,
     tile_x: usize,
     tile_y: usize,
-) -> usize {
+) -> RasterStats {
     // A coordenadas del tile. Restar aquí una vez evita hacerlo por píxel y, sobre todo, deja
     // los índices del búfer como enteros pequeños.
     let ox = tile_x as f32;
@@ -100,7 +124,7 @@ pub fn rasterize(
     // vértices colineales salen de una malla mal hecha o de un polígono visto exactamente de
     // canto.
     if area == 0.0 {
-        return 0;
+        return RasterStats::default();
     }
 
     // **Se rasterizan los dos sentidos de giro.** Descartar uno es el descarte de caras
@@ -122,7 +146,7 @@ pub fn rasterize(
     let max_y = (y0.max(y1).max(y2).max(0.0) as usize + 1).min(TILE_HEIGHT);
 
     if min_x >= max_x || min_y >= max_y {
-        return 0;
+        return RasterStats::default();
     }
 
     // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
@@ -148,16 +172,17 @@ pub fn rasterize(
     let inv_area = 1.0 / area;
     let (za, zb, zc) = (z0 * inv_area, z1 * inv_area, z2 * inv_area);
 
-    let mut pintados = 0_usize;
+    let mut cuentas = RasterStats::default();
 
     for y in min_y..max_y {
         let (mut w12, mut w20, mut w01) = (w12_fila, w20_fila, w01_fila);
 
         for x in min_x..max_x {
             if dentro(w12, s12) && dentro(w20, s20) && dentro(w01, s01) {
+                cuentas.covered += 1;
                 let z = w12 * za + w20 * zb + w01 * zc;
                 if tile.draw_pixel_contado(x, y, a_profundidad(z), tri.color) {
-                    pintados += 1;
+                    cuentas.written += 1;
                 }
             }
 
@@ -171,7 +196,7 @@ pub fn rasterize(
         w01_fila += b01;
     }
 
-    pintados
+    cuentas
 }
 
 /// Si el píxel cae del lado bueno de una arista, aplicando el desempate.
@@ -209,7 +234,7 @@ mod tests {
             [0.0, 20.0, 100.0],
             0xF800,
         );
-        let pintados = rasterize(&mut tile, &t, 0, 0);
+        let pintados = rasterize(&mut tile, &t, 0, 0).written;
 
         assert_eq!(pintados, cuenta(&tile, 0xF800));
         assert!(
@@ -239,11 +264,11 @@ mod tests {
 
         let mut t1 = TileBuffer::new();
         t1.clear(0x0000);
-        let n1 = rasterize(&mut t1, &a, 0, 0);
+        let n1 = rasterize(&mut t1, &a, 0, 0).written;
 
         let mut t2 = TileBuffer::new();
         t2.clear(0x0000);
-        let n2 = rasterize(&mut t2, &b, 0, 0);
+        let n2 = rasterize(&mut t2, &b, 0, 0).written;
 
         assert_eq!(n1, n2, "el mismo triángulo del revés");
         assert_eq!(t1.color, t2.color, "y exactamente los mismos píxeles");
@@ -263,7 +288,7 @@ mod tests {
             0xFFFF,
         );
 
-        assert_eq!(rasterize(&mut tile, &t, 0, 0), 0);
+        assert_eq!(rasterize(&mut tile, &t, 0, 0), RasterStats::default());
         assert_eq!(cuenta(&tile, 0xFFFF), 0);
     }
 
@@ -283,7 +308,7 @@ mod tests {
             [40.0, 900.0, 100.0],
             0x001F,
         );
-        let pintados = rasterize(&mut tile, &t, 0, 0);
+        let pintados = rasterize(&mut tile, &t, 0, 0).written;
 
         assert_eq!(
             pintados,
@@ -305,7 +330,7 @@ mod tests {
             0xF81F,
         );
 
-        assert_eq!(rasterize(&mut tile, &t, 0, 0), 0);
+        assert_eq!(rasterize(&mut tile, &t, 0, 0), RasterStats::default());
     }
 
     /// **La Z se interpola por píxel: lo cercano tapa lo lejano aunque se crucen.**
@@ -395,8 +420,8 @@ mod tests {
             0x07E0,
         );
 
-        let n1 = rasterize(&mut tile, &a, 0, 0);
-        let n2 = rasterize(&mut tile, &b, 0, 0);
+        let n1 = rasterize(&mut tile, &a, 0, 0).written;
+        let n2 = rasterize(&mut tile, &b, 0, 0).written;
 
         // Con la misma Z, un píxel pintado dos veces vuelve a pasar el test `z <= depth`, así
         // que la suma de píxeles escritos delata el solape.
