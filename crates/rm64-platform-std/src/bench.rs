@@ -31,114 +31,15 @@
 
 use std::time::Instant;
 
-use rm64_assets::Vertex;
-use rm64_math::{Mat4, Vec3f};
-use rm64_render::geometry::{HEIGHT, WIDTH};
-use rm64_render::software::FrameStats;
-use rm64_render::{Renderer, SoftwareRenderer};
+use rm64_render::SoftwareRenderer;
+
+pub use rm64_render::escena::Escena;
 
 /// Frames que se miden, sin contar el calentamiento. Mínimo de §7.2.
 pub const FRAMES_MEDIDOS: usize = 300;
 
 /// Frames que se descartan al principio. §7.2.
 pub const FRAMES_DESCARTADOS: usize = 30;
-
-/// Cuánto avanza la cámara por frame, en ángulo `s16`.
-///
-/// Un valor fijo y no aleatorio: la reproducibilidad exacta es lo que permite comparar dos
-/// mediciones separadas por meses.
-const GIRO_POR_FRAME: i16 = 91;
-
-/// Una escena sintética y determinista.
-///
-/// # Por qué sintética
-///
-/// El camino de `DrawList` todavía no resuelve mallas —falta el blob de assets— así que no hay
-/// geometría de verdad que medir. Una escena inventada no da el número de aceptación, pero sí
-/// **caza regresiones**: si alguien rompe el test de profundidad o la clasificación por tiles,
-/// el sobredibujado se dispara y estas cuentas lo dicen.
-pub struct Escena {
-    /// Cómo se llama en el histórico.
-    pub nombre: &'static str,
-    verts: Vec<Vertex>,
-    indices: Vec<u16>,
-    /// Dónde está cada copia de la malla.
-    posiciones: Vec<Vec3f>,
-}
-
-impl Escena {
-    /// Un muro de cuadrados a distintas profundidades.
-    ///
-    /// Se solapan a propósito: sin solape no habría sobredibujado que medir, y el
-    /// sobredibujado es la métrica que gobierna el presupuesto.
-    #[must_use]
-    pub fn muro(nombre: &'static str, columnas: usize, filas: usize, capas: usize) -> Self {
-        let lado = 600_i16;
-        let h = lado / 2;
-        let v = |x: i16, y: i16| Vertex {
-            pos: [x, y, 0],
-            ..Vertex::default()
-        };
-
-        let verts = vec![v(-h, -h), v(h, -h), v(h, h), v(-h, h)];
-        let indices = vec![0, 1, 2, 0, 2, 3];
-
-        let mut posiciones = Vec::with_capacity(columnas * filas * capas);
-        for capa in 0..capas {
-            for fila in 0..filas {
-                for col in 0..columnas {
-                    posiciones.push(Vec3f::new(
-                        (col as f32 - (columnas as f32 - 1.0) / 2.0) * 500.0,
-                        (fila as f32 - (filas as f32 - 1.0) / 2.0) * 500.0,
-                        -(capa as f32) * 400.0,
-                    ));
-                }
-            }
-        }
-
-        Self {
-            nombre,
-            verts,
-            indices,
-            posiciones,
-        }
-    }
-
-    /// Cuántas copias de la malla tiene.
-    #[must_use]
-    pub fn objetos(&self) -> usize {
-        self.posiciones.len()
-    }
-
-    /// Dibuja un frame y devuelve lo que costó.
-    fn frame(&self, r: &mut SoftwareRenderer, n: usize) -> FrameStats {
-        let angulo = (n as i32 * GIRO_POR_FRAME as i32) as i16;
-
-        // La cámara orbita el centro a distancia fija. Determinista y sin trigonometría propia:
-        // el giro sale de la misma matriz de rotación que usa el juego.
-        let orbita = Mat4::from_rotation_y(angulo);
-        let ojo = Vec3f::new(
-            orbita.0[2][0] * 1800.0,
-            300.0,
-            orbita.0[2][2] * 1800.0 + 1200.0,
-        );
-
-        let camara = Mat4::look_at(ojo, Vec3f::new(0.0, 0.0, -400.0), 0);
-        let proy = Mat4::perspective(45.0, WIDTH as f32 / HEIGHT as f32, 100.0, 20_000.0, 1.0);
-        let vista = camara.mul(&proy);
-
-        r.begin_frame();
-        for (i, p) in self.posiciones.iter().enumerate() {
-            let modelo = Mat4::from_translation(p.x, p.y, p.z);
-            // El color varía por objeto para que un fallo de orden se vea en una captura.
-            let color = ((i as u16).wrapping_mul(2731)) | 0x0821;
-            r.draw_mesh(&modelo.mul(&vista), &self.verts, &self.indices, color);
-        }
-        r.end_frame();
-
-        r.stats()
-    }
-}
 
 /// El resultado de una tanda, con mediana y percentil 99 de cada cuenta.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -267,7 +168,7 @@ mod tests {
     use super::*;
 
     /// Píxeles de la resolución interna de rasterizado.
-    const PIXELES_PANTALLA: usize = WIDTH * HEIGHT;
+    const PIXELES_PANTALLA: usize = rm64_render::geometry::WIDTH * rm64_render::geometry::HEIGHT;
 
     /// Sobredibujado que asume el presupuesto de ciclos de PERFORMANCE_GUIDE §2.1.
     const OVERDRAW_PRESUPUESTADO: f32 = 2.5;

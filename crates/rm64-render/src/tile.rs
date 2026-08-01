@@ -27,7 +27,16 @@ impl TileBuffer {
     /// Crea un nuevo buffer de tile.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::const_new()
+    }
+
+    /// El mismo, utilizable en contexto constante para poder declararlo `static`.
+    #[must_use]
+    pub const fn const_new() -> Self {
+        Self {
+            color: [0u16; TILE_WIDTH * TILE_HEIGHT],
+            depth: [u16::MAX; TILE_WIDTH * TILE_HEIGHT],
+        }
     }
 
     /// Limpia el buffer de color a un color de fondo y resetea el Z-buffer a `u16::MAX`.

@@ -27,11 +27,12 @@
 use rm64_assets::DrawList;
 
 pub mod binning;
+pub mod escena;
 pub mod raster;
 pub mod software;
 pub mod tile;
 
-pub use software::SoftwareRenderer;
+pub use software::{SoftwareRenderer, RENDERIZADOR_INICIAL};
 pub use tile::TileBuffer;
 
 /// Consume un [`DrawList`] y lo pinta. Congelado en M0; modificarlo requiere un ADR.
