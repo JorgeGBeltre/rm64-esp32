@@ -146,6 +146,43 @@ fn el_terreno_del_area_se_dibuja() {
     }
 }
 
+/// **La imagen compuesta tiene geometría de verdad, no el fondo.**
+///
+/// Es lo más cerca de «lo he visto» que se puede llegar sin una pantalla: se compone el frame
+/// entero y se cuentan los píxeles que no son el color de fondo. Cero significaría que la
+/// cadena llega hasta los triángulos y se rompe al rasterizar.
+#[test]
+fn la_imagen_compuesta_tiene_geometria() {
+    use rm64_platform_std::pantalla::{a_argb, Pantalla};
+
+    let Some(mut r) = runner_con_assets() else {
+        eprintln!("saltada: no hay target/assets.bin");
+        return;
+    };
+
+    // Un fondo que no aparece en la geometría, para poder contar contra él.
+    const FONDO: u16 = 0x001F;
+    r.renderer.set_clear_color(FONDO);
+    r.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::CastleGrounds);
+
+    let lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+
+    r.renderer.begin_frame();
+    r.renderer.draw(&lista);
+
+    let mut p = Pantalla::new();
+    p.componer(&mut r.renderer);
+
+    let fondo = a_argb(FONDO);
+    let pintados = p.pixeles().iter().filter(|&&c| c != fondo).count();
+
+    assert!(
+        pintados > 0,
+        "la imagen salió toda de fondo: la geometría no llegó al rasterizador"
+    );
+    println!("píxeles con geometría: {pintados} de {}", p.pixeles().len());
+}
+
 /// **Sin blob no se dibuja nada, y el juego sigue simulando.**
 ///
 /// La geometría es opcional: el motor tiene que poder correr un golden trace sin ella.
