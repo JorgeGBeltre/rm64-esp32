@@ -72,6 +72,27 @@ impl Vec3f {
         )
     }
 
+    /// Normal del plano que pasa por tres puntos.
+    ///
+    /// Equivalente a `find_vector_perpendicular_to_plane`. **No es el producto cruzado de dos
+    /// lados cualesquiera**: la referencia lo escribe con las diferencias `(b−a)` y `(c−b)`
+    /// desarrolladas término a término, así que cada componente se calcula con dos restas
+    /// distintas y en un orden concreto. Reescribirlo como `(b−a) × (c−b)` daría el mismo
+    /// valor algebraico y otros últimos bits.
+    ///
+    /// **No está normalizada**: su longitud es el doble del área del triángulo. Quien la
+    /// necesite unitaria llama a [`Vec3f::normalize`] después, que es lo que hace la
+    /// referencia.
+    #[inline]
+    #[must_use]
+    pub fn perpendicular_to_plane(a: Self, b: Self, c: Self) -> Self {
+        Self::new(
+            (b.y - a.y) * (c.z - b.z) - (c.y - b.y) * (b.z - a.z),
+            (b.z - a.z) * (c.x - b.x) - (c.z - b.z) * (b.x - a.x),
+            (b.x - a.x) * (c.y - b.y) - (c.x - b.x) * (b.y - a.y),
+        )
+    }
+
     /// Cuadrado de la longitud.
     ///
     /// Es la parte de `vec3f_normalize` que no necesita raíz cuadrada, y la que
