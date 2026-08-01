@@ -167,6 +167,14 @@ pub struct BlobHeader {
     pub textures_offset: u32,
     /// Tamaño en bytes del atlas de texturas.
     pub textures_size: u32,
+    /// Offset de la tabla de modelos.
+    pub models_offset: u32,
+    /// Cuántos modelos hay.
+    pub models_count: u32,
+    /// Offset de las piezas de los modelos.
+    pub model_parts_offset: u32,
+    /// Cuántas piezas hay en total.
+    pub model_parts_count: u32,
 }
 
 /// Cabecera de una malla en el blob.
@@ -189,6 +197,65 @@ pub struct MeshHeader {
     /// forman: el formato anterior tenía `vertex_start` y `vertex_count` y nada más, con lo que
     /// era imposible reconstruir una sola cara.
     pub index_count: u32,
+}
+
+/// Nivel al que pertenece un modelo que no es de ningún nivel en concreto.
+///
+/// Los modelos comunes —Mario, las monedas, las estrellas— se cargan desde `levels/scripts.c`,
+/// fuera de cualquier carpeta de nivel.
+pub const MODEL_LEVEL_GLOBAL: u8 = 0xFF;
+
+/// Un modelo del juego: dónde están sus piezas.
+///
+/// # La clave es (nivel, modelo), y no el modelo a secas
+///
+/// Los identificadores `MODEL_*` **se reutilizan entre niveles**: de 412 nombres solo hay 185
+/// valores distintos, y `0x17` es el árbol de Bob-omb Battlefield, el de Wet-Dry World, el de
+/// los jardines del castillo y el de Whomp's Fortress a la vez.
+///
+/// Una tabla indexada solo por el número daría el árbol equivocado en tres niveles de cada
+/// cuatro, y sería un fallo silencioso: se dibuja *un* árbol, solo que no el que toca.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct ModelHeader {
+    /// El nivel, o [`MODEL_LEVEL_GLOBAL`].
+    pub level: u8,
+    /// El valor del `MODEL_*`.
+    pub model: u8,
+    /// Índice de la primera pieza.
+    pub part_start: u16,
+    /// Cuántas piezas tiene.
+    pub part_count: u16,
+    /// Relleno explícito.
+    pub _pad: u16,
+}
+
+/// Una pieza de un modelo: una malla colocada en su sitio.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct ModelPart {
+    /// La malla que la dibuja.
+    pub mesh: u16,
+    /// Escala uniforme en punto fijo Q8.8: `256` es 1.0.
+    ///
+    /// Sale de `GEO_SCALE`, cuyo valor más frecuente es un cuarto. Ignorarla deja los actores
+    /// cuatro veces más grandes.
+    pub scale_q8: u16,
+    /// Capa de render, 0..7. El orden **es** la semántica de dibujo del original.
+    pub layer: u8,
+    /// A qué rama de un selector pertenece, o [`ModelPart::SIN_RAMA`].
+    ///
+    /// Las ramas de un `GEO_SWITCH_CASE` son **excluyentes**: el juego dibuja una. Dibujarlas
+    /// todas produce z-fighting en los actores, donde son variantes de aspecto en la misma
+    /// transformada.
+    pub branch: u8,
+    /// Desplazamiento desde el origen del modelo, ya escalado.
+    pub offset: [i16; 3],
+}
+
+impl ModelPart {
+    /// La pieza no está dentro de ningún selector: se dibuja siempre.
+    pub const SIN_RAMA: u8 = 0xFF;
 }
 
 /// Acceso zero-copy al contenido del blob mapeado en memoria (XIP / mmap).
@@ -276,6 +343,55 @@ impl<'a> AssetArchive<'a> {
         let ie = is.checked_add(cab.index_count as usize)?;
 
         Some((verts.get(vs..ve)?, indices.get(is..ie)?))
+    }
+
+    /// La tabla de modelos, sin copia.
+    #[must_use]
+    pub fn models(&self) -> Option<&'a [ModelHeader]> {
+        self.seccion(
+            self.header.models_offset,
+            self.header.models_count as usize * core::mem::size_of::<ModelHeader>(),
+        )
+        .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Todas las piezas de todos los modelos, sin copia.
+    #[must_use]
+    pub fn model_parts(&self) -> Option<&'a [ModelPart]> {
+        self.seccion(
+            self.header.model_parts_offset,
+            self.header.model_parts_count as usize * core::mem::size_of::<ModelPart>(),
+        )
+        .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Las piezas de un modelo de un nivel.
+    ///
+    /// # Busca primero el nivel y luego el global
+    ///
+    /// Un `MODEL_*` puede estar definido por el nivel o ser común a todo el juego. El nivel gana
+    /// —es lo que hace que cada mundo tenga su árbol— y si no lo define, se cae al global.
+    ///
+    /// La tabla está ordenada por `(nivel, modelo)`, así que esto es una búsqueda binaria: en la
+    /// placa se llama una vez por objeto y por frame.
+    #[must_use]
+    pub fn model(&self, level: u8, model: u8) -> Option<&'a [ModelPart]> {
+        self.buscar_modelo(level, model)
+            .or_else(|| self.buscar_modelo(MODEL_LEVEL_GLOBAL, model))
+    }
+
+    /// La búsqueda binaria propiamente dicha.
+    fn buscar_modelo(&self, level: u8, model: u8) -> Option<&'a [ModelPart]> {
+        let modelos = self.models()?;
+        let i = modelos
+            .binary_search_by_key(&(level, model), |m| (m.level, m.model))
+            .ok()?;
+        let cab = modelos[i];
+
+        let piezas = self.model_parts()?;
+        let inicio = cab.part_start as usize;
+        let fin = inicio.checked_add(cab.part_count as usize)?;
+        piezas.get(inicio..fin)
     }
 
     /// Un trozo del blob, comprobando que cabe.

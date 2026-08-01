@@ -72,6 +72,8 @@ pub struct Modelo {
     pub geo: String,
     /// Las piezas, ya aplanadas.
     pub piezas: Vec<Pieza>,
+    /// El nivel que lo carga, o `MODEL_LEVEL_GLOBAL` si es común a todo el juego.
+    pub nivel: u8,
 }
 
 /// Lo que un nodo hereda de su padre.
