@@ -1,0 +1,406 @@
+//! Rasterizado de un triángulo dentro de un tile.
+//!
+//! # Aquí no hay referencia que copiar
+//!
+//! El N64 rasterizaba en el RDP, un chip de función fija que RM64 no reproduce. No hay código
+//! que leer ni trace que comparar: **es el único subsistema del proyecto con libertad de diseño
+//! total**. Lo que manda aquí es que sea correcto y que quepa en el presupuesto de ciclos.
+//!
+//! # Funciones de arista, no bounding box
+//!
+//! La versión anterior rellenaba la caja envolvente del triángulo con una Z media. Eso no es
+//! rasterizar: pinta píxeles que no pertenecen al triángulo, y con una sola Z para toda la
+//! superficie cualquier cruce entre dos polígonos se resuelve al revés.
+//!
+//! Una función de arista `E(a, b, p)` da el doble del área con signo del triángulo `a, b, p`.
+//! Un punto está dentro cuando las tres tienen el mismo signo. Y son **lineales en la
+//! pantalla**, así que dentro del bucle solo hay sumas: los incrementos por píxel y por fila se
+//! calculan una vez por triángulo.
+//!
+//! # La Z se interpola y es exacta
+//!
+//! Después de dividir por W, la profundidad de un triángulo plano es una función afín de las
+//! coordenadas de pantalla. Interpolarla linealmente no es una aproximación: da el valor
+//! exacto. (No pasa lo mismo con las texturas, que sí necesitan corrección de perspectiva —ese
+//! trabajo llega con el mapeado, no ahora.)
+//!
+//! # La regla de arriba-izquierda
+//!
+//! Dos triángulos que comparten una arista tienen píxeles justo encima de ella. Sin una regla
+//! de desempate, esos píxeles se pintan dos veces —costoso— o ninguna —agujeros de un píxel
+//! entre polígonos, el artefacto clásico—. La convención estándar: un píxel sobre una arista
+//! cuenta solo si esa arista es superior o izquierda.
+
+use crate::binning::ScreenTriangle;
+use crate::geometry::{TILE_HEIGHT, TILE_WIDTH};
+use crate::tile::TileBuffer;
+
+/// El doble del área con signo del triángulo `(ax,ay) (bx,by) (px,py)`.
+///
+/// Positiva si `p` queda a un lado de la recta `a→b` y negativa al otro. Cuál es cuál depende
+/// del sentido de giro, y por eso [`rasterize`] normaliza antes de usarla.
+#[inline]
+fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+/// Si una arista `a→b` es superior o izquierda, con Y creciendo hacia abajo.
+///
+/// Es el desempate para los píxeles que caen justo encima de una arista. Sin él, dos
+/// triángulos que comparten un borde dejan agujeros o pintan dos veces.
+#[inline]
+fn arista_superior_o_izquierda(ay: f32, by: f32, bx: f32, ax: f32) -> bool {
+    // Superior: horizontal y con el interior por debajo. Izquierda: baja por la pantalla.
+    let dy = by - ay;
+    let dx = bx - ax;
+    (dy == 0.0 && dx < 0.0) || dy > 0.0
+}
+
+/// Convierte una profundidad de pantalla al entero del Z-buffer.
+///
+/// Se acota en vez de envolver: un vértice detrás del plano cercano llega aquí con una Z
+/// disparatada, y envolver lo pondría delante de todo.
+#[inline]
+fn a_profundidad(z: f32) -> u16 {
+    if z <= 0.0 {
+        0
+    } else if z >= 65535.0 {
+        u16::MAX
+    } else {
+        z as u16
+    }
+}
+
+/// Pinta un triángulo dentro de un tile.
+///
+/// `tile_x` y `tile_y` son la esquina del tile en coordenadas de pantalla; las del triángulo
+/// vienen en coordenadas de pantalla completas y aquí se pasan a coordenadas del tile.
+///
+/// Devuelve cuántos píxeles se escribieron de verdad, que es el número que interesa medir con
+/// el contador de ciclos: los píxeles rechazados por el Z-buffer cuestan, y saber cuántos son
+/// separa «el rasterizador es lento» de «se está dibujando de atrás hacia delante».
+pub fn rasterize(
+    tile: &mut TileBuffer,
+    tri: &ScreenTriangle,
+    tile_x: usize,
+    tile_y: usize,
+) -> usize {
+    // A coordenadas del tile. Restar aquí una vez evita hacerlo por píxel y, sobre todo, deja
+    // los índices del búfer como enteros pequeños.
+    let ox = tile_x as f32;
+    let oy = tile_y as f32;
+
+    let (x0, y0, z0) = (tri.v0[0] - ox, tri.v0[1] - oy, tri.v0[2]);
+    let (mut x1, mut y1, mut z1) = (tri.v1[0] - ox, tri.v1[1] - oy, tri.v1[2]);
+    let (mut x2, mut y2, mut z2) = (tri.v2[0] - ox, tri.v2[1] - oy, tri.v2[2]);
+
+    let mut area = edge(x0, y0, x1, y1, x2, y2);
+
+    // **Un triángulo degenerado se descarta, no se divide entre cero.** Pasa de verdad: tres
+    // vértices colineales salen de una malla mal hecha o de un polígono visto exactamente de
+    // canto.
+    if area == 0.0 {
+        return 0;
+    }
+
+    // **Se rasterizan los dos sentidos de giro.** Descartar uno es el descarte de caras
+    // traseras, y esa decisión no se puede tomar todavía: depende de la convención de giro de
+    // las mallas, que llegará con el blob de assets. Hacerlo aquí a ciegas dejaría medio mundo
+    // invisible, que es un fallo mucho más caro de diagnosticar que dibujar de más.
+    if area < 0.0 {
+        core::mem::swap(&mut x1, &mut x2);
+        core::mem::swap(&mut y1, &mut y2);
+        core::mem::swap(&mut z1, &mut z2);
+        area = -area;
+    }
+
+    // Caja envolvente, acotada al tile. `max(0)` antes del cast: un `f32` negativo convertido a
+    // `usize` satura a cero en Rust, pero escribirlo aquí deja claro que es intencional.
+    let min_x = x0.min(x1).min(x2).max(0.0) as usize;
+    let min_y = y0.min(y1).min(y2).max(0.0) as usize;
+    let max_x = (x0.max(x1).max(x2).max(0.0) as usize + 1).min(TILE_WIDTH);
+    let max_y = (y0.max(y1).max(y2).max(0.0) as usize + 1).min(TILE_HEIGHT);
+
+    if min_x >= max_x || min_y >= max_y {
+        return 0;
+    }
+
+    // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
+    // bucle interior en tres sumas.
+    let (a12, b12) = (y1 - y2, x2 - x1);
+    let (a20, b20) = (y2 - y0, x0 - x2);
+    let (a01, b01) = (y0 - y1, x1 - x0);
+
+    // Desempate de arista compartida: cero si la arista cuenta, un pelo negativo si no.
+    let s12 = arista_superior_o_izquierda(y1, y2, x2, x1);
+    let s20 = arista_superior_o_izquierda(y2, y0, x0, x2);
+    let s01 = arista_superior_o_izquierda(y0, y1, x1, x0);
+
+    // Las tres aristas evaluadas en el centro del primer píxel de la caja.
+    let px = min_x as f32 + 0.5;
+    let py = min_y as f32 + 0.5;
+    let mut w12_fila = edge(x1, y1, x2, y2, px, py);
+    let mut w20_fila = edge(x2, y2, x0, y0, px, py);
+    let mut w01_fila = edge(x0, y0, x1, y1, px, py);
+
+    // La Z sale de las coordenadas baricéntricas, que son las aristas divididas por el área.
+    // Dividir una vez aquí deja tres multiplicaciones por píxel en vez de tres divisiones.
+    let inv_area = 1.0 / area;
+    let (za, zb, zc) = (z0 * inv_area, z1 * inv_area, z2 * inv_area);
+
+    let mut pintados = 0_usize;
+
+    for y in min_y..max_y {
+        let (mut w12, mut w20, mut w01) = (w12_fila, w20_fila, w01_fila);
+
+        for x in min_x..max_x {
+            if dentro(w12, s12) && dentro(w20, s20) && dentro(w01, s01) {
+                let z = w12 * za + w20 * zb + w01 * zc;
+                if tile.draw_pixel_contado(x, y, a_profundidad(z), tri.color) {
+                    pintados += 1;
+                }
+            }
+
+            w12 += a12;
+            w20 += a20;
+            w01 += a01;
+        }
+
+        w12_fila += b12;
+        w20_fila += b20;
+        w01_fila += b01;
+    }
+
+    pintados
+}
+
+/// Si el píxel cae del lado bueno de una arista, aplicando el desempate.
+#[inline]
+fn dentro(w: f32, superior_o_izquierda: bool) -> bool {
+    w > 0.0 || (w == 0.0 && superior_o_izquierda)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cuenta los píxeles pintados de un color dado en el tile.
+    fn cuenta(tile: &TileBuffer, color: u16) -> usize {
+        tile.color.iter().filter(|&&c| c == color).count()
+    }
+
+    fn tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], color: u16) -> ScreenTriangle {
+        ScreenTriangle { v0, v1, v2, color }
+    }
+
+    /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**
+    ///
+    /// Es la diferencia entre rasterizar y rellenar una caja envolvente, que es lo que hacía la
+    /// versión anterior.
+    #[test]
+    fn un_triangulo_pinta_la_mitad_de_su_caja() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        // Cateto de 20 px: la caja tiene 400 píxeles y el triángulo, unos 200.
+        let t = tri(
+            [0.0, 0.0, 100.0],
+            [20.0, 0.0, 100.0],
+            [0.0, 20.0, 100.0],
+            0xF800,
+        );
+        let pintados = rasterize(&mut tile, &t, 0, 0);
+
+        assert_eq!(pintados, cuenta(&tile, 0xF800));
+        assert!(
+            (180..=220).contains(&pintados),
+            "esperaba ~200, pinté {pintados}"
+        );
+    }
+
+    /// **Los dos sentidos de giro se rasterizan igual.**
+    ///
+    /// Descartar uno sería el descarte de caras traseras, y esa decisión todavía no se puede
+    /// tomar: depende de la convención de las mallas.
+    #[test]
+    fn los_dos_sentidos_de_giro_pintan_lo_mismo() {
+        let a = tri(
+            [2.0, 2.0, 100.0],
+            [30.0, 2.0, 100.0],
+            [2.0, 30.0, 100.0],
+            0x07E0,
+        );
+        let b = tri(
+            [2.0, 2.0, 100.0],
+            [2.0, 30.0, 100.0],
+            [30.0, 2.0, 100.0],
+            0x07E0,
+        );
+
+        let mut t1 = TileBuffer::new();
+        t1.clear(0x0000);
+        let n1 = rasterize(&mut t1, &a, 0, 0);
+
+        let mut t2 = TileBuffer::new();
+        t2.clear(0x0000);
+        let n2 = rasterize(&mut t2, &b, 0, 0);
+
+        assert_eq!(n1, n2, "el mismo triángulo del revés");
+        assert_eq!(t1.color, t2.color, "y exactamente los mismos píxeles");
+    }
+
+    /// **Un triángulo degenerado no divide entre cero ni pinta nada.**
+    #[test]
+    fn un_triangulo_degenerado_no_pinta() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        // Tres vértices en la misma recta.
+        let t = tri(
+            [0.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [20.0, 20.0, 10.0],
+            0xFFFF,
+        );
+
+        assert_eq!(rasterize(&mut tile, &t, 0, 0), 0);
+        assert_eq!(cuenta(&tile, 0xFFFF), 0);
+    }
+
+    /// **El triángulo se recorta al tile y no se sale del búfer.**
+    ///
+    /// La versión anterior restaba el origen del tile sin saturar, y un triángulo a la
+    /// izquierda del tile desbordaba la resta.
+    #[test]
+    fn un_triangulo_que_sale_del_tile_se_recorta() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        // Enorme y desbordando el tile por los cuatro lados.
+        let t = tri(
+            [-500.0, -500.0, 100.0],
+            [900.0, -500.0, 100.0],
+            [40.0, 900.0, 100.0],
+            0x001F,
+        );
+        let pintados = rasterize(&mut tile, &t, 0, 0);
+
+        assert_eq!(
+            pintados,
+            TILE_WIDTH * TILE_HEIGHT,
+            "debería llenar el tile entero, ni un píxel más"
+        );
+    }
+
+    /// **Un triángulo entero fuera del tile no pinta nada.**
+    #[test]
+    fn fuera_del_tile_no_pinta_nada() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        let t = tri(
+            [200.0, 200.0, 100.0],
+            [230.0, 200.0, 100.0],
+            [200.0, 230.0, 100.0],
+            0xF81F,
+        );
+
+        assert_eq!(rasterize(&mut tile, &t, 0, 0), 0);
+    }
+
+    /// **La Z se interpola por píxel: lo cercano tapa lo lejano aunque se crucen.**
+    ///
+    /// Con una sola Z media por triángulo —lo de antes— dos polígonos que se cruzan se
+    /// resuelven enteros a favor de uno, y el cruce desaparece.
+    #[test]
+    fn dos_triangulos_que_se_cruzan_se_resuelven_por_pixel() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        // Uno horizontal a media profundidad.
+        let plano = tri(
+            [0.0, 0.0, 1000.0],
+            [40.0, 0.0, 1000.0],
+            [0.0, 40.0, 1000.0],
+            0x07E0,
+        );
+        // Y otro inclinado: entra por delante y sale por detrás.
+        let inclinado = tri(
+            [0.0, 0.0, 200.0],
+            [40.0, 0.0, 200.0],
+            [0.0, 40.0, 1800.0],
+            0xF800,
+        );
+
+        rasterize(&mut tile, &plano, 0, 0);
+        rasterize(&mut tile, &inclinado, 0, 0);
+
+        let verdes = cuenta(&tile, 0x07E0);
+        let rojos = cuenta(&tile, 0xF800);
+
+        assert!(verdes > 0, "el lejano debería asomar por algún sitio");
+        assert!(rojos > 0, "y el cercano tapar por otro");
+    }
+
+    /// **El Z-buffer rechaza lo que queda detrás, se dibuje en el orden que se dibuje.**
+    #[test]
+    fn lo_de_detras_no_tapa_lo_de_delante() {
+        let cerca = tri(
+            [0.0, 0.0, 100.0],
+            [30.0, 0.0, 100.0],
+            [0.0, 30.0, 100.0],
+            0x07E0,
+        );
+        let lejos = tri(
+            [0.0, 0.0, 5000.0],
+            [30.0, 0.0, 5000.0],
+            [0.0, 30.0, 5000.0],
+            0xF800,
+        );
+
+        let mut a = TileBuffer::new();
+        a.clear(0x0000);
+        rasterize(&mut a, &cerca, 0, 0);
+        rasterize(&mut a, &lejos, 0, 0);
+
+        let mut b = TileBuffer::new();
+        b.clear(0x0000);
+        rasterize(&mut b, &lejos, 0, 0);
+        rasterize(&mut b, &cerca, 0, 0);
+
+        assert_eq!(cuenta(&a, 0xF800), 0, "el lejano no debería verse");
+        assert_eq!(a.color, b.color, "y el orden de dibujo no cambia nada");
+    }
+
+    /// **Dos triángulos que comparten una arista no dejan agujeros ni se solapan.**
+    ///
+    /// Es la razón de ser de la regla de arriba-izquierda: los dos triángulos de un cuadrado
+    /// tienen que pintar exactamente los píxeles del cuadrado, cada uno una vez.
+    #[test]
+    fn dos_mitades_de_un_cuadrado_no_dejan_agujeros_ni_se_pisan() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        // Cuadrado de 20×20 partido por la diagonal, los dos a la misma profundidad.
+        let a = tri(
+            [4.0, 4.0, 100.0],
+            [24.0, 4.0, 100.0],
+            [4.0, 24.0, 100.0],
+            0x07E0,
+        );
+        let b = tri(
+            [24.0, 4.0, 100.0],
+            [24.0, 24.0, 100.0],
+            [4.0, 24.0, 100.0],
+            0x07E0,
+        );
+
+        let n1 = rasterize(&mut tile, &a, 0, 0);
+        let n2 = rasterize(&mut tile, &b, 0, 0);
+
+        // Con la misma Z, un píxel pintado dos veces vuelve a pasar el test `z <= depth`, así
+        // que la suma de píxeles escritos delata el solape.
+        assert_eq!(n1 + n2, 400, "400 píxeles, cada uno escrito una sola vez");
+        assert_eq!(cuenta(&tile, 0x07E0), 400, "y sin agujeros");
+    }
+}

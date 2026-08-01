@@ -79,6 +79,31 @@ impl TileBinning {
             &[]
         }
     }
+
+    /// Cuántos triángulos tiene asignados un tile.
+    ///
+    /// Existe junto a [`TileBinning::get_tile_triangles`] porque el rasterizador necesita
+    /// recorrer la lista **mientras escribe en el búfer del tile**, y un préstamo compartido
+    /// del binning bloquearía el préstamo mutable del renderizador. Recorrer por índice cuesta
+    /// una comprobación de rango por triángulo y evita partir la estructura en dos.
+    #[must_use]
+    pub const fn tile_len(&self, tile_idx: usize) -> usize {
+        if tile_idx < TILE_COUNT {
+            self.counts[tile_idx]
+        } else {
+            0
+        }
+    }
+
+    /// El triángulo `i` de la lista de un tile.
+    #[must_use]
+    pub const fn tile_triangle(&self, tile_idx: usize, i: usize) -> Option<u16> {
+        if tile_idx < TILE_COUNT && i < self.counts[tile_idx] {
+            Some(self.bins[tile_idx][i])
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

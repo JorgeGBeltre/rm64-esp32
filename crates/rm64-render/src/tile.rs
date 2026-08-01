@@ -39,13 +39,26 @@ impl TileBuffer {
     /// Escribe un píxel si pasa el test de Z-buffer (menor profundidad = más cercano).
     #[inline]
     pub fn draw_pixel(&mut self, x: usize, y: usize, z: u16, pixel_color: u16) {
+        self.draw_pixel_contado(x, y, z, pixel_color);
+    }
+
+    /// Igual que [`TileBuffer::draw_pixel`], pero dice si llegó a escribir.
+    ///
+    /// **El número que devuelve es el que hay que medir.** Un rasterizador que evalúa muchos
+    /// píxeles y escribe pocos está dibujando de atrás hacia delante, y eso no se arregla
+    /// optimizando el bucle: se arregla ordenando. Sin este dato, las dos situaciones se ven
+    /// igual en el perfilador.
+    #[inline]
+    pub fn draw_pixel_contado(&mut self, x: usize, y: usize, z: u16, pixel_color: u16) -> bool {
         if x < TILE_WIDTH && y < TILE_HEIGHT {
             let idx = y * TILE_WIDTH + x;
             if z <= self.depth[idx] {
                 self.depth[idx] = z;
                 self.color[idx] = pixel_color;
+                return true;
             }
         }
+        false
     }
 }
 
