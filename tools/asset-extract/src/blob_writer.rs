@@ -21,6 +21,7 @@ impl BlobWriter {
     pub fn write_archive(
         path: &Path,
         vertices: &[Vertex],
+        indices: &[u16],
         meshes: &[MeshHeader],
         surfaces: &[ExtractedSurface],
     ) -> Result<()> {
@@ -28,18 +29,37 @@ impl BlobWriter {
 
         let header_size = std::mem::size_of::<BlobHeader>() as u32;
         let vertex_bytes_size = std::mem::size_of_val(vertices) as u32;
+        let index_bytes_size = std::mem::size_of_val(indices) as u32;
         let mesh_bytes_size = std::mem::size_of_val(meshes) as u32;
         let surface_bytes_size = std::mem::size_of_val(surfaces) as u32;
 
+        // ---------------------------------------------------------------------------------
+        // CADA SECCIÓN ARRANCA EN UN MÚLTIPLO DE CUATRO, Y NO ES COSMÉTICO
+        //
+        // El blob se lee sin copiarlo: `try_cast_slice` convierte un trozo de bytes en un slice
+        // de `MeshHeader`, y eso **falla en tiempo de ejecución** si el trozo no está alineado
+        // a lo que pide el tipo.
+        //
+        // Los índices son `u16`, así que un número impar de índices deja la siguiente sección
+        // en una dirección impar-por-dos y las mallas dejan de poder leerse — en silencio, con
+        // un `None` que parece «no hay geometría». Pasó: la primera versión de esto generaba un
+        // blob de 1,7 MiB del que no se podía leer ni una malla.
+        // ---------------------------------------------------------------------------------
+        let alinea = |x: u32| x.div_ceil(4) * 4;
+
         let vertices_offset = header_size;
-        let meshes_offset = vertices_offset + vertex_bytes_size;
-        let collision_offset = meshes_offset + mesh_bytes_size;
+        let indices_offset = alinea(vertices_offset + vertex_bytes_size);
+        let meshes_offset = alinea(indices_offset + index_bytes_size);
+        let collision_offset = alinea(meshes_offset + mesh_bytes_size);
 
         let header = BlobHeader {
             magic: BLOB_MAGIC,
-            version: 1,
+            // Versión 2: la 1 no tenía índices, así que sus mallas no se podían dibujar.
+            version: 2,
             vertices_offset,
             vertices_count: vertices.len() as u32,
+            indices_offset,
+            indices_count: indices.len() as u32,
             meshes_offset,
             meshes_count: meshes.len() as u32,
             collision_offset,
@@ -48,20 +68,44 @@ impl BlobWriter {
             textures_size: 0,
         };
 
-        // 1. Escribir BlobHeader
-        file.write_all(bytes_of(&header))?;
+        // Cuántos bytes hay que rellenar para llegar al siguiente offset declarado.
+        let mut escrito = 0_u32;
+        let hasta = |file: &mut File, destino: u32, escrito: &mut u32| -> Result<()> {
+            while *escrito < destino {
+                file.write_all(&[0_u8])?;
+                *escrito += 1;
+            }
+            Ok(())
+        };
 
-        // 2. Escribir Vértices
+        // 1. Cabecera
+        file.write_all(bytes_of(&header))?;
+        escrito += header_size;
+
+        // 2. Vértices
+        hasta(&mut file, vertices_offset, &mut escrito)?;
         for v in vertices {
             file.write_all(bytes_of(v))?;
+            escrito += std::mem::size_of::<Vertex>() as u32;
         }
 
-        // 3. Escribir Mallas
+        // 3. Índices
+        hasta(&mut file, indices_offset, &mut escrito)?;
+        for i in indices {
+            file.write_all(&i.to_le_bytes())?;
+            escrito += 2;
+        }
+
+        // 4. Mallas
+        hasta(&mut file, meshes_offset, &mut escrito)?;
         for m in meshes {
             file.write_all(bytes_of(m))?;
+            escrito += std::mem::size_of::<MeshHeader>() as u32;
         }
 
-        // 4. Escribir Colisiones
+        // 5. Colisiones. Es la última sección: su contador ya no lo lee nadie, pero se
+        // mantiene para que añadir una sexta no obligue a acordarse de reactivarlo.
+        hasta(&mut file, collision_offset, &mut escrito)?;
         for s in surfaces {
             file.write_all(bytemuck::bytes_of(s))?;
         }
@@ -90,9 +134,11 @@ mod tests {
 
         let meshes = vec![MeshHeader {
             mesh_id: 1,
-            _pad: 0,
+            flags: 0,
             vertex_start: 0,
             vertex_count: 1,
+            index_start: 0,
+            index_count: 3,
         }];
 
         let surfaces = vec![ExtractedSurface {
@@ -103,7 +149,7 @@ mod tests {
             _pad: [0, 0, 0],
         }];
 
-        BlobWriter::write_archive(&bin_path, &vertices, &meshes, &surfaces).unwrap();
+        BlobWriter::write_archive(&bin_path, &vertices, &[0, 1, 2], &meshes, &surfaces).unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).unwrap();
@@ -111,5 +157,77 @@ mod tests {
         assert_eq!(archive.vertices().unwrap().len(), 1);
 
         let _ = std::fs::remove_file(bin_path);
+    }
+
+    /// **Una malla escrita se vuelve a leer con sus triángulos, sin copiar nada.**
+    ///
+    /// Es la prueba que el formato anterior no podía pasar: con solo `vertex_start` y
+    /// `vertex_count` era imposible saber qué caras formaban los vértices.
+    #[test]
+    fn una_malla_se_lee_con_sus_triangulos() {
+        let bin_path = std::env::temp_dir().join("rm64_malla_ida_y_vuelta.bin");
+
+        let v = |x: i16| Vertex {
+            pos: [x, 0, 0],
+            uv: [0, 0],
+            color: [1, 2, 3, 255],
+            _pad: [0, 0],
+        };
+
+        // Dos mallas seguidas, para que la segunda no empiece en cero y se compruebe el rebase.
+        let vertices = vec![v(0), v(1), v(2), v(10), v(11), v(12), v(13)];
+        let indices: Vec<u16> = vec![0, 1, 2, 0, 1, 2, 0, 2, 3];
+        let meshes = vec![
+            MeshHeader {
+                mesh_id: 0,
+                flags: 0,
+                vertex_start: 0,
+                vertex_count: 3,
+                index_start: 0,
+                index_count: 3,
+            },
+            MeshHeader {
+                mesh_id: 1,
+                flags: 0,
+                vertex_start: 3,
+                vertex_count: 4,
+                index_start: 3,
+                index_count: 6,
+            },
+        ];
+
+        BlobWriter::write_archive(&bin_path, &vertices, &indices, &meshes, &[]).unwrap();
+
+        let bytes = std::fs::read(&bin_path).unwrap();
+        let archive = AssetArchive::parse(&bytes).expect("el blob valida");
+
+        let (v0, i0) = archive.mesh(rm64_assets::MeshRef(0)).expect("malla 0");
+        assert_eq!(v0.len(), 3);
+        assert_eq!(i0, &[0, 1, 2]);
+
+        let (v1, i1) = archive.mesh(rm64_assets::MeshRef(1)).expect("malla 1");
+        assert_eq!(v1.len(), 4);
+        assert_eq!(v1[0].pos, [10, 0, 0], "la segunda malla empieza donde toca");
+        assert_eq!(i1, &[0, 1, 2, 0, 2, 3]);
+
+        // Y los índices sirven tal cual: valen dentro de SU malla, no del slice global.
+        for &i in i1 {
+            assert!((i as usize) < v1.len(), "indice {i} fuera de la malla");
+        }
+
+        let _ = std::fs::remove_file(&bin_path);
+    }
+
+    /// **Una referencia a una malla que no existe devuelve `None`, no un pánico.**
+    #[test]
+    fn una_malla_inexistente_no_revienta() {
+        let bin_path = std::env::temp_dir().join("rm64_malla_inexistente.bin");
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[]).unwrap();
+
+        let bytes = std::fs::read(&bin_path).unwrap();
+        let archive = AssetArchive::parse(&bytes).expect("valida");
+
+        assert!(archive.mesh(rm64_assets::MeshRef(7)).is_none());
+        let _ = std::fs::remove_file(&bin_path);
     }
 }

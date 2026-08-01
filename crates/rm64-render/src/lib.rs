@@ -110,7 +110,10 @@ pub mod geometry {
 pub mod budget {
     /// Triángulos visibles tras culling.
     ///
-    /// Deriva del presupuesto de SRAM interna: 1200 × 48 B = 57.6 KB.
+    /// Deriva del presupuesto de SRAM interna: 1200 × 40 B = 48 000 B (46,9 KiB).
+    ///
+    /// Cuarenta y no cuarenta y ocho: `ScreenTriangle` son tres `[f32; 3]` (36 B) más un `u16`
+    /// y dos de relleno. El número está medido en el target, no estimado.
     pub const MAX_VISIBLE_TRIS: usize = 1200;
 
     /// Vértices transformados por frame: 4k × 16 B = 64 KB.

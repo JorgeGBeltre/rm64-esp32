@@ -6,7 +6,8 @@ use crate::geometry::{TILE_HEIGHT, TILE_WIDTH};
 
 /// Buffer de color y profundidad de un tile individual (80×40 píxeles).
 ///
-/// Memoria fija en SRAM interna (12.8 KB color + 12.8 KB z-buffer = 25.6 KB por tile buffer).
+/// Memoria fija en SRAM interna: 80 × 40 × 2 B = 6 400 B de color más otros 6 400 de
+/// profundidad, **12 800 B en total** por búfer de tile.
 pub struct TileBuffer {
     /// Buffer de color en formato RGB565 (16 bits).
     pub color: [u16; TILE_WIDTH * TILE_HEIGHT],

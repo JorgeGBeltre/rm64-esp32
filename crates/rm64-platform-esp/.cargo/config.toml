@@ -1,5 +1,12 @@
-# Configuración del target Xtensa. Aplica solo cuando el cwd es este crate, o
-# cuando se pasa --manifest-path apuntando aquí (ver el alias `cargo esp`).
+# Configuración del target Xtensa.
+#
+# Aplica cuando el cwd es este crate, o cuando se le pasa a cargo con
+# `--config crates/rm64-platform-esp/.cargo/config.toml`.
+#
+# **`--manifest-path` NO la activa.** Cargo busca su configuración desde el
+# directorio actual hacia arriba, no desde el del manifiesto. El alias `cargo esp`
+# de la raíz lo decía mal y no funcionaba: fallaba compilando `nb` y `void`,
+# porque sin `build-std` no hay `core` para este target.
 #
 # Casi todo esto viene medido y depurado en EspressoOS; las notas explican por
 # qué cada flag existe, para no perderlas al copiar.
