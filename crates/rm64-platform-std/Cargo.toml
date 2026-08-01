@@ -5,7 +5,23 @@ edition.workspace = true
 license.workspace = true
 description = "Plataforma PC y Raspberry Pi: donde se valida la corrección"
 
+# ---------------------------------------------------------------------------
+# LA VENTANA VA DETRÁS DE UNA FEATURE, Y APAGADA
+#
+# `trace-gen` y `bench-render` viven en este mismo crate, y el build de la Pi lo
+# cruza-compila a aarch64. Una dependencia de ventana sin condición obligaría a
+# los tres a arrastrar X11 o Wayland: el generador de golden traces —que corre en
+# CI, sin pantalla— dejaría de compilar, y el cruce a la Pi pediría bibliotecas de
+# escritorio para producir un binario que no abre ninguna.
+#
+#     cargo run -p rm64-platform-std --features ventana --bin ver
+# ---------------------------------------------------------------------------
+[features]
+default = []
+ventana = ["dep:minifb"]
+
 [dependencies]
+minifb = { version = "0.28", optional = true }
 rm64-math.workspace = true
 rm64-assets.workspace = true
 rm64-core.workspace = true
@@ -16,3 +32,9 @@ missing_docs = "warn"
 
 [lints.clippy]
 all = "warn"
+
+# El visor solo existe con la feature: sin ella, `cargo build` de este crate no
+# intenta compilar un binario cuyo `use minifb` no resolvería.
+[[bin]]
+name = "ver"
+required-features = ["ventana"]
