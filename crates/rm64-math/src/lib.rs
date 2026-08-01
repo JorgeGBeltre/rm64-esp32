@@ -51,11 +51,13 @@
 mod angle;
 pub mod conformance;
 mod mat;
+pub mod screen;
 mod vec;
 
 pub use angle::{atan2s, coss, sins, Angle};
 pub use conformance::{sqrt_checksums, SqrtCategory, SqrtSample, CASES_PER_CATEGORY};
 pub use mat::Mat4;
+pub use screen::Viewport;
 pub use vec::{Vec3f, Vec3s};
 
 /// Tablas extraídas de la referencia por `build.rs`.
