@@ -59,10 +59,36 @@ pub struct FrameStats {
     /// Órdenes de dibujo que no se pudieron resolver por falta del blob de assets.
     pub unresolved_cmds: usize,
     /// Píxeles escritos de verdad, sumando los doce tiles.
-    ///
-    /// Comparado con el área de los triángulos dice cuánto trabajo se tiró a la basura por
-    /// pintar de atrás hacia delante.
     pub pixels: usize,
+    /// Píxeles cubiertos por algún triángulo, antes del test de profundidad.
+    ///
+    /// Dividido entre [`FrameStats::pixels`] da el sobredibujado. El presupuesto del proyecto
+    /// asume 2,5× (PERFORMANCE_GUIDE §2.1) y de ahí salen los cien ciclos por píxel: pasarse
+    /// de ese factor no encarece un poco el frame, lo rompe.
+    pub pixels_covered: usize,
+    /// Cuántos de los doce tiles recibieron al menos un triángulo.
+    pub tiles_touched: usize,
+    /// El peor tile del frame, en píxeles cubiertos.
+    ///
+    /// **La media miente y el peor tile no.** El caso peor de un rasterizador por tiles lo
+    /// marca el tile más cargado, no el promedio: es el que decide si el frame llega a tiempo
+    /// (PERFORMANCE_GUIDE §3.4).
+    pub worst_tile_covered: usize,
+}
+
+impl FrameStats {
+    /// Sobredibujado: píxeles cubiertos por cada píxel que se queda en pantalla.
+    ///
+    /// Devuelve `0.0` si no se escribió nada, que es lo que hay que enseñar en un frame vacío
+    /// en vez de una división entre cero.
+    #[must_use]
+    pub fn overdraw(&self) -> f32 {
+        if self.pixels == 0 {
+            0.0
+        } else {
+            self.pixels_covered as f32 / self.pixels as f32
+        }
+    }
 }
 
 impl Default for SoftwareRenderer {
@@ -219,15 +245,23 @@ impl SoftwareRenderer {
         let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
         let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
 
-        let mut pintados = 0_usize;
-        for i in 0..self.binning.tile_len(tile_idx) {
+        let n = self.binning.tile_len(tile_idx);
+        if n > 0 {
+            self.stats.tiles_touched += 1;
+        }
+
+        let mut cuentas = raster::RasterStats::default();
+        for i in 0..n {
             let Some(idx) = self.binning.tile_triangle(tile_idx, i) else {
                 break;
             };
             let tri = self.triangles[idx as usize];
-            pintados += raster::rasterize(&mut self.tile_buffer, &tri, tx, ty);
+            cuentas.add(raster::rasterize(&mut self.tile_buffer, &tri, tx, ty));
         }
-        self.stats.pixels += pintados;
+
+        self.stats.pixels += cuentas.written;
+        self.stats.pixels_covered += cuentas.covered;
+        self.stats.worst_tile_covered = self.stats.worst_tile_covered.max(cuentas.covered);
 
         &self.tile_buffer
     }

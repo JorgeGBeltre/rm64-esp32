@@ -38,6 +38,7 @@
 
 #![warn(missing_docs)]
 
+pub mod bench;
 pub mod replay;
 pub mod runner;
 pub mod save_disk;
