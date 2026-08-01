@@ -70,12 +70,17 @@ impl FrameDrawListBuilder {
         );
 
         for obj in objects.active_objects() {
-            Self::push_model(
+            // El comportamiento sabe si su modelo mira siempre a la cámara: la referencia lo
+            // declara con `BILLBOARD` en el script del objeto y `rm64-assets` ya lo extrae. Sin
+            // esto, una moneda —que es un cuadrado plano— se ve de canto y desaparece en cuanto
+            // la cámara se pone de lado.
+            Self::push_model_con(
                 archive,
                 nivel,
                 obj.model,
                 obj.pos,
                 obj.move_yaw,
+                obj.behavior.es_billboard(),
                 target_list,
             );
         }
@@ -110,7 +115,7 @@ impl FrameDrawListBuilder {
                 material: MaterialRef(0),
                 room: 0,
                 layer: capa(pieza.layer),
-                _pad: 0,
+                flags: 0,
             });
             n += 1;
         }
@@ -129,6 +134,23 @@ impl FrameDrawListBuilder {
         modelo: u8,
         pos: Vec3f,
         yaw: i16,
+        lista: &mut DrawList,
+    ) -> usize {
+        Self::push_model_con(archive, nivel, modelo, pos, yaw, false, lista)
+    }
+
+    /// Igual que [`FrameDrawListBuilder::push_model`], diciendo si el modelo es un billboard.
+    ///
+    /// El dato lo trae el comportamiento del objeto, que la referencia declara con `BILLBOARD` en
+    /// su script (`data/behavior_data.c`) y que `rm64-assets` ya extrae. Sin él, una moneda —que
+    /// es un cuadrado— se ve de canto en cuanto la cámara se pone de lado, o sea invisible.
+    pub fn push_model_con(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        modelo: u8,
+        pos: Vec3f,
+        yaw: i16,
+        billboard: bool,
         lista: &mut DrawList,
     ) -> usize {
         let Some(piezas) = archive.model(nivel, modelo) else {
@@ -154,7 +176,11 @@ impl FrameDrawListBuilder {
                 material: MaterialRef(0),
                 room: 0,
                 layer: capa(pieza.layer),
-                _pad: 0,
+                flags: if billboard {
+                    rm64_assets::draw_flags::BILLBOARD
+                } else {
+                    0
+                },
             });
             n += 1;
         }

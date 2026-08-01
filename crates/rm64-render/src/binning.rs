@@ -16,7 +16,26 @@ pub struct ScreenTriangle {
     pub v2: [f32; 3],
     /// Color RGB565 del triángulo.
     pub color: u16,
+    /// Opacidad, de 0 (invisible) a 255 (opaco).
+    ///
+    /// Sale del cuarto byte del color de vértice, que es donde la referencia lo lleva cuando la
+    /// malla no está iluminada. Solo lo miran las capas que mezclan.
+    pub alpha: u8,
+    /// La capa de render, como número de [`rm64_assets::Layer`].
+    ///
+    /// # Va en el triángulo y no en la malla
+    ///
+    /// El binning reparte triángulos sueltos por tiles y pierde de vista de qué orden vinieron,
+    /// así que el rasterizador no tiene a quién preguntarle. Un byte por triángulo cabe: la
+    /// estructura eran 38 bytes redondeados a 40 por alineación, y estos dos ocupan justo el
+    /// relleno que ya se estaba pagando.
+    pub layer: u8,
 }
+
+const _: () = assert!(
+    core::mem::size_of::<ScreenTriangle>() == 40,
+    "el presupuesto de `MAX_VISIBLE_TRIS` asume 40 bytes por triángulo"
+);
 
 /// Contenedor de listas de binning para los 12 tiles (6 KB en SRAM interna).
 pub struct TileBinning {
@@ -127,6 +146,8 @@ mod tests {
             v1: [50.0, 10.0, 100.0],
             v2: [30.0, 30.0, 100.0],
             color: 0xFFFF,
+            alpha: 255,
+            layer: rm64_assets::Layer::Opaque as u8,
         };
 
         binning.add_triangle(0, &tri);

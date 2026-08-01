@@ -99,6 +99,17 @@ impl RasterStats {
     }
 }
 
+/// Si una capa se dibuja mezclando.
+///
+/// Las tres translúcidas —5, 6 y 7— mezclan. La de test de alfa (4) **no**: su modo de render es
+/// `RM_AA_ZB_TEX_EDGE`, que recorta por el alfa de la textura y escribe opaco. Sin texturas, aquí
+/// se dibuja opaca, que es lo que se acerca más a un recorte con todo el alfa a uno.
+#[inline]
+#[must_use]
+pub const fn capa_mezcla(layer: u8) -> bool {
+    layer >= rm64_assets::Layer::Transparent as u8
+}
+
 /// Pinta un triángulo dentro de un tile.
 ///
 /// `tile_x` y `tile_y` son la esquina del tile en coordenadas de pantalla; las del triángulo
@@ -109,6 +120,9 @@ pub fn rasterize(
     tile_x: usize,
     tile_y: usize,
 ) -> RasterStats {
+    // Si este triángulo se mezcla en vez de escribir. Ver `TileBuffer::blend_pixel_contado`.
+    let mezcla = rm64_assets::Layer::COUNT > 0 && capa_mezcla(tri.layer);
+
     // A coordenadas del tile. Restar aquí una vez evita hacerlo por píxel y, sobre todo, deja
     // los índices del búfer como enteros pequeños.
     let ox = tile_x as f32;
@@ -181,7 +195,17 @@ pub fn rasterize(
             if dentro(w12, s12) && dentro(w20, s20) && dentro(w01, s01) {
                 cuentas.covered += 1;
                 let z = w12 * za + w20 * zb + w01 * zc;
-                if tile.draw_pixel_contado(x, y, a_profundidad(z), tri.color) {
+                let d = a_profundidad(z);
+
+                // La capa decide el modo, y se decide **fuera** de la comparación por píxel:
+                // `mezcla` es constante para todo el triángulo, así que el predictor de saltos
+                // acierta siempre y no cuesta lo que costaría comprobarlo de verdad por píxel.
+                let escrito = if mezcla {
+                    tile.blend_pixel_contado(x, y, d, tri.color, tri.alpha)
+                } else {
+                    tile.draw_pixel_contado(x, y, d, tri.color)
+                };
+                if escrito {
                     cuentas.written += 1;
                 }
             }
@@ -215,7 +239,14 @@ mod tests {
     }
 
     fn tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], color: u16) -> ScreenTriangle {
-        ScreenTriangle { v0, v1, v2, color }
+        ScreenTriangle {
+            v0,
+            v1,
+            v2,
+            color,
+            alpha: 255,
+            layer: rm64_assets::Layer::Opaque as u8,
+        }
     }
 
     /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**
