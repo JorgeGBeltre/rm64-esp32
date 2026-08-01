@@ -226,6 +226,36 @@ impl HostRunner {
         (superficies, self.poblar_area())
     }
 
+    /// Entra en un área y coloca a Mario en uno de sus puntos de aparición.
+    ///
+    /// Devuelve `(superficies, objetos, colocado)`.
+    ///
+    /// # Colocar a Mario es parte de entrar, y no es opcional
+    ///
+    /// Un área de la referencia no está centrada en el origen: el suelo de Jolly Roger Bay
+    /// empieza a mil unidades de altura y el de la Rampa Secreta a siete mil. Cargar la
+    /// geometría y dejar a Mario en `(0, 0, 0)` lo deja dentro de una pared, bajo el mapa o
+    /// cayendo, según el área — y el trace que salga de ahí describe una caída, no la mecánica
+    /// que la secuencia de entrada quería ejercitar.
+    ///
+    /// El punto sale de la tabla de la referencia y la colocación es la suya
+    /// (`MarioState::place_at_spawn`), que además baja a Mario al suelo y le mira el agua.
+    pub fn entrar_y_colocar(&mut self, nivel: LevelId, area: u8, nodo: u8) -> (usize, usize, bool) {
+        let (superficies, objetos) = self.entrar_en_area(nivel, area);
+
+        let Some(punto) = rm64_assets::warps::spawn_point(nivel as u8, area, nodo) else {
+            return (superficies, objetos, false);
+        };
+
+        let carpeta = nivel.folder().unwrap_or("");
+        let grid = self.level_surfaces.grid();
+        let colocado = self.mario.place_at_spawn(&punto, 0, &grid, |x, z| {
+            rm64_assets::collision::find_water_level(carpeta, area, x, z)
+        });
+
+        (superficies, objetos, colocado)
+    }
+
     /// Mete en el mundo los objetos que el nivel declara para el área activa.
     ///
     /// # Se llama al entrar en un área, no cada frame
