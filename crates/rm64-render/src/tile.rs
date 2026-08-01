@@ -70,6 +70,166 @@ impl TileBuffer {
         }
         false
     }
+
+    /// Mezcla un píxel translúcido. Dice si llegó a escribir.
+    ///
+    /// # Compara la profundidad pero NO la escribe, y eso es del original
+    ///
+    /// El modo de render de las capas translúcidas es `RM_AA_ZB_XLU_SURF`
+    /// (`include/PR/gbi.h:735`), que trae `Z_CMP` y **no** trae `Z_UPD`; el opaco
+    /// (`RM_AA_ZB_OPA_SURF`) trae los dos. La propia descompilación lo subraya definiendo un
+    /// `RM_CUSTOM_AA_ZB_XLU_SURF` cuyo único añadido es `Z_UPD`, con el comentario de que es una
+    /// versión *custom*.
+    ///
+    /// Sin esa asimetría, un cristal translúcido taparía por Z lo que se ve **a través de él**, y
+    /// dos superficies translúcidas superpuestas dejarían de mezclarse entre sí.
+    ///
+    /// # La mezcla es la del RDP
+    ///
+    /// `GBL_c1(G_BL_CLR_IN, G_BL_A_IN, G_BL_CLR_MEM, G_BL_1MA)` es `src·a + dst·(1-a)`, canal a
+    /// canal. Se hace sobre los cinco y seis bits de RGB565 directamente en vez de expandir a
+    /// ocho y volver: el bucle de píxel es lo que decide si el frame cabe, y expandir cuesta dos
+    /// desplazamientos y una máscara por canal para ganar un error de menos de un paso de cuantización.
+    #[inline]
+    pub fn blend_pixel_contado(
+        &mut self,
+        x: usize,
+        y: usize,
+        z: u16,
+        pixel_color: u16,
+        alpha: u8,
+    ) -> bool {
+        if x >= TILE_WIDTH || y >= TILE_HEIGHT {
+            return false;
+        }
+        let idx = y * TILE_WIDTH + x;
+
+        // Se compara pero no se actualiza. Ver el comentario de arriba.
+        if z > self.depth[idx] {
+            return false;
+        }
+
+        self.color[idx] = mezcla_rgb565(pixel_color, self.color[idx], alpha);
+        true
+    }
+}
+
+/// Mezcla dos colores RGB565: `src·a + dst·(1-a)`, canal a canal.
+///
+/// `alpha` va de 0 (todo el fondo) a 255 (todo el frente). El producto se hace en `u32` y se
+/// divide por 255 con el truco de `(v * 257 + 257) >> 16`, que da el mismo resultado que dividir
+/// y no necesita división: en el Xtensa no hay divisor entero y una división de verdad costaría
+/// más que el resto del píxel junto.
+#[inline]
+#[must_use]
+pub const fn mezcla_rgb565(src: u16, dst: u16, alpha: u8) -> u16 {
+    let a = alpha as u32;
+    let ia = 255 - a;
+
+    let r = canal(
+        ((src >> 11) & 0x1F) as u32,
+        ((dst >> 11) & 0x1F) as u32,
+        a,
+        ia,
+    );
+    let g = canal(
+        ((src >> 5) & 0x3F) as u32,
+        ((dst >> 5) & 0x3F) as u32,
+        a,
+        ia,
+    );
+    let b = canal((src & 0x1F) as u32, (dst & 0x1F) as u32, a, ia);
+
+    (((r & 0x1F) << 11) | ((g & 0x3F) << 5) | (b & 0x1F)) as u16
+}
+
+/// Un canal mezclado: `(s·a + d·(255-a)) / 255`, sin dividir.
+///
+/// El `(v * 257 + 257) >> 16` da exactamente `v / 255` para todo `v` que salga de aquí. Importa
+/// que sea exacto y no aproximado: con `>> 8` en vez de dividir, un alfa de 255 no devuelve el
+/// color de origen sino uno un paso más oscuro, y una superficie opaca dibujada en la capa
+/// translúcida saldría gris.
+#[inline]
+const fn canal(s: u32, d: u32, a: u32, ia: u32) -> u32 {
+    let v = s * a + d * ia;
+    (v * 257 + 257) >> 16
+}
+
+#[cfg(test)]
+mod tests_mezcla {
+    use super::*;
+
+    /// **Alfa 255 devuelve el color de origen, bit a bit.**
+    ///
+    /// Es la propiedad que se pierde si la división por 255 se aproxima con `>> 8`: un opaco
+    /// dibujado en la capa translúcida saldría un paso más oscuro, y una superficie entera
+    /// cambiaría de color según la capa en la que le tocara ir.
+    #[test]
+    fn el_opaco_no_pierde_ni_un_bit() {
+        for src in [0x0000u16, 0xFFFF, 0xF800, 0x07E0, 0x001F, 0x8410, 0x1234] {
+            assert_eq!(mezcla_rgb565(src, 0x0000, 255), src, "src {src:#06X}");
+            assert_eq!(mezcla_rgb565(src, 0xFFFF, 255), src, "sobre blanco");
+        }
+    }
+
+    /// **Alfa 0 devuelve el fondo, bit a bit.**
+    #[test]
+    fn el_invisible_no_toca_el_fondo() {
+        for dst in [0x0000u16, 0xFFFF, 0xF800, 0x07E0, 0x4321] {
+            assert_eq!(mezcla_rgb565(0xFFFF, dst, 0), dst, "dst {dst:#06X}");
+        }
+    }
+
+    /// **A media mezcla, cada canal queda a medias.**
+    #[test]
+    fn a_la_mitad_queda_a_la_mitad() {
+        // Blanco sobre negro al 50%: cada canal a la mitad de su rango.
+        let m = mezcla_rgb565(0xFFFF, 0x0000, 128);
+        let (r, g, b) = ((m >> 11) & 0x1F, (m >> 5) & 0x3F, m & 0x1F);
+        assert!((15..=16).contains(&r), "rojo {r}");
+        assert!((31..=32).contains(&g), "verde {g}");
+        assert!((15..=16).contains(&b), "azul {b}");
+    }
+
+    /// **Lo translúcido compara profundidad pero no la escribe.**
+    ///
+    /// Es la diferencia entre `RM_AA_ZB_XLU_SURF` y `RM_AA_ZB_OPA_SURF` en la referencia. Sin
+    /// ella, un cristal taparía por Z justo lo que se ve a través de él.
+    #[test]
+    fn lo_translucido_no_escribe_profundidad() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        // Un opaco lejano fija la profundidad.
+        assert!(tile.draw_pixel_contado(4, 4, 5000, 0xF800));
+
+        // Un translúcido más cerca pinta y NO baja la profundidad.
+        assert!(tile.blend_pixel_contado(4, 4, 1000, 0xFFFF, 128));
+
+        // Así que otro translúcido a media distancia sigue pasando el test.
+        assert!(
+            tile.blend_pixel_contado(4, 4, 3000, 0x001F, 128),
+            "el cristal no debe tapar por Z"
+        );
+
+        // Y uno por detrás del opaco sigue rechazándose.
+        assert!(!tile.blend_pixel_contado(4, 4, 9000, 0x07E0, 255));
+    }
+
+    /// **Un translúcido sobre el fondo se mezcla con el fondo, no lo sustituye.**
+    #[test]
+    fn el_cristal_deja_ver_lo_de_detras() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0xF800); // rojo
+
+        tile.blend_pixel_contado(2, 2, 100, 0x001F, 128); // azul a medias
+        let c = tile.color[2 * TILE_WIDTH + 2];
+
+        assert_ne!(c, 0xF800, "algo tiene que haber cambiado");
+        assert_ne!(c, 0x001F, "pero no lo sustituye del todo");
+        assert!((c >> 11) & 0x1F > 0, "queda rojo del fondo");
+        assert!(c & 0x1F > 0, "y azul del frente");
+    }
 }
 
 #[cfg(test)]

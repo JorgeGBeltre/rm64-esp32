@@ -166,3 +166,18 @@ Con la rejilla de 16×16 celdas de la referencia, sobre las 45 áreas del juego:
 **22,1× menos trabajo en el p99.** Sin esto, un frame a 30 Hz con ~50 consultas sobre las 2 150
 superficies de Big Boo's Haunt son cien mil pruebas de triángulo, que no caben en el presupuesto
 de CPU del ESP32-S3.
+
+## Nota: la mezcla alfa no cambió los contadores
+
+Al añadir la mezcla alfa y el billboard, `muro_denso` volvió a dar **exactamente** los mismos
+números: 53 150 / 80 951 píxeles cubiertos, 30 814 / 80 946 escritos, 72 triángulos. Es lo que
+tenía que pasar y por eso se anota: la escena es toda opaca, así que ni un solo píxel entra por el
+camino nuevo.
+
+Lo que sí costaba de balde era la **segunda pasada** del rasterizado por tile. Se recorría el bin
+de cada uno de los doce tiles para filtrar triángulos translúcidos que no existían. Ahora el frame
+lleva una bandera —`hay_translucido`, que se pone al encolar un triángulo— y sin nada que mezclar
+solo hay una pasada. Sin ella se pagaba doce recorridos de bin por frame para no dibujar nada.
+
+Los milisegundos se movieron entre 0,337 y 0,431 de una ejecución a otra **sin tocar el código**,
+que es justo por lo que la columna lleva escrito que no es criterio de aceptación.

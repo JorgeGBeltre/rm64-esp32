@@ -588,8 +588,25 @@ pub struct DrawCmd {
     pub room: u16,
     /// Capa de render. Determina el orden de dibujo.
     pub layer: Layer,
-    /// Relleno explícito para que el layout sea estable entre plataformas.
-    pub _pad: u8,
+    /// Banderas de dibujo. Ver [`draw_flags`].
+    ///
+    /// Ocupa el byte que antes era relleno explícito, así que el tamaño de la orden no cambia.
+    pub flags: u8,
+}
+
+/// Banderas de [`DrawCmd::flags`].
+pub mod draw_flags {
+    /// La malla mira siempre a la cámara.
+    ///
+    /// # Por qué es una bandera y no una matriz ya hecha
+    ///
+    /// `mtxf_billboard` de la referencia necesita **la matriz de cámara**, y la orden de dibujo
+    /// lleva una transformada modelo→mundo: quien la construye no tiene la cámara delante y no
+    /// debe tenerla —la lista de dibujo se arma en el core y se consume en el renderizador, que
+    /// puede estar en el otro núcleo (ADR-017)—.
+    ///
+    /// Así que se marca la intención y el renderizador, que sí tiene la cámara, hace la matriz.
+    pub const BILLBOARD: u8 = 1 << 0;
 }
 
 /// Órdenes de dibujo de un frame.
@@ -623,7 +640,7 @@ impl DrawList {
                 material: MaterialRef(0),
                 room: 0,
                 layer: Layer::Opaque,
-                _pad: 0,
+                flags: 0,
             }; Self::CAPACITY],
             len: 0,
             dropped: 0,
@@ -753,7 +770,7 @@ mod tests {
             material: MaterialRef(2),
             room: 3,
             layer: Layer::Opaque,
-            _pad: 0,
+            flags: 0,
         }
     }
 

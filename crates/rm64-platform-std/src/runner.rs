@@ -536,8 +536,10 @@ impl HostRunner {
             20_000.0,
             1.0,
         );
+        // Las dos por separado: el billboard se construye desde la de cámara y del producto ya
+        // hecho no se puede sacar. Ver `SoftwareRenderer::set_view_and_projection`.
         self.renderer
-            .set_view_projection(self.camera.view_matrix().mul(&proyeccion));
+            .set_view_and_projection(self.camera.view_matrix(), proyeccion);
 
         // 5. Renderizar Frame (Software Tile Renderer M5)
         self.renderer.begin_frame();

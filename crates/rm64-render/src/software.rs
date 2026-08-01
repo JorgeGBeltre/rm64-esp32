@@ -38,6 +38,25 @@ pub struct SoftwareRenderer {
     viewport: Viewport,
     /// La cadena vista × proyección del frame.
     view_projection: Mat4,
+    /// La vista y la proyección por separado.
+    ///
+    /// # Hacen falta sueltas para el billboard, y solo para eso
+    ///
+    /// `mtxf_billboard` construye la matriz **desde la de cámara**: descarta su orientación
+    /// entera y se queda con la traslación que produce. Con el producto ya hecho no se puede
+    /// deshacer, así que la vista se guarda también aparte.
+    ///
+    /// Quien no llame a [`SoftwareRenderer::set_view_and_projection`] no pierde nada mientras no
+    /// dibuje billboards: el camino normal sigue usando `view_projection`.
+    view: Mat4,
+    /// Ver [`SoftwareRenderer::view`].
+    projection: Mat4,
+    /// Si el frame trae algún triángulo que haya que mezclar.
+    ///
+    /// Sin esto, la segunda pasada de [`SoftwareRenderer::render_tile_contado`] recorre el bin
+    /// de cada tile —hasta doce veces por frame— para no dibujar nada. La escena típica es
+    /// **toda opaca**, así que se paga siempre para el caso que casi nunca ocurre.
+    hay_translucido: bool,
     /// El blob de geometría, si se ha cargado.
     ///
     /// # Por qué `'static` y no un parámetro de tiempo de vida
@@ -146,6 +165,8 @@ impl SoftwareRenderer {
             v1: [0.0, 0.0, 0.0],
             v2: [0.0, 0.0, 0.0],
             color: 0,
+            alpha: 255,
+            layer: rm64_assets::Layer::Opaque as u8,
         };
         Self {
             tile_buffer: TileBuffer::const_new(),
@@ -160,6 +181,9 @@ impl SoftwareRenderer {
                 crate::geometry::HEIGHT as f32,
             ),
             view_projection: Mat4::IDENTITY,
+            view: Mat4::IDENTITY,
+            projection: Mat4::IDENTITY,
+            hay_translucido: false,
             assets: None,
             stats: FrameStats::new(),
         }
@@ -190,6 +214,17 @@ impl SoftwareRenderer {
     /// lo que evita hacerlo por malla.
     pub fn set_view_projection(&mut self, m: Mat4) {
         self.view_projection = m;
+    }
+
+    /// Establece vista y proyección por separado, y su producto.
+    ///
+    /// **Es la que hay que usar si la escena lleva billboards.** Ver
+    /// [`SoftwareRenderer::view`]: la matriz de billboard se construye desde la de cámara, y del
+    /// producto ya hecho no se puede sacar.
+    pub fn set_view_and_projection(&mut self, view: Mat4, projection: Mat4) {
+        self.view = view;
+        self.projection = projection;
+        self.view_projection = view.mul(&projection);
     }
 
     /// Lo que costó el último frame.
@@ -224,6 +259,22 @@ impl SoftwareRenderer {
     /// **no** es aceptable es no comprobarlo: sin la comprobación de W, lo que está a la
     /// espalda del jugador se proyecta espejado y delante, que es el artefacto clásico.
     pub fn draw_mesh(&mut self, mvp: &Mat4, verts: &[Vertex], indices: &[u16], color: u16) {
+        self.draw_mesh_capa(mvp, verts, indices, color, 255, rm64_assets::Layer::Opaque);
+    }
+
+    /// Igual que [`SoftwareRenderer::draw_mesh`], con capa y opacidad explícitas.
+    ///
+    /// La capa viaja hasta el triángulo porque el binning lo separa de su malla: ver
+    /// [`crate::binning::ScreenTriangle::layer`].
+    pub fn draw_mesh_capa(
+        &mut self,
+        mvp: &Mat4,
+        verts: &[Vertex],
+        indices: &[u16],
+        color: u16,
+        alpha: u8,
+        layer: rm64_assets::Layer,
+    ) {
         for tri in indices.chunks_exact(3) {
             let (Some(a), Some(b), Some(c)) = (
                 verts.get(tri[0] as usize),
@@ -247,6 +298,8 @@ impl SoftwareRenderer {
                 v1: [p1.x, p1.y, p1.z],
                 v2: [p2.x, p2.y, p2.z],
                 color,
+                alpha,
+                layer: layer as u8,
             });
         }
     }
@@ -271,18 +324,52 @@ impl SoftwareRenderer {
         verts: &[Vertex],
         indices: &[u16],
         normales: bool,
+        layer: rm64_assets::Layer,
     ) {
         for tri in indices.chunks_exact(3) {
+            let v0 = verts.get(tri[0] as usize);
+
             let color = if normales {
                 GRIS_SIN_LUCES
             } else {
-                verts
-                    .get(tri[0] as usize)
-                    .map_or(0xFFFF, |v| rgb565(v.color))
+                v0.map_or(0xFFFF, |v| rgb565(v.color))
             };
 
-            self.draw_mesh(mvp, verts, tri, color);
+            // El cuarto byte del color de vértice es la opacidad. Con normales no hay color que
+            // leer —esos cuatro bytes son la normal—, así que se dibuja opaco: inventar una
+            // transparencia a partir de una normal daría geometría que desaparece sin motivo.
+            let alpha = if normales {
+                255
+            } else {
+                v0.map_or(255, |v| v.color[3])
+            };
+
+            self.draw_mesh_capa(mvp, verts, tri, color, alpha, layer);
         }
+    }
+
+    /// La cadena completa de una malla que mira siempre a la cámara.
+    ///
+    /// # Qué se conserva de la transformada original y qué no
+    ///
+    /// De la orden de dibujo se toman **la posición y la escala**, y se tira la orientación: es
+    /// justo lo que hace `mtxf_billboard`, que monta una rotación plana y le pega la traslación
+    /// del objeto ya pasada por la cámara. Que el resultado esté en espacio de cámara es lo que
+    /// obliga a componer aquí solo con la proyección y no con `view_projection`, que ya la
+    /// llevaría aplicada dos veces.
+    ///
+    /// La escala se recupera como la longitud de la primera fila. Vale porque las escalas de este
+    /// motor son uniformes —`GEO_SCALE` da un solo factor y `transformada` lo aplica a los tres
+    /// ejes—; con escalas por eje habría que llevarla aparte en la orden.
+    fn mvp_billboard(&self, modelo: &Mat4) -> Mat4 {
+        let m = &modelo.0;
+        let pos = Vec3f::new(m[3][0], m[3][1], m[3][2]);
+        let escala = Vec3f::new(m[0][0], m[0][1], m[0][2]).length();
+
+        self.view
+            .billboard(pos, 0)
+            .scale_vec3f(Vec3f::new(escala, escala, escala))
+            .mul(&self.projection)
     }
 
     /// Un vértice del modelo a coordenadas de pantalla. `None` si queda detrás de la cámara.
@@ -325,6 +412,7 @@ impl SoftwareRenderer {
         self.triangles[self.triangle_count] = tri;
         self.triangle_count += 1;
         self.stats.triangles += 1;
+        self.hay_translucido |= raster::capa_mezcla(tri.layer);
 
         self.binning.add_triangle(idx, &tri);
     }
@@ -358,13 +446,35 @@ impl SoftwareRenderer {
             self.stats.tiles_touched += 1;
         }
 
+        // **Dos pasadas: primero lo que escribe profundidad, después lo que mezcla.**
+        //
+        // La referencia dibuja las ocho capas en orden y las translúcidas son las tres últimas
+        // (`rendering_graph_node.c:139`). Aquí se reduce a dos grupos porque es lo que el
+        // rasterizador distingue hoy, y el orden relativo dentro de cada grupo se conserva —que
+        // es el de la lista de dibujo, igual que allí.
+        //
+        // Mezclar antes de tener el fondo detrás daría el color del `clear` a través del cristal.
+        // Y como las capas translúcidas **no** escriben profundidad, dibujarlas primero tampoco
+        // se arreglaría solo: no hay Z que las tape después.
+        // Si no hay nada translúcido, una sola pasada. Ver `hay_translucido`.
+        let pasadas: &[bool] = if self.hay_translucido {
+            &[false, true]
+        } else {
+            &[false]
+        };
+
         let mut cuentas = raster::RasterStats::default();
-        for i in 0..n {
-            let Some(idx) = self.binning.tile_triangle(tile_idx, i) else {
-                break;
-            };
-            let tri = self.triangles[idx as usize];
-            cuentas.add(raster::rasterize(&mut self.tile_buffer, &tri, tx, ty));
+        for &mezcla in pasadas {
+            for i in 0..n {
+                let Some(idx) = self.binning.tile_triangle(tile_idx, i) else {
+                    break;
+                };
+                let tri = self.triangles[idx as usize];
+                if raster::capa_mezcla(tri.layer) != mezcla {
+                    continue;
+                }
+                cuentas.add(raster::rasterize(&mut self.tile_buffer, &tri, tx, ty));
+            }
         }
 
         self.stats.pixels += cuentas.written;
@@ -400,6 +510,7 @@ impl Renderer for SoftwareRenderer {
         self.triangle_count = 0;
         self.binning.clear();
         self.stats = FrameStats::new();
+        self.hay_translucido = false;
     }
 
     fn draw(&mut self, list: &DrawList) {
@@ -424,8 +535,12 @@ impl Renderer for SoftwareRenderer {
                 .is_some_and(|m| m.flags & mesh_flags::NORMALS != 0);
 
             let modelo = Mat4(cmd.transform);
-            let mvp = modelo.mul(&self.view_projection);
-            self.draw_mesh_coloreada(&mvp, verts, indices, normales);
+            let mvp = if cmd.flags & rm64_assets::draw_flags::BILLBOARD == 0 {
+                modelo.mul(&self.view_projection)
+            } else {
+                self.mvp_billboard(&modelo)
+            };
+            self.draw_mesh_coloreada(&mvp, verts, indices, normales, cmd.layer);
         }
     }
 
@@ -579,6 +694,8 @@ mod tests {
             v1: [10.0, 0.0, 100.0],
             v2: [0.0, 10.0, 100.0],
             color: 0xFFFF,
+            alpha: 255,
+            layer: rm64_assets::Layer::Opaque as u8,
         };
         for _ in 0..MAX_VISIBLE_TRIS + 5 {
             r.push_triangle(t);
@@ -599,7 +716,7 @@ mod tests {
             material: rm64_assets::MaterialRef(0),
             room: 0,
             layer: rm64_assets::Layer::Opaque,
-            _pad: 0,
+            flags: 0,
         };
         for _ in 0..3 {
             list.push(cmd);

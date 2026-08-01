@@ -101,6 +101,21 @@ impl BehaviorType {
             Self::Static | Self::MovingPlatform | Self::Door => modelos::NONE,
         }
     }
+
+    /// Si el modelo de este comportamiento mira siempre a la cámara.
+    ///
+    /// # Sale de la referencia, no de una apreciación
+    ///
+    /// Los scripts de comportamiento declaran `BILLBOARD` y `rm64-assets` ya lo extrae a
+    /// [`rm64_assets::behaviors`]. Aquí se responde para los siete comportamientos que el motor
+    /// simula, con el valor que trae la referencia.
+    ///
+    /// Importa porque una moneda es **un cuadrado plano**: sin billboard se ve de canto —o sea,
+    /// no se ve— en cuanto la cámara se pone de lado.
+    #[must_use]
+    pub const fn es_billboard(self) -> bool {
+        matches!(self, Self::Coin | Self::Star)
+    }
 }
 
 /// Representación de un objeto en el mundo.
