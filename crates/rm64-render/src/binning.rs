@@ -36,6 +36,15 @@ impl Default for TileBinning {
 }
 
 impl TileBinning {
+    /// Sin ningún triángulo, utilizable en contexto constante.
+    #[must_use]
+    pub const fn const_new() -> Self {
+        Self {
+            bins: [[0u16; BIN_CAPACITY]; TILE_COUNT],
+            counts: [0usize; TILE_COUNT],
+        }
+    }
+
     /// Limpia todas las listas de binning antes de procesar el frame.
     pub fn clear(&mut self) {
         self.counts.fill(0);

@@ -84,7 +84,7 @@ impl Viewport {
     /// quien monte un viewport a mano casi siempre tiene el tamaño entero en la mano y
     /// dividirlo a ojo es una fuente de errores de factor dos.
     #[must_use]
-    pub fn centrado(width: f32, height: f32) -> Self {
+    pub const fn centrado(width: f32, height: f32) -> Self {
         Self {
             center_x: width / 2.0,
             center_y: height / 2.0,

@@ -77,6 +77,21 @@ pub struct FrameStats {
 }
 
 impl FrameStats {
+    /// Todo a cero, utilizable en contexto constante.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            triangles: 0,
+            clipped_near: 0,
+            dropped: 0,
+            unresolved_cmds: 0,
+            pixels: 0,
+            pixels_covered: 0,
+            tiles_touched: 0,
+            worst_tile_covered: 0,
+        }
+    }
+
     /// Sobredibujado: píxeles cubiertos por cada píxel que se queda en pantalla.
     ///
     /// Devuelve `0.0` si no se escribió nada, que es lo que hay que enseñar en un frame vacío
@@ -93,6 +108,28 @@ impl FrameStats {
 
 impl Default for SoftwareRenderer {
     fn default() -> Self {
+        Self::const_new()
+    }
+}
+
+/// El renderizador recién creado, como constante.
+///
+/// **Existe para poder declararlo `static` en la placa.** Ocupa del orden de setenta
+/// kilobytes; construirlo en la pila de `main` haría que el compilador pudiera materializar
+/// una copia temporal del mismo tamaño antes de moverlo, y ciento cuarenta kilobytes de pila
+/// transitorios no son algo que se quiera descubrir en la placa.
+pub const RENDERIZADOR_INICIAL: SoftwareRenderer = SoftwareRenderer::const_new();
+
+impl SoftwareRenderer {
+    /// Crea un nuevo renderizador software.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::const_new()
+    }
+
+    /// El mismo constructor, utilizable en contexto constante.
+    #[must_use]
+    pub const fn const_new() -> Self {
         const DUMMY_TRI: ScreenTriangle = ScreenTriangle {
             v0: [0.0, 0.0, 0.0],
             v1: [0.0, 0.0, 0.0],
@@ -100,8 +137,8 @@ impl Default for SoftwareRenderer {
             color: 0,
         };
         Self {
-            tile_buffer: TileBuffer::new(),
-            binning: TileBinning::default(),
+            tile_buffer: TileBuffer::const_new(),
+            binning: TileBinning::const_new(),
             triangles: [DUMMY_TRI; MAX_VISIBLE_TRIS],
             triangle_count: 0,
             clear_color: 0x0000,
@@ -111,16 +148,8 @@ impl Default for SoftwareRenderer {
                 crate::geometry::WIDTH as f32,
                 crate::geometry::HEIGHT as f32,
             ),
-            stats: FrameStats::default(),
+            stats: FrameStats::new(),
         }
-    }
-}
-
-impl SoftwareRenderer {
-    /// Crea un nuevo renderizador software.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
     }
 
     /// Establece el color de fondo para limpiar los tiles.
@@ -271,7 +300,7 @@ impl Renderer for SoftwareRenderer {
     fn begin_frame(&mut self) {
         self.triangle_count = 0;
         self.binning.clear();
-        self.stats = FrameStats::default();
+        self.stats = FrameStats::new();
     }
 
     fn draw(&mut self, list: &DrawList) {
