@@ -15,6 +15,7 @@ pub mod interaction;
 pub mod jumps;
 pub mod knockback;
 pub mod moving;
+pub mod particulas;
 pub mod physics;
 pub mod requests;
 pub mod sliding;
@@ -278,6 +279,19 @@ pub struct MarioState {
     /// No es solo el mando: mezcla botones y geometría, y se reconstruye entero cada frame.
     pub input: u16,
 
+    /// Qué partículas pide Mario este frame. Ver [`particulas`].
+    ///
+    /// # Se acumula durante el frame y se lee al final
+    ///
+    /// Igual que [`MarioState::input`], se pone a cero al empezar el frame y las acciones van
+    /// marcando bits según pasan. Quien las convierte en objetos las lee **después** de que la
+    /// acción haya terminado, no mientras: en la referencia es `bhv_mario_update`, que recoge lo
+    /// que devuelve `execute_mario_action` y recorre la tabla de tipos.
+    ///
+    /// Que sea un conjunto y no una llamada directa a «crear partícula» es lo que hace que una
+    /// misma partícula pedida por dos sitios en el mismo frame se cree una sola vez.
+    pub particle_flags: u32,
+
     /// Ejes del stick ya ajustados: zona muerta aplicada y magnitud recortada.
     ///
     /// Nadar los usa **directamente** en vez de pasar por el rumbo pretendido: bajo el agua
@@ -495,6 +509,7 @@ impl Default for MarioState {
             prev_action: actions::ACT_UNINITIALIZED,
             action_timer: 0,
             input: 0,
+            particle_flags: 0,
             pos: Vec3f::ZERO,
             vel: Vec3f::ZERO,
             forward_vel: 0.0,
@@ -835,6 +850,10 @@ impl MarioState {
         // el stick, y la geometría se añade más tarde —en `step`— porque necesita el suelo
         // ya resuelto.
         self.input = 0;
+        // A cero en el mismo sitio y por la misma razón que las de entrada: son lo que este
+        // frame pide, no lo que pidió el anterior. La referencia las limpia en la línea de al
+        // lado (`game/mario.c:1374`).
+        self.particle_flags = 0;
         self.update_button_flags(input);
 
         let (stick_x, stick_y, stick_mag) = input.analog();
@@ -2147,13 +2166,54 @@ impl MarioState {
 
     /// Despacha un turno de la acción actual. Devuelve si la acción cambió.
     fn dispatch_action(&mut self, grid: &SpatialCollisionGrid) -> bool {
-        match self.action & actions::ACT_GROUP_MASK {
+        // El grupo se lee **antes** del paso: la accion puede cambiar durante el, y la cola de
+        // particulas pertenece al despachador por el que se entro, no al de destino.
+        let grupo = self.action & actions::ACT_GROUP_MASK;
+
+        let cancel = match grupo {
             actions::ACT_GROUP_MOVING => self.step_moving(grid),
             actions::ACT_GROUP_AIRBORNE => self.step_airborne(grid),
             actions::ACT_GROUP_SUBMERGED => self.step_submerged(grid),
             actions::ACT_GROUP_CUTSCENE => self.step_cutscene(grid),
-            // Estacionario y cualquier grupo aún no implementado.
+            // Estacionario y cualquier grupo aun no implementado.
             _ => self.step_stationary(grid),
+        };
+
+        self.particulas_de_grupo(grupo, cancel);
+        cancel
+    }
+
+    /// La cola de particulas del despachador de grupo.
+    ///
+    /// # Solo cuatro de los siete grupos la tienen
+    ///
+    /// `mario_execute_stationary_action`, `_moving_`, `_object_` y `_cutscene_` cierran con la
+    /// misma linea; **aereo, sumergido y automatico no la llevan**, y ponerla ahi sacaria ondas
+    /// de Mario saltando sobre el agua. RM64 no despacha objeto ni automatico por separado:
+    /// caen en el estacionario, que es el mismo destino que en la referencia.
+    ///
+    /// # `!cancel` no es un detalle
+    ///
+    /// Solo se pide la particula si la accion **termino el frame**. Si cambio de accion —y el
+    /// bucle va a volver a despachar— no se pide: el frame lo cerrara el despachador al que se
+    /// haya ido, y asi una transicion no marca la particula de dos grupos.
+    ///
+    /// # El de movimiento ademas BORRA el polvo
+    ///
+    /// Es el unico sitio de toda la referencia que quita un bit de `particleFlags`. Sin eso,
+    /// Mario andando por la orilla levantaria estela y polvo a la vez.
+    fn particulas_de_grupo(&mut self, grupo: u32, cancel: bool) {
+        if cancel || self.input & stationary::input_flags::IN_WATER == 0 {
+            return;
+        }
+
+        match grupo {
+            actions::ACT_GROUP_MOVING => {
+                self.particle_flags |= particulas::flags::WAVE_TRAIL;
+                self.particle_flags &= !particulas::flags::DUST;
+            }
+            actions::ACT_GROUP_AIRBORNE | actions::ACT_GROUP_SUBMERGED => {}
+            _ => self.particle_flags |= particulas::flags::IDLE_WATER_WAVE,
         }
     }
 
@@ -2777,6 +2837,16 @@ impl MarioState {
         let zambullendose = self.config_action() == water::ids::WATER_PLUNGE;
         if zambullendose {
             self.action_timer = self.action_timer.saturating_add(1);
+
+            // La salpicadura es **solo del primer frame**, y el estado de accion es lo que lo
+            // marca. Pedirla cada frame llenaria el agua de salpicaduras apiladas.
+            if self.action_state == 0 {
+                self.particle_flags |= particulas::flags::WATER_SPLASH;
+                self.action_state = 1;
+            }
+
+            // Las burbujas de la zambullida, en cambio, **si** son de cada frame mientras dura.
+            self.particle_flags |= particulas::flags::PLUNGE_BUBBLE;
         }
 
         // Las acciones quietas frenan; las de nado se controlan.
@@ -2813,6 +2883,34 @@ impl MarioState {
             // usa el plano, que es el caso de casi todos los fondos.
             water::adjust_pitch_after_step(&mut sw, resultado, 0, self.stick_y);
             self.apply_swim_state(sw);
+        }
+
+        // Las ondas de estar en la superficie. Equivalente a
+        // `set_swimming_at_surface_particles`, que la referencia llama al final de sus dos pasos
+        // comunes: el de quieto pide el anillo de ondas y el de nado pide la estela.
+        //
+        // **Ciento treinta unidades**, que es un cuarto umbral distinto de los tres de antes
+        // —diez para «mojado», cien para «nadando», ciento sesenta para las burbujas—. Los
+        // cuatro son de la referencia y ninguno se deduce de otro.
+        if self.pos.y >= self.water_level - water::SURFACE_PARTICLE_DEPTH {
+            self.particle_flags |= if quieta {
+                particulas::flags::IDLE_WATER_WAVE
+            } else {
+                particulas::flags::WAVE_TRAIL
+            };
+        }
+
+        // Las burbujas de respirar. Equivalente a `set_submerged_cam_preset_and_spawn_bubbles`
+        // (`game/mario.c:1442`): nadando de verdad —ni metalico ni ahogandose— y o bien hondo o
+        // bien mirando hacia abajo. Van aqui y no en el despachador porque el grupo sumergido
+        // **no** tiene cola de particulas.
+        let metalico = self.action & water::action_flags::METAL_WATER != 0;
+        let intangible = self.action & step::action_flags::INTANGIBLE != 0;
+        if !metalico
+            && !intangible
+            && particulas::suelta_burbujas(self.pos.y, self.water_level, self.face_angle.1 .0)
+        {
+            self.particle_flags |= particulas::flags::BUBBLE;
         }
 
         // La zambullida termina **después** del paso, y tiene que ser después: la referencia
@@ -4946,6 +5044,100 @@ mod tests {
         mario.pos.y = 2000.0;
         mario.step(&grid);
         assert_eq!(mario.action_state, 1, "el pestillo no se abre");
+    }
+
+    /// **Las banderas de partícula se vacían cada frame.**
+    ///
+    /// Son lo que este frame pide, no lo que pidió el anterior. Si no se vaciaran, la primera
+    /// salpicadura se quedaría encendida el resto de la partida y el agua se llenaría de
+    /// salpicaduras que nadie pidió.
+    #[test]
+    fn las_particulas_se_vacian_cada_frame() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.particle_flags = particulas::flags::WATER_SPLASH;
+
+        mario.update_inputs(&crate::ControllerState::NEUTRAL, Angle(0));
+
+        assert_eq!(mario.particle_flags, 0, "el frame empieza sin ninguna");
+    }
+
+    /// **La salpicadura es del primer frame de la zambullida; las burbujas, de todos.**
+    ///
+    /// Los dos comportamientos salen del mismo `act_water_plunge` y son distintos a propósito:
+    /// la salpicadura se marca dentro del `if (actionState == 0)` y las burbujas fuera. Pedir la
+    /// salpicadura cada frame apilaría una por frame en el mismo sitio.
+    #[test]
+    fn la_zambullida_salpica_una_vez_y_burbujea_siempre() {
+        let surfaces = suelo_escena(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, -500.0, 0.0));
+        mario.action = stationary::ids::IDLE;
+        mario.water_level = 0.0;
+        mario.vel.y = -200.0;
+
+        mario.step(&grid);
+        assert_eq!(mario.action, water::ids::WATER_PLUNGE);
+        assert_ne!(
+            mario.particle_flags & particulas::flags::WATER_SPLASH,
+            0,
+            "el primer frame salpica"
+        );
+        assert_ne!(mario.particle_flags & particulas::flags::PLUNGE_BUBBLE, 0);
+
+        // Segundo frame de la misma zambullida: burbujas sí, salpicadura no.
+        mario.update_inputs(&crate::ControllerState::NEUTRAL, Angle(0));
+        mario.step(&grid);
+        if mario.action == water::ids::WATER_PLUNGE {
+            assert_eq!(
+                mario.particle_flags & particulas::flags::WATER_SPLASH,
+                0,
+                "solo salpica una vez"
+            );
+            assert_ne!(
+                mario.particle_flags & particulas::flags::PLUNGE_BUBBLE,
+                0,
+                "pero burbujea mientras dure"
+            );
+        }
+    }
+
+    /// **Nadando en la superficie salen ondas; hundido, no.**
+    ///
+    /// El umbral son ciento treinta unidades, y es el cuarto del agua: distinto de los diez de
+    /// «mojado», los cien de «nadando» y los ciento sesenta de las burbujas.
+    #[test]
+    fn las_ondas_de_superficie_tienen_su_propio_umbral() {
+        let surfaces = suelo_escena(-4000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // A cien de la superficie: dentro de las 130, hay ondas.
+        let mut cerca = MarioState::new(Vec3f::new(0.0, -100.0, 0.0));
+        cerca.action = water::ids::WATER_IDLE;
+        cerca.water_level = 0.0;
+        cerca.step(&grid);
+        assert_ne!(
+            cerca.particle_flags & particulas::flags::IDLE_WATER_WAVE,
+            0,
+            "quieto en la superficie: anillo de ondas"
+        );
+
+        // A mil: ni ondas ni estela, pero sí burbujas de respirar.
+        let mut hondo = MarioState::new(Vec3f::new(0.0, -1000.0, 0.0));
+        hondo.action = water::ids::WATER_IDLE;
+        hondo.water_level = 0.0;
+        hondo.step(&grid);
+        assert_eq!(
+            hondo.particle_flags
+                & (particulas::flags::IDLE_WATER_WAVE | particulas::flags::WAVE_TRAIL),
+            0,
+            "hondo no hay ondas de superficie"
+        );
+        assert_ne!(
+            hondo.particle_flags & particulas::flags::BUBBLE,
+            0,
+            "pero sí burbujas de respirar"
+        );
     }
 
     /// **Estar bajo la superficie zambulle a Mario, venga del grupo que venga.**

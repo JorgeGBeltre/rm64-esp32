@@ -31,7 +31,7 @@ use rm64_math::{Vec3f, Vec3s};
 /// Es una constante y no un `Vec` porque el volcado también corre en el target, donde
 /// no hay asignación dinámica. Ampliar el conjunto de campos es cambiar este número y
 /// las dos tablas de abajo a la vez — el `const_assert` del final lo verifica.
-pub const TRACE_FIELD_COUNT: usize = 20;
+pub const TRACE_FIELD_COUNT: usize = 21;
 
 /// Estado de un frame de simulación, en la forma exacta en que se compara.
 ///
@@ -81,6 +81,12 @@ pub struct TraceFrame {
     pub hurt_counter: i16,
     /// Monedas del nivel.
     pub num_coins: i16,
+    /// Qué partículas pidió Mario en el frame. Ver [`crate::mario::particulas`].
+    ///
+    /// Va en el trace porque es **estado de la simulación**, no decoración: sale de trece
+    /// condiciones sobre la posición, el nivel del agua y el cabeceo, y sin guardarlo nada
+    /// impediría que un cambio en esas condiciones pasara desapercibido.
+    pub particle_flags: u32,
 }
 
 impl TraceFrame {
@@ -93,8 +99,9 @@ impl TraceFrame {
     ///
     /// # Campos que todavía no se simulan
     ///
-    /// `action_state`, `ceil_height` y `water_level` se emiten a cero porque
-    /// [`crate::mario::MarioState`] aún no los tiene. **Se dejan en el trace a propósito**,
+    /// `ceil_height` y `water_level` se emiten a cero porque el trace todavía no los publica.
+    /// `action_state` estuvo con ellos y ya no: desde que la zambullida lo usa para distinguir
+    /// su primer frame, la simulación lo produce y el trace lo lleva. **Se dejan en el trace a propósito**,
     /// en vez de quitarlos del formato: cuando la simulación los produzca, el esquema no
     /// cambia y los traces viejos siguen siendo comparables. Quitarlos ahora obligaría a
     /// regenerar toda la referencia el día que aparezcan.
@@ -120,9 +127,12 @@ impl TraceFrame {
             health: mario.health,
             hurt_counter: mario.hurt_counter,
             num_coins: mario.num_coins,
+            // La acción lo escribe desde que la zambullida lo usa para saber si es su primer
+            // frame. Estuvo a cero fijo mientras nadie lo producía.
+            action_state: mario.action_state,
+            particle_flags: mario.particle_flags,
 
             // Pendientes de que la simulación los produzca. Ver la nota de arriba.
-            action_state: 0,
             ceil_height: 0.0f32,
             water_level: 0.0f32,
         }
@@ -154,6 +164,7 @@ impl TraceFrame {
         "health",
         "hurt_counter",
         "num_coins",
+        "particle_flags",
     ];
 
     /// Valores del frame como patrones de bits, en el orden de
@@ -189,6 +200,7 @@ impl TraceFrame {
             u32::from(self.health as u16),
             u32::from(self.hurt_counter as u16),
             u32::from(self.num_coins as u16),
+            self.particle_flags,
         ]
     }
 }

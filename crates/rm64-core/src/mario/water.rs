@@ -34,6 +34,13 @@ pub const PLUNGE_DEPTH: f32 = 100.0;
 /// Mario está dentro del agua pero todavía no ha pasado a nadar.
 pub const IN_WATER_DEPTH: f32 = 10.0;
 
+/// A cuanto de la superficie Mario levanta ondas nadando.
+///
+/// Ciento treinta unidades. Es un **cuarto** umbral de agua, distinto de los diez de «mojado»,
+/// los cien de «nadando» y los ciento sesenta de las burbujas. Ninguno se deduce de otro y los
+/// cuatro salen de la referencia.
+pub const SURFACE_PARTICLE_DEPTH: f32 = 130.0;
+
 /// Identificadores de acción acuática, verificados contra `include/sm64.h`.
 pub mod ids {
     /// Flotar quieto. `include/sm64.h:303`.

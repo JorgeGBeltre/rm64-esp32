@@ -53,7 +53,7 @@ Los números de abajo están **medidos sobre los traces grabados**, no supuestos
 | `edge` | 700 | `bob` | 5 720 u | baja de `y=1200` a `y=0` cayéndose por el borde |
 | `slide` | 750 | `tobogan` | 12 562 u | **222 alturas de suelo distintas, v=49,2** contra 33 andando |
 | `wallkick` | 696 | `castillo` | 734 u | 696 frames contra pared: casi no avanza, y eso *es* la prueba |
-| `water` | 728 | `agua` | 5 990 u | **728 frames nadando**: 621 de braza, 322 alturas de suelo |
+| `water` | 728 | `agua` | 5 990 u | **728 frames nadando**: 621 de braza, y 725 piden partículas |
 | `enemies` | 722 | `enemigos` | 3 996 u | lo mismo que `walk` con tres enemigos, 10 acciones |
 
 ### `water` sí ejercita el agua, desde que existe la transición
@@ -90,6 +90,28 @@ bajo la superficie (`y=924`) en el primer frame. Es el original: `set_water_plun
 `pos[1] = waterLevel - 100` sin condiciones, y el punto de aparición de JRB entra en `ACT_IDLE`
 —lo elige `set_mario_initial_action` por el tipo de aparición— así que la cancelación del grupo
 estacionario lo zambulle en el frame cero.
+
+### Las partículas van en el trace
+
+El CSV lleva una columna `particle_flags` desde que la simulación las pide. No es decoración: los
+bits salen de trece condiciones sobre la posición, el nivel del agua y el cabeceo, y sin guardarlos
+un cambio en cualquiera de ellas pasaría desapercibido.
+
+Lo que pide la secuencia de agua, medido sobre el trace:
+
+| Bandera | Frames | Por qué |
+|---|---|---|
+| `WAVE_TRAIL` | 399 | nadando a menos de 130 de la superficie |
+| `BUBBLE` | 355 | respirando a más de 160 de hondo, o mirando hacia abajo |
+| `IDLE_WATER_WAVE` | 106 | quieto en la superficie |
+| `WATER_SPLASH` | **1** | el primer frame de la zambullida, y solo ese |
+| `PLUNGE_BUBBLE` | 1 | cada frame que dura la zambullida, que aquí duró uno |
+
+Las otras siete secuencias piden **cero**, que es lo correcto: no hay agua en Bob-omb Battlefield,
+la Rampa Secreta ni el castillo.
+
+De paso, la columna `action_state` dejó de ser cero fijo. Lo era porque nada la producía; la
+zambullida la usa para saber si es su primer frame.
 
 ## Cómo se comparan
 
