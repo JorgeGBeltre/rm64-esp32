@@ -72,6 +72,18 @@ pub struct GameObject {
     /// En una puerta son las estrellas que pide o el número de llave; en otros objetos
     /// significa otra cosa. El objeto no lo interpreta: lo hace quien lo toca.
     pub behavior_param: u8,
+
+    /// Con qué modelo se dibuja: el `MODEL_*` de la referencia.
+    ///
+    /// # Por qué el objeto lleva un número y no una malla
+    ///
+    /// Porque el mismo número es geometría distinta según el nivel —`0x17` es el árbol de
+    /// cinco mundos— y quien resuelve esa ambigüedad es el blob, no el objeto. Guardar aquí una
+    /// referencia a malla obligaría al pool a conocer los assets, que es justo la dependencia
+    /// que ARCHITECTURE §3 no permite.
+    ///
+    /// Cero es `MODEL_NONE`: un objeto que no se dibuja.
+    pub model: u8,
 }
 
 /// Estado que solo tiene sentido para un comportamiento concreto.
@@ -136,6 +148,7 @@ impl Default for GameObject {
             home: Vec3f::ZERO,
             state: ObjectState::None,
             behavior_param: 0,
+            model: 0,
         }
     }
 }
@@ -166,6 +179,7 @@ impl Default for ObjectPool {
             home: Vec3f::ZERO,
             state: ObjectState::None,
             behavior_param: 0,
+            model: 0,
         };
         Self {
             objects: [EMPTY_OBJ; MAX_OBJECTS],

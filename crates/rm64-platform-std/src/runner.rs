@@ -100,6 +100,12 @@ pub struct HostRunner {
     pub rng: rm64_core::objects::random::Rng,
     /// Lista de comandos de dibujo.
     pub draw_list: DrawList,
+    /// El blob de geometría, si se ha cargado.
+    ///
+    /// `None` es el estado normal mientras nadie lo pida: sin él la lista de dibujo sale vacía
+    /// y el juego simula igual. Los golden traces no lo tocan, así que cargarlo no puede
+    /// cambiar la simulación.
+    pub assets: Option<rm64_assets::AssetArchive<'static>>,
     /// Renderizador por software.
     pub renderer: SoftwareRenderer,
     /// Frames de simulación transcurridos. Es el eje de los golden traces.
@@ -136,6 +142,7 @@ impl Default for HostRunner {
             level: ActiveLevel::new(LevelId::CastleGrounds),
             rng: rm64_core::objects::random::Rng::new(0),
             draw_list: DrawList::new(),
+            assets: None,
             renderer: SoftwareRenderer::new(),
             frame: 0,
         }
@@ -358,12 +365,30 @@ impl HostRunner {
         self.step_simulation(input);
 
         // 4. Construir DrawList (ADR-005 / ADR-021)
+        //
+        // `transform` sale de aquí como modelo→mundo; la cámara la aplica el renderizador. Con
+        // las dos metiéndola se aplicaría dos veces, y eso no da error: da una imagen imposible.
         FrameDrawListBuilder::build(
+            self.assets.as_ref(),
+            self.level.level as u8,
             &self.mario,
-            &self.camera,
             &self.objects,
             &mut self.draw_list,
         );
+
+        // Y la cámara del frame, que el renderizador compone una sola vez.
+        //
+        // `mul` y no `mul_affine`: la proyección no es afín —su última columna lleva el −1 que
+        // produce la W— y el producto afín de la referencia descarta justo esos términos.
+        let proyeccion = rm64_math::Mat4::perspective(
+            45.0,
+            rm64_render::geometry::WIDTH as f32 / rm64_render::geometry::HEIGHT as f32,
+            100.0,
+            20_000.0,
+            1.0,
+        );
+        self.renderer
+            .set_view_projection(self.camera.view_matrix().mul(&proyeccion));
 
         // 5. Renderizar Frame (Software Tile Renderer M5)
         self.renderer.begin_frame();
@@ -388,10 +413,17 @@ mod tests {
             buttons_pressed: 0,
         };
 
-        // Ejecutar 10 frames de prueba
+        // Ejecutar 10 frames de prueba.
+        //
+        // **Sin blob la lista sale vacía, y eso es lo correcto.** Antes se afirmaba lo
+        // contrario porque el constructor inventaba una orden con `MeshRef(1)`, una malla que
+        // no existe: comprobaba que el motor se inventa geometría, no que dibuje.
         for _ in 0..10 {
             let draw_list = runner.step_frame(input);
-            assert!(!draw_list.cmds().is_empty());
+            assert!(
+                draw_list.cmds().is_empty(),
+                "sin assets no hay nada que dibujar"
+            );
         }
 
         // Verificar que Mario se ha movido hacia adelante
