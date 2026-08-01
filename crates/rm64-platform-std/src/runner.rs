@@ -158,6 +158,46 @@ impl HostRunner {
         Self::default()
     }
 
+    /// Carga el blob de geometría desde un fichero.
+    ///
+    /// # Por qué los bytes se filtran a propósito
+    ///
+    /// `AssetArchive` mira el blob sin copiarlo, así que necesita que los bytes vivan tanto como
+    /// él. En la placa eso sale gratis —el blob **está** en la flash y se lee mapeado, ADR-009—
+    /// pero en el anfitrión hay que leerlo a memoria y decidir quién lo posee.
+    ///
+    /// Se filtra con `Box::leak`: se carga una vez al arrancar y vive hasta que el programa
+    /// termine, que es exactamente su ciclo de vida real. La alternativa —darle un tiempo de
+    /// vida al runner— contagiaría el parámetro a todo lo que lo contiene a cambio de liberar
+    /// dos megabytes en el instante justo antes de que el proceso muera.
+    ///
+    /// # Errors
+    ///
+    /// Si el fichero no se puede leer, o si no es un blob válido.
+    pub fn cargar_assets(&mut self, ruta: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let bytes: &'static [u8] = std::fs::read(ruta)?.leak();
+
+        let archive = rm64_assets::AssetArchive::parse(bytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "no es un blob de assets de RM64",
+            )
+        })?;
+
+        self.renderer.set_assets(archive);
+        self.assets = Some(archive);
+        Ok(())
+    }
+
+    /// Cuántas mallas trae el blob cargado, si hay alguno.
+    ///
+    /// Sirve para que quien lo cargue pueda decir en voz alta lo que tiene, en vez de descubrir
+    /// una pantalla vacía y no saber si falta el fichero o falta la geometría.
+    #[must_use]
+    pub fn assets_mallas(&self) -> Option<usize> {
+        self.assets.as_ref()?.meshes().map(<[_]>::len)
+    }
+
     /// Crea un runner que carga la partida de un fichero y guarda en él.
     ///
     /// Que el fichero no exista **no es un error**: es la primera partida. Lo que sí es un
