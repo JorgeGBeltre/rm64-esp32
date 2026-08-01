@@ -103,8 +103,27 @@ impl MeshCompiler {
     /// que solo cambian estado —hay muchas— no producen malla y no son un error.
     #[must_use]
     pub fn parse_content(src: &str) -> Vec<CompiledMesh> {
+        Self::parse_content_con_raices(src, &HashSet::new())
+    }
+
+    /// Igual, pero forzando como raíces unos nombres dados desde fuera.
+    ///
+    /// # Qué es una raíz, de verdad
+    ///
+    /// La primera definición fue «una display list a la que no llama ninguna otra», que es un
+    /// buen sustituto y no es la definición. Una raíz es **un punto de entrada**: algo que la
+    /// dibuja desde fuera del grafo de llamadas. Y ese algo son los geo layouts.
+    ///
+    /// Hay 17 display lists que un geo layout referencia **y además** llama otra lista. Con el
+    /// sustituto no eran raíz, así que no producían malla y el modelo que las usaba se quedaba
+    /// sin esa pieza. Pasándolas aquí, se compilan también por su cuenta.
+    ///
+    /// Que su geometría salga dos veces —suelta y dentro de quien la llama— no es un fallo: el
+    /// juego la dibuja de las dos maneras.
+    #[must_use]
+    pub fn parse_content_con_raices(src: &str, extra: &HashSet<String>) -> Vec<CompiledMesh> {
         let arrays = Self::parse_vertex_arrays(src);
-        Self::parse_display_lists(src, &arrays)
+        Self::parse_display_lists(src, &arrays, extra)
     }
 
     /// Extrae todos los `Vtx[]` del fichero, indexados por nombre.
@@ -170,7 +189,11 @@ impl MeshCompiler {
     /// El precio es duplicar la geometría de las listas compartidas. Se paga: es lo que el
     /// hardware hace, y una geometría duplicada se ve rara solo en el tamaño del blob, mientras
     /// que una perdida se ve como un agujero en el mundo.
-    fn parse_display_lists(src: &str, arrays: &HashMap<String, Vec<Vertex>>) -> Vec<CompiledMesh> {
+    fn parse_display_lists(
+        src: &str,
+        arrays: &HashMap<String, Vec<Vertex>>,
+        extra: &HashSet<String>,
+    ) -> Vec<CompiledMesh> {
         let listas = Self::cuerpos_de_listas(src);
         let mapa: HashMap<&str, &str> = listas.iter().map(|(n, c)| (n.as_str(), *c)).collect();
         let llamadas = Self::destinos_llamados(&listas);
@@ -180,7 +203,7 @@ impl MeshCompiler {
         // En orden de definición: es lo que decide el índice de cada malla en el blob, y dos
         // ejecuciones del extractor tienen que dar el mismo fichero byte a byte.
         for (nombre, _) in &listas {
-            if llamadas.contains(nombre) {
+            if llamadas.contains(nombre) && !extra.contains(nombre) {
                 continue;
             }
 
@@ -430,7 +453,7 @@ impl MeshCompiler {
     }
 
     /// El nombre de un array a partir de `Vtx nombre[]` o `Gfx nombre[]`.
-    fn nombre_de_array(s: &str, tipo: &str) -> Option<String> {
+    pub(crate) fn nombre_de_array(s: &str, tipo: &str) -> Option<String> {
         let resto = s.strip_prefix(tipo)?;
         let fin = resto.find('[')?;
         let nombre = resto[..fin].trim();
@@ -442,7 +465,7 @@ impl MeshCompiler {
     }
 
     /// El cuerpo entre las llaves exteriores del array.
-    fn cuerpo_del_array(s: &str) -> Option<&str> {
+    pub(crate) fn cuerpo_del_array(s: &str) -> Option<&str> {
         let abre = s.find('{')?;
         let mut nivel = 0_i32;
         for (i, c) in s[abre..].char_indices() {
