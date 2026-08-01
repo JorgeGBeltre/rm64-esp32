@@ -408,8 +408,21 @@ pub struct MarioState {
 
     /// Altura de la superficie del agua en la posición de Mario.
     ///
-    /// Muy por debajo significa que no hay agua. Lo fija el nivel; aquí solo se consume.
+    /// Muy por debajo significa que no hay agua. Se recalcula **cada frame** en
+    /// [`MarioState::refresh_floor`], que es donde la referencia lo hace.
     pub water_level: f32,
+
+    /// De qué área se leen las cajas de agua: `(carpeta, área)`.
+    ///
+    /// # Por qué Mario tiene que saber en qué área está
+    ///
+    /// El nivel del agua depende de la posición, así que hay que consultarlo cada frame, y las
+    /// cajas viven en el blob indexadas por área. La alternativa era pasar una función de
+    /// consulta a `step`, que obligaba a cambiar su firma y la de todo lo que la llama.
+    ///
+    /// `None` es «esta escena no tiene cajas de agua»: los niveles de prueba y los tests, que se
+    /// quedan con el valor de `place_at_spawn` o con el inicial.
+    pub area_de_agua: Option<(&'static str, u8)>,
 
     /// Magnitud pretendida del stick (-80..=80).
     pub intended_mag: f32,
@@ -512,6 +525,7 @@ impl Default for MarioState {
             angle_vel_pitch: 0,
             angle_vel_yaw: 0,
             water_level: step::FLOOR_LOWER_LIMIT,
+            area_de_agua: None,
             intended_mag: 0.0,
             intended_yaw: Angle::ZERO,
             floor_height: 0.0,
@@ -1009,6 +1023,18 @@ impl MarioState {
     /// cada frame y la colocación tras un aviso. Duplicarlo dejaría a Mario apareciendo con
     /// la clase de suelo del sitio de donde venía, y resbalando en tierra firme.
     fn refresh_floor(&mut self, grid: &SpatialCollisionGrid) {
+        // **El nivel del agua se recalcula aquí, cada frame.**
+        //
+        // La referencia lo hace en `update_mario_geometry_inputs` (`game/mario.c:1334`), junto al
+        // suelo y al techo, y por eso esto va en el mismo sitio. Fijarlo solo al aparecer —que es
+        // lo que se hacía— deja a Mario con el nivel del agua del punto donde entró al área para
+        // el resto de la partida: en Jolly Roger Bay caminaba por el fondo del mar, seis mil
+        // unidades bajo la superficie, sin pasar nunca a las acciones de nado.
+        if let Some((carpeta, area)) = self.area_de_agua {
+            self.water_level =
+                rm64_assets::collision::find_water_level(carpeta, area, self.pos.x, self.pos.z);
+        }
+
         match grid.find_floor(self.pos) {
             Some(hit) => {
                 self.floor_height = hit.height;

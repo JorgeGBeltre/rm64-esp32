@@ -329,6 +329,11 @@ impl ActiveLevel {
     pub fn inform_mario(&self, mario: &mut crate::mario::MarioState) {
         mario.terrain_is_slide = self.terrain_is_slide();
         mario.in_castle = self.level == LevelId::CastleInside;
+
+        // De dónde leer las cajas de agua a partir de ahora. Ver `MarioState::area_de_agua`: sin
+        // esto el nivel del agua se queda con el del área anterior, que es el mismo fallo que
+        // tuvo el tobogán y por la misma razón.
+        mario.area_de_agua = self.level.folder().map(|c| (c, self.area_index));
     }
 
     /// Si el área activa es de tobogán.

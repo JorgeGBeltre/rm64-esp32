@@ -21,17 +21,8 @@
 //! demuestra que el comportamiento es estable, que es una cosa distinta y mucho más
 //! barata. Conviene no confundirlas.
 
-use rm64_core::objects::{enemies::GoombaSize, GameObject};
-use rm64_math::Vec3f;
-use rm64_platform_std::{HostRunner, ReplayInput, TraceWriter};
+use rm64_platform_std::{escenas, HostRunner, ReplayInput, TraceWriter};
 use std::process::ExitCode;
-
-/// Los escenarios que se saben montar.
-///
-/// Existe para que un nombre mal escrito **falle** en vez de caer a la escena vacía: un trace
-/// generado sin los objetos que la secuencia espera sale entero, con sus 722 frames y sus
-/// números bien formados, y no se parece en nada al que debía salir.
-const ESCENAS: [&str; 2] = ["vacia", "enemigos"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -48,11 +39,14 @@ fn main() -> ExitCode {
         .and_then(|i| args.get(i + 1))
         .map_or("vacia", String::as_str);
 
-    if !ESCENAS.contains(&escena) {
+    let Some(escena) = escenas::por_nombre(escena) else {
         eprintln!("escena desconocida: «{escena}»");
-        eprintln!("las que hay: {}", ESCENAS.join(", "));
+        eprintln!("las que hay:");
+        for e in &escenas::ESCENAS {
+            eprintln!("  {:10} {}", e.nombre, e.para);
+        }
         return ExitCode::FAILURE;
-    }
+    };
 
     let mut input = match ReplayInput::from_file(entrada) {
         Ok(i) => i,
@@ -68,7 +62,10 @@ fn main() -> ExitCode {
     // distintos según lo que hubiera guardado, y comparar contra la referencia dejaría de
     // significar nada.
     let mut runner = HostRunner::new();
-    montar_escena(&mut runner, escena);
+    if let Err(e) = escenas::montar(&mut runner, escena) {
+        eprintln!("no se pudo montar «{}»: {e}", escena.nombre);
+        return ExitCode::FAILURE;
+    }
 
     let trace = runner.run_replay(&mut input, frames);
 
@@ -80,7 +77,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut w = match TraceWriter::with_scene(std::io::BufWriter::new(fichero), escena) {
+    let mut w = match TraceWriter::with_scene(std::io::BufWriter::new(fichero), escena.nombre) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("no se pudo escribir la cabecera: {e}");
@@ -98,29 +95,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    println!("{salida}: {} frames, escena «{escena}»", trace.len());
+    println!(
+        "{salida}: {} frames, escena «{}»",
+        trace.len(),
+        escena.nombre
+    );
     ExitCode::SUCCESS
-}
-
-/// Coloca los objetos que la secuencia espera encontrar.
-///
-/// La escena va **junto al trace y no dentro del `.inp`**: una secuencia de entrada
-/// describe qué hace el jugador, no qué hay en el mundo. Mezclarlas haría imposible correr
-/// la misma entrada en dos escenarios, que es justo lo que hace falta para aislar si una
-/// divergencia viene de la física o de los objetos.
-fn montar_escena(runner: &mut HostRunner, escena: &str) {
-    // Un solo escenario por ahora; el `match` entra cuando haya más.
-    if escena == "enemigos" {
-        {
-            let objetos = [
-                GameObject::goomba(Vec3f::new(0.0, 0.0, 700.0), GoombaSize::Regular),
-                GameObject::goomba(Vec3f::new(0.0, 0.0, 1400.0), GoombaSize::Tiny),
-                GameObject::bobomb(Vec3f::new(0.0, 0.0, 1900.0)),
-            ];
-            for (i, o) in objetos.into_iter().enumerate() {
-                runner.objects.replace(i, o);
-            }
-        }
-    }
-    // Cualquier otro nombre monta una escena vacía: ejercita solo la física de Mario.
 }

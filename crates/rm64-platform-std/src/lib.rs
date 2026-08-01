@@ -39,12 +39,14 @@
 #![warn(missing_docs)]
 
 pub mod bench;
+pub mod escenas;
 pub mod pantalla;
 pub mod replay;
 pub mod runner;
 pub mod save_disk;
 pub mod trace;
 
+pub use escenas::{Escena, ESCENAS, SECUENCIAS};
 pub use pantalla::Pantalla;
 pub use replay::{ReplayError, ReplayInput};
 pub use runner::{HostRunner, FRAME_RATE_HZ};
