@@ -948,8 +948,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            crate::collision::SurfaceType::Default,
-        )]
+            crate::collision::SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")]
     }
 
     /// **El Goomba persigue a Mario cuando se acerca.**

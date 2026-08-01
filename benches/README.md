@@ -130,3 +130,39 @@ paso angular que **no cerraba la órbita**: trescientos frames cubrían 150° y 
 el peor caso de un arco arbitrario, no el de la escena. Con el paso corregido, el p99 de
 píxeles cubiertos pasó de 72 017 a 80 951 — o sea que el caso peor de verdad era un 12% peor de
 lo que se estaba publicando. Conservarlas habría invitado a compararlas.
+
+## `colision.csv` — cuántos triángulos mira una consulta
+
+Lo genera `bench-colision`:
+
+```
+cargo run --release -p rm64-platform-std --bin bench-colision > benches/colision.csv
+```
+
+Es el mismo criterio que `trabajo.csv`: **un contador de trabajo, no un tiempo**. Cuántas
+superficies recorre una consulta de suelo es el mismo número en el anfitrión y en el Xtensa, así
+que se puede medir aquí y llevar a la placa sin mentir. Los milisegundos, no.
+
+Mide la consulta de suelo, que es la más frecuente: Mario la hace en cada uno de sus cuatro
+pasos y cada objeto activo una vez por frame.
+
+### Por qué la columna de la mediana no está
+
+Estuvo, y decía `321×`. Era mentira. La geometría de un área no cubre las 256 celdas del mundo,
+así que la mediana de un muestreo uniforme es **cero** en la mayoría de los niveles y el factor
+salía dividido por casi nada. Lo que decide si un frame cabe es el peor caso de la región por la
+que se juega, así que la tabla lleva p99 y máximo (PERFORMANCE_GUIDE §7.2) y nada más.
+
+### La medida de partida
+
+Con la rejilla de 16×16 celdas de la referencia, sobre las 45 áreas del juego:
+
+| | antes (área entera) | ahora (celda) |
+|---|---|---|
+| suma sobre todas las áreas | 38 558 | 1 742 (p99) |
+| peor área — Big Boo's Haunt | 2 150 | 91 |
+| peor celda de todo el juego | — | 154 (Lethal Lava Land, área 2) |
+
+**22,1× menos trabajo en el p99.** Sin esto, un frame a 30 Hz con ~50 consultas sobre las 2 150
+superficies de Big Boo's Haunt son cien mil pruebas de triángulo, que no caben en el presupuesto
+de CPU del ESP32-S3.

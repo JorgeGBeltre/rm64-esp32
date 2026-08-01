@@ -278,8 +278,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        )]
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")]
     }
 
     /// Las banderas de colisión son las de la referencia.

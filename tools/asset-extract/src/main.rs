@@ -13,7 +13,6 @@
 
 mod bhv_compiler;
 mod blob_writer;
-mod col_compiler;
 mod geo_compiler;
 mod level_compiler;
 mod mesh_compiler;
@@ -21,7 +20,6 @@ mod spawn_compiler;
 
 use bhv_compiler::BehaviorCompiler;
 use blob_writer::BlobWriter;
-use col_compiler::CollisionCompiler;
 use geo_compiler::{GeoCompiler, Modelo};
 use level_compiler::LevelCompiler;
 use mesh_compiler::MeshCompiler;
@@ -39,7 +37,6 @@ fn main() {
     println!("  referencia:        {decomp}");
     println!();
 
-    let mut total_surfaces = 0;
     let mut total_spawns = 0;
     let mut total_scripts = 0;
 
@@ -47,26 +44,16 @@ fn main() {
     let data_dir = decomp_path.join("data");
 
     if data_dir.exists() {
-        scan_directory_recursive(
-            &data_dir,
-            &mut total_surfaces,
-            &mut total_spawns,
-            &mut total_scripts,
-        );
+        scan_directory_recursive(&data_dir, &mut total_spawns, &mut total_scripts);
     }
     if levels_dir.exists() {
-        scan_directory_recursive(
-            &levels_dir,
-            &mut total_surfaces,
-            &mut total_spawns,
-            &mut total_scripts,
-        );
+        scan_directory_recursive(&levels_dir, &mut total_spawns, &mut total_scripts);
     }
 
     println!("  [ADR-023] Transpilados {total_scripts} scripts de comportamiento.");
-    println!(
-        "  [M4 / M14] Extraídas colisiones ({total_surfaces} triángulos) y spawns ({total_spawns} objetos) a través de los cursos y castillo."
-    );
+    println!("  [M14] Recorridos {total_spawns} objetos declarados en los scripts de nivel.");
+    // La colisión no sale por aquí. Ver `write_archive`: la extrae `rm64-assets/build.rs`, que
+    // la hornea en su propio blob junto a las cajas de agua y el índice de áreas.
 
     // Las display lists que un geo layout dibuja directamente. Son puntos de entrada tan
     // válidos como las que no llama nadie, y sin ellas 17 piezas se quedaban sin malla.
@@ -126,13 +113,17 @@ fn main() {
     let spawns = recoge_spawns(decomp_path, &ids_de_modelo(decomp_path));
     println!("  [M14] Apariciones de objeto: {}.", spawns.len());
 
-    let surfaces = Vec::new();
+    // **La colisión no va en este blob.** La extrae `rm64-assets/build.rs` a `collision.bin`, y
+    // tener dos extractores de lo mismo era peor que tener uno: `col_compiler.rs` contaba 44.010
+    // triángulos, los guardaba en `f32` —que rompe la aritmética entera que exige el test
+    // punto-en-triángulo—, distinguía cuatro tipos de superficie donde el otro distinguía nueve,
+    // y al final escribía una lista vacía. Se ha borrado. La sección se conserva porque el
+    // formato del blob es posicional.
     match BlobWriter::write_archive(
         &out_bin,
         &geo.vertices,
         &geo.indices,
         &geo.meshes,
-        &surfaces,
         &tabla,
         &piezas,
         &tabla_areas,
@@ -294,17 +285,12 @@ fn recoge_raices_geo(dir: &Path, fuera: &mut std::collections::HashSet<String>) 
 }
 
 /// Escanea recursivamente los directorios de datos y niveles aplicando firmas de contenido.
-fn scan_directory_recursive(
-    dir: &Path,
-    total_surfaces: &mut usize,
-    total_spawns: &mut usize,
-    total_scripts: &mut usize,
-) {
+fn scan_directory_recursive(dir: &Path, total_spawns: &mut usize, total_scripts: &mut usize) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                scan_directory_recursive(&path, total_surfaces, total_spawns, total_scripts);
+                scan_directory_recursive(&path, total_spawns, total_scripts);
             } else if path.is_file() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if name.contains("col")
@@ -316,11 +302,6 @@ fn scan_directory_recursive(
                             if content.contains("const BehaviorScript") {
                                 if let Ok(scripts) = BehaviorCompiler::parse_content(&content) {
                                     *total_scripts += scripts.len();
-                                }
-                            }
-                            if content.contains("COL_VERTEX(") {
-                                if let Ok(surfaces) = CollisionCompiler::parse_content(&content) {
-                                    *total_surfaces += surfaces.len();
                                 }
                             }
                             if content.contains("OBJECT(") || content.contains("OBJECT_WITH_ACTS(")

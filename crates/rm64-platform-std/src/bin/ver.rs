@@ -1,7 +1,7 @@
 //! Abre una ventana y enseña el juego.
 //!
 //! ```text
-//! cargo run -p rm64-platform-std --features ventana --bin ver -- [--assets <ruta>] [--nivel <n>]
+//! cargo run -p rm64-platform-std --features ventana --bin ver -- [--assets <ruta>] [--nivel <n>] [--area <n>]
 //! ```
 //!
 //! # Para qué sirve y para qué no
@@ -32,6 +32,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let ruta_assets = valor(&args, "--assets").unwrap_or_else(|| "target/assets.bin".to_string());
     let nivel = valor(&args, "--nivel").and_then(|v| v.parse::<u8>().ok());
+    let area = valor(&args, "--area")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(1);
 
     let mut runner = HostRunner::new();
 
@@ -50,20 +53,23 @@ fn main() -> ExitCode {
     }
 
     if let Some(n) = nivel {
-        if let Some(id) = rm64_core::level::LevelId::from_u8(n) {
-            runner.level = rm64_core::level::ActiveLevel::new(id);
-            println!("nivel: {id:?} area {}", runner.level.area_index);
-        } else {
+        let Some(id) = rm64_core::level::LevelId::from_u8(n) else {
             eprintln!("nivel desconocido: {n}");
             return ExitCode::FAILURE;
-        }
-    }
+        };
 
-    // Los objetos que el nivel declara. Se hace UNA vez, al entrar: llamarlo cada frame
-    // duplicaría el mundo.
-    let puestos = runner.poblar_area();
-    if puestos > 0 {
-        println!("objetos del area: {puestos}");
+        // Colisión, terreno y objetos, en ese orden y de una vez. Se hace UNA vez, al entrar:
+        // llamarlo cada frame duplicaría el mundo.
+        let (superficies, objetos) = runner.entrar_en_area(id, area);
+        println!("nivel: {id:?} area {area}");
+        println!("  colisión: {superficies} superficies");
+        println!("  objetos : {objetos}");
+
+        // Sin suelo Mario cae para siempre y la ventana enseña el terreno alejándose. Decirlo
+        // aquí ahorra buscarlo en el motor.
+        if superficies == 0 {
+            eprintln!("  aviso: el área no trajo geometría de colisión; Mario caerá.");
+        }
     }
 
     let mut pantalla = Pantalla::new();

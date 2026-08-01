@@ -1026,7 +1026,7 @@ impl MarioState {
                         hit.normal.x * hit.normal.x + hit.normal.z * hit.normal.z,
                     ),
                     angle: atan2s(hit.normal.z, hit.normal.x),
-                    is_slow: hit.surface_type == crate::collision::SurfaceType::Slow,
+                    is_slow: hit.surface_type == crate::collision::SurfaceType::SLOW,
                     terrain_is_slide: self.terrain_is_slide,
                 };
             }
@@ -3064,8 +3064,9 @@ mod tests {
             Vec3f::new(-1000.0, 0.0, -1000.0),
             Vec3f::new(0.0, 0.0, 1000.0),
             Vec3f::new(1000.0, 0.0, -1000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [floor_surf];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3103,8 +3104,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [lecho];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3145,8 +3147,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [lecho];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3334,15 +3337,17 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         // Pared vertical cruzada en Z = 50, justo delante.
         let pared = Surface::from_f32(
             Vec3f::new(-500.0, 0.0, 50.0),
             Vec3f::new(-500.0, 1000.0, 50.0),
             Vec3f::new(500.0, 0.0, 50.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo, pared];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3392,8 +3397,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3439,8 +3445,9 @@ mod tests {
             Vec3f::new(-4000.0, 4000.0, -4000.0),
             Vec3f::new(0.0, -4000.0, 4000.0),
             Vec3f::new(4000.0, 4000.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [rampa];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3499,8 +3506,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3541,8 +3549,9 @@ mod tests {
             Vec3f::new(-8000.0, 0.0, -8000.0),
             Vec3f::new(0.0, 0.0, 8000.0),
             Vec3f::new(8000.0, 0.0, -8000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3586,8 +3595,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3629,8 +3639,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [lecho];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3681,8 +3692,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [lecho];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3712,8 +3724,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [lecho];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3757,8 +3770,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [lecho];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -3795,8 +3809,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4066,8 +4081,9 @@ mod tests {
             Vec3f::new(-1000.0, 0.0, -1000.0),
             Vec3f::new(0.0, 0.0, 1000.0),
             Vec3f::new(1000.0, 0.0, -1000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4101,8 +4117,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4139,8 +4156,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4169,8 +4187,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4206,8 +4225,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4236,8 +4256,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4285,8 +4306,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4314,8 +4336,9 @@ mod tests {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let surfaces = [suelo];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
@@ -4343,8 +4366,9 @@ mod tests {
             Vec3f::new(-4000.0, altura, -4000.0),
             Vec3f::new(0.0, altura, 4000.0),
             Vec3f::new(4000.0, altura, -4000.0),
-            SurfaceType::Default,
-        )]
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")]
     }
 
     /// **La aparición deja a Mario en las coordenadas y el rumbo del objeto.**
@@ -4687,8 +4711,9 @@ mod tests {
             Vec3f::new(-4000.0, altura, -4000.0),
             Vec3f::new(0.0, altura, 4000.0),
             Vec3f::new(4000.0, altura, -4000.0),
-            SurfaceType::Default,
-        )]
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")]
     }
 
     /// Mario en el aire, en la acción pedida, sobre suelo a cero.
@@ -4998,8 +5023,9 @@ mod tests {
                 Vec3f::new(-4000.0, 0.0, -4000.0),
                 Vec3f::new(0.0, 0.0, 4000.0),
                 Vec3f::new(4000.0, 0.0, -4000.0),
-                SurfaceType::Default,
-            )],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el triangulo de prueba tiene plano")],
         )
     }
 
@@ -5268,8 +5294,9 @@ mod tests {
                 Vec3f::new(-4000.0, 0.0, -4000.0),
                 Vec3f::new(0.0, 0.0, 4000.0),
                 Vec3f::new(4000.0, 0.0, -4000.0),
-                SurfaceType::Default,
-            )],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el triangulo de prueba tiene plano")],
         )
     }
 
@@ -5512,8 +5539,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        )];
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
         // Sin mitad alta: el identificador es la baja y no hay número.
@@ -5596,8 +5624,9 @@ mod tests {
                 Vec3f::new(-4000.0, 0.0, -4000.0),
                 Vec3f::new(0.0, 0.0, 4000.0),
                 Vec3f::new(4000.0, 0.0, -4000.0),
-                SurfaceType::Default,
-            )],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el triangulo de prueba tiene plano")],
         )
     }
 
@@ -5646,8 +5675,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        )];
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
         // Sin el bit: empujando.
@@ -5759,8 +5789,9 @@ mod tests {
                 Vec3f::new(-4000.0, 0.0, -4000.0),
                 Vec3f::new(0.0, 0.0, 4000.0),
                 Vec3f::new(4000.0, 0.0, -4000.0),
-                SurfaceType::Default,
-            )],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el triangulo de prueba tiene plano")],
         )
     }
 
@@ -5925,8 +5956,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        )];
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
         let mut mario = MarioState::new(Vec3f::new(0.0, 0.0, -200.0));
@@ -5969,8 +6001,9 @@ mod tests {
                 Vec3f::new(-4000.0, 0.0, -4000.0),
                 Vec3f::new(0.0, 0.0, 4000.0),
                 Vec3f::new(4000.0, 0.0, -4000.0),
-                SurfaceType::Default,
-            )],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el triangulo de prueba tiene plano")],
         )
     }
 
@@ -6031,8 +6064,9 @@ mod tests {
             Vec3f::new(-4000.0, 0.0, -4000.0),
             Vec3f::new(0.0, 0.0, 4000.0),
             Vec3f::new(4000.0, 0.0, -4000.0),
-            SurfaceType::Default,
-        )];
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")];
         let grid = SpatialCollisionGrid::new(&surfaces);
 
         let (mut cerca, _) = escena_de_puerta(

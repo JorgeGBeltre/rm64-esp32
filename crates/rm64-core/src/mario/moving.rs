@@ -345,12 +345,30 @@ pub enum FloorClass {
 ///
 /// Equivalente a `mario_get_floor_class`. El terreno de tobogán arrastra a toda el área a
 /// muy resbaladizo aunque la superficie concreta sea normal.
+/// # Los catorce tipos son los catorce `case` de la referencia
+///
+/// El `switch` de `mario_get_floor_class` no agrupa tres tipos sino catorce: cada clase tiene
+/// sus variantes dura, con ruido y sin colisión de cámara. Antes aquí solo estaban los tres
+/// nombres «limpios», así que el hielo (`SURFACE_ICE`), las tres pistas con ruido de Cool Cool
+/// Mountain y los toboganes con `NO_CAM_COL_*` se comportaban como suelo neutro: el umbral de
+/// pendiente pasaba de cinco grados a quince y dejaban de resbalar.
 #[must_use]
 pub fn floor_class(surface: SurfaceType, terrain_is_slide: bool) -> FloorClass {
     match surface {
-        SurfaceType::NotSlippery => FloorClass::NotSlippery,
-        SurfaceType::Slippery => FloorClass::Slippery,
-        SurfaceType::VerySlippery => FloorClass::VerySlippery,
+        SurfaceType::NOT_SLIPPERY | SurfaceType::HARD_NOT_SLIPPERY | SurfaceType::SWITCH => {
+            FloorClass::NotSlippery
+        }
+        SurfaceType::SLIPPERY
+        | SurfaceType::NOISE_SLIPPERY
+        | SurfaceType::HARD_SLIPPERY
+        | SurfaceType::NO_CAM_COL_SLIPPERY => FloorClass::Slippery,
+        SurfaceType::VERY_SLIPPERY
+        | SurfaceType::ICE
+        | SurfaceType::HARD_VERY_SLIPPERY
+        | SurfaceType::NOISE_VERY_SLIPPERY_73
+        | SurfaceType::NOISE_VERY_SLIPPERY_74
+        | SurfaceType::NOISE_VERY_SLIPPERY
+        | SurfaceType::NO_CAM_COL_VERY_SLIPPERY => FloorClass::VerySlippery,
         // El resto no dice nada de su rozamiento, así que decide el terreno del área.
         _ if terrain_is_slide => FloorClass::VerySlippery,
         _ => FloorClass::Default,
@@ -1326,16 +1344,16 @@ mod tests {
     #[test]
     fn el_terreno_de_tobogan_arrastra_a_las_superficies_neutras() {
         assert_eq!(
-            floor_class(SurfaceType::Default, true),
+            floor_class(SurfaceType::DEFAULT, true),
             FloorClass::VerySlippery
         );
         assert_eq!(
-            floor_class(SurfaceType::Default, false),
+            floor_class(SurfaceType::DEFAULT, false),
             FloorClass::Default
         );
         // Pero una superficie que sí opina gana al terreno.
         assert_eq!(
-            floor_class(SurfaceType::NotSlippery, true),
+            floor_class(SurfaceType::NOT_SLIPPERY, true),
             FloorClass::NotSlippery
         );
     }

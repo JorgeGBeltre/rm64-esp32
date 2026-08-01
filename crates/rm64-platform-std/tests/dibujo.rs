@@ -232,3 +232,89 @@ fn sin_blob_el_juego_simula_igual() {
 
     assert!(r.frame >= 10, "pero los frames sí corrieron");
 }
+
+/// **Entrar en un área carga su colisión, no solo lo que se ve.**
+///
+/// Es el fallo que este test existe para que no vuelva: `ver --nivel 9` cargaba las mallas de
+/// Bob-omb Battlefield, poblaba sus treinta objetos y dejaba a Mario sobre el triángulo de
+/// prueba de 2.000 unidades que trae `HostRunner::new`. Se veía la montaña entera y se andaba
+/// sobre un suelo plano invisible.
+///
+/// Se comprueban las tres mitades de una entrada de área —geometría, terreno y objetos— porque
+/// se cargaban por separado y por separado se pueden volver a olvidar.
+#[test]
+fn entrar_en_un_area_carga_su_colision() {
+    let Some(mut r) = runner_con_assets() else {
+        return;
+    };
+
+    let bob = rm64_core::level::LevelId::from_u8(9).expect("Bob-omb Battlefield es el nivel 9");
+    let antes = r.level_surfaces.len();
+
+    let (superficies, objetos) = r.entrar_en_area(bob, 1);
+
+    assert!(
+        superficies > 1000,
+        "Bob debería traer más de mil superficies, trajo {superficies}"
+    );
+    assert!(objetos > 0, "y sus objetos");
+    assert_eq!(
+        r.level_surfaces.len(),
+        superficies,
+        "las que dice cargadas son las que hay"
+    );
+    assert!(
+        superficies > antes,
+        "el triángulo de prueba tiene que quedar sustituido, no ampliado"
+    );
+
+    // Y el suelo está donde el nivel lo pone, no en y=0. El punto de aparición de Bob está en la
+    // ladera; se pregunta por una columna concreta y se exige una respuesta distinta del plano
+    // de prueba.
+    let grid = r.level_surfaces.grid();
+    let suelo = grid
+        .find_floor(Vec3f::new(0.0, 5000.0, 0.0))
+        .expect("el centro de Bob tiene suelo");
+    assert!(
+        suelo.height.abs() > 1.0,
+        "el suelo de Bob no está en y=0: eso sería el triángulo de prueba"
+    );
+
+    println!(
+        "Bob: {superficies} superficies, {objetos} objetos, suelo en y={}",
+        suelo.height
+    );
+}
+
+/// **La rejilla de celdas se construye y no se desborda.**
+///
+/// El número de entradas es hardware-independiente y es el que dice cuánto trabajo se ahorra:
+/// una consulta mira la lista de su celda en vez del área entera.
+#[test]
+fn la_rejilla_reparte_el_area_en_celdas() {
+    let mut r = HostRunner::new();
+
+    let bob = rm64_core::level::LevelId::from_u8(9).expect("existe");
+    let superficies = r.level_surfaces.load_area(bob.folder().expect("bob"), 1);
+    assert!(superficies > 0);
+
+    let entradas = r.level_surfaces.entradas_de_celda();
+    assert!(
+        entradas >= superficies,
+        "cada superficie entra al menos en una celda: {entradas} < {superficies}"
+    );
+
+    // Fuera del mundo no hay suelo, y se responde sin mirar ninguna superficie: la referencia
+    // comprueba el ±8.192 antes de buscar la celda. El borde exacto ya cuenta como fuera.
+    let grid = r.level_surfaces.grid();
+    assert!(
+        grid.find_floor(Vec3f::new(8192.0, 1000.0, 0.0)).is_none(),
+        "el borde del mundo ya está fuera"
+    );
+    assert!(
+        grid.find_floor(Vec3f::new(0.0, 1000.0, -9000.0)).is_none(),
+        "pasado el límite tampoco"
+    );
+
+    println!("Bob: {superficies} superficies en {entradas} entradas de celda");
+}
