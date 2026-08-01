@@ -1,100 +1,247 @@
-//! Constructor de comandos de dibujo (DrawList) para el renderizador.
+//! Constructor de comandos de dibujo (`DrawList`) para el renderizador.
 //!
-//! Emite órdenes de dibujo planos (ADR-005 y ADR-021) sin depender del backend.
+//! # `transform` es modelo→mundo, y solo eso
+//!
+//! La versión anterior metía aquí la matriz de la cámara. Con el renderizador de ahora —que
+//! compone vista y proyección una vez por frame y las aplica él— eso significaba **aplicar la
+//! cámara dos veces**: el mundo se alejaría con el cuadrado de la distancia y giraría al doble
+//! de velocidad. No habría dado error: habría dado una imagen imposible.
+//!
+//! El reparto es el que dice el propio `DrawCmd`: aquí se coloca cada cosa en el mundo, y quien
+//! dibuja se encarga de mirarla.
+//!
+//! # Un modelo son varias órdenes
+//!
+//! Un Goomba no es una malla: son ocho piezas con su desplazamiento, su escala y su capa, tal y
+//! como las dejó el compilador de geo layouts en el blob. Así que un objeto produce **una orden
+//! por pieza**, cada una con su transformada.
+//!
+//! Eso es también lo que permite que las piezas de un mismo objeto acaben en capas de render
+//! distintas, que es como el original dibuja los ojos de un Goomba encima de su cara.
 
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
-use crate::camera::Camera;
+use rm64_assets::{AssetArchive, DrawCmd, DrawList, Layer, MaterialRef, MeshRef, ModelPart};
+use rm64_math::{Mat4, Vec3f};
+
 use crate::mario::MarioState;
 use crate::objects::ObjectPool;
-use rm64_assets::{DrawCmd, DrawList, Layer, MaterialRef, MeshRef};
+
+/// El modelo de Mario, de `include/model_ids.h`.
+pub const MODEL_MARIO: u8 = 0x01;
 
 /// Generador de la lista de comandos de dibujo por frame.
 pub struct FrameDrawListBuilder;
 
 impl FrameDrawListBuilder {
-    /// Construye la `DrawList` correspondiente al estado actual del frame.
+    /// Construye la `DrawList` del frame a partir del estado del juego.
+    ///
+    /// `nivel` decide qué geometría toca: los identificadores de modelo se reutilizan entre
+    /// niveles, así que el mismo número es un árbol distinto en cada mundo.
+    ///
+    /// Sin blob no se dibuja nada. **No se inventa un cubo de sustitución**: una escena vacía
+    /// dice la verdad, y un cubo diría que el camino funciona cuando lo que funciona es el cubo.
     pub fn build(
+        archive: Option<&AssetArchive<'_>>,
+        nivel: u8,
         mario: &MarioState,
-        camera: &Camera,
         objects: &ObjectPool,
         target_list: &mut DrawList,
     ) {
         target_list.clear();
 
-        let view_matrix = camera.view_matrix();
+        let Some(archive) = archive else {
+            return;
+        };
 
-        // 1. Dibujar la malla de Mario en su posición y ángulo
-        let cos_y = mario.face_angle.0.cos();
-        let sin_y = mario.face_angle.0.sin();
+        Self::push_model(
+            archive,
+            nivel,
+            MODEL_MARIO,
+            mario.pos,
+            mario.face_angle.0 .0,
+            target_list,
+        );
 
-        // Matriz de transformación del modelo de Mario (traslación + rotación yaw)
-        let model_matrix = [
-            [cos_y, 0.0, sin_y, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [-sin_y, 0.0, cos_y, 0.0],
-            [mario.pos.x, mario.pos.y, mario.pos.z, 1.0],
-        ];
-
-        // Multiplicar modelo x vista para la matriz final
-        let mv_matrix = multiply_mat4(&view_matrix.0, &model_matrix);
-
-        target_list.push(DrawCmd {
-            transform: mv_matrix,
-            mesh: MeshRef(1), // Malla de Mario por defecto
-            material: MaterialRef(1),
-            room: 0,
-            layer: Layer::Opaque,
-            _pad: 0,
-        });
-
-        // 2. Dibujar objetos activos del pool
         for obj in objects.active_objects() {
-            let obj_matrix = [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [obj.pos.x, obj.pos.y, obj.pos.z, 1.0],
-            ];
-            let obj_mv = multiply_mat4(&view_matrix.0, &obj_matrix);
+            Self::push_model(
+                archive,
+                nivel,
+                obj.model,
+                obj.pos,
+                obj.move_yaw,
+                target_list,
+            );
+        }
+    }
 
-            target_list.push(DrawCmd {
-                transform: obj_mv,
-                mesh: MeshRef(2),
-                material: MaterialRef(2),
+    /// Mete en la lista una orden por cada pieza de un modelo.
+    ///
+    /// Devuelve cuántas metió. Cero significa que el modelo no está en el blob, que es un dato
+    /// —geometría que el juego dibujaría y nosotros no tenemos— y no un error del que haya que
+    /// recuperarse en mitad de un frame.
+    pub fn push_model(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        modelo: u8,
+        pos: Vec3f,
+        yaw: i16,
+        lista: &mut DrawList,
+    ) -> usize {
+        let Some(piezas) = archive.model(nivel, modelo) else {
+            return 0;
+        };
+
+        let rotacion = Mat4::from_rotation_y(yaw);
+        let sitio = Mat4::from_translation(pos.x, pos.y, pos.z);
+
+        let mut n = 0;
+        for pieza in piezas {
+            // **Solo la rama activa.** Las alternativas de un selector son excluyentes: el
+            // original dibuja una. Hasta que alguien decida cuál toca, se dibuja la cero, que es
+            // con la que el intérprete de la referencia arranca. Dibujarlas todas daría
+            // z-fighting entre las caras de un mismo actor.
+            if pieza.branch != ModelPart::SIN_RAMA && pieza.branch != 0 {
+                continue;
+            }
+
+            lista.push(DrawCmd {
+                transform: Self::transformada(pieza, &rotacion, &sitio).0,
+                mesh: MeshRef(pieza.mesh),
+                material: MaterialRef(0),
                 room: 0,
-                layer: Layer::Alpha,
+                layer: capa(pieza.layer),
                 _pad: 0,
             });
+            n += 1;
         }
+
+        n
+    }
+
+    /// La transformada modelo→mundo de una pieza.
+    ///
+    /// # El orden es escala, desplazamiento, giro y sitio
+    ///
+    /// Y no es intercambiable. El desplazamiento de la pieza va **antes** del giro, así que el
+    /// pie de un Goomba gira con el Goomba en vez de quedarse apuntando al norte. Y la escala va
+    /// la primera, porque encoge el modelo y no la distancia a la que está.
+    fn transformada(pieza: &ModelPart, rotacion: &Mat4, sitio: &Mat4) -> Mat4 {
+        // Q8.8: 256 es 1.0.
+        let s = f32::from(pieza.scale_q8) / 256.0;
+
+        let desplaza = Mat4::from_translation(
+            f32::from(pieza.offset[0]),
+            f32::from(pieza.offset[1]),
+            f32::from(pieza.offset[2]),
+        );
+
+        // `scale_vec3f` escala las filas, que en la convención de vector-fila de la referencia
+        // es aplicar la escala ANTES: exactamente lo que hace falta.
+        desplaza
+            .scale_vec3f(Vec3f::new(s, s, s))
+            .mul_affine(rotacion)
+            .mul_affine(sitio)
     }
 }
 
-/// Multiplicación determinista 4x4 en `f32` (row-major).
-fn multiply_mat4(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let mut out = [[0.0f32; 4]; 4];
-    for r in 0..4 {
-        for c in 0..4 {
-            out[r][c] =
-                a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
-        }
+/// La capa de render a partir de su número.
+///
+/// Los ocho valores y su orden son los de la referencia. Un número fuera de rango cae a opaca,
+/// que es el caso mayoritario y el que menos daño hace si se acierta por defecto.
+const fn capa(n: u8) -> Layer {
+    match n {
+        0 => Layer::Force,
+        2 => Layer::OpaqueDecal,
+        3 => Layer::OpaqueInter,
+        4 => Layer::Alpha,
+        5 => Layer::Transparent,
+        6 => Layer::TransparentDecal,
+        7 => Layer::TransparentInter,
+        _ => Layer::Opaque,
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rm64_math::Vec3f;
 
+    /// **Sin blob no se dibuja nada, y tampoco se inventa nada.**
+    ///
+    /// Un cubo de sustitución diría que el camino funciona cuando lo que funciona es el cubo.
     #[test]
-    fn test_build_genera_comandos_sin_desbordar() {
+    fn sin_blob_la_lista_queda_vacia() {
+        let mut lista = DrawList::new();
         let mario = MarioState::new(Vec3f::ZERO);
-        let camera = Camera::new();
-        let objects = ObjectPool::new();
-        let mut list = DrawList::new();
+        let objetos = ObjectPool::new();
 
-        FrameDrawListBuilder::build(&mario, &camera, &objects, &mut list);
-        assert_eq!(list.cmds().len(), 1); // Al menos Mario
+        FrameDrawListBuilder::build(None, 0, &mario, &objetos, &mut lista);
+
+        assert_eq!(lista.cmds().len(), 0);
+    }
+
+    /// **La escala de la pieza encoge el modelo, no lo mueve de sitio.**
+    #[test]
+    fn la_escala_encoge_el_modelo_y_no_lo_desplaza() {
+        let pieza = ModelPart {
+            mesh: 0,
+            scale_q8: 128, // media
+            layer: 1,
+            branch: ModelPart::SIN_RAMA,
+            offset: [0, 0, 0],
+        };
+        let m = FrameDrawListBuilder::transformada(
+            &pieza,
+            &Mat4::IDENTITY,
+            &Mat4::from_translation(1000.0, 0.0, 0.0),
+        );
+
+        assert!(
+            (m.0[0][0] - 0.5).abs() < 1e-6,
+            "la escala está en la parte lineal"
+        );
+        assert!((m.0[3][0] - 1000.0).abs() < 1e-4, "y el sitio no se escala");
+    }
+
+    /// **El desplazamiento de la pieza gira con el objeto.**
+    ///
+    /// Es la razón de que el giro vaya después: si fuera antes, el pie de un Goomba se quedaría
+    /// apuntando siempre al norte mientras el cuerpo da la vuelta.
+    #[test]
+    fn el_desplazamiento_de_la_pieza_gira_con_el_objeto() {
+        let pieza = ModelPart {
+            mesh: 0,
+            scale_q8: 256,
+            layer: 1,
+            branch: ModelPart::SIN_RAMA,
+            offset: [100, 0, 0],
+        };
+
+        // Un cuarto de vuelta. Con la convención de la referencia —yaw 0 mira a +Z, ADR-014—
+        // lo que estaba en +X acaba en −Z, no en +Z.
+        let m = FrameDrawListBuilder::transformada(
+            &pieza,
+            &Mat4::from_rotation_y(0x4000),
+            &Mat4::IDENTITY,
+        );
+
+        assert!(m.0[3][0].abs() < 1e-3, "ya no está en X: {}", m.0[3][0]);
+        assert!(
+            (m.0[3][2] + 100.0).abs() < 1e-3,
+            "está en −Z: {}",
+            m.0[3][2]
+        );
+    }
+
+    /// **Las capas conservan la numeración de la referencia.**
+    ///
+    /// El orden **es** la semántica de dibujo: renumerarlas cambiaría qué geometría tapa a cuál.
+    #[test]
+    fn las_capas_conservan_su_numero() {
+        assert_eq!(capa(0), Layer::Force);
+        assert_eq!(capa(1), Layer::Opaque);
+        assert_eq!(capa(4), Layer::Alpha);
+        assert_eq!(capa(7), Layer::TransparentInter);
+        assert_eq!(capa(99), Layer::Opaque, "lo desconocido cae a opaca");
     }
 }
