@@ -27,6 +27,13 @@ use rm64_math::{coss, sins};
 /// con `<=`— y por eso vive aquí una sola vez.
 pub const PLUNGE_DEPTH: f32 = 100.0;
 
+/// A cuánto bajo la superficie se considera que Mario está **mojado**.
+///
+/// Diez unidades, contra las cien de [`PLUNGE_DEPTH`]. Los dos umbrales son distintos en la
+/// referencia y a propósito: hay una franja de noventa unidades justo bajo la superficie donde
+/// Mario está dentro del agua pero todavía no ha pasado a nadar.
+pub const IN_WATER_DEPTH: f32 = 10.0;
+
 /// Identificadores de acción acuática, verificados contra `include/sm64.h`.
 pub mod ids {
     /// Flotar quieto. `include/sm64.h:303`.

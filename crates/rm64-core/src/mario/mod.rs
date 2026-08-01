@@ -902,6 +902,16 @@ impl MarioState {
         if self.floor.is_some() && self.pos.y > self.floor_height + step::AIRBORNE_THRESHOLD {
             self.input |= stationary::input_flags::OFF_FLOOR;
         }
+
+        // Igual que el anterior, **dentro de la rama con suelo**: la referencia mete los dos en
+        // el mismo `if (m->floor != NULL)` y su rama sin suelo no pone ninguna bandera, solo
+        // dispara la muerte por caída.
+        //
+        // El umbral es de diez unidades y no de cien. Ver `input_flags::IN_WATER`: el de cien es
+        // el de la zambullida, y son dos cosas distintas.
+        if self.floor.is_some() && self.pos.y < self.water_level - water::IN_WATER_DEPTH {
+            self.input |= stationary::input_flags::IN_WATER;
+        }
     }
 
     /// Ejecuta la física de Mario para un frame.
@@ -1185,6 +1195,37 @@ impl MarioState {
 
         self.vel.y = 0.0;
         self.pos.y = self.floor_height;
+    }
+
+    /// Si Mario está bajo la superficie, lo zambulle. Devuelve si la acción cambió.
+    ///
+    /// # Es la primera comprobación de cada grupo, y por eso está aquí y no en cada acción
+    ///
+    /// La referencia abre `check_common_stationary_cancels`, `_moving_`, `_airborne_`,
+    /// `_object_` y `_automatic_` con exactamente esta línea, antes que el aplastamiento, antes
+    /// que la muerte y antes que nada. Los cinco despachadores hacen lo mismo, así que aquí es
+    /// una función a la que llaman los tres grupos que RM64 despacha.
+    ///
+    /// **El grupo de escena no la llama, y es deliberado.** `mario_execute_cutscene_action` no
+    /// tiene cancelaciones comunes: las dos acciones de aparición que sí miran el agua
+    /// —`act_spawn_spin_airborne` y `act_spawn_no_spin_airborne`— la comprueban ellas mismas, y
+    /// así ya está. Ponerla en el despachador haría que una escena de salida se zambullera al
+    /// cruzar una caja de agua.
+    ///
+    /// El grupo sumergido tampoco: ya está dentro.
+    ///
+    /// # El orden importa dentro del propio grupo
+    ///
+    /// Va **antes** de que el grupo estacionario ponga las velocidades a cero. Zambullirse
+    /// divide la velocidad hacia adelante entre cuatro y la vertical entre dos —entrar rápido
+    /// en el agua deja a Mario bajando rápido—, así que ponerlas a cero primero convertiría
+    /// cualquier zambullida en una caída desde parado.
+    fn check_water_plunge(&mut self) -> bool {
+        if self.pos.y < self.water_level - water::PLUNGE_DEPTH {
+            self.set_water_plunge_action();
+            return true;
+        }
+        false
     }
 
     /// Zambulle a Mario. Equivalente a `set_water_plunge_action`.
@@ -2121,6 +2162,11 @@ impl MarioState {
     /// Aunque Mario no se mueva, el paso de tierra se ejecuta igual: es lo que lo mantiene
     /// pegado al suelo y lo que detecta que el suelo desapareció bajo sus pies.
     fn step_stationary(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // Antes de tocar las velocidades. Ver `check_water_plunge`.
+        if self.check_water_plunge() {
+            return true;
+        }
+
         self.vel.x = 0.0;
         self.vel.z = 0.0;
         self.forward_vel = 0.0;
@@ -2198,6 +2244,11 @@ impl MarioState {
     /// giro con tope, y empuje de la pendiente según la clase del suelo. La multiplicación
     /// por 0.8 que hacía de marcador de posición ha desaparecido.
     fn step_moving(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // La primera cancelación del grupo. Ver `check_water_plunge`.
+        if self.check_water_plunge() {
+            return true;
+        }
+
         // El aterrizaje de la muerte por aviso es de movimiento, no de escena: la referencia
         // lo despacha desde aquí aunque la caída venga del grupo de escena. Es lo que devuelve
         // el control al despacho normal al final de una muerte.
@@ -2593,6 +2644,11 @@ impl MarioState {
     /// velocidad con la que el paso sondea la colisión, y con ella el frame exacto en que
     /// Mario aterriza.
     fn step_airborne(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // La primera cancelación del grupo. Ver `check_water_plunge`.
+        if self.check_water_plunge() {
+            return true;
+        }
+
         // Los retrocesos aéreos no tienen control: velocidad impuesta y a esperar el suelo.
         if let Some(kb) = knockback::air_knockback(self.action) {
             return self.step_air_knockback(grid, *kb);
@@ -2716,6 +2772,13 @@ impl MarioState {
         let buoyancy = water::get_buoyancy(self.action, self.water_level, self.pos.y, metal_cap);
         let mut sw = self.to_swim_state();
 
+        // La zambullida lleva su propio reloj, y se sube **antes** del paso porque la
+        // condición de salida lo compara ya incrementado.
+        let zambullendose = self.config_action() == water::ids::WATER_PLUNGE;
+        if zambullendose {
+            self.action_timer = self.action_timer.saturating_add(1);
+        }
+
         // Las acciones quietas frenan; las de nado se controlan.
         let quieta = self.action & water::action_flags::STATIONARY != 0;
         if quieta {
@@ -2750,6 +2813,27 @@ impl MarioState {
             // usa el plano, que es el caso de casi todos los fondos.
             water::adjust_pitch_after_step(&mut sw, resultado, 0, self.stick_y);
             self.apply_swim_state(sw);
+        }
+
+        // La zambullida termina **después** del paso, y tiene que ser después: la referencia
+        // mira el resultado del paso y la velocidad vertical ya actualizada. Decidirlo antes
+        // dejaría a Mario un frame de más hundiéndose cada vez que toca fondo.
+        //
+        // Sin esto la zambullida no acaba nunca: `ACT_WATER_PLUNGE` estaba definida como
+        // constante y no la resolvía nadie, así que Mario entraba al agua y se quedaba ahí,
+        // en la misma acción, hasta el final de la partida.
+        if zambullendose {
+            let cerca = water::swimming_near_surface(self.water_level, self.pos.y, metal_cap);
+            if water::plunge_finished(resultado, self.vel.y, self.action_timer, cerca) {
+                // Entrando de cabeza o con A pulsada, Mario sigue nadando sin frenar. El
+                // cabeceo se mira en la acción **anterior**, no en la zambullida: es de dónde
+                // viene lo que decide cómo sale.
+                let de_cabeza = self.prev_action & actions::ACT_FLAG_DIVING != 0
+                    || self.input & stationary::input_flags::A_DOWN != 0;
+                let destino = water::plunge_exit(self.held.is_some(), de_cabeza, metal_cap);
+                self.set_action(destino);
+                return true;
+            }
         }
 
         // Salir del agua de un salto es la única transición acuática cableada por ahora: el
@@ -4862,6 +4946,179 @@ mod tests {
         mario.pos.y = 2000.0;
         mario.step(&grid);
         assert_eq!(mario.action_state, 1, "el pestillo no se abre");
+    }
+
+    /// **Estar bajo la superficie zambulle a Mario, venga del grupo que venga.**
+    ///
+    /// Es la primera cancelación de cada grupo en la referencia, antes que el aplastamiento y
+    /// antes que la muerte. Sin ella Mario **camina por el fondo del mar**: era exactamente lo
+    /// que hacía en Jolly Roger Bay, seis mil unidades bajo la superficie, durante los 728
+    /// frames de la secuencia de agua.
+    #[test]
+    fn estar_bajo_el_agua_zambulle_desde_los_tres_grupos() {
+        let surfaces = suelo_escena(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        for accion in [
+            stationary::ids::IDLE,
+            moving::ids::WALKING,
+            jumps::ids::FREEFALL,
+        ] {
+            let mut mario = MarioState::new(Vec3f::new(0.0, -500.0, 0.0));
+            mario.action = accion;
+            mario.water_level = 0.0;
+            mario.forward_vel = 20.0;
+            mario.vel.y = -30.0;
+
+            mario.step(&grid);
+
+            // **Puede acabar el frame ya nadando y no en la zambullida**, y es lo correcto: la
+            // cancelación devuelve «la acción cambió», el bucle vuelve a despachar el mismo
+            // frame, y si Mario no baja lo bastante rápido la zambullida termina ahí mismo. Lo
+            // que se exige es que salga del grupo de tierra, no en qué acción acaba.
+            assert_eq!(
+                mario.action & actions::ACT_GROUP_MASK,
+                actions::ACT_GROUP_SUBMERGED,
+                "desde 0x{accion:07X} debería acabar en el agua"
+            );
+
+            // Y la zambullida frena a Mario sin pararlo en seco: entrar rápido deja a Mario
+            // moviéndose. El reparto exacto se comprueba en `la_zambullida_divide_no_anula`,
+            // donde el frenado del nado no se ha aplicado todavía.
+            assert!(
+                mario.forward_vel > 0.0 && mario.forward_vel < 20.0,
+                "frena pero no para: {}",
+                mario.forward_vel
+            );
+        }
+    }
+
+    /// **El grupo de escena no zambulle, y es deliberado.**
+    ///
+    /// `mario_execute_cutscene_action` no tiene cancelaciones comunes. Ponerlas haría que una
+    /// escena de salida se zambullera al cruzar una caja de agua.
+    #[test]
+    fn el_grupo_de_escena_no_zambulle() {
+        let surfaces = suelo_escena(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = en_escena(spawn_ids::ACT_DEATH_EXIT);
+        mario.water_level = 0.0;
+        mario.pos.y = -500.0;
+
+        mario.step(&grid);
+
+        assert_ne!(
+            mario.action,
+            water::ids::WATER_PLUNGE,
+            "la escena sigue, no se zambulle"
+        );
+    }
+
+    /// **La zambullida divide las velocidades, no las anula.**
+    ///
+    /// La de avance entre cuatro y la vertical entre dos. Ponerlas a cero haría que entrar al
+    /// agua desde cualquier altura se sintiera igual, y es lo primero que hace la referencia
+    /// dentro de `set_water_plunge_action`.
+    ///
+    /// # El número que sale es 4 y no 5, y las dos cosas son ciertas
+    ///
+    /// La zambullida deja `20 / 4 = 5`. Pero cancelar devuelve «la acción cambió», el bucle
+    /// vuelve a despachar el mismo frame, y `act_water_plunge` —que es una acción quieta— llama
+    /// a `stationary_slow_down`, que acerca la velocidad a cero de uno en uno. Al acabar el
+    /// frame quedan 4. La referencia hace exactamente esa misma secuencia.
+    #[test]
+    fn la_zambullida_divide_no_anula() {
+        let surfaces = suelo_escena(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, -500.0, 0.0));
+        mario.action = stationary::ids::IDLE;
+        mario.water_level = 0.0;
+        mario.forward_vel = 20.0;
+        mario.vel.y = -200.0;
+
+        mario.step(&grid);
+
+        assert_eq!(
+            mario.action,
+            water::ids::WATER_PLUNGE,
+            "sigue zambulléndose"
+        );
+        assert_eq!(
+            mario.forward_vel, 4.0,
+            "20 entre cuatro, menos uno de frenado"
+        );
+    }
+
+    /// **La zambullida termina, y termina en una acción de nado.**
+    ///
+    /// `ACT_WATER_PLUNGE` estaba definida como constante y no la resolvía nadie: Mario entraba
+    /// al agua y se quedaba en ella para siempre. Con 728 frames de secuencia salían 728 frames
+    /// de la misma acción y cero unidades recorridas.
+    #[test]
+    fn la_zambullida_acaba_nadando() {
+        let surfaces = suelo_escena(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // Cayendo rápido, para que la zambullida dure más de un frame: la condición de salida
+        // es «ya no bajo a más de cinco», así que entrando parado terminaría en el acto.
+        let mut mario = MarioState::new(Vec3f::new(0.0, -500.0, 0.0));
+        mario.action = stationary::ids::IDLE;
+        mario.water_level = 0.0;
+        mario.vel.y = -200.0;
+
+        mario.step(&grid);
+        assert_eq!(
+            mario.action,
+            water::ids::WATER_PLUNGE,
+            "empieza zambulléndose"
+        );
+
+        // El tope de la referencia son veinte frames; se le da margen y se exige que salga.
+        let mut salio = None;
+        for f in 0..40 {
+            mario.step(&grid);
+            if mario.action != water::ids::WATER_PLUNGE {
+                salio = Some(f + 1);
+                break;
+            }
+        }
+
+        let f = salio.expect("la zambullida tiene que terminar");
+        assert!(
+            f <= water::PLUNGE_MAX_FRAMES as usize + 1,
+            "tardó {f} frames"
+        );
+        assert_eq!(
+            mario.action & actions::ACT_GROUP_MASK,
+            actions::ACT_GROUP_SUBMERGED,
+            "y termina nadando, no en tierra"
+        );
+    }
+
+    /// **«Mojado» y «nadando» son dos umbrales distintos.**
+    ///
+    /// La bandera se enciende a diez unidades bajo la superficie y la zambullida se dispara a
+    /// cien. Entre las dos hay una franja de noventa unidades donde Mario está dentro del agua
+    /// y todavía no nada. Igualarlas parece una simplificación y cambia dónde empieza a nadar.
+    #[test]
+    fn mojado_y_nadando_no_son_el_mismo_umbral() {
+        let surfaces = suelo_escena(-2000.0);
+        let grid = SpatialCollisionGrid::new(&surfaces);
+
+        // A cincuenta bajo la superficie: mojado, pero no nada.
+        let mut mario = MarioState::new(Vec3f::new(0.0, -50.0, 0.0));
+        mario.action = stationary::ids::IDLE;
+        mario.water_level = 0.0;
+        mario.step(&grid);
+
+        assert_ne!(mario.action, water::ids::WATER_PLUNGE, "todavía no nada");
+        assert_ne!(
+            mario.input & stationary::input_flags::IN_WATER,
+            0,
+            "pero sí está mojado"
+        );
     }
 
     /// **Apareciendo sobre agua, la aparición con giro cancela y zambulle.**
