@@ -6,6 +6,7 @@
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
 pub mod behavior;
+pub mod cola;
 pub mod collectible;
 pub mod door;
 pub mod door_interact;
@@ -238,6 +239,8 @@ pub struct ObjectPool {
     pub showing_door_text: bool,
 
     objects: [GameObject; MAX_OBJECTS],
+    /// Lo que hay pendiente de crear. Ver [`cola`].
+    pub cola: cola::SpawnQueue,
     active_count: usize,
 }
 
@@ -259,6 +262,7 @@ impl Default for ObjectPool {
         };
         Self {
             objects: [EMPTY_OBJ; MAX_OBJECTS],
+            cola: cola::SpawnQueue::new(),
             active_count: 0,
             showing_door_text: false,
         }
@@ -490,13 +494,18 @@ impl ObjectPool {
         mario_pos: Vec3f,
         rng: &mut random::Rng,
     ) {
-        for obj in self.objects.iter_mut() {
+        // **Se desestructura para prestar el array y la cola por separado.** Con `self.objects`
+        // prestado entero no se puede llamar a nada de `self`, y un objeto que muere tiene que
+        // poder pedir su botín. Sacando los dos campos, el comprobador ve que son disjuntos.
+        let Self { objects, cola, .. } = self;
+
+        for obj in objects.iter_mut() {
             if !obj.active {
                 continue;
             }
 
             match obj.state {
-                ObjectState::Goomba { .. } => obj.step_goomba(grid, mario_pos, rng),
+                ObjectState::Goomba { .. } => obj.step_goomba(grid, mario_pos, rng, cola),
                 ObjectState::Bobomb { .. } => obj.step_bobomb(grid, mario_pos),
                 // Una puerta no se mueve ni cae: solo cuenta frames de su animación.
                 ObjectState::Door { ref mut state, .. } => door::door_step(state),
@@ -508,6 +517,49 @@ impl ObjectPool {
                 }
             }
         }
+
+        self.drena_cola();
+    }
+
+    /// Crea los objetos que se pidieron durante el recorrido. Devuelve cuántos nacieron.
+    ///
+    /// # Nacen en el mismo frame en que se piden, y eso es de la referencia
+    ///
+    /// `try_allocate_object` inserta **al final** de la lista de destino y el recorrido va hacia
+    /// delante, así que el original visita lo que se acaba de añadir. Además, un Goomba está en
+    /// `OBJ_LIST_GENACTOR` y sus monedas en `OBJ_LIST_LEVEL`, que se actualiza después. Las dos
+    /// cosas apuntan a lo mismo: el botín tiene su primer frame de vida el frame en que el
+    /// enemigo muere.
+    ///
+    /// # Lo que se pida durante el drenaje espera al frame siguiente
+    ///
+    /// Se drena **una vez**, no en bucle. Es una diferencia con el original —allí el recorrido
+    /// alcanzaría también lo que naciera durante el drenaje— y se acota a propósito: una cadena
+    /// de objetos que se crean unos a otros congelaría el frame, y en el ESP32 un frame congelado
+    /// es un reinicio por watchdog. Ningún objeto del juego encadena más de un nivel.
+    pub fn drena_cola(&mut self) -> usize {
+        if self.cola.is_empty() {
+            return 0;
+        }
+
+        let mut n = 0;
+        // Se copian antes de crear: `spawn` toca el pool, y la cola se vacía al final para que
+        // una petición hecha durante el drenaje no se pierda en silencio —queda para el frame
+        // siguiente, que es la regla documentada arriba.
+        let pendientes = self.cola;
+        self.cola.vaciar();
+
+        for p in pendientes.pendientes() {
+            let Some(id) = self.spawn(p.pos, p.behavior) else {
+                break;
+            };
+            // El botín sale hacia arriba: la referencia le pone `oCoinBaseVelY` y por eso las
+            // monedas de un enemigo saltan en vez de aparecer pegadas al suelo.
+            self.objects[id.0 as usize].vel.y = p.vel_y;
+            n += 1;
+        }
+
+        n
     }
 
     /// Coloca un objeto ya montado en una ranura concreta.
@@ -609,6 +661,7 @@ impl GameObject {
         grid: &crate::collision::SpatialCollisionGrid,
         mario_pos: Vec3f,
         rng: &mut random::Rng,
+        cola: &mut cola::SpawnQueue,
     ) {
         let ObjectState::Goomba {
             size,
@@ -689,6 +742,12 @@ impl GameObject {
 
             enemies::GoombaAct::AttackedMario => {
                 if enemies::goomba_dies_from_weak_attack(size) {
+                    // **Un Goomba diminuto no suelta nada, y es explícito en la referencia**:
+                    // `goomba_act_attacked_mario` le pone `oNumLootCoins = 0` justo antes de
+                    // matarlo (`behaviors/goomba.inc.c:221`). Los otros dos tamaños no llegan
+                    // aquí —contestan saltando—, así que hoy este camino nunca suelta botín.
+                    // Se deja escrito porque el que decide es el tamaño, no el camino.
+                    self.suelta_botin(cola, enemies::goomba_loot_coins(size));
                     self.active = false;
                     return;
                 }
@@ -931,6 +990,27 @@ impl ObjectPool {
 }
 
 impl GameObject {
+    /// Apunta las monedas de botín que este objeto suelta al morir.
+    ///
+    /// Equivalente a la parte de `obj_die_if_health_non_positive` que reparte botín
+    /// (`game/obj_behaviors_2.c:627`), pasando por `obj_spawn_loot_coins`.
+    ///
+    /// # Se pide, no se crea
+    ///
+    /// Esto corre **dentro** del recorrido del pool, así que no puede crear nada: ver [`cola`].
+    /// Se apunta y nacen al drenar, en este mismo frame.
+    ///
+    /// La velocidad vertical es la de la referencia —`baseVelY` de 20 para el botín de un
+    /// enemigo— y es lo que hace que las monedas salten en vez de aparecer en el suelo.
+    fn suelta_botin(&self, cola: &mut cola::SpawnQueue, monedas: u8) {
+        for _ in 0..monedas {
+            if !cola.pedir(self.pos, BehaviorType::Coin, enemies::BOTIN_VEL_Y) {
+                // La cola llena ya se cuenta sola. Cortar aquí evita pedir el resto para nada.
+                break;
+            }
+        }
+    }
+
     /// El objeto recibe un ataque de Mario.
     ///
     /// Un Goomba diminuto muere en el acto; los grandes pasan a su acción de contestar, que
@@ -1361,6 +1441,90 @@ mod tests {
             matches!(obj.state, ObjectState::None),
             "ni su estado: era {:?}",
             obj.state
+        );
+    }
+    /// **Lo que se pide durante el recorrido nace en el mismo frame.**
+    ///
+    /// Es la regla que sale de la referencia: `try_allocate_object` inserta al final de la lista
+    /// y el recorrido va hacia delante, así que el original visita lo recién añadido. Si naciera
+    /// al frame siguiente, la moneda de un enemigo aparecería un frame tarde y en otro sitio,
+    /// porque el enemigo ya se habría movido.
+    #[test]
+    fn lo_pedido_durante_el_recorrido_nace_en_el_frame() {
+        let surfaces = [crate::collision::Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            crate::collision::SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")];
+        let grid = crate::collision::SpatialCollisionGrid::new(&surfaces);
+        let mut rng = random::Rng::new(0);
+
+        let mut pool = ObjectPool::new();
+        let antes = pool.active_objects().count();
+
+        // Lo que haría un comportamiento desde dentro del bucle.
+        assert!(pool
+            .cola
+            .pedir(Vec3f::new(10.0, 20.0, 30.0), BehaviorType::Coin, 20.0));
+
+        pool.step(&grid, Vec3f::ZERO, &mut rng);
+
+        assert_eq!(
+            pool.active_objects().count(),
+            antes + 1,
+            "la moneda tiene que existir al acabar el frame"
+        );
+        assert!(pool.cola.is_empty(), "y la cola queda vacía");
+
+        let moneda = pool
+            .active_objects()
+            .find(|o| o.behavior == BehaviorType::Coin)
+            .expect("existe");
+        assert_eq!(moneda.pos, Vec3f::new(10.0, 20.0, 30.0));
+        assert_eq!(moneda.vel.y, 20.0, "el botín sale hacia arriba");
+    }
+
+    /// **Un Goomba diminuto muere sin soltar nada, y es explícito en la referencia.**
+    ///
+    /// `goomba_act_attacked_mario` le pone `oNumLootCoins = 0` justo antes de matarlo. Los otros
+    /// dos tamaños traen cinco del script de comportamiento, aunque hoy no mueran por ese camino.
+    #[test]
+    fn el_goomba_diminuto_no_suelta_botin() {
+        assert_eq!(enemies::goomba_loot_coins(enemies::GoombaSize::Tiny), 0);
+        assert_eq!(enemies::goomba_loot_coins(enemies::GoombaSize::Regular), 5);
+        assert_eq!(enemies::goomba_loot_coins(enemies::GoombaSize::Huge), 5);
+    }
+
+    /// **La cola llena no hace desaparecer un frame, solo lo que no cupo.**
+    ///
+    /// Y el drenaje respeta el tope del pool: pedir más de lo que caben ranuras no entra en
+    /// pánico, deja de crear.
+    #[test]
+    fn la_cola_llena_no_rompe_el_frame() {
+        let surfaces = [crate::collision::Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            crate::collision::SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano")];
+        let grid = crate::collision::SpatialCollisionGrid::new(&surfaces);
+        let mut rng = random::Rng::new(0);
+
+        let mut pool = ObjectPool::new();
+        for _ in 0..cola::CAPACIDAD_COLA + 8 {
+            pool.cola.pedir(Vec3f::ZERO, BehaviorType::Coin, 0.0);
+        }
+        assert_eq!(pool.cola.perdidas(), 8);
+
+        pool.step(&grid, Vec3f::ZERO, &mut rng);
+
+        assert_eq!(
+            pool.active_objects().count(),
+            cola::CAPACIDAD_COLA,
+            "nacen las que cupieron en la cola, ni una más"
         );
     }
 }

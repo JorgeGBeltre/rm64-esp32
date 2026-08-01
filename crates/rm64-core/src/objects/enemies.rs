@@ -49,6 +49,33 @@ impl MoveEngine {
 // Goomba
 // ---------------------------------------------------------------------------
 
+/// Velocidad vertical con la que sale el botín de un enemigo.
+///
+/// El `baseVelY` de 20 que `obj_die_if_health_non_positive` pasa a `obj_spawn_loot_yellow_coins`
+/// (`game/obj_behaviors_2.c:630`). Es lo que hace que las monedas salten al morir el enemigo en
+/// vez de aparecer pegadas al suelo.
+pub const BOTIN_VEL_Y: f32 = 20.0;
+
+/// Cuántas monedas suelta un Goomba de este tamaño al morir.
+///
+/// # El diminuto no suelta ninguna, y es explícito
+///
+/// El script de `bhvGoomba` declara `SET_INT(oNumLootCoins, 5)`, así que un Goomba trae cinco.
+/// Pero `goomba_act_attacked_mario` le pone **el contador a cero justo antes de matarlo** cuando
+/// es del tamaño diminuto (`behaviors/goomba.inc.c:219-221`), y es el único que muere por ahí:
+/// los otros dos contestan saltando.
+///
+/// O sea que la línea que reparte botín existe para los tres tamaños y hoy solo el diminuto la
+/// alcanza, con cero. Se escribe así —por tamaño y no «siempre cero»— porque lo que decide es el
+/// tamaño, y el día que un Goomba grande muera de otra forma el número ya está puesto.
+#[must_use]
+pub const fn goomba_loot_coins(size: GoombaSize) -> u8 {
+    match size {
+        GoombaSize::Tiny => 0,
+        GoombaSize::Regular | GoombaSize::Huge => 5,
+    }
+}
+
 /// Tamaños de Goomba. `include/object_constants.h:672-674`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GoombaSize {
