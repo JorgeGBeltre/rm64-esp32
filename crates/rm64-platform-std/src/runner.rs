@@ -411,6 +411,7 @@ impl HostRunner {
         FrameDrawListBuilder::build(
             self.assets.as_ref(),
             self.level.level as u8,
+            self.level.area_index,
             &self.mario,
             &self.objects,
             &mut self.draw_list,

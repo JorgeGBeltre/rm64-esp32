@@ -44,6 +44,7 @@ impl FrameDrawListBuilder {
     pub fn build(
         archive: Option<&AssetArchive<'_>>,
         nivel: u8,
+        area: u8,
         mario: &MarioState,
         objects: &ObjectPool,
         target_list: &mut DrawList,
@@ -53,6 +54,11 @@ impl FrameDrawListBuilder {
         let Some(archive) = archive else {
             return;
         };
+
+        // El terreno primero. No es por rendimiento —el Z-buffer resuelve el orden— sino
+        // porque dibujar de delante hacia atrás rechaza más píxeles en el test de profundidad,
+        // y el terreno es lo que más superficie cubre.
+        Self::push_area(archive, nivel, area, target_list);
 
         Self::push_model(
             archive,
@@ -73,6 +79,43 @@ impl FrameDrawListBuilder {
                 target_list,
             );
         }
+    }
+
+    /// Mete en la lista el terreno de un área.
+    ///
+    /// El terreno no se mueve: sus piezas van colocadas en coordenadas del mundo desde el geo
+    /// layout, sin posición ni giro de objeto que aplicarles.
+    ///
+    /// Devuelve cuántas órdenes metió. Cero significa que el área no tiene geometría en el
+    /// blob, que para un nivel de verdad quiere decir que se verá el vacío.
+    pub fn push_area(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        area: u8,
+        lista: &mut DrawList,
+    ) -> usize {
+        let Some(piezas) = archive.area(nivel, area) else {
+            return 0;
+        };
+
+        let mut n = 0;
+        for pieza in piezas {
+            if pieza.branch != ModelPart::SIN_RAMA && pieza.branch != 0 {
+                continue;
+            }
+
+            lista.push(DrawCmd {
+                transform: Self::transformada(pieza, &Mat4::IDENTITY, &Mat4::IDENTITY).0,
+                mesh: MeshRef(pieza.mesh),
+                material: MaterialRef(0),
+                room: 0,
+                layer: capa(pieza.layer),
+                _pad: 0,
+            });
+            n += 1;
+        }
+
+        n
     }
 
     /// Mete en la lista una orden por cada pieza de un modelo.
@@ -175,7 +218,7 @@ mod tests {
         let mario = MarioState::new(Vec3f::ZERO);
         let objetos = ObjectPool::new();
 
-        FrameDrawListBuilder::build(None, 0, &mario, &objetos, &mut lista);
+        FrameDrawListBuilder::build(None, 0, 1, &mario, &objetos, &mut lista);
 
         assert_eq!(lista.cmds().len(), 0);
     }

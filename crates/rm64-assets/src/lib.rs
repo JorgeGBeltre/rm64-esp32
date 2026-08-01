@@ -175,6 +175,10 @@ pub struct BlobHeader {
     pub model_parts_offset: u32,
     /// Cuántas piezas hay en total.
     pub model_parts_count: u32,
+    /// Offset de la tabla de áreas.
+    pub areas_offset: u32,
+    /// Cuántas áreas hay.
+    pub areas_count: u32,
 }
 
 /// Cabecera de una malla en el blob.
@@ -222,6 +226,31 @@ pub struct ModelHeader {
     pub level: u8,
     /// El valor del `MODEL_*`.
     pub model: u8,
+    /// Índice de la primera pieza.
+    pub part_start: u16,
+    /// Cuántas piezas tiene.
+    pub part_count: u16,
+    /// Relleno explícito.
+    pub _pad: u16,
+}
+
+/// El terreno de un área de nivel.
+///
+/// # Por qué va aparte de los modelos
+///
+/// Comparte la forma —unas piezas colocadas— pero no el espacio de nombres: el área 1 y el
+/// modelo 1 no tienen nada que ver, y meterlos en la misma tabla obligaría a inventar una
+/// convención para distinguirlos. Un `u8` de más en el blob cuesta menos que esa convención.
+///
+/// Sus piezas viven en el mismo array que las de los modelos: son lo mismo, una malla con su
+/// sitio, y duplicar la sección solo duplicaría el código que la lee.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct AreaHeader {
+    /// El nivel.
+    pub level: u8,
+    /// El índice del área dentro del nivel, tal como lo nombra `AREA(...)`.
+    pub area: u8,
     /// Índice de la primera pieza.
     pub part_start: u16,
     /// Cuántas piezas tiene.
@@ -387,6 +416,34 @@ impl<'a> AssetArchive<'a> {
             .binary_search_by_key(&(level, model), |m| (m.level, m.model))
             .ok()?;
         let cab = modelos[i];
+
+        let piezas = self.model_parts()?;
+        let inicio = cab.part_start as usize;
+        let fin = inicio.checked_add(cab.part_count as usize)?;
+        piezas.get(inicio..fin)
+    }
+
+    /// La tabla de áreas, sin copia.
+    #[must_use]
+    pub fn areas(&self) -> Option<&'a [AreaHeader]> {
+        self.seccion(
+            self.header.areas_offset,
+            self.header.areas_count as usize * core::mem::size_of::<AreaHeader>(),
+        )
+        .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Las piezas del terreno de un área.
+    ///
+    /// La tabla está ordenada por `(nivel, área)`, así que es una búsqueda binaria. No hay
+    /// caída a un área global: el terreno de un mundo no lo comparte nadie.
+    #[must_use]
+    pub fn area(&self, level: u8, area: u8) -> Option<&'a [ModelPart]> {
+        let areas = self.areas()?;
+        let i = areas
+            .binary_search_by_key(&(level, area), |a| (a.level, a.area))
+            .ok()?;
+        let cab = areas[i];
 
         let piezas = self.model_parts()?;
         let inicio = cab.part_start as usize;
