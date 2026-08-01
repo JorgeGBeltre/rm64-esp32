@@ -6,7 +6,9 @@
 #![allow(dead_code)]
 
 use bytemuck::bytes_of;
-use rm64_assets::{AreaHeader, BlobHeader, MeshHeader, ModelHeader, ModelPart, Vertex, BLOB_MAGIC};
+use rm64_assets::{
+    AreaHeader, BlobHeader, MeshHeader, ModelHeader, ModelPart, Spawn, Vertex, BLOB_MAGIC,
+};
 use std::fs::File;
 use std::io::{Result, Write};
 use std::path::Path;
@@ -32,6 +34,7 @@ impl BlobWriter {
         models: &[ModelHeader],
         parts: &[ModelPart],
         areas: &[AreaHeader],
+        spawns: &[Spawn],
     ) -> Result<()> {
         let mut file = File::create(path)?;
 
@@ -43,6 +46,7 @@ impl BlobWriter {
         let model_bytes_size = std::mem::size_of_val(models) as u32;
         let part_bytes_size = std::mem::size_of_val(parts) as u32;
         let area_bytes_size = std::mem::size_of_val(areas) as u32;
+        let spawn_bytes_size = std::mem::size_of_val(spawns) as u32;
 
         // ---------------------------------------------------------------------------------
         // CADA SECCIÓN ARRANCA EN UN MÚLTIPLO DE CUATRO, Y NO ES COSMÉTICO
@@ -65,6 +69,7 @@ impl BlobWriter {
         let models_offset = alinea(collision_offset + surface_bytes_size);
         let model_parts_offset = alinea(models_offset + model_bytes_size);
         let areas_offset = alinea(model_parts_offset + part_bytes_size);
+        let spawns_offset = alinea(areas_offset + area_bytes_size);
 
         let header = BlobHeader {
             magic: BLOB_MAGIC,
@@ -78,7 +83,7 @@ impl BlobWriter {
             meshes_count: meshes.len() as u32,
             collision_offset,
             collision_count: surfaces.len() as u32,
-            textures_offset: areas_offset + area_bytes_size,
+            textures_offset: spawns_offset + spawn_bytes_size,
             textures_size: 0,
             models_offset,
             models_count: models.len() as u32,
@@ -86,6 +91,8 @@ impl BlobWriter {
             model_parts_count: parts.len() as u32,
             areas_offset,
             areas_count: areas.len() as u32,
+            spawns_offset,
+            spawns_count: spawns.len() as u32,
         };
 
         // Cuántos bytes hay que rellenar para llegar al siguiente offset declarado.
@@ -144,11 +151,18 @@ impl BlobWriter {
             escrito += std::mem::size_of::<ModelPart>() as u32;
         }
 
-        // 8. El terreno de cada área. Es la última sección: su contador ya no lo lee nadie,
-        // pero se mantiene para que añadir una novena no obligue a acordarse de reactivarlo.
+        // 8. El terreno de cada área.
         hasta(&mut file, areas_offset, &mut escrito)?;
         for a in areas {
             file.write_all(bytes_of(a))?;
+            escrito += std::mem::size_of::<AreaHeader>() as u32;
+        }
+
+        // 9. Y qué objetos aparecen en cada una. Es la última sección: su contador ya no lo lee
+        // nadie, pero se mantiene para que añadir una décima no obligue a reactivarlo.
+        hasta(&mut file, spawns_offset, &mut escrito)?;
+        for s in spawns {
+            file.write_all(bytes_of(s))?;
         }
 
         file.flush()?;
@@ -196,6 +210,7 @@ mod tests {
             &[0, 1, 2],
             &meshes,
             &surfaces,
+            &[],
             &[],
             &[],
             &[],
@@ -247,8 +262,18 @@ mod tests {
             },
         ];
 
-        BlobWriter::write_archive(&bin_path, &vertices, &indices, &meshes, &[], &[], &[], &[])
-            .unwrap();
+        BlobWriter::write_archive(
+            &bin_path,
+            &vertices,
+            &indices,
+            &meshes,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("el blob valida");
@@ -274,7 +299,7 @@ mod tests {
     #[test]
     fn una_malla_inexistente_no_revienta() {
         let bin_path = std::env::temp_dir().join("rm64_malla_inexistente.bin");
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &[], &[], &[]).unwrap();
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &[], &[], &[], &[]).unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");
@@ -320,7 +345,8 @@ mod tests {
             },
         ];
 
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &models, &parts, &[]).unwrap();
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &models, &parts, &[], &[])
+            .unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");

@@ -59,6 +59,13 @@ fn main() -> ExitCode {
         }
     }
 
+    // Los objetos que el nivel declara. Se hace UNA vez, al entrar: llamarlo cada frame
+    // duplicaría el mundo.
+    let puestos = runner.poblar_area();
+    if puestos > 0 {
+        println!("objetos del area: {puestos}");
+    }
+
     let mut pantalla = Pantalla::new();
     let mut ventana = match Window::new(
         "RM64",

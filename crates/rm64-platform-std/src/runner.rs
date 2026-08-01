@@ -189,6 +189,47 @@ impl HostRunner {
         Ok(())
     }
 
+    /// Mete en el mundo los objetos que el nivel declara para el área activa.
+    ///
+    /// # Se llama al entrar en un área, no cada frame
+    ///
+    /// Cada llamada instancia los objetos otra vez; llamarla dos veces duplica el mundo. La
+    /// referencia los crea al cargar el área y por eso no hay riesgo de que se repitan.
+    ///
+    /// Devuelve cuántos entraron. Menos de los declarados significa que el pool se llenó, que
+    /// es un dato del presupuesto y no un error del que recuperarse.
+    pub fn poblar_area(&mut self) -> usize {
+        let Some(archive) = self.assets else {
+            return 0;
+        };
+
+        let nivel = self.level.level as u8;
+        let area = self.level.area_index;
+
+        let mut n = 0;
+        for s in archive.spawns_de(nivel, area) {
+            let pos = Vec3f::new(
+                f32::from(s.pos[0]),
+                f32::from(s.pos[1]),
+                f32::from(s.pos[2]),
+            );
+            if self
+                .objects
+                .spawn_del_nivel(
+                    pos,
+                    rm64_core::objects::BehaviorType::from_u8(s.behavior),
+                    s.model,
+                    s.yaw,
+                )
+                .is_some()
+            {
+                n += 1;
+            }
+        }
+
+        n
+    }
+
     /// Cuántas mallas trae el blob cargado, si hay alguno.
     ///
     /// Sirve para que quien lo cargue pueda decir en voz alta lo que tiene, en vez de descubrir

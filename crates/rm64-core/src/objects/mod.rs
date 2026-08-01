@@ -60,6 +60,23 @@ pub enum BehaviorType {
 }
 
 impl BehaviorType {
+    /// El comportamiento a partir de su número, como lo guarda el blob.
+    ///
+    /// Un número que el motor no conozca cae a estático: el objeto se dibuja donde debe y no
+    /// hace nada, que es infinitamente mejor que no aparecer.
+    #[must_use]
+    pub const fn from_u8(n: u8) -> Self {
+        match n {
+            1 => Self::Coin,
+            2 => Self::Star,
+            3 => Self::Goomba,
+            4 => Self::Bobomb,
+            5 => Self::MovingPlatform,
+            6 => Self::Door,
+            _ => Self::Static,
+        }
+    }
+
     /// Con qué modelo se dibuja por defecto un objeto de este comportamiento.
     ///
     /// # Es un apaño, y conviene que se sepa
@@ -395,7 +412,33 @@ impl ObjectPool {
         Self::default()
     }
 
+    /// Mete un objeto con todo lo que el nivel dice de él.
+    ///
+    /// # Por qué el modelo entra por parámetro y no se deduce
+    ///
+    /// [`BehaviorType::modelo_por_defecto`] adivina a partir de siete comportamientos. El nivel
+    /// **sabe** cuál es —el macro `OBJECT` lleva modelo y comportamiento emparejados— así que
+    /// cuando esa información existe se usa, en vez de tirar el dato bueno y volver a adivinar.
+    pub fn spawn_del_nivel(
+        &mut self,
+        pos: Vec3f,
+        behavior: BehaviorType,
+        model: u8,
+        yaw: i16,
+    ) -> Option<ObjectId> {
+        let id = self.spawn(pos, behavior)?;
+        if let Some(obj) = self.objects.get_mut(id.0 as usize) {
+            obj.model = model;
+            obj.move_yaw = yaw;
+            obj.home = pos;
+        }
+        Some(id)
+    }
+
     /// Spawnea un objeto en el pool y devuelve su ID.
+    ///
+    /// El modelo sale del comportamiento; quien lo sepa mejor usa
+    /// [`ObjectPool::spawn_del_nivel`].
     pub fn spawn(&mut self, pos: Vec3f, behavior: BehaviorType) -> Option<ObjectId> {
         for (idx, obj) in self.objects.iter_mut().enumerate() {
             if !obj.active {

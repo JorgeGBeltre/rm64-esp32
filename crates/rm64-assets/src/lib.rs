@@ -179,6 +179,10 @@ pub struct BlobHeader {
     pub areas_offset: u32,
     /// Cuántas áreas hay.
     pub areas_count: u32,
+    /// Offset de la tabla de apariciones de objeto.
+    pub spawns_offset: u32,
+    /// Cuántos objetos aparecen, sumando todas las áreas.
+    pub spawns_count: u32,
 }
 
 /// Cabecera de una malla en el blob.
@@ -255,6 +259,41 @@ pub struct AreaHeader {
     pub part_start: u16,
     /// Cuántas piezas tiene.
     pub part_count: u16,
+    /// Relleno explícito.
+    pub _pad: u16,
+}
+
+/// Un objeto que aparece al entrar en un área.
+///
+/// # El área va dentro y no en una cabecera aparte
+///
+/// Las apariciones se recorren enteras al cargar un área y nunca en medio de un frame, así que
+/// no hace falta índice ni búsqueda binaria: un filtro lineal sobre la tabla cuesta menos que
+/// mantener una tabla de rangos ordenada, y no hay ningún camino caliente que lo note.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Spawn {
+    /// El nivel.
+    pub level: u8,
+    /// El área dentro del nivel.
+    pub area: u8,
+    /// Con qué modelo se dibuja.
+    pub model: u8,
+    /// Qué comportamiento tiene, como número de `BehaviorType`.
+    ///
+    /// La referencia tiene 237 comportamientos distintos y el motor siete, así que casi todos
+    /// llegan como estáticos: **se dibujan donde deben y no hacen nada**. Un mundo con sus
+    /// árboles y sus rejas quietos se parece mucho más al juego que uno vacío, pero conviene no
+    /// confundirlo con tener los objetos.
+    pub behavior: u8,
+    /// Dónde aparece.
+    pub pos: [i16; 3],
+    /// Su giro alrededor del eje vertical.
+    pub yaw: i16,
+    /// El byte de parámetros del comportamiento.
+    pub param: u8,
+    /// En qué actos aparece. Cero es «en todos».
+    pub acts: u8,
     /// Relleno explícito.
     pub _pad: u16,
 }
@@ -449,6 +488,27 @@ impl<'a> AssetArchive<'a> {
         let inicio = cab.part_start as usize;
         let fin = inicio.checked_add(cab.part_count as usize)?;
         piezas.get(inicio..fin)
+    }
+
+    /// Todas las apariciones de objeto del juego, sin copia.
+    #[must_use]
+    pub fn spawns(&self) -> Option<&'a [Spawn]> {
+        self.seccion(
+            self.header.spawns_offset,
+            self.header.spawns_count as usize * core::mem::size_of::<Spawn>(),
+        )
+        .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Las de un área concreta.
+    ///
+    /// Devuelve un iterador y no un slice: la tabla está ordenada por `(nivel, área)` pero
+    /// filtrar es más honesto que prometer un rango contiguo que nadie comprueba.
+    pub fn spawns_de(&self, level: u8, area: u8) -> impl Iterator<Item = &'a Spawn> {
+        self.spawns()
+            .unwrap_or(&[])
+            .iter()
+            .filter(move |s| s.level == level && s.area == area)
     }
 
     /// Un trozo del blob, comprobando que cabe.

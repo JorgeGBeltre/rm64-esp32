@@ -183,6 +183,38 @@ fn la_imagen_compuesta_tiene_geometria() {
     println!("píxeles con geometría: {pintados} de {}", p.pixeles().len());
 }
 
+/// **Un área se puebla sola con los objetos que declara el nivel.**
+///
+/// Es la última costura: hasta ahora había que llamar a `spawn` a mano. El nivel sabe qué hay
+/// en él, y son 873 objetos repartidos por el juego.
+#[test]
+fn el_area_se_puebla_con_sus_objetos() {
+    let Some(mut r) = runner_con_assets() else {
+        eprintln!("saltada: no hay target/assets.bin");
+        return;
+    };
+
+    r.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::Bob);
+
+    let antes = r.objects.active_objects().count();
+    let puestos = r.poblar_area();
+
+    assert!(puestos > 0, "Bob-omb Battlefield declara objetos");
+    assert_eq!(
+        r.objects.active_objects().count(),
+        antes + puestos,
+        "los que dice haber puesto son los que hay"
+    );
+
+    // Y al menos uno tiene modelo, que es lo que lo hace visible.
+    assert!(
+        r.objects.active_objects().any(|o| o.model != 0),
+        "ningún objeto trajo modelo: no se vería ninguno"
+    );
+
+    println!("objetos puestos en Bob: {puestos}");
+}
+
 /// **Sin blob no se dibuja nada, y el juego sigue simulando.**
 ///
 /// La geometría es opcional: el motor tiene que poder correr un golden trace sin ella.
