@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use bytemuck::bytes_of;
-use rm64_assets::{BlobHeader, MeshHeader, Vertex, BLOB_MAGIC};
+use rm64_assets::{BlobHeader, MeshHeader, ModelHeader, ModelPart, Vertex, BLOB_MAGIC};
 use std::fs::File;
 use std::io::{Result, Write};
 use std::path::Path;
@@ -24,6 +24,8 @@ impl BlobWriter {
         indices: &[u16],
         meshes: &[MeshHeader],
         surfaces: &[ExtractedSurface],
+        models: &[ModelHeader],
+        parts: &[ModelPart],
     ) -> Result<()> {
         let mut file = File::create(path)?;
 
@@ -32,6 +34,8 @@ impl BlobWriter {
         let index_bytes_size = std::mem::size_of_val(indices) as u32;
         let mesh_bytes_size = std::mem::size_of_val(meshes) as u32;
         let surface_bytes_size = std::mem::size_of_val(surfaces) as u32;
+        let model_bytes_size = std::mem::size_of_val(models) as u32;
+        let part_bytes_size = std::mem::size_of_val(parts) as u32;
 
         // ---------------------------------------------------------------------------------
         // CADA SECCIÓN ARRANCA EN UN MÚLTIPLO DE CUATRO, Y NO ES COSMÉTICO
@@ -51,6 +55,8 @@ impl BlobWriter {
         let indices_offset = alinea(vertices_offset + vertex_bytes_size);
         let meshes_offset = alinea(indices_offset + index_bytes_size);
         let collision_offset = alinea(meshes_offset + mesh_bytes_size);
+        let models_offset = alinea(collision_offset + surface_bytes_size);
+        let model_parts_offset = alinea(models_offset + model_bytes_size);
 
         let header = BlobHeader {
             magic: BLOB_MAGIC,
@@ -64,8 +70,12 @@ impl BlobWriter {
             meshes_count: meshes.len() as u32,
             collision_offset,
             collision_count: surfaces.len() as u32,
-            textures_offset: collision_offset + surface_bytes_size,
+            textures_offset: model_parts_offset + part_bytes_size,
             textures_size: 0,
+            models_offset,
+            models_count: models.len() as u32,
+            model_parts_offset,
+            model_parts_count: parts.len() as u32,
         };
 
         // Cuántos bytes hay que rellenar para llegar al siguiente offset declarado.
@@ -103,11 +113,25 @@ impl BlobWriter {
             escrito += std::mem::size_of::<MeshHeader>() as u32;
         }
 
-        // 5. Colisiones. Es la última sección: su contador ya no lo lee nadie, pero se
-        // mantiene para que añadir una sexta no obligue a acordarse de reactivarlo.
+        // 5. Colisiones
         hasta(&mut file, collision_offset, &mut escrito)?;
         for s in surfaces {
             file.write_all(bytemuck::bytes_of(s))?;
+            escrito += std::mem::size_of::<ExtractedSurface>() as u32;
+        }
+
+        // 6. Tabla de modelos, ordenada por (nivel, modelo) para poder buscarla en binario.
+        hasta(&mut file, models_offset, &mut escrito)?;
+        for m in models {
+            file.write_all(bytes_of(m))?;
+            escrito += std::mem::size_of::<ModelHeader>() as u32;
+        }
+
+        // 7. Y sus piezas. Es la última sección: su contador ya no lo lee nadie, pero se
+        // mantiene para que añadir una octava no obligue a acordarse de reactivarlo.
+        hasta(&mut file, model_parts_offset, &mut escrito)?;
+        for p in parts {
+            file.write_all(bytes_of(p))?;
         }
 
         file.flush()?;
@@ -149,7 +173,16 @@ mod tests {
             _pad: [0, 0, 0],
         }];
 
-        BlobWriter::write_archive(&bin_path, &vertices, &[0, 1, 2], &meshes, &surfaces).unwrap();
+        BlobWriter::write_archive(
+            &bin_path,
+            &vertices,
+            &[0, 1, 2],
+            &meshes,
+            &surfaces,
+            &[],
+            &[],
+        )
+        .unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).unwrap();
@@ -196,7 +229,7 @@ mod tests {
             },
         ];
 
-        BlobWriter::write_archive(&bin_path, &vertices, &indices, &meshes, &[]).unwrap();
+        BlobWriter::write_archive(&bin_path, &vertices, &indices, &meshes, &[], &[], &[]).unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("el blob valida");
@@ -222,12 +255,71 @@ mod tests {
     #[test]
     fn una_malla_inexistente_no_revienta() {
         let bin_path = std::env::temp_dir().join("rm64_malla_inexistente.bin");
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[]).unwrap();
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &[], &[]).unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");
 
         assert!(archive.mesh(rm64_assets::MeshRef(7)).is_none());
+        let _ = std::fs::remove_file(&bin_path);
+    }
+
+    /// **Un modelo escrito se recupera por (nivel, modelo), y el nivel gana al global.**
+    ///
+    /// Es la prueba del camino entero: `MODEL_*` de un nivel → piezas → malla. Y fija la regla
+    /// que hace falta porque los identificadores se reutilizan entre niveles.
+    #[test]
+    fn un_modelo_se_busca_por_nivel_y_cae_al_global() {
+        use rm64_assets::{ModelPart, MODEL_LEVEL_GLOBAL};
+
+        let bin_path = std::env::temp_dir().join("rm64_modelos.bin");
+
+        let parte = |mesh: u16, off: i16| ModelPart {
+            mesh,
+            scale_q8: 256,
+            layer: 1,
+            branch: ModelPart::SIN_RAMA,
+            offset: [off, 0, 0],
+        };
+        let parts = vec![parte(10, 0), parte(11, 5), parte(20, 0)];
+
+        // Ordenada por (nivel, modelo), que es lo que exige la búsqueda binaria.
+        let models = vec![
+            ModelHeader {
+                level: 9,
+                model: 0x17,
+                part_start: 0,
+                part_count: 2,
+                _pad: 0,
+            },
+            ModelHeader {
+                level: MODEL_LEVEL_GLOBAL,
+                model: 0x17,
+                part_start: 2,
+                part_count: 1,
+                _pad: 0,
+            },
+        ];
+
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &models, &parts).unwrap();
+
+        let bytes = std::fs::read(&bin_path).unwrap();
+        let archive = AssetArchive::parse(&bytes).expect("valida");
+
+        // El nivel 9 tiene el suyo.
+        let p = archive.model(9, 0x17).expect("modelo del nivel");
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].mesh, 10);
+        assert_eq!(p[1].offset, [5, 0, 0]);
+
+        // Otro nivel que no lo define cae al común.
+        let g = archive.model(3, 0x17).expect("modelo global");
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].mesh, 20);
+
+        // Y un modelo que no existe en ningún sitio no revienta.
+        assert!(archive.model(9, 0x99).is_none());
+
         let _ = std::fs::remove_file(&bin_path);
     }
 }

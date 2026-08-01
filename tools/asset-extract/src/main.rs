@@ -24,7 +24,7 @@ use col_compiler::CollisionCompiler;
 use geo_compiler::{GeoCompiler, Modelo};
 use level_compiler::LevelCompiler;
 use mesh_compiler::MeshCompiler;
-use rm64_assets::MeshHeader;
+use rm64_assets::{MeshHeader, ModelHeader, ModelPart, MODEL_LEVEL_GLOBAL};
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -108,6 +108,13 @@ fn main() {
         let _ = std::fs::create_dir_all(padre);
     }
 
+    let (tabla, piezas) = tabla_de_modelos(&modelos, &geo.por_nombre);
+    println!(
+        "  [M11] Tabla de modelos: {} entradas (nivel, modelo) con {} piezas.",
+        tabla.len(),
+        piezas.len()
+    );
+
     let surfaces = Vec::new();
     match BlobWriter::write_archive(
         &out_bin,
@@ -115,6 +122,8 @@ fn main() {
         &geo.indices,
         &geo.meshes,
         &surfaces,
+        &tabla,
+        &piezas,
     ) {
         Ok(()) => {
             let bytes = std::fs::metadata(&out_bin).map(|m| m.len()).unwrap_or(0);
@@ -331,10 +340,10 @@ fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
 
     // Y las asociaciones modelo → layout de los scripts de nivel.
     let mut cargas = Vec::new();
-    recoge_cargas(&decomp.join("levels"), &mut cargas);
+    recoge_cargas(&decomp.join("levels"), MODEL_LEVEL_GLOBAL, &mut cargas);
 
     let mut fuera = Vec::new();
-    for (modelo, layout) in cargas {
+    for (modelo, layout, nivel) in cargas {
         let piezas = GeoCompiler::aplana(&layout, &layouts);
         if piezas.is_empty() {
             continue;
@@ -344,6 +353,7 @@ fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
             nombre: modelo,
             geo: layout,
             piezas,
+            nivel,
         });
     }
 
@@ -375,8 +385,18 @@ fn recoge_layouts(dir: &Path, fuera: &mut std::collections::HashMap<String, Stri
     }
 }
 
-/// Junta los `LOAD_MODEL_FROM_GEO` de todos los scripts de nivel.
-fn recoge_cargas(dir: &Path, fuera: &mut Vec<(String, String)>) {
+/// Junta los `LOAD_MODEL_FROM_GEO`, anotando de qué nivel es cada uno.
+///
+/// # Por qué hace falta el nivel
+///
+/// Los `MODEL_*` **se reutilizan**: `0x17` es el árbol de cuatro niveles distintos. Sin el
+/// nivel, la tabla se quedaría con el último que se leyera y tres mundos dibujarían el árbol
+/// equivocado — sin error, solo con el árbol de otro sitio.
+///
+/// El nivel sale del nombre de la carpeta bajo `levels/`. Lo que está suelto ahí —
+/// `levels/scripts.c` tiene 145 cargas— es común a todo el juego y va como
+/// [`MODEL_LEVEL_GLOBAL`].
+fn recoge_cargas(dir: &Path, nivel: u8, fuera: &mut Vec<(String, String, u8)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -384,15 +404,121 @@ fn recoge_cargas(dir: &Path, fuera: &mut Vec<(String, String)>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            recoge_cargas(&path, fuera);
+            // Solo el primer nivel de carpetas nombra un nivel; más abajo (areas/1/…) se
+            // hereda el de arriba.
+            let hijo = if nivel == MODEL_LEVEL_GLOBAL {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map_or(MODEL_LEVEL_GLOBAL, nivel_por_carpeta)
+            } else {
+                nivel
+            };
+            recoge_cargas(&path, hijo, fuera);
             continue;
         }
         let Ok(contenido) = std::fs::read_to_string(&path) else {
             continue;
         };
         if contenido.contains("LOAD_MODEL_FROM_GEO(") {
-            fuera.extend(GeoCompiler::parse_model_loads(&contenido));
+            fuera.extend(
+                GeoCompiler::parse_model_loads(&contenido)
+                    .into_iter()
+                    .map(|(m, g)| (m, g, nivel)),
+            );
         }
+    }
+}
+
+/// El identificador de nivel a partir del nombre de su carpeta.
+///
+/// Usa la tabla de `rm64_core::level::LevelId`, que ya mapea carpeta a identificador y salió de
+/// la misma referencia. Una carpeta desconocida cae a global en vez de inventarse un número.
+fn nivel_por_carpeta(carpeta: &str) -> u8 {
+    use rm64_core::level::LevelId;
+
+    (0..=39_u8)
+        .filter_map(LevelId::from_u8)
+        .find(|l| l.folder() == Some(carpeta))
+        .map_or(MODEL_LEVEL_GLOBAL, |l| l as u8)
+}
+
+/// Construye la tabla que va al blob, ordenada por (nivel, modelo).
+///
+/// # Las piezas sin malla se caen aquí
+///
+/// Una pieza cuya display list no produjo geometría no se escribe: un `MeshRef` que apunta a
+/// nada dibujaría basura o nada, y las dos cosas son peores que una pieza de menos. El número
+/// de descartes se cuenta arriba, en la línea de resolución.
+fn tabla_de_modelos(
+    modelos: &[Modelo],
+    por_nombre: &std::collections::HashMap<String, u16>,
+) -> (Vec<ModelHeader>, Vec<ModelPart>) {
+    let mut tabla = Vec::new();
+    let mut piezas = Vec::new();
+
+    for m in modelos {
+        let inicio = piezas.len();
+
+        for p in &m.piezas {
+            let Some(&mesh) = por_nombre.get(&p.display_list) else {
+                continue;
+            };
+
+            piezas.push(ModelPart {
+                mesh,
+                // Q8.8: 256 es 1.0. Se acota a lo que cabe; la escala mayor de la referencia es
+                // ocho, así que el tope no se toca.
+                scale_q8: (p.escala * 256.0).clamp(0.0, 65535.0) as u16,
+                layer: capa_a_numero(&p.capa),
+                branch: p
+                    .rama
+                    .as_ref()
+                    .map_or(ModelPart::SIN_RAMA, |(_, n)| *n as u8),
+                offset: p.offset,
+            });
+        }
+
+        let Ok(part_count) = u16::try_from(piezas.len() - inicio) else {
+            continue;
+        };
+        if part_count == 0 {
+            continue;
+        }
+        let Ok(part_start) = u16::try_from(inicio) else {
+            continue;
+        };
+
+        tabla.push(ModelHeader {
+            level: m.nivel,
+            model: m.id as u8,
+            part_start,
+            part_count,
+            _pad: 0,
+        });
+    }
+
+    // La búsqueda en la placa es binaria, así que el orden no es cosmético: sin él, `model()`
+    // devolvería `None` para modelos que sí están.
+    tabla.sort_by_key(|m| (m.level, m.model));
+    (tabla, piezas)
+}
+
+/// El número de una capa de render a partir de su nombre.
+///
+/// El orden **es** la semántica de dibujo del original (`include/sm64.h`), así que los números
+/// no se pueden reasignar: decidirían qué geometría tapa a cuál.
+fn capa_a_numero(nombre: &str) -> u8 {
+    match nombre.trim() {
+        "LAYER_FORCE" => 0,
+        "LAYER_OPAQUE_DECAL" => 2,
+        "LAYER_OPAQUE_INTER" => 3,
+        "LAYER_ALPHA" => 4,
+        "LAYER_TRANSPARENT" => 5,
+        "LAYER_TRANSPARENT_DECAL" => 6,
+        "LAYER_TRANSPARENT_INTER" => 7,
+        // `LAYER_OPAQUE` y cualquier cosa que no se reconozca: opaca es el caso mayoritario y
+        // el que menos daño hace si se acierta por defecto.
+        _ => 1,
     }
 }
 

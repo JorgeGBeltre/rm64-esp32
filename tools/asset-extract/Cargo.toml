@@ -7,6 +7,9 @@ description = "Resuelve las display lists F3D offline y emite el blob binario pr
 
 [dependencies]
 rm64-assets.workspace = true
+# Solo por `LevelId::folder`, que ya mapea carpeta de la referencia a identificador de nivel
+# y salió de esa misma referencia: reimplementar el mapa aquí sería una segunda verdad.
+rm64-core.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
 
 [lints.clippy]
