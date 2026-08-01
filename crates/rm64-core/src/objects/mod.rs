@@ -22,6 +22,23 @@ pub const MAX_OBJECTS: usize = 240;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectId(pub u16);
 
+/// Los `MODEL_*` de la referencia que hacen falta aquí.
+///
+/// Sus valores salen de `include/model_ids.h` y no se pueden reasignar: son la clave con la que
+/// el blob encuentra la geometría.
+pub mod modelos {
+    /// No se dibuja.
+    pub const NONE: u8 = 0x00;
+    /// Moneda amarilla.
+    pub const YELLOW_COIN: u8 = 0x74;
+    /// Estrella.
+    pub const STAR: u8 = 0x7A;
+    /// Bob-omb negro.
+    pub const BLACK_BOBOMB: u8 = 0xBC;
+    /// Goomba.
+    pub const GOOMBA: u8 = 0xC0;
+}
+
 /// Tipo de comportamiento de un objeto.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BehaviorType {
@@ -40,6 +57,33 @@ pub enum BehaviorType {
     MovingPlatform,
     /// Puerta.
     Door,
+}
+
+impl BehaviorType {
+    /// Con qué modelo se dibuja por defecto un objeto de este comportamiento.
+    ///
+    /// # Es un apaño, y conviene que se sepa
+    ///
+    /// En la referencia el modelo y el comportamiento van **emparejados en cada spawn**: el
+    /// macro `OBJECT` lleva los dos, y hay 906 emparejamientos con 237 comportamientos
+    /// distintos. Aquí sale de una tabla de siete porque `BehaviorType` tiene siete variantes.
+    ///
+    /// Para un Goomba, una moneda, una estrella o un Bob-omb el emparejamiento es único y esto
+    /// acierta. Para **puertas y plataformas no**: su modelo depende del nivel —el castillo, la
+    /// mansión y la montaña tienen puertas distintas— y ahí devuelve «no se dibuja» en vez de
+    /// elegir una al azar. Cuando los spawns del nivel lleguen al blob con su modelo, esta
+    /// tabla sobra y el objeto lo recibirá ya resuelto.
+    #[must_use]
+    pub const fn modelo_por_defecto(self) -> u8 {
+        match self {
+            Self::Coin => modelos::YELLOW_COIN,
+            Self::Star => modelos::STAR,
+            Self::Goomba => modelos::GOOMBA,
+            Self::Bobomb => modelos::BLACK_BOBOMB,
+            // Puerta y plataforma dependen del nivel; estático no tiene uno propio.
+            Self::Static | Self::MovingPlatform | Self::Door => modelos::NONE,
+        }
+    }
 }
 
 /// Representación de un objeto en el mundo.
@@ -358,6 +402,7 @@ impl ObjectPool {
                 obj.pos = pos;
                 obj.vel = Vec3f::ZERO;
                 obj.behavior = behavior;
+                obj.model = behavior.modelo_por_defecto();
                 obj.active = true;
                 self.active_count += 1;
                 return Some(ObjectId(idx as u16));

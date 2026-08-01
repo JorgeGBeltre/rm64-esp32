@@ -1,0 +1,138 @@
+//! El camino entero: un objeto del juego acaba en píxeles.
+//!
+//! # Por qué esto va aparte
+//!
+//! Cada eslabón tiene su prueba —el compilador de mallas, el de geo layouts, la tabla de
+//! modelos, el constructor de órdenes, el rasterizador— y **ninguna demuestra que encajen**. Un
+//! identificador de modelo que no coincide, una capa mal numerada o una transformada compuesta
+//! al revés dejan todas las pruebas verdes y la pantalla vacía.
+//!
+//! Estas pruebas montan el blob de verdad, meten un objeto en el mundo y cuentan píxeles.
+//!
+//! # Se saltan solas si no hay blob
+//!
+//! `target/assets.bin` lo genera `asset-extract` a partir de la decompilación, que no está en
+//! el repositorio. Sin él, estas pruebas **no fallan: se saltan**, y lo dicen. Un fallo aquí
+//! por falta de un fichero generado enseñaría a la gente a ignorar los fallos de este fichero.
+
+use std::path::PathBuf;
+
+use rm64_core::objects::BehaviorType;
+use rm64_math::Vec3f;
+use rm64_platform_std::HostRunner;
+use rm64_render::Renderer;
+
+/// Dónde vive el blob, buscándolo desde el directorio de la prueba hacia arriba.
+fn blob() -> Option<PathBuf> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        let c = dir.join("target/assets.bin");
+        if c.exists() {
+            return Some(c);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Un runner con el blob puesto, o `None` si no hay blob.
+fn runner_con_assets() -> Option<HostRunner> {
+    let ruta = blob()?;
+    let mut r = HostRunner::new();
+    r.cargar_assets(&ruta).expect("el blob existe y vale");
+    Some(r)
+}
+
+/// **El blob se carga y trae geometría.**
+#[test]
+fn el_blob_se_carga() {
+    let Some(r) = runner_con_assets() else {
+        eprintln!("saltada: no hay target/assets.bin — genera con `cargo run -p asset-extract`");
+        return;
+    };
+
+    let mallas = r.assets_mallas().expect("hay blob");
+    assert!(mallas > 1000, "esperaba más de mil mallas, hay {mallas}");
+}
+
+/// **Un Goomba en el mundo produce órdenes de dibujo.**
+///
+/// Es la costura que faltaba: el objeto sabe su modelo, el blob sabe sus piezas, y el
+/// constructor las convierte en órdenes.
+#[test]
+fn un_goomba_produce_ordenes_de_dibujo() {
+    let Some(mut r) = runner_con_assets() else {
+        eprintln!("saltada: no hay target/assets.bin");
+        return;
+    };
+
+    r.objects
+        .spawn(Vec3f::new(0.0, 0.0, -800.0), BehaviorType::Goomba)
+        .expect("cabe en el pool");
+
+    let lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+
+    assert!(
+        !lista.cmds().is_empty(),
+        "un Goomba con geometría tiene que dar órdenes"
+    );
+
+    // Y todas apuntan a una malla que existe de verdad.
+    let mallas = r.assets_mallas().expect("hay blob");
+    for cmd in lista.cmds() {
+        assert!(
+            (cmd.mesh.0 as usize) < mallas,
+            "malla {} fuera del blob ({mallas})",
+            cmd.mesh.0
+        );
+    }
+}
+
+/// **Y esas órdenes acaban en píxeles.**
+///
+/// El final del camino. Si esto pasa, la cadena entera —blob, modelo, piezas, transformada,
+/// proyección, rasterizado— está conectada.
+#[test]
+fn un_goomba_acaba_pintando_pixeles() {
+    let Some(mut r) = runner_con_assets() else {
+        eprintln!("saltada: no hay target/assets.bin");
+        return;
+    };
+
+    // Delante de la cámara, que arranca mirando desde atrás hacia el origen.
+    r.objects
+        .spawn(Vec3f::new(0.0, 0.0, 0.0), BehaviorType::Goomba)
+        .expect("cabe");
+
+    let lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+
+    r.renderer.begin_frame();
+    r.renderer.draw(&lista);
+    r.renderer.end_frame();
+
+    let s = r.renderer.stats();
+    assert_eq!(s.unresolved_cmds, 0, "todas las órdenes se resolvieron");
+    assert!(
+        s.triangles > 0,
+        "el Goomba tenía que proyectar algún triángulo"
+    );
+}
+
+/// **Sin blob no se dibuja nada, y el juego sigue simulando.**
+///
+/// La geometría es opcional: el motor tiene que poder correr un golden trace sin ella.
+#[test]
+fn sin_blob_el_juego_simula_igual() {
+    let mut r = HostRunner::new();
+    r.objects
+        .spawn(Vec3f::new(0.0, 0.0, -500.0), BehaviorType::Goomba)
+        .expect("cabe");
+
+    for _ in 0..10 {
+        let lista = r.step_frame(rm64_core::ControllerState::NEUTRAL);
+        assert!(lista.cmds().is_empty(), "sin blob no hay nada que dibujar");
+    }
+
+    assert!(r.frame >= 10, "pero los frames sí corrieron");
+}
