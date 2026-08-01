@@ -617,6 +617,8 @@ struct AreaCollision {
 fn extraer_colisiones(decomp: &Path) -> Vec<AreaCollision> {
     let mut out = Vec::new();
     let raiz = decomp.join("levels");
+    // Los números de tipo salen del propio fichero de la referencia. Ver `leer_tipos_superficie`.
+    let tipos = leer_tipos_superficie(decomp);
 
     let Ok(niveles) = fs::read_dir(&raiz) else {
         return out;
@@ -655,7 +657,7 @@ fn extraer_colisiones(decomp: &Path) -> Vec<AreaCollision> {
                 continue;
             };
 
-            if let Some(c) = parsear_colision(&texto, &nombre, area) {
+            if let Some(c) = parsear_colision(&texto, &nombre, area, &tipos) {
                 out.push(c);
             }
         }
@@ -664,16 +666,77 @@ fn extraer_colisiones(decomp: &Path) -> Vec<AreaCollision> {
     out
 }
 
+/// La versión del juego que se reimplementa.
+///
+/// La referencia se compila para una región concreta —su Makefile trae `VERSION ?= us`— y hay
+/// ficheros que traen las dos y eligen con el preprocesador. Aquí se fija la misma que por
+/// defecto allí, para que las dos mitades del proyecto hablen del mismo juego.
+const VERSION_JAPONESA: bool = false;
+
+/// Se queda con la rama del `#ifdef VERSION_JP` que corresponde a [`VERSION_JAPONESA`].
+///
+/// # Sin esto las dos ramas se concatenan, y eso no da el doble de geometría: da geometría mala
+///
+/// Tres ficheros de colisión traen las dos versiones del área. Leyendo el fichero línea a línea
+/// se juntan **las dos listas de vértices y las dos de triángulos**, y ahí está el problema: los
+/// triángulos referencian vértices por índice desde cero. Los de la segunda rama, que deberían
+/// apuntar a la segunda lista, caen sobre la primera.
+///
+/// En Rainbow Ride las dos listas tienen el mismo tamaño (0x454) y el resultado es que la versión
+/// americana queda sustituida por la japonesa y cargada dos veces: 3.089 triángulos donde el
+/// juego tiene 1.548. En Lethal Lava Land ni siquiera coinciden —0x21B contra 0x20F— así que sus
+/// triángulos apuntan a vértices que no son los suyos y el nivel sale deformado.
+///
+/// No es un fallo ruidoso. Todo carga, todo tiene suelo, y el suelo está en el sitio equivocado.
+fn rama_de_version(texto: &str) -> String {
+    let mut fuera = String::with_capacity(texto.len());
+    // Un `bool` por `#if` abierto: si esta rama es la que se descarta. Es una pila porque los
+    // condicionales anidan, aunque los ficheros de colisión hoy no lo hagan.
+    let mut pila: Vec<bool> = Vec::new();
+
+    for linea in texto.lines() {
+        let t = linea.trim_start();
+
+        if let Some(cond) = t.strip_prefix("#ifdef ") {
+            // Solo se interpreta `VERSION_JP`. Cualquier otro condicional se deja pasar entero:
+            // inventarse un preprocesador completo para tres ficheros sería peor que no tenerlo.
+            pila.push(cond.trim() == "VERSION_JP" && !VERSION_JAPONESA);
+        } else if t.starts_with("#ifndef ") || t.starts_with("#if ") {
+            pila.push(false);
+        } else if t.starts_with("#else") {
+            if let Some(u) = pila.last_mut() {
+                *u = !*u;
+            }
+        } else if t.starts_with("#endif") {
+            pila.pop();
+        } else if !pila.iter().any(|&saltando| saltando) {
+            fuera.push_str(linea);
+            fuera.push('\n');
+        }
+    }
+
+    fuera
+}
+
 /// Lee un fichero de colisión.
 ///
 /// El formato son vértices seguidos de secciones de triángulos, cada sección con su tipo de
 /// superficie. Los triángulos referencian vértices **por índice**, y por eso el blob puede
 /// ser tan compacto: un vértice compartido por seis triángulos se guarda una vez.
-fn parsear_colision(texto: &str, level: &str, area: u8) -> Option<AreaCollision> {
+fn parsear_colision(
+    texto: &str,
+    level: &str,
+    area: u8,
+    tipos: &BTreeMap<String, u8>,
+) -> Option<AreaCollision> {
     let mut verts: Vec<[i16; 3]> = Vec::new();
     let mut tris: Vec<(u16, u16, u16, u8)> = Vec::new();
     let mut water: Vec<(u8, i16, i16, i16, i16, i16)> = Vec::new();
     let mut tipo_actual: u8 = 0;
+
+    // Ver `rama_de_version`: juntar las dos versiones del área no duplica la geometría, la
+    // estropea.
+    let texto = rama_de_version(texto);
 
     for linea in texto.lines() {
         let t = linea.trim();
@@ -685,7 +748,7 @@ fn parsear_colision(texto: &str, level: &str, area: u8) -> Option<AreaCollision>
             }
         } else if let Some(resto) = t.strip_prefix("COL_TRI_INIT(") {
             let nombre = resto.split(',').next().unwrap_or("").trim();
-            tipo_actual = tipo_superficie(nombre);
+            tipo_actual = tipo_superficie(nombre, tipos);
         } else if let Some(resto) = t
             .strip_prefix("COL_TRI(")
             // **Los especiales son triángulos como los demás.** Llevan un cuarto campo con un
@@ -735,54 +798,69 @@ fn leer_enteros(s: &str) -> Vec<i32> {
         .collect()
 }
 
-/// Traduce un nombre de superficie de la referencia al índice del `enum` de Rust.
+/// Los `#define SURFACE_* 0xNN` de la referencia, por nombre.
+///
+/// # Se leen, no se copian
+///
+/// Escribir aquí una tabla de nombres a números sería escribir a mano ciento veinticinco
+/// constantes que ya están escritas enfrente. La copia no avisa cuando se desvía: un número mal
+/// tecleado da un tipo de superficie que existe, y el fallo aparece como «Mario resbala donde no
+/// debería» en un nivel concreto, meses después.
+fn leer_tipos_superficie(decomp: &Path) -> BTreeMap<String, u8> {
+    let mut fuera = BTreeMap::new();
+    let Ok(texto) = fs::read_to_string(decomp.join("include/surface_terrains.h")) else {
+        return fuera;
+    };
+
+    for linea in texto.lines() {
+        let mut it = linea.split_whitespace();
+        if it.next() != Some("#define") {
+            continue;
+        }
+        let (Some(nombre), Some(valor)) = (it.next(), it.next()) else {
+            continue;
+        };
+        if !nombre.starts_with("SURFACE_") || nombre.starts_with("SURFACE_FLAG_") {
+            continue;
+        }
+
+        let n = valor
+            .strip_prefix("0x")
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .or_else(|| valor.parse::<u32>().ok());
+
+        // Los tipos de superficie caben en un byte y el blob guarda uno. Los que no —no hay
+        // ninguno hoy— se dejan fuera antes que recortarlos a un tipo que sí existe.
+        if let Some(v) = n.and_then(|v| u8::try_from(v).ok()) {
+            fuera.insert(nombre.to_string(), v);
+        }
+    }
+
+    fuera
+}
+
+/// Traduce un nombre de superficie de la referencia a **su propio número**.
+///
+/// # El tipo se guarda crudo, sin traducir
+///
+/// Antes esto colapsaba los ciento veinticinco tipos de la referencia a nueve índices
+/// inventados, y ese era el problema: el byte del blob costaba lo mismo y llevaba menos. Todo lo
+/// que no estuviera en la lista caía a `SURFACE_DEFAULT` —suelo sólido y corriente—, así que el
+/// juego perdía en silencio los ochenta y tres triángulos de plano de muerte, los noventa y
+/// cuatro techos agarrables, los doscientos sesenta y ocho muros que la gorra fantasma atraviesa
+/// y los ciento ocho de aviso instantáneo. Con el número crudo no hay nada que perder: el motor
+/// interpreta los que sabe y los demás siguen ahí para cuando los sepa.
 ///
 /// # «Sin colisión de cámara» no significa «sin colisión»
 ///
 /// `SURFACE_NO_CAM_COLLISION` (`0x76`) es una superficie **sólida** que solo le dice a la
-/// cámara que no choque con ella. `SURFACE_CAMERA_BOUNDARY` (`0x72`) sí es intangible. Son dos
-/// constantes distintas y meterlas en el mismo brazo volvía intangibles mil quinientos ochenta
-/// triángulos repartidos por dieciocho áreas: en Tick Tock Clock, la Rampa Secreta y Bowser in
-/// the Sky desaparecían suelos y paredes enteras.
+/// cámara que no choque con ella; `SURFACE_CAMERA_BOUNDARY` (`0x72`) sí es intangible. Guardando
+/// el número crudo la distinción se conserva sola, que es justo la ventaja.
 ///
-/// # Las clases resbaladizas salen de `mario_get_floor_class`
-///
-/// Los nombres agrupados en cada brazo son literalmente los `case` de ese `switch`
-/// (`game/mario.c:400-422`), incluidos los tres `NOISE_VERY_SLIPPERY` y las dos variantes
-/// `NO_CAM_COL_*`. Faltando alguno, su suelo se comporta con el umbral de pendiente del
-/// neutro —quince grados en vez de cinco— y el hielo deja de resbalar.
-///
-/// Los que no se reconocen caen a `Default`.
-fn tipo_superficie(nombre: &str) -> u8 {
-    match nombre {
-        "SURFACE_DEFAULT" | "SURFACE_NOISE_DEFAULT" | "SURFACE_HARD" => 0,
-        "SURFACE_SLIPPERY"
-        | "SURFACE_NOISE_SLIPPERY"
-        | "SURFACE_HARD_SLIPPERY"
-        | "SURFACE_NO_CAM_COL_SLIPPERY" => 1,
-        "SURFACE_VERY_SLIPPERY"
-        | "SURFACE_ICE"
-        | "SURFACE_HARD_VERY_SLIPPERY"
-        | "SURFACE_NOISE_VERY_SLIPPERY_73"
-        | "SURFACE_NOISE_VERY_SLIPPERY_74"
-        | "SURFACE_NOISE_VERY_SLIPPERY"
-        | "SURFACE_NO_CAM_COL_VERY_SLIPPERY" => 2,
-        "SURFACE_NOT_SLIPPERY" | "SURFACE_HARD_NOT_SLIPPERY" | "SURFACE_SWITCH" => 3,
-        "SURFACE_SLOW" => 4,
-        "SURFACE_WALL_MISC" => 5,
-        "SURFACE_BURNING" => 6,
-        "SURFACE_SHALLOW_QUICKSAND"
-        | "SURFACE_DEEP_QUICKSAND"
-        | "SURFACE_INSTANT_QUICKSAND"
-        | "SURFACE_QUICKSAND"
-        | "SURFACE_MOVING_QUICKSAND"
-        | "SURFACE_SHALLOW_MOVING_QUICKSAND"
-        | "SURFACE_DEEP_MOVING_QUICKSAND"
-        | "SURFACE_INSTANT_MOVING_QUICKSAND" => 7,
-        // Solo esta es intangible. La de «sin colisión de cámara» es sólida y cae al neutro.
-        "SURFACE_CAMERA_BOUNDARY" => 8,
-        _ => 0,
-    }
+/// Un nombre que la referencia no defina se queda en `SURFACE_DEFAULT`, porque un suelo sólido
+/// es el error menos dañino: los otros tipos hacen cosas.
+fn tipo_superficie(nombre: &str, tabla: &BTreeMap<String, u8>) -> u8 {
+    tabla.get(nombre).copied().unwrap_or(0)
 }
 
 /// Emite el blob de colisión y su índice.

@@ -1,7 +1,15 @@
 //! Generador y serializador del binario zero-copy `assets.bin` (ADR-009 / M11).
 //!
-//! Emite la estructura `BlobHeader`, `MeshHeader`, `Vertex` y `ExtractedSurface`
-//! con alineación a 4 bytes directa para Flash XIP / `mmap` en ESP32-S3.
+//! Emite la estructura `BlobHeader`, `MeshHeader` y `Vertex` con alineación a 4 bytes directa
+//! para Flash XIP / `mmap` en ESP32-S3.
+//!
+//! # La colisión no está aquí
+//!
+//! La geometría de colisión vive en su propio blob, el que hornea `rm64-assets/build.rs` junto a
+//! las cajas de agua y el índice de áreas. Este escritor llegó a tener una sección para ella y
+//! nunca escribió nada: el segundo extractor contaba 44.010 triángulos y pasaba una lista vacía.
+//! Los campos `collision_*` de la cabecera se quedan a cero y se conservan para no mover el
+//! resto del formato, que es posicional.
 
 #![allow(dead_code)]
 
@@ -12,8 +20,6 @@ use rm64_assets::{
 use std::fs::File;
 use std::io::{Result, Write};
 use std::path::Path;
-
-use crate::col_compiler::ExtractedSurface;
 
 /// Serializador del blob de assets zero-copy.
 pub struct BlobWriter;
@@ -30,7 +36,6 @@ impl BlobWriter {
         vertices: &[Vertex],
         indices: &[u16],
         meshes: &[MeshHeader],
-        surfaces: &[ExtractedSurface],
         models: &[ModelHeader],
         parts: &[ModelPart],
         areas: &[AreaHeader],
@@ -42,7 +47,6 @@ impl BlobWriter {
         let vertex_bytes_size = std::mem::size_of_val(vertices) as u32;
         let index_bytes_size = std::mem::size_of_val(indices) as u32;
         let mesh_bytes_size = std::mem::size_of_val(meshes) as u32;
-        let surface_bytes_size = std::mem::size_of_val(surfaces) as u32;
         let model_bytes_size = std::mem::size_of_val(models) as u32;
         let part_bytes_size = std::mem::size_of_val(parts) as u32;
         let area_bytes_size = std::mem::size_of_val(areas) as u32;
@@ -66,7 +70,8 @@ impl BlobWriter {
         let indices_offset = alinea(vertices_offset + vertex_bytes_size);
         let meshes_offset = alinea(indices_offset + index_bytes_size);
         let collision_offset = alinea(meshes_offset + mesh_bytes_size);
-        let models_offset = alinea(collision_offset + surface_bytes_size);
+        // La sección de colisión está vacía: `models` empieza donde ella empezaría.
+        let models_offset = collision_offset;
         let model_parts_offset = alinea(models_offset + model_bytes_size);
         let areas_offset = alinea(model_parts_offset + part_bytes_size);
         let spawns_offset = alinea(areas_offset + area_bytes_size);
@@ -82,7 +87,7 @@ impl BlobWriter {
             meshes_offset,
             meshes_count: meshes.len() as u32,
             collision_offset,
-            collision_count: surfaces.len() as u32,
+            collision_count: 0,
             textures_offset: spawns_offset + spawn_bytes_size,
             textures_size: 0,
             models_offset,
@@ -128,13 +133,6 @@ impl BlobWriter {
         for m in meshes {
             file.write_all(bytes_of(m))?;
             escrito += std::mem::size_of::<MeshHeader>() as u32;
-        }
-
-        // 5. Colisiones
-        hasta(&mut file, collision_offset, &mut escrito)?;
-        for s in surfaces {
-            file.write_all(bytemuck::bytes_of(s))?;
-            escrito += std::mem::size_of::<ExtractedSurface>() as u32;
         }
 
         // 6. Tabla de modelos, ordenada por (nivel, modelo) para poder buscarla en binario.
@@ -196,20 +194,11 @@ mod tests {
             index_count: 3,
         }];
 
-        let surfaces = vec![ExtractedSurface {
-            v0: [0.0, 0.0, 0.0],
-            v1: [10.0, 0.0, 0.0],
-            v2: [0.0, 0.0, 10.0],
-            surface_type: 0,
-            _pad: [0, 0, 0],
-        }];
-
         BlobWriter::write_archive(
             &bin_path,
             &vertices,
             &[0, 1, 2],
             &meshes,
-            &surfaces,
             &[],
             &[],
             &[],
@@ -262,18 +251,8 @@ mod tests {
             },
         ];
 
-        BlobWriter::write_archive(
-            &bin_path,
-            &vertices,
-            &indices,
-            &meshes,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
+        BlobWriter::write_archive(&bin_path, &vertices, &indices, &meshes, &[], &[], &[], &[])
+            .unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("el blob valida");
@@ -299,7 +278,7 @@ mod tests {
     #[test]
     fn una_malla_inexistente_no_revienta() {
         let bin_path = std::env::temp_dir().join("rm64_malla_inexistente.bin");
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &[], &[], &[], &[]).unwrap();
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &[], &[], &[]).unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");
@@ -345,8 +324,7 @@ mod tests {
             },
         ];
 
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &models, &parts, &[], &[])
-            .unwrap();
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &models, &parts, &[], &[]).unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");

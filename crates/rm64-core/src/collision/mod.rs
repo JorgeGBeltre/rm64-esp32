@@ -33,6 +33,10 @@
 
 use rm64_math::Vec3f;
 
+pub mod particion;
+
+pub use particion::SurfacePartition;
+
 /// Búfer de interacción con el suelo, en unidades del juego.
 ///
 /// La referencia descarta suelos que estén más de 78 unidades por encima de la posición
@@ -50,32 +54,134 @@ const MAX_WALL_RADIUS: f32 = 200.0;
 /// más de cuatro paredes en contacto, las restantes empujan pero no quedan registradas.
 pub const MAX_WALLS_PER_QUERY: usize = 4;
 
-/// Tipo de superficie.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SurfaceType {
+/// Tipo de superficie: **el número de la referencia, sin traducir**.
+///
+/// # Por qué es un `u8` y no un `enum` de nueve variantes
+///
+/// Antes esto era un `enum` con nueve casos y el extractor traducía a él los ciento veinticinco
+/// tipos de la referencia. Traducir era el problema: todo lo que no estuviera en la lista caía a
+/// `Default` —suelo sólido y corriente— y el juego perdía, sin decir nada, los ochenta y tres
+/// triángulos de plano de muerte, los noventa y cuatro techos agarrables, los doscientos sesenta
+/// y ocho muros que la gorra fantasma atraviesa y los ciento ocho de aviso instantáneo.
+///
+/// El byte del blob cuesta lo mismo lleve el número inventado o el de verdad. Con el de verdad
+/// no hay nada que perder de antemano: el motor interpreta los tipos que sabe y los demás siguen
+/// ahí, íntegros, para cuando los sepa. Y desaparece de golpe una familia entera de fallos —que
+/// el extractor y el motor no estuvieran de acuerdo sobre qué significa el índice 5—, porque ya
+/// no hay dos numeraciones que sincronizar.
+///
+/// Los nombres y los valores salen de `include/surface_terrains.h`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, PartialOrd, Ord)]
+pub struct SurfaceType(pub u8);
+
+impl SurfaceType {
     /// Suelo estándar.
-    #[default]
-    Default,
-    /// Resbaladizo.
-    Slippery,
-    /// Muy resbaladizo.
-    VerySlippery,
-    /// Nada resbaladizo. Trepable, y con él Mario frena antes y acelera menos en pendiente.
-    NotSlippery,
+    pub const DEFAULT: Self = Self(0x00);
+    /// Lava. Quema.
+    pub const BURNING: Self = Self(0x01);
+    /// Techo del que Mario se puede colgar.
+    pub const HANGABLE: Self = Self(0x05);
     /// Frena a Mario: le baja el tope de velocidad al caminar de 32 a 24.
     ///
-    /// La referencia lo marca como no usado en ningún nivel. Se implementa igual: el coste
-    /// es una constante, y que un tipo de superficie exista pero se comporte como otro es
-    /// justo la clase de diferencia que aparece cuando alguien añade geometría nueva.
-    Slow,
-    /// Pared.
-    Wall,
-    /// Lava.
-    Lava,
+    /// La referencia lo marca como no usado en ningún nivel. Se conserva igual: que un tipo
+    /// exista pero se comporte como otro es justo la clase de diferencia que aparece cuando
+    /// alguien añade geometría nueva.
+    pub const SLOW: Self = Self(0x09);
+    /// Plano de muerte: pisarlo mata.
+    pub const DEATH_PLANE: Self = Self(0x0A);
+    /// Acerca la cámara.
+    pub const CLOSE_CAMERA: Self = Self(0x0B);
+    /// Agua.
+    pub const WATER: Self = Self(0x0D);
+    /// Agua con corriente.
+    pub const FLOWING_WATER: Self = Self(0x0E);
+    /// Intangible. Ver [`SurfaceType::INTANGIBLE`] en `find_floor`.
+    pub const INTANGIBLE: Self = Self(0x12);
+    /// Muy resbaladizo.
+    pub const VERY_SLIPPERY: Self = Self(0x13);
+    /// Resbaladizo.
+    pub const SLIPPERY: Self = Self(0x14);
+    /// Nada resbaladizo. Trepable, y con él Mario frena antes y acelera menos en pendiente.
+    pub const NOT_SLIPPERY: Self = Self(0x15);
+    /// Arena movediza poco profunda.
+    pub const SHALLOW_QUICKSAND: Self = Self(0x21);
+    /// Arena movediza profunda: mata.
+    pub const DEEP_QUICKSAND: Self = Self(0x22);
+    /// Arena movediza instantánea: mata al tocarla.
+    pub const INSTANT_QUICKSAND: Self = Self(0x23);
+    /// Arena movediza profunda con corriente.
+    pub const DEEP_MOVING_QUICKSAND: Self = Self(0x24);
+    /// Arena movediza poco profunda con corriente.
+    pub const SHALLOW_MOVING_QUICKSAND: Self = Self(0x25);
     /// Arena movediza.
-    Quicksand,
+    pub const QUICKSAND: Self = Self(0x26);
+    /// Arena movediza con corriente.
+    pub const MOVING_QUICKSAND: Self = Self(0x27);
+    /// Pared suelta y algún objeto.
+    pub const WALL_MISC: Self = Self(0x28);
+    /// Suelo normal con ruido de pisada distinto.
+    pub const NOISE_DEFAULT: Self = Self(0x29);
+    /// Resbaladizo con ruido.
+    pub const NOISE_SLIPPERY: Self = Self(0x2A);
+    /// Viento horizontal.
+    pub const HORIZONTAL_WIND: Self = Self(0x2C);
+    /// Arena movediza instantánea con corriente.
+    pub const INSTANT_MOVING_QUICKSAND: Self = Self(0x2D);
+    /// Hielo.
+    pub const ICE: Self = Self(0x2E);
+    /// Mirar hacia arriba avisa a otro sitio.
+    pub const LOOK_UP_WARP: Self = Self(0x2F);
+    /// Suelo duro: siempre hace daño al caer.
+    pub const HARD: Self = Self(0x30);
+    /// Aviso de superficie.
+    pub const WARP: Self = Self(0x32);
+    /// Duro y resbaladizo.
+    pub const HARD_SLIPPERY: Self = Self(0x35);
+    /// Duro y muy resbaladizo.
+    pub const HARD_VERY_SLIPPERY: Self = Self(0x36);
+    /// Duro y nada resbaladizo.
+    pub const HARD_NOT_SLIPPERY: Self = Self(0x37);
+    /// Viento vertical: empuja hacia arriba, y por debajo mata.
+    pub const VERTICAL_WIND: Self = Self(0x38);
     /// Solo colisiona con la cámara. Se ignora para la colisión del jugador.
-    CameraBoundary,
+    pub const CAMERA_BOUNDARY: Self = Self(0x72);
+    /// Muy resbaladizo con ruido, sin usar.
+    pub const NOISE_VERY_SLIPPERY_73: Self = Self(0x73);
+    /// Muy resbaladizo con ruido, sin usar.
+    pub const NOISE_VERY_SLIPPERY_74: Self = Self(0x74);
+    /// Muy resbaladizo con ruido.
+    pub const NOISE_VERY_SLIPPERY: Self = Self(0x75);
+    /// Sólida, pero la cámara la atraviesa.
+    ///
+    /// **No confundir con [`SurfaceType::CAMERA_BOUNDARY`]**: esta es un suelo de verdad y
+    /// aquella es intangible. Son 1.706 triángulos: tratarlos como intangibles haría desaparecer
+    /// suelos y paredes enteras de Tick Tock Clock, la Rampa Secreta y Bowser in the Sky.
+    pub const NO_CAM_COLLISION: Self = Self(0x76);
+    /// Como la anterior, sin usar.
+    pub const NO_CAM_COLLISION_77: Self = Self(0x77);
+    /// Sin colisión de cámara y muy resbaladiza.
+    pub const NO_CAM_COL_VERY_SLIPPERY: Self = Self(0x78);
+    /// Sin colisión de cámara y resbaladiza.
+    pub const NO_CAM_COL_SLIPPERY: Self = Self(0x79);
+    /// Interruptores y Dorrie.
+    pub const SWITCH: Self = Self(0x7A);
+    /// Muros que se atraviesan con la gorra fantasma.
+    pub const VANISH_CAP_WALLS: Self = Self(0x7B);
+
+    /// El número crudo, tal y como lo escribe la referencia.
+    #[must_use]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+
+    /// Si es uno de los cuatro avisos instantáneos (`0x1B`–`0x1E`).
+    ///
+    /// Son cuatro constantes seguidas y la referencia las trata como un rango en varios sitios.
+    #[must_use]
+    pub const fn es_aviso_instantaneo(self) -> bool {
+        self.0 >= 0x1B && self.0 <= 0x1E
+    }
 }
 
 /// En qué lista cae una superficie.
@@ -157,37 +263,94 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Umbral por debajo del cual un triángulo no tiene plano.
+    ///
+    /// El de la referencia, literal. Es la comprobación de división por cero: sin ella la normal
+    /// sale `NaN`.
+    const MAGNITUD_MINIMA: f32 = 0.0001;
+
+    /// La componente X de la normal a partir de la cual una pared se proyecta sobre X.
+    ///
+    /// El coseno de 45°, escrito con esa precisión en la referencia. Para una pared —normal casi
+    /// horizontal— «|nx| > 0,707» y «|nx| > |nz|» dicen casi lo mismo, pero *casi*: hay una
+    /// franja de una diezmilésima donde discrepan, y en ella la pared elegiría la proyección
+    /// contraria y el test de contención daría otra respuesta.
+    const UMBRAL_PROYECCION_X: f32 = 0.707;
+
     /// Construye una superficie desde vértices enteros, calculando el plano.
     ///
-    /// Equivalente a lo que `surface_load.c` hace al cargar el nivel.
+    /// Equivalente a `read_surface_data`. Devuelve `None` donde la referencia devuelve `NULL`.
+    ///
+    /// # Devuelve `Option` porque el original también puede no devolver superficie
+    ///
+    /// Un triángulo degenerado —tres vértices alineados, o dos iguales— no tiene plano. La
+    /// referencia lo comprueba antes de dividir y devuelve `NULL`; el triángulo sencillamente no
+    /// entra en el nivel. Sin esa comprobación la normal sale `NaN`, y un `NaN` en una normal no
+    /// se queda quieto: pasa el test de clasificación como pared, contamina el empuje y acaba en
+    /// la posición de Mario, donde ya no hay forma de saber de dónde salió.
+    ///
+    /// **No es un caso teórico**: la geometría de la referencia trae cinco.
+    ///
+    /// # La normal se calcula en enteros, y no da igual
+    ///
+    /// Los productos cruzados de la referencia se evalúan sobre `s32` —los vértices son enteros—
+    /// y solo después el resultado pasa a `f32`. Convertir primero y multiplicar en `f32` parece
+    /// equivalente y no lo es: 554 triángulos del juego tienen productos por encima de 2²⁴, que
+    /// es donde `f32` deja de representar enteros exactamente. Ahí la normal sale distinta en los
+    /// últimos bits, y de la normal sale la altura del suelo (CODING_GUIDELINES §5).
+    ///
+    /// El par de aristas también es el suyo: `(v2-v1) × (v3-v2)`. Da el mismo vector que
+    /// `(v2-v1) × (v3-v1)` sobre el papel, pero no los mismos redondeos.
     #[must_use]
-    pub fn new(v1: [i16; 3], v2: [i16; 3], v3: [i16; 3], surface_type: SurfaceType) -> Self {
-        let a = Vec3f::new(f32::from(v1[0]), f32::from(v1[1]), f32::from(v1[2]));
-        let b = Vec3f::new(f32::from(v2[0]), f32::from(v2[1]), f32::from(v2[2]));
-        let c = Vec3f::new(f32::from(v3[0]), f32::from(v3[1]), f32::from(v3[2]));
+    pub fn new(
+        v1: [i16; 3],
+        v2: [i16; 3],
+        v3: [i16; 3],
+        surface_type: SurfaceType,
+    ) -> Option<Self> {
+        let (x1, y1, z1) = (i32::from(v1[0]), i32::from(v1[1]), i32::from(v1[2]));
+        let (x2, y2, z2) = (i32::from(v2[0]), i32::from(v2[1]), i32::from(v2[2]));
+        let (x3, y3, z3) = (i32::from(v3[0]), i32::from(v3[1]), i32::from(v3[2]));
 
-        let normal = (b - a).cross(c - a).normalize();
-        let origin_offset = -normal.dot(a);
+        // (v2 - v1) × (v3 - v2), en enteros. Los factores caben de sobra en `i32`: con
+        // coordenadas de ±8192 el peor producto ronda 5,4·10⁸.
+        let nx = ((y2 - y1) * (z3 - z2) - (z2 - z1) * (y3 - y2)) as f32;
+        let ny = ((z2 - z1) * (x3 - x2) - (x2 - x1) * (z3 - z2)) as f32;
+        let nz = ((x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2)) as f32;
 
-        let lower_y = f32::from(v1[1].min(v2[1]).min(v3[1]));
-        let upper_y = f32::from(v1[1].max(v2[1]).max(v3[1]));
+        let mag = libm::sqrtf(nx * nx + ny * ny + nz * nz);
 
-        // La referencia elige la proyección por la componente dominante de la normal
-        // horizontal: si |nx| > |nz|, la pared mira sobre todo a X y se proyecta sobre el
-        // plano ZY.
-        let x_projection = normal.x.abs() > normal.z.abs();
+        let min_y = y1.min(y2).min(y3);
+        let max_y = y1.max(y2).max(y3);
 
-        Self {
+        // Antes de dividir. Ver el comentario de la función.
+        if mag < Self::MAGNITUD_MINIMA {
+            return None;
+        }
+
+        // El recíproco se calcula en **doble** y se recorta después, como la referencia: es un
+        // `1.0 / mag` con el `1.0` de tipo `double`. Hacerlo en `f32` cambia el último bit de las
+        // tres componentes.
+        let mag = (1.0f64 / f64::from(mag)) as f32;
+        let normal = Vec3f::new(nx * mag, ny * mag, nz * mag);
+
+        let origin_offset = -(normal.x * x1 as f32 + normal.y * y1 as f32 + normal.z * z1 as f32);
+
+        Some(Self {
             surface_type,
             vertex1: v1,
             vertex2: v2,
             vertex3: v3,
             normal,
             origin_offset,
-            lower_y,
-            upper_y,
-            x_projection,
-        }
+            // **El margen de cinco unidades es del original.** Ensancha la banda vertical en la
+            // que una pared responde: sin él la pared deja de empujar diez unidades antes de lo
+            // que debería, justo al borde de un saliente.
+            lower_y: (min_y - 5) as f32,
+            upper_y: (max_y + 5) as f32,
+            x_projection: normal.x < -Self::UMBRAL_PROYECCION_X
+                || normal.x > Self::UMBRAL_PROYECCION_X,
+        })
     }
 
     /// Construye desde coordenadas en coma flotante, truncando a `i16`.
@@ -196,7 +359,7 @@ impl Surface {
     /// niveles de prueba sin escribir `[i16; 3]` a mano. **Trunca hacia cero**, igual que el
     /// cast de C.
     #[must_use]
-    pub fn from_f32(v1: Vec3f, v2: Vec3f, v3: Vec3f, surface_type: SurfaceType) -> Self {
+    pub fn from_f32(v1: Vec3f, v2: Vec3f, v3: Vec3f, surface_type: SurfaceType) -> Option<Self> {
         let t = |v: Vec3f| [v.x as i16, v.y as i16, v.z as i16];
         Self::new(t(v1), t(v2), t(v3), surface_type)
     }
@@ -300,19 +463,75 @@ pub struct WallCollisions {
 /// replicar, no un detalle de implementación.
 pub struct SpatialCollisionGrid<'a> {
     surfaces: &'a [Surface],
+    particion: Option<&'a SurfacePartition>,
     floor_order: Option<&'a [u16]>,
     ceil_order: Option<&'a [u16]>,
+}
+
+/// Los índices que una consulta tiene que visitar, en el orden en que hay que visitarlos.
+///
+/// Tres formas de recorrer y una sola firma: con rejilla se visita la lista de una celda, sin
+/// ella el área entera —en el orden de su clase, o en el de carga—. Que las consultas no sepan
+/// cuál es evita tener dos copias de `find_floor` que se desincronizan.
+enum Recorrido<'a> {
+    /// La lista de una celda de la rejilla.
+    Celda(core::slice::Iter<'a, u16>),
+    /// Todas las superficies, en un orden dado.
+    Orden(core::slice::Iter<'a, u16>),
+    /// Todas las superficies, en orden de carga.
+    Todas(core::ops::Range<usize>),
+}
+
+impl Iterator for Recorrido<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Celda(it) | Self::Orden(it) => it.next().map(|&i| i as usize),
+            Self::Todas(r) => r.next(),
+        }
+    }
+}
+
+/// Trunca una coordenada como la referencia, **con el desbordamiento incluido**.
+///
+/// # Esto es el bug de los Universos Paralelos, y se replica a propósito
+///
+/// La referencia guarda la posición consultada en un `s16`. Pasado el ±32.768, el valor da la
+/// vuelta y la consulta responde con la geometría de la posición equivalente dentro del rango:
+/// aparecen copias del nivel, sólidas y jugables, muy lejos del original. Es el bug más conocido
+/// del juego y media categoría de speedrun vive de él.
+///
+/// El cast de Rust de `f32` a entero **satura** en vez de dar la vuelta, así que hay que pasar
+/// por `i32` primero: ahí trunca hacia cero como el `cvt.w.s` de MIPS, y el paso a `i16` sí da
+/// la vuelta.
+#[must_use]
+fn trunca_coord(v: f32) -> i32 {
+    i32::from(v as i32 as i16)
+}
+
+/// Si una coordenada del mundo cae dentro de los límites en los que puede haber geometría.
+///
+/// La referencia lo comprueba **antes de mirar ninguna celda** y devuelve «no hay suelo» sin más.
+/// Las comparaciones son con igualdad en los dos extremos: el borde exacto ya está fuera.
+#[must_use]
+fn dentro_del_mundo(x: i32, z: i32) -> bool {
+    x > -particion::LEVEL_BOUNDARY_MAX
+        && x < particion::LEVEL_BOUNDARY_MAX
+        && z > -particion::LEVEL_BOUNDARY_MAX
+        && z < particion::LEVEL_BOUNDARY_MAX
 }
 
 impl<'a> SpatialCollisionGrid<'a> {
     /// Envuelve un slice de superficies, recorriéndolo en el orden en que viene.
     ///
     /// Para escenas hechas a mano, donde el orden es el que quiso quien las escribió. La
-    /// geometría de la referencia entra por [`LevelSurfaces::grid`], que sí trae el orden.
+    /// geometría de la referencia entra por [`LevelSurfaces::grid`], que sí trae rejilla y orden.
     #[must_use]
     pub const fn new(surfaces: &'a [Surface]) -> Self {
         Self {
             surfaces,
+            particion: None,
             floor_order: None,
             ceil_order: None,
         }
@@ -327,16 +546,58 @@ impl<'a> SpatialCollisionGrid<'a> {
     ) -> Self {
         Self {
             surfaces,
+            particion: None,
             floor_order: Some(floor_order),
             ceil_order: Some(ceil_order),
         }
     }
 
-    /// El índice que toca visitar en la posición `k` de un recorrido.
-    fn en_orden(orden: Option<&[u16]>, k: usize) -> usize {
-        match orden {
-            Some(o) => o[k] as usize,
-            None => k,
+    /// Envuelve un slice con su rejilla de celdas.
+    ///
+    /// **Es la forma que hay que usar con geometría de la referencia.** Sin rejilla las consultas
+    /// no solo tardan lo que tardan —el área entera por consulta—, sino que responden otra cosa:
+    /// se paran en la primera superficie que sirve, y con un orden global esa no es la misma que
+    /// con las listas por celda del original.
+    #[must_use]
+    pub const fn con_particion(surfaces: &'a [Surface], particion: &'a SurfacePartition) -> Self {
+        Self {
+            surfaces,
+            particion: Some(particion),
+            floor_order: None,
+            ceil_order: None,
+        }
+    }
+
+    /// Los suelos que hay que mirar para una consulta en `(x, z)`.
+    fn suelos_en(&self, x: i32, z: i32) -> Recorrido<'a> {
+        match self.particion {
+            Some(p) => Recorrido::Celda(p.suelos(x, z).iter()),
+            None => match self.floor_order {
+                Some(o) => Recorrido::Orden(o.iter()),
+                None => Recorrido::Todas(0..self.surfaces.len()),
+            },
+        }
+    }
+
+    /// Los techos que hay que mirar para una consulta en `(x, z)`.
+    fn techos_en(&self, x: i32, z: i32) -> Recorrido<'a> {
+        match self.particion {
+            Some(p) => Recorrido::Celda(p.techos(x, z).iter()),
+            None => match self.ceil_order {
+                Some(o) => Recorrido::Orden(o.iter()),
+                None => Recorrido::Todas(0..self.surfaces.len()),
+            },
+        }
+    }
+
+    /// Las paredes que hay que mirar para una consulta en `(x, z)`.
+    ///
+    /// Las paredes no se ordenan —`sortDir` cero en la referencia—, así que sin rejilla van en
+    /// orden de carga.
+    fn paredes_en(&self, x: i32, z: i32) -> Recorrido<'a> {
+        match self.particion {
+            Some(p) => Recorrido::Celda(p.paredes(x, z).iter()),
+            None => Recorrido::Todas(0..self.surfaces.len()),
         }
     }
 
@@ -344,6 +605,29 @@ impl<'a> SpatialCollisionGrid<'a> {
     #[must_use]
     pub const fn surfaces(&self) -> &'a [Surface] {
         self.surfaces
+    }
+
+    /// Cuántas superficies miraría una consulta de esta clase en `(x, z)`.
+    ///
+    /// # Es la medida honesta del coste, y no depende del hardware
+    ///
+    /// Los ciclos del anfitrión no predicen a un Xtensa (PERFORMANCE_GUIDE §6), pero **el número
+    /// de pruebas de triángulo sí es el mismo en los dos**. Es lo que se puede medir aquí y
+    /// llevar a la placa sin mentir, y por eso existe este método en vez de un contador dentro
+    /// del bucle: instrumentar el camino caliente lo cambiaría.
+    ///
+    /// Es una cota superior: la consulta se para en la primera superficie que sirve.
+    #[must_use]
+    pub fn superficies_a_mirar(&self, clase: SurfaceClass, x: i32, z: i32) -> usize {
+        if !dentro_del_mundo(x, z) {
+            return 0;
+        }
+
+        match clase {
+            SurfaceClass::Floor => self.suelos_en(x, z).count(),
+            SurfaceClass::Ceiling => self.techos_en(x, z).count(),
+            SurfaceClass::Wall => self.paredes_en(x, z).count(),
+        }
     }
 
     /// Suelo bajo una posición. Equivalente a `find_floor` de la referencia.
@@ -359,13 +643,17 @@ impl<'a> SpatialCollisionGrid<'a> {
     /// Bob-omb Battlefield ocurre.
     #[must_use]
     pub fn find_floor(&self, pos: Vec3f) -> Option<FloorHit> {
-        // La referencia trunca la posición a entero antes del test de contención.
-        let x = pos.x as i32;
-        let z = pos.z as i32;
+        // La referencia trunca la posición a `s16` antes de nada. Ver `trunca_coord`.
+        let x = trunca_coord(pos.x);
+        let z = trunca_coord(pos.z);
         let y = pos.y;
 
-        for k in 0..self.surfaces.len() {
-            let i = Self::en_orden(self.floor_order, k);
+        // Fuera del mundo no hay suelo, y se sabe sin mirar ninguna superficie.
+        if !dentro_del_mundo(x, z) {
+            return None;
+        }
+
+        for i in self.suelos_en(x, z) {
             let surf = &self.surfaces[i];
 
             // Solo la lista de suelos. Ver `SurfaceClass`.
@@ -378,7 +666,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             }
 
             // Las superficies de solo-cámara no colisionan con el jugador.
-            if surf.surface_type == SurfaceType::CameraBoundary {
+            if surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
                 continue;
             }
 
@@ -413,12 +701,15 @@ impl<'a> SpatialCollisionGrid<'a> {
     /// con el sentido de giro y el signo del búfer invertidos.
     #[must_use]
     pub fn find_ceil(&self, pos: Vec3f) -> Option<FloorHit> {
-        let x = pos.x as i32;
-        let z = pos.z as i32;
+        let x = trunca_coord(pos.x);
+        let z = trunca_coord(pos.z);
         let y = pos.y;
 
-        for k in 0..self.surfaces.len() {
-            let i = Self::en_orden(self.ceil_order, k);
+        if !dentro_del_mundo(x, z) {
+            return None;
+        }
+
+        for i in self.techos_en(x, z) {
             let surf = &self.surfaces[i];
 
             // Solo la lista de techos.
@@ -429,7 +720,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             if !surf.contains_xz_ceil(x, z) {
                 continue;
             }
-            if surf.surface_type == SurfaceType::CameraBoundary {
+            if surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
                 continue;
             }
             if surf.normal.y == 0.0f32 {
@@ -488,7 +779,18 @@ impl<'a> SpatialCollisionGrid<'a> {
             num_collisions: 0,
         };
 
-        for (i, surf) in self.surfaces.iter().enumerate() {
+        // La celda se busca con la posición truncada, igual que las otras dos consultas, pero
+        // **sin el `offset_y`**: la referencia solo usa X y Z para la rejilla.
+        let cx = trunca_coord(pos.x);
+        let cz = trunca_coord(pos.z);
+
+        if !dentro_del_mundo(cx, cz) {
+            return out;
+        }
+
+        for i in self.paredes_en(cx, cz) {
+            let surf = &self.surfaces[i];
+
             // Solo la lista de paredes: un suelo inclinado no frena a Mario por muy vertical
             // que parezca desde su normal.
             if classify_surface(surf.normal.y) != SurfaceClass::Wall {
@@ -511,7 +813,7 @@ impl<'a> SpatialCollisionGrid<'a> {
                 continue;
             }
 
-            if surf.surface_type == SurfaceType::CameraBoundary {
+            if surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
                 continue;
             }
 
@@ -580,10 +882,16 @@ impl Surface {
 
 /// Cuántas superficies de nivel caben en memoria a la vez.
 ///
-/// Dimensionado por el área más grande de la referencia —Rainbow Ride, con 3.089
-/// triángulos—, redondeado hacia arriba. Un área no cabe dos veces: se carga una y se
+/// # El número de antes salía de un área que no existe
+///
+/// Decía 3.400 «por Rainbow Ride, con 3.089 triángulos». Rainbow Ride no tiene 3.089: tiene
+/// **1.548**. Su fichero de colisión trae las dos versiones del juego entre un `#ifdef
+/// VERSION_JP`, y el extractor las concatenaba, así que el área contaba doble y encima con la
+/// geometría mala. Corregido eso, el área mayor de verdad es Big Boo's Haunt con **2.150**.
+///
+/// 2.300 deja algo de holgura sobre ese máximo. Un área no cabe dos veces: se carga una y se
 /// descarta la anterior.
-pub const MAX_LEVEL_SURFACES: usize = 3400;
+pub const MAX_LEVEL_SURFACES: usize = 2300;
 
 /// Las superficies de un área ya expandidas.
 ///
@@ -602,12 +910,14 @@ pub struct LevelSurfaces {
     floor_order: [u16; MAX_LEVEL_SURFACES],
     /// En qué orden recorrer los techos.
     ceil_order: [u16; MAX_LEVEL_SURFACES],
+    /// La rejilla de celdas. Ver [`particion`].
+    particion: SurfacePartition,
 }
 
 impl Default for LevelSurfaces {
     fn default() -> Self {
         const VACIA: Surface = Surface {
-            surface_type: SurfaceType::Default,
+            surface_type: SurfaceType::DEFAULT,
             vertex1: [0; 3],
             vertex2: [0; 3],
             vertex3: [0; 3],
@@ -622,6 +932,7 @@ impl Default for LevelSurfaces {
             count: 0,
             floor_order: [0; MAX_LEVEL_SURFACES],
             ceil_order: [0; MAX_LEVEL_SURFACES],
+            particion: SurfacePartition::new(),
         }
     }
 }
@@ -671,7 +982,12 @@ impl LevelSurfaces {
                 continue;
             };
 
-            self.surfaces[self.count] = Surface::new(a, b, c, surface_type_from_index(tipo));
+            // Un triángulo degenerado no entra, igual que en la referencia. Ver `Surface::new`.
+            let Some(s) = Surface::new(a, b, c, SurfaceType(tipo)) else {
+                continue;
+            };
+
+            self.surfaces[self.count] = s;
             self.count += 1;
         }
 
@@ -706,10 +1022,24 @@ impl LevelSurfaces {
         }
 
         let alturas = &self.surfaces;
+        // La negación va **después** de ensanchar a `i32`: en `i16`, negar -32.768 desborda.
         self.floor_order[..self.count]
-            .sort_unstable_by_key(|&i| (-alturas[i as usize].vertex1[1] as i32, i));
+            .sort_unstable_by_key(|&i| (-i32::from(alturas[i as usize].vertex1[1]), i));
         self.ceil_order[..self.count]
-            .sort_unstable_by_key(|&i| (alturas[i as usize].vertex1[1] as i32, i));
+            .sort_unstable_by_key(|&i| (i32::from(alturas[i as usize].vertex1[1]), i));
+
+        // Y con el orden ya hecho, la rejilla. Ver `SurfacePartition::construir`: recorrer estos
+        // dos vectores en orden y añadir al final de cada celda deja las listas por celda
+        // ordenadas como las deja la inserción ordenada del original.
+        let perdidas = self.particion.construir(
+            &self.surfaces[..self.count],
+            &self.floor_order[..self.count],
+            &self.ceil_order[..self.count],
+        );
+        debug_assert_eq!(
+            perdidas, 0,
+            "la rejilla se quedó sin sitio: hay suelos fuera"
+        );
     }
 
     /// El índice que toca visitar en la posición `k` del recorrido de suelos.
@@ -727,18 +1057,20 @@ impl LevelSurfaces {
         self.ceil_order[k]
     }
 
-    /// La rejilla de colisión de esta geometría, con su orden de recorrido.
+    /// La rejilla de colisión de esta geometría.
     ///
-    /// **Usar esto y no `SpatialCollisionGrid::new(as_slice())`**: la segunda recorre en orden
-    /// de fichero, que no es el de la referencia y da otro suelo en cuanto dos triángulos se
-    /// solapan.
+    /// **Usar esto y no `SpatialCollisionGrid::new(as_slice())`**: la segunda recorre el área
+    /// entera en orden de fichero, que no es el de la referencia y da otro suelo en cuanto dos
+    /// triángulos se solapan —además de costar el área entera por consulta.
     #[must_use]
     pub fn grid(&self) -> SpatialCollisionGrid<'_> {
-        SpatialCollisionGrid::ordered(
-            self.as_slice(),
-            &self.floor_order[..self.count],
-            &self.ceil_order[..self.count],
-        )
+        SpatialCollisionGrid::con_particion(self.as_slice(), &self.particion)
+    }
+
+    /// Cuántas entradas de celda gasta la geometría cargada. Para medir y para pruebas.
+    #[must_use]
+    pub const fn entradas_de_celda(&self) -> usize {
+        self.particion.entradas_usadas()
     }
 
     /// Las superficies cargadas.
@@ -760,24 +1092,20 @@ impl LevelSurfaces {
     }
 }
 
-/// Traduce el índice de tipo del blob a su variante.
+/// El tipo de superficie que guarda el blob.
 ///
-/// El extractor y esta función tienen que estar de acuerdo. Un desacuerdo daría niveles con
-/// el rozamiento cambiado, que se nota como «Mario resbala donde no debería» y es
-/// desagradable de rastrear.
+/// # Ya no traduce nada, y ese es el arreglo
+///
+/// Esto era un `match` de nueve brazos que convertía un índice inventado por el extractor en una
+/// variante de un `enum`, con esta advertencia escrita encima: «el extractor y esta función
+/// tienen que estar de acuerdo». Tenerlas que mantener de acuerdo era el problema, y además
+/// todo lo que no estuviera en los nueve brazos se convertía en suelo corriente.
+///
+/// Ahora el blob guarda el número de la referencia y esto solo lo envuelve. No hay dos
+/// numeraciones, así que no hay desacuerdo posible, y no se pierde ningún tipo.
 #[must_use]
-pub fn surface_type_from_index(i: u8) -> SurfaceType {
-    match i {
-        1 => SurfaceType::Slippery,
-        2 => SurfaceType::VerySlippery,
-        3 => SurfaceType::NotSlippery,
-        4 => SurfaceType::Slow,
-        5 => SurfaceType::Wall,
-        6 => SurfaceType::Lava,
-        7 => SurfaceType::Quicksand,
-        8 => SurfaceType::CameraBoundary,
-        _ => SurfaceType::Default,
-    }
+pub const fn surface_type_from_index(i: u8) -> SurfaceType {
+    SurfaceType(i)
 }
 
 #[cfg(test)]
@@ -796,8 +1124,9 @@ mod tests {
             Vec3f::new(-4000.0, 4000.0, -4000.0),
             Vec3f::new(0.0, -4000.0, 4000.0),
             Vec3f::new(4000.0, 4000.0, -4000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
 
         assert_eq!(classify_surface(rampa.normal.y), SurfaceClass::Floor);
 
@@ -841,8 +1170,9 @@ mod tests {
             Vec3f::new(-500.0, 0.0, 0.0),
             Vec3f::new(-500.0, 1000.0, 0.0),
             Vec3f::new(500.0, 0.0, 0.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         assert_eq!(classify_surface(pared.normal.y), SurfaceClass::Wall);
 
         let surfaces = [pared];
@@ -856,8 +1186,9 @@ mod tests {
             [-1000, 0, -1000],
             [0, 0, 1000],
             [1000, 0, -1000],
-            SurfaceType::Default,
+            SurfaceType::DEFAULT,
         )
+        .expect("el triangulo de prueba tiene plano")
     }
 
     #[test]
@@ -904,14 +1235,16 @@ mod tests {
             [-1000, 0, -1000],
             [0, 0, 1000],
             [1000, 0, -1000],
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let alto = Surface::new(
             [-1000, 500, -1000],
             [0, 500, 1000],
             [1000, 500, -1000],
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
 
         let s = [bajo, alto];
         let g = SpatialCollisionGrid::new(&s);
@@ -929,7 +1262,7 @@ mod tests {
     #[test]
     fn las_superficies_de_camara_se_ignoran() {
         let mut s = suelo_plano();
-        s.surface_type = SurfaceType::CameraBoundary;
+        s.surface_type = SurfaceType::CAMERA_BOUNDARY;
         let s = [s];
         let g = SpatialCollisionGrid::new(&s);
         assert!(g.find_floor(Vec3f::new(0.0f32, 50.0f32, 0.0f32)).is_none());
@@ -957,8 +1290,9 @@ mod tests {
             [0, -500, -500],
             [0, 500, -500],
             [0, -500, 500],
-            SurfaceType::Wall,
-        );
+            SurfaceType::WALL_MISC,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let s = [pared];
         let g = SpatialCollisionGrid::new(&s);
 
@@ -976,8 +1310,9 @@ mod tests {
             [0, -500, -500],
             [0, 500, -500],
             [0, -500, 500],
-            SurfaceType::Wall,
-        );
+            SurfaceType::WALL_MISC,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let s = [pared];
         let g = SpatialCollisionGrid::new(&s);
 
@@ -1008,8 +1343,9 @@ mod tests {
             [0, -5000, -500],
             [0, -4000, -500],
             [0, -5000, 500],
-            SurfaceType::Wall,
-        );
+            SurfaceType::WALL_MISC,
+        )
+        .expect("el triangulo de prueba tiene plano");
         let s = [pared];
         let g = SpatialCollisionGrid::new(&s);
         let r = g.find_wall_collisions(Vec3f::new(-10.0f32, 0.0f32, 0.0f32), 0.0f32, 50.0f32);
@@ -1026,8 +1362,9 @@ mod tests {
                 [off, -500, -500],
                 [off, 500, -500],
                 [off, -500, 500],
-                SurfaceType::Wall,
-            );
+                SurfaceType::WALL_MISC,
+            )
+            .expect("el triangulo de prueba tiene plano");
         }
         let g = SpatialCollisionGrid::new(&v);
         let r = g.find_wall_collisions(Vec3f::new(0.0f32, 0.0f32, 0.0f32), 0.0f32, 200.0f32);
@@ -1038,16 +1375,46 @@ mod tests {
     ///
     /// Si la extraccion se rompiera y leyera la mitad, media docena de niveles se quedarian
     /// sin suelo y nadie sabria por que.
+    ///
+    /// # Los numeros bajaron, y bajar era lo correcto
+    ///
+    /// Este test fijaba 41.397 triangulos y «Rainbow Ride es la mayor con 3.157». Los dos eran
+    /// falsos. Tres ficheros de colision traen las dos versiones del juego entre un `#ifdef
+    /// VERSION_JP` y el extractor las concatenaba, asi que Rainbow Ride contaba 1.575 triangulos
+    /// de mas y Lethal Lava Land 828 —2.403 en total, que es exactamente la diferencia—. Y no
+    /// eran triangulos de sobra: los indices de la segunda rama caian sobre los vertices de la
+    /// primera, o sea geometria en el sitio equivocado.
+    ///
+    /// El area mayor de verdad es Big Boo's Haunt.
     #[test]
     fn se_extraen_todas_las_areas() {
         use rm64_assets::collision;
 
         assert_eq!(collision::AREA_COUNT, 45);
-        assert_eq!(collision::TOTAL_TRIS, 41_397);
-        assert_eq!(collision::MAX_AREA_TRIS, 3157, "Rainbow Ride es la mayor");
+        assert_eq!(collision::TOTAL_TRIS, 38_994);
+        assert_eq!(
+            collision::MAX_AREA_TRIS,
+            2150,
+            "Big Boo's Haunt es la mayor, no Rainbow Ride"
+        );
 
         // Y el buffer esta dimensionado para la mayor.
         const { assert!(MAX_LEVEL_SURFACES >= collision::MAX_AREA_TRIS) };
+    }
+
+    /// **La rama japonesa no entra.**
+    ///
+    /// Es el test que hace falta para que el fallo del `#ifdef` no vuelva: si alguien quita el
+    /// filtro, Rainbow Ride recupera sus 1.575 triangulos fantasma y este test lo dice.
+    #[test]
+    fn rainbow_ride_trae_una_sola_version() {
+        let mut nivel = LevelSurfaces::new();
+        let n = nivel.load_area("rr", 1);
+
+        assert!(
+            (1500..1600).contains(&n),
+            "Rainbow Ride tiene ~1.582 triangulos en la version americana, trajo {n}"
+        );
     }
 
     /// **Un area real se carga y produce superficies validas.**
@@ -1148,17 +1515,29 @@ mod tests {
         assert!(geo.tri_vertices(geo.tri_count()).is_none());
     }
 
-    /// Los tipos de superficie del blob y los del enum estan de acuerdo.
+    /// **El blob guarda el numero de la referencia, no un indice traducido.**
+    ///
+    /// Antes el extractor colapsaba los 125 tipos de la referencia a nueve indices inventados y
+    /// este test comprobaba que las dos numeraciones coincidieran. El arreglo fue quitar la
+    /// segunda numeracion: ya no hay nada que sincronizar, y de paso dejaron de perderse los
+    /// tipos que no estaban en la lista.
     #[test]
     fn los_tipos_de_superficie_estan_de_acuerdo() {
-        assert_eq!(surface_type_from_index(0), SurfaceType::Default);
-        assert_eq!(surface_type_from_index(1), SurfaceType::Slippery);
-        assert_eq!(surface_type_from_index(2), SurfaceType::VerySlippery);
-        assert_eq!(surface_type_from_index(3), SurfaceType::NotSlippery);
-        assert_eq!(surface_type_from_index(4), SurfaceType::Slow);
+        assert_eq!(surface_type_from_index(0x00), SurfaceType::DEFAULT);
+        assert_eq!(surface_type_from_index(0x14), SurfaceType::SLIPPERY);
+        assert_eq!(surface_type_from_index(0x13), SurfaceType::VERY_SLIPPERY);
+        assert_eq!(surface_type_from_index(0x15), SurfaceType::NOT_SLIPPERY);
+        assert_eq!(surface_type_from_index(0x09), SurfaceType::SLOW);
 
-        // Un indice desconocido cae a lo neutro en vez de entrar en panico.
-        assert_eq!(surface_type_from_index(200), SurfaceType::Default);
+        // Y los que antes se perdian: caian todos a suelo solido y corriente.
+        assert_eq!(surface_type_from_index(0x0A), SurfaceType::DEATH_PLANE);
+        assert_eq!(surface_type_from_index(0x05), SurfaceType::HANGABLE);
+        assert_eq!(surface_type_from_index(0x7B), SurfaceType::VANISH_CAP_WALLS);
+        assert_eq!(surface_type_from_index(0x12), SurfaceType::INTANGIBLE);
+        assert!(surface_type_from_index(0x1C).es_aviso_instantaneo());
+
+        // Un numero que la referencia no define se conserva igual: no hay nada que traducir.
+        assert_eq!(surface_type_from_index(200).raw(), 200);
     }
 
     /// **Un area real trae varios tipos de superficie, no solo el neutro.**
@@ -1170,15 +1549,23 @@ mod tests {
         let mut nivel = LevelSurfaces::new();
         nivel.load_area("bob", 1);
 
-        let mut vistos = 0u32;
+        // Un bitset no vale ya: los tipos son los de la referencia y llegan hasta 0x7B.
+        let mut vistos = [false; 256];
         for s in nivel.as_slice() {
-            vistos |= 1 << (s.surface_type as u32);
+            vistos[s.surface_type.raw() as usize] = true;
         }
+        let distintos = vistos.iter().filter(|&&v| v).count();
 
         assert!(
-            vistos.count_ones() > 1,
-            "deberia traer mas de un tipo, trajo {}",
-            vistos.count_ones()
+            distintos > 1,
+            "deberia traer mas de un tipo, trajo {distintos}"
+        );
+
+        // Y con el tipo crudo, los nombres son los de la referencia: Bob-omb Battlefield
+        // declara `SURFACE_NOT_SLIPPERY` en sus rampas.
+        assert!(
+            vistos[SurfaceType::NOT_SLIPPERY.raw() as usize],
+            "el tipo de la referencia deberia llegar entero"
         );
     }
 
@@ -1197,7 +1584,7 @@ mod tests {
 
         let intangibles = (0..geo.tri_count())
             .filter_map(|i| geo.tri(i))
-            .filter(|t| surface_type_from_index(t.surface_type) == SurfaceType::CameraBoundary)
+            .filter(|t| surface_type_from_index(t.surface_type) == SurfaceType::CAMERA_BOUNDARY)
             .count();
 
         // De los tres `SURFACE_CAMERA_BOUNDARY` de todo el juego, ninguno está en TTC.
@@ -1226,7 +1613,7 @@ mod tests {
         use rm64_assets::collision;
 
         // El total incluye los especiales.
-        assert_eq!(collision::TOTAL_TRIS, 41_397);
+        assert_eq!(collision::TOTAL_TRIS, 38_994);
 
         // Y la Caverna de la Gorra Metálica, que es casi toda río, trae geometría.
         let mut nivel = LevelSurfaces::new();
@@ -1336,18 +1723,73 @@ mod tests {
         let bytes = core::mem::size_of::<LevelSurfaces>();
 
         assert!(
-            bytes < 256 * 1024,
-            "un área cargada ocupa {} KB, que ya es un cuarto de la SRAM",
+            bytes < 160 * 1024,
+            "un área cargada ocupa {} KB",
             bytes / 1024
         );
 
-        // Y el reparto: las superficies son casi todo, los dos órdenes de recorrido son
-        // trece kilobytes que compran la fidelidad del Surface Cucking.
+        // El reparto, por partes, porque cada una se puede disparar por su cuenta:
+        let superficies = MAX_LEVEL_SURFACES * core::mem::size_of::<Surface>();
         let ordenes = 2 * MAX_LEVEL_SURFACES * core::mem::size_of::<u16>();
+        let rejilla = core::mem::size_of::<SurfacePartition>();
+
+        // Las superficies son casi todo. El presupuesto bajó al corregir el `#ifdef VERSION_JP`
+        // del extractor: el área mayor pasó de las 3.089 fantasma de Rainbow Ride a las 2.150
+        // reales de Big Boo's Haunt, así que el array se dimensionó a 2.300 en vez de a 3.400.
+        assert!(
+            superficies < 128 * 1024,
+            "las superficies ocupan {} KB",
+            superficies / 1024
+        );
+
+        // Los dos órdenes de recorrido compran la fidelidad del Surface Cucking.
         assert!(
             ordenes < 16 * 1024,
             "los órdenes ocupan {} KB",
             ordenes / 1024
+        );
+
+        // Y la rejilla compra que una consulta no recorra el área entera: 22× menos trabajo en
+        // el p99 (`benches/colision.csv`). Es la parte más barata de las tres.
+        assert!(
+            rejilla < 24 * 1024,
+            "la rejilla ocupa {} KB",
+            rejilla / 1024
+        );
+    }
+
+    /// **La rejilla tiene sitio para el área más cargada de la referencia.**
+    ///
+    /// `MAX_CELL_ENTRIES` está dimensionado por medida, no por estimación, y esto lo comprueba
+    /// contra el área que más gasta. Quedarse corto no rompe nada de forma visible: deja
+    /// triángulos fuera de la rejilla, o sea suelos por los que se cae.
+    #[test]
+    fn la_rejilla_tiene_sitio_para_la_peor_area() {
+        let mut nivel = LevelSurfaces::new();
+
+        // La Caverna de la Gorra Metálica es la que más entradas de celda gasta: 5.969 para sus
+        // 2.080 triángulos, porque son largos y cruzan muchas celdas.
+        let n = nivel.load_area("hmc", 1);
+        assert!(n > 2000, "hmc area 1 debería traer unos 2.080, trajo {n}");
+
+        let entradas = nivel.entradas_de_celda();
+        assert!(
+            entradas < particion::MAX_CELL_ENTRIES,
+            "la peor área gasta {entradas} entradas de {}",
+            particion::MAX_CELL_ENTRIES
+        );
+
+        // Y ninguna se pierde, que es lo que de verdad importa.
+        let mut peor = 0;
+        for nombre in ["hmc", "bbh", "castle_inside", "rr", "lll", "ttc", "ssl"] {
+            for area in 1..=3 {
+                nivel.load_area(nombre, area);
+                peor = peor.max(nivel.entradas_de_celda());
+            }
+        }
+        assert!(
+            peor < particion::MAX_CELL_ENTRIES,
+            "la peor de las grandes gasta {peor}"
         );
     }
 }

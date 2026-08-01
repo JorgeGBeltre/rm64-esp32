@@ -228,7 +228,7 @@ fn perform_air_quarter_step(
         st.wall = Some(w);
         let surf = &grid.surfaces()[w.0 as usize];
 
-        if surf.surface_type == SurfaceType::Lava {
+        if surf.surface_type == SurfaceType::BURNING {
             return AirStep::HitLavaWall;
         }
 
@@ -306,8 +306,9 @@ mod tests {
             [-2000, 0, -2000],
             [0, 0, 2000],
             [2000, 0, -2000],
-            SurfaceType::Default,
+            SurfaceType::DEFAULT,
         )
+        .expect("el triangulo de prueba tiene plano")
     }
 
     fn en_aire(pos: Vec3f, vel: Vec3f) -> StepState {

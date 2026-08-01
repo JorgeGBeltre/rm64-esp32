@@ -122,8 +122,9 @@ impl Default for HostRunner {
             Vec3f::new(-2000.0, 0.0, -2000.0),
             Vec3f::new(0.0, 0.0, 2000.0),
             Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        );
+            SurfaceType::DEFAULT,
+        )
+        .expect("el triangulo de prueba tiene plano");
 
         let mut level_surfaces = LevelSurfaces::new();
         level_surfaces.push(floor);
@@ -187,6 +188,42 @@ impl HostRunner {
         self.renderer.set_assets(archive);
         self.assets = Some(archive);
         Ok(())
+    }
+
+    /// Entra en un área: su colisión, su terreno y sus objetos.
+    ///
+    /// Devuelve `(superficies, objetos)`.
+    ///
+    /// # Las tres cosas van juntas o no va ninguna
+    ///
+    /// Hasta ahora esto no existía y cada binario hacía su propia media entrada. `ver --nivel 9`
+    /// ponía el nivel, cargaba las mallas y poblaba los objetos —y **no cargaba la colisión**:
+    /// se veía la montaña de Bob-omb entera con Mario andando sobre el triángulo de prueba de
+    /// 2.000 unidades que trae `HostRunner::new`, flotando por encima del terreno dibujado.
+    ///
+    /// Tampoco corría `enter_area`, así que el tipo de terreno se quedaba en hierba y los cinco
+    /// toboganes del juego —la Rampa Secreta, Cool Cool Mountain y las tres de Tall Tall
+    /// Mountain— se recorrían andando, porque lo que los hace resbalar es el terreno del área y
+    /// no la superficie.
+    ///
+    /// Son tres llamadas en el orden correcto, y por eso están en un sitio: para no volver a
+    /// escribirlas mal por separado en el siguiente binario.
+    pub fn entrar_en_area(&mut self, nivel: LevelId, area: u8) -> (usize, usize) {
+        self.level = ActiveLevel::new(nivel);
+        // Los nodos de aviso del área, y de paso el tipo de terreno.
+        self.level.enter_area(nivel, area);
+
+        // La geometría de colisión. Sin carpeta no hay área en la referencia: los niveles de
+        // prueba no tienen.
+        let superficies = match nivel.folder() {
+            Some(carpeta) => self.level_surfaces.load_area(carpeta, area),
+            None => 0,
+        };
+
+        // Y lo que el área sabe y Mario no: si resbala y si es el castillo.
+        self.level.inform_mario(&mut self.mario);
+
+        (superficies, self.poblar_area())
     }
 
     /// Mete en el mundo los objetos que el nivel declara para el área activa.
@@ -522,12 +559,15 @@ mod tests_cableado {
     fn con_pared() -> HostRunner {
         let mut r = HostRunner::new();
         r.level_surfaces = LevelSurfaces::new();
-        r.level_surfaces.push(Surface::from_f32(
-            Vec3f::new(-2000.0, 0.0, -2000.0),
-            Vec3f::new(0.0, 0.0, 2000.0),
-            Vec3f::new(2000.0, 0.0, -2000.0),
-            SurfaceType::Default,
-        ));
+        r.level_surfaces.push(
+            Surface::from_f32(
+                Vec3f::new(-2000.0, 0.0, -2000.0),
+                Vec3f::new(0.0, 0.0, 2000.0),
+                Vec3f::new(2000.0, 0.0, -2000.0),
+                SurfaceType::DEFAULT,
+            )
+            .expect("el triangulo de prueba tiene plano"),
+        );
         r
     }
 
@@ -588,13 +628,16 @@ mod tests_cableado {
     fn sin_suelo_mario_se_queda_quieto_por_estar_fuera_de_limites() {
         let mut r = HostRunner::new();
         r.level_surfaces = LevelSurfaces::new();
-        r.level_surfaces.push(Surface::from_f32(
-            // Suelo lejano: Mario arranca fuera de él.
-            Vec3f::new(9000.0, 0.0, 9000.0),
-            Vec3f::new(9000.0, 0.0, 9500.0),
-            Vec3f::new(9500.0, 0.0, 9000.0),
-            SurfaceType::Default,
-        ));
+        r.level_surfaces.push(
+            Surface::from_f32(
+                // Suelo lejano: Mario arranca fuera de él.
+                Vec3f::new(9000.0, 0.0, 9000.0),
+                Vec3f::new(9000.0, 0.0, 9500.0),
+                Vec3f::new(9500.0, 0.0, 9000.0),
+                SurfaceType::DEFAULT,
+            )
+            .expect("el triangulo de prueba tiene plano"),
+        );
 
         let antes = r.mario.pos;
         r.step_simulation(ControllerState::NEUTRAL);

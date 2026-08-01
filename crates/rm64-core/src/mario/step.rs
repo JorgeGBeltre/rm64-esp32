@@ -731,8 +731,9 @@ mod tests_ground {
             [-2000, 0, -2000],
             [0, 0, 2000],
             [2000, 0, -2000],
-            SurfaceType::Default,
+            SurfaceType::DEFAULT,
         )
+        .expect("el triangulo de prueba tiene plano")
     }
 
     fn en_suelo(vel: Vec3f) -> StepState {
