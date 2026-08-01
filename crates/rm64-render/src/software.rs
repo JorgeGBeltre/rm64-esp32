@@ -1,13 +1,26 @@
 //! Implementación del motor de renderizado por software sort-middle.
 //!
 //! Reimplementación conformada a ADR-006, ADR-007 y ADR-016.
+//!
+//! # Qué hace y qué no, a día de hoy
+//!
+//! Hace la cadena entera para geometría que se le pase a mano: transformar, proyectar, dividir
+//! por W, pasar a píxeles, clasificar por tiles y rasterizar con Z por píxel.
+//!
+//! **No resuelve todavía las mallas de un [`DrawList`].** Sus órdenes llevan un `MeshRef`, que
+//! es un índice dentro del blob de assets, y ese blob no existe aún. Antes había código que
+//! fingía: por cada orden sintetizaba un triángulo fijo de veinte píxeles con una Z inventada.
+//! Eso daba una imagen y ninguna información. Ahora [`Renderer::draw`] cuenta las órdenes que
+//! no puede resolver y no dibuja nada, que es la verdad.
 
 use crate::binning::{ScreenTriangle, TileBinning};
 use crate::budget::MAX_VISIBLE_TRIS;
-use crate::geometry::{HEIGHT, TILE_COUNT, TILE_HEIGHT, TILE_WIDTH, WIDTH};
+use crate::geometry::{TILE_COUNT, TILE_HEIGHT, TILE_WIDTH};
+use crate::raster;
 use crate::tile::TileBuffer;
 use crate::Renderer;
-use rm64_assets::DrawList;
+use rm64_assets::{DrawList, Vertex};
+use rm64_math::{Mat4, Vec3f, Viewport};
 
 /// Renderizador por software para ESP32-S3 y PC.
 pub struct SoftwareRenderer {
@@ -21,6 +34,35 @@ pub struct SoftwareRenderer {
     triangle_count: usize,
     /// Color de fondo del frame.
     clear_color: u16,
+    /// A qué trozo de pantalla se proyecta.
+    viewport: Viewport,
+    /// Cuentas del frame, para el perfilador.
+    stats: FrameStats,
+}
+
+/// Lo que costó el frame, en unidades que se pueden comparar entre versiones.
+///
+/// # Por qué se cuenta esto y no solo el tiempo
+///
+/// Un frame lento puede serlo por dibujar demasiados triángulos, por dibujarlos en el orden
+/// equivocado —pintando píxeles que otro tapa después— o por rasterizar mal. En el reloj las
+/// tres se ven igual. Estas cuentas las separan, y son la línea base contra la que se compara
+/// cualquier optimización (PERFORMANCE_GUIDE §1: sin número antes y número después, no entra).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Triángulos que llegaron a la lista tras proyectar.
+    pub triangles: usize,
+    /// Triángulos descartados por quedar detrás del plano cercano.
+    pub clipped_near: usize,
+    /// Triángulos descartados porque la lista estaba llena.
+    pub dropped: usize,
+    /// Órdenes de dibujo que no se pudieron resolver por falta del blob de assets.
+    pub unresolved_cmds: usize,
+    /// Píxeles escritos de verdad, sumando los doce tiles.
+    ///
+    /// Comparado con el área de los triángulos dice cuánto trabajo se tiró a la basura por
+    /// pintar de atrás hacia delante.
+    pub pixels: usize,
 }
 
 impl Default for SoftwareRenderer {
@@ -37,6 +79,13 @@ impl Default for SoftwareRenderer {
             triangles: [DUMMY_TRI; MAX_VISIBLE_TRIS],
             triangle_count: 0,
             clear_color: 0x0000,
+            // El viewport de rasterizado son 240×160, no los 320×240 de la consola: se
+            // rasteriza pequeño y se escala 2× entero al panel (ADR-007, ADR-016).
+            viewport: Viewport::centrado(
+                crate::geometry::WIDTH as f32,
+                crate::geometry::HEIGHT as f32,
+            ),
+            stats: FrameStats::default(),
         }
     }
 }
@@ -53,32 +102,132 @@ impl SoftwareRenderer {
         self.clear_color = color;
     }
 
+    /// Dónde se proyecta.
+    #[must_use]
+    pub const fn viewport(&self) -> &Viewport {
+        &self.viewport
+    }
+
+    /// Lo que costó el último frame.
+    #[must_use]
+    pub const fn stats(&self) -> FrameStats {
+        self.stats
+    }
+
+    /// Cuántos triángulos hay en la lista del frame.
+    #[must_use]
+    pub const fn triangle_count(&self) -> usize {
+        self.triangle_count
+    }
+
+    /// Transforma, proyecta y clasifica una malla.
+    ///
+    /// `mvp` es la cadena completa modelo → mundo → vista → proyección, ya compuesta. Se pasa
+    /// hecha y no en tres matrices sueltas porque componerla una vez por malla es lo que evita
+    /// hacerlo por vértice.
+    ///
+    /// `indices` va de tres en tres. Un resto que no complete un triángulo se ignora.
+    ///
+    /// # El recorte del plano cercano es un descarte, todavía
+    ///
+    /// Un triángulo con algún vértice detrás de la cámara **se descarta entero** en vez de
+    /// partirse por el plano cercano. Es visible: un polígono grande desaparece de golpe al
+    /// acercarse mucho, en lugar de quedarse cortado.
+    ///
+    /// Se hace así a propósito, y no por dejadez: dividir un triángulo genera hasta dos nuevos
+    /// y obliga a un pool de vértices temporales con su propio presupuesto de memoria. Eso es
+    /// una decisión de tamaño que hay que tomar con el perfilador delante, no antes. Lo que
+    /// **no** es aceptable es no comprobarlo: sin la comprobación de W, lo que está a la
+    /// espalda del jugador se proyecta espejado y delante, que es el artefacto clásico.
+    pub fn draw_mesh(&mut self, mvp: &Mat4, verts: &[Vertex], indices: &[u16], color: u16) {
+        for tri in indices.chunks_exact(3) {
+            let (Some(a), Some(b), Some(c)) = (
+                verts.get(tri[0] as usize),
+                verts.get(tri[1] as usize),
+                verts.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+
+            let (Some(p0), Some(p1), Some(p2)) = (
+                self.a_pantalla(mvp, a),
+                self.a_pantalla(mvp, b),
+                self.a_pantalla(mvp, c),
+            ) else {
+                self.stats.clipped_near += 1;
+                continue;
+            };
+
+            self.push_triangle(ScreenTriangle {
+                v0: [p0.x, p0.y, p0.z],
+                v1: [p1.x, p1.y, p1.z],
+                v2: [p2.x, p2.y, p2.z],
+                color,
+            });
+        }
+    }
+
+    /// Un vértice del modelo a coordenadas de pantalla. `None` si queda detrás de la cámara.
+    fn a_pantalla(&self, mvp: &Mat4, v: &Vertex) -> Option<Vec3f> {
+        let (x, y, z) = (
+            f32::from(v.pos[0]),
+            f32::from(v.pos[1]),
+            f32::from(v.pos[2]),
+        );
+        let m = &mvp.0;
+
+        let cx = x * m[0][0] + y * m[1][0] + z * m[2][0] + m[3][0];
+        let cy = x * m[0][1] + y * m[1][1] + z * m[2][1] + m[3][1];
+        let cz = x * m[0][2] + y * m[1][2] + z * m[2][2] + m[3][2];
+        let cw = x * m[0][3] + y * m[1][3] + z * m[2][3] + m[3][3];
+
+        if cw <= 0.0 {
+            return None;
+        }
+
+        let inv_w = 1.0 / cw;
+        Some(
+            self.viewport
+                .to_screen(Vec3f::new(cx * inv_w, cy * inv_w, cz * inv_w)),
+        )
+    }
+
+    /// Mete un triángulo ya proyectado en la lista del frame y lo clasifica por tiles.
+    ///
+    /// Al llenarse la lista **descarta y lleva la cuenta**, en vez de crecer o entrar en
+    /// pánico (ADR-012 y CODING_GUIDELINES §4). Un frame que descarta es un frame que hay que
+    /// mirar, y por eso el número sale en [`FrameStats`] en lugar de perderse.
+    pub fn push_triangle(&mut self, tri: ScreenTriangle) {
+        if self.triangle_count >= MAX_VISIBLE_TRIS {
+            self.stats.dropped += 1;
+            return;
+        }
+
+        let idx = self.triangle_count as u16;
+        self.triangles[self.triangle_count] = tri;
+        self.triangle_count += 1;
+        self.stats.triangles += 1;
+
+        self.binning.add_triangle(idx, &tri);
+    }
+
     /// Rasteriza un tile individual de 80×40 píxeles.
     pub fn render_tile(&mut self, tile_idx: usize) -> &TileBuffer {
         self.tile_buffer.clear(self.clear_color);
 
-        let tx = (tile_idx % 3) * TILE_WIDTH;
-        let ty = (tile_idx / 3) * TILE_HEIGHT;
+        let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
+        let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
+        let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
 
-        let tri_indices = self.binning.get_tile_triangles(tile_idx);
-
-        for &idx in tri_indices {
-            let tri = &self.triangles[idx as usize];
-
-            // Rasterizado básico de triángulos por bounding box del tile
-            let min_x = (tri.v0[0].min(tri.v1[0]).min(tri.v2[0]) as usize).saturating_sub(tx);
-            let max_x = ((tri.v0[0].max(tri.v1[0]).max(tri.v2[0]) as usize) - tx).min(TILE_WIDTH);
-            let min_y = (tri.v0[1].min(tri.v1[1]).min(tri.v2[1]) as usize).saturating_sub(ty);
-            let max_y = ((tri.v0[1].max(tri.v1[1]).max(tri.v2[1]) as usize) - ty).min(TILE_HEIGHT);
-
-            let z_avg = ((tri.v0[2] + tri.v1[2] + tri.v2[2]) / 3.0).clamp(0.0, 65535.0) as u16;
-
-            for y in min_y..max_y {
-                for x in min_x..max_x {
-                    self.tile_buffer.draw_pixel(x, y, z_avg, tri.color);
-                }
-            }
+        let mut pintados = 0_usize;
+        for i in 0..self.binning.tile_len(tile_idx) {
+            let Some(idx) = self.binning.tile_triangle(tile_idx, i) else {
+                break;
+            };
+            let tri = self.triangles[idx as usize];
+            pintados += raster::rasterize(&mut self.tile_buffer, &tri, tx, ty);
         }
+        self.stats.pixels += pintados;
 
         &self.tile_buffer
     }
@@ -88,29 +237,15 @@ impl Renderer for SoftwareRenderer {
     fn begin_frame(&mut self) {
         self.triangle_count = 0;
         self.binning.clear();
+        self.stats = FrameStats::default();
     }
 
     fn draw(&mut self, list: &DrawList) {
-        for cmd in list.cmds() {
-            // Transformación simulada y proyección a 240x160
-            if self.triangle_count < MAX_VISIBLE_TRIS {
-                let x = cmd.transform[3][0] + (WIDTH as f32 / 2.0);
-                let y = cmd.transform[3][1] + (HEIGHT as f32 / 2.0);
-
-                let tri = ScreenTriangle {
-                    v0: [x - 10.0, y - 10.0, 500.0],
-                    v1: [x + 10.0, y - 10.0, 500.0],
-                    v2: [x, y + 10.0, 500.0],
-                    color: 0xF800, // Rojo por defecto
-                };
-
-                let idx = self.triangle_count as u16;
-                self.triangles[self.triangle_count] = tri;
-                self.triangle_count += 1;
-
-                self.binning.add_triangle(idx, &tri);
-            }
-        }
+        // Las órdenes traen un `MeshRef` que hay que resolver contra el blob de assets, y ese
+        // blob todavía no existe. Se cuentan y no se dibuja nada: fingir un triángulo por
+        // orden —que es lo que hacía antes— daba una imagen que no significaba nada y escondía
+        // justo esta pieza que falta.
+        self.stats.unresolved_cmds += list.cmds().len();
     }
 
     fn end_frame(&mut self) {
@@ -124,6 +259,24 @@ impl Renderer for SoftwareRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rm64_math::screen::{SCREEN_HEIGHT, SCREEN_WIDTH};
+
+    /// Un cuadrado en el plano XY, de lado `lado`, centrado en el origen.
+    fn cuadrado(lado: i16) -> ([Vertex; 4], [u16; 6]) {
+        let h = lado / 2;
+        let v = |x: i16, y: i16| Vertex {
+            pos: [x, y, 0],
+            ..Vertex::default()
+        };
+        ([v(-h, -h), v(h, -h), v(h, h), v(-h, h)], [0, 1, 2, 0, 2, 3])
+    }
+
+    /// La cadena completa para una cámara mirando al origen desde `+Z`.
+    fn mvp() -> Mat4 {
+        let camara = Mat4::look_at(Vec3f::new(0.0, 0.0, 1000.0), Vec3f::ZERO, 0);
+        let proy = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 12_800.0, 1.0);
+        camara.mul(&proy)
+    }
 
     #[test]
     fn test_software_renderer_ejecuta_frame_completo() {
@@ -133,5 +286,127 @@ mod tests {
         renderer.begin_frame();
         renderer.draw(&list);
         renderer.end_frame();
+    }
+
+    /// **Una malla de verdad acaba pintando píxeles de verdad.**
+    ///
+    /// Es la prueba que antes no existía: la cadena entera, de vértices de modelo a píxeles del
+    /// tile, sin ningún triángulo inventado por el camino.
+    #[test]
+    fn una_malla_acaba_en_pixeles() {
+        let (verts, indices) = cuadrado(400);
+        let mut r = SoftwareRenderer::new();
+
+        r.begin_frame();
+        r.draw_mesh(&mvp(), &verts, &indices, 0xF800);
+        r.end_frame();
+
+        let s = r.stats();
+        assert_eq!(s.triangles, 2, "las dos mitades del cuadrado");
+        assert_eq!(s.clipped_near, 0);
+        assert!(s.pixels > 0, "algo tenía que pintarse");
+    }
+
+    /// **Lo que está detrás de la cámara se descarta y se cuenta.**
+    #[test]
+    fn lo_de_detras_se_descarta_y_se_cuenta() {
+        let (verts, indices) = cuadrado(400);
+        // Cámara mirando al revés: el cuadrado le queda a la espalda.
+        let camara = Mat4::look_at(
+            Vec3f::new(0.0, 0.0, -1000.0),
+            Vec3f::new(0.0, 0.0, -2000.0),
+            0,
+        );
+        let proy = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 12_800.0, 1.0);
+
+        let mut r = SoftwareRenderer::new();
+        r.begin_frame();
+        r.draw_mesh(&camara.mul(&proy), &verts, &indices, 0xF800);
+        r.end_frame();
+
+        let s = r.stats();
+        assert_eq!(s.triangles, 0, "no debería dibujarse nada");
+        assert_eq!(s.clipped_near, 2, "y los dos triángulos, contados");
+        assert_eq!(s.pixels, 0);
+    }
+
+    /// **Lo más cercano tapa lo más lejano, dibujado en el orden que sea.**
+    ///
+    /// Con la Z media por triángulo de la versión anterior esto también pasaba; lo que no
+    /// pasaba era el caso de los polígonos que se cruzan, que cubre `raster.rs`.
+    #[test]
+    fn lo_cercano_tapa_lo_lejano() {
+        // Grande a propósito: a mil unidades de distancia y 45° de campo, el cono abarca unas
+        // 828 unidades de alto, así que 3000 cubre la pantalla entera con holgura.
+        let (verts, indices) = cuadrado(3000);
+
+        let camara = Mat4::look_at(Vec3f::new(0.0, 0.0, 1000.0), Vec3f::ZERO, 0);
+        let proy = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 12_800.0, 1.0);
+
+        // Uno en el origen y otro quinientas unidades más atrás.
+        let cerca = Mat4::from_translation(0.0, 0.0, 0.0)
+            .mul_affine(&camara)
+            .mul(&proy);
+        let lejos = Mat4::from_translation(0.0, 0.0, -500.0)
+            .mul_affine(&camara)
+            .mul(&proy);
+
+        let mut r = SoftwareRenderer::new();
+        r.begin_frame();
+        // A propósito, el lejano primero.
+        r.draw_mesh(&lejos, &verts, &indices, 0x07E0);
+        r.draw_mesh(&cerca, &verts, &indices, 0xF800);
+        r.end_frame();
+
+        // El tile central: el cuadrado cercano lo cubre entero.
+        let tile = r.render_tile(4);
+        assert!(
+            tile.color.iter().all(|&c| c == 0xF800),
+            "el cercano debería tapar el tile entero"
+        );
+    }
+
+    /// **La lista llena descarta y lo dice, en vez de crecer o reventar.**
+    #[test]
+    fn la_lista_llena_descarta_y_lo_cuenta() {
+        let mut r = SoftwareRenderer::new();
+        r.begin_frame();
+
+        let t = ScreenTriangle {
+            v0: [0.0, 0.0, 100.0],
+            v1: [10.0, 0.0, 100.0],
+            v2: [0.0, 10.0, 100.0],
+            color: 0xFFFF,
+        };
+        for _ in 0..MAX_VISIBLE_TRIS + 5 {
+            r.push_triangle(t);
+        }
+
+        assert_eq!(r.triangle_count(), MAX_VISIBLE_TRIS);
+        assert_eq!(r.stats().dropped, 5);
+    }
+
+    /// **Las órdenes que no se pueden resolver se cuentan, no se fingen.**
+    #[test]
+    fn las_ordenes_sin_malla_se_cuentan() {
+        let mut r = SoftwareRenderer::new();
+        let mut list = DrawList::new();
+        let cmd = rm64_assets::DrawCmd {
+            transform: Mat4::IDENTITY.0,
+            mesh: rm64_assets::MeshRef(0),
+            material: rm64_assets::MaterialRef(0),
+            room: 0,
+            layer: rm64_assets::Layer::Opaque,
+            _pad: 0,
+        };
+        for _ in 0..3 {
+            list.push(cmd);
+        }
+
+        r.begin_frame();
+        r.draw(&list);
+
+        assert_eq!(r.stats().unresolved_cmds, 3);
+        assert_eq!(r.stats().triangles, 0, "y no se inventa ninguno");
     }
 }

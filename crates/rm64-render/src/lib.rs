@@ -27,6 +27,7 @@
 use rm64_assets::DrawList;
 
 pub mod binning;
+pub mod raster;
 pub mod software;
 pub mod tile;
 
