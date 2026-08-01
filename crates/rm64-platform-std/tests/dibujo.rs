@@ -119,6 +119,33 @@ fn un_goomba_acaba_pintando_pixeles() {
     );
 }
 
+/// **El terreno de un área se dibuja sin que haya ningún objeto.**
+///
+/// Es la mayor parte de lo que se ve en pantalla, y hasta ahora no lo dibujaba nadie: solo
+/// había objetos. Un mundo sin suelo se nota.
+#[test]
+fn el_terreno_del_area_se_dibuja() {
+    let Some(mut r) = runner_con_assets() else {
+        eprintln!("saltada: no hay target/assets.bin");
+        return;
+    };
+
+    // Los jardines del castillo, área 1. Sin un solo objeto en el mundo.
+    r.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::CastleGrounds);
+
+    let lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+
+    assert!(
+        !lista.cmds().is_empty(),
+        "el terreno tiene que dar órdenes aunque no haya objetos"
+    );
+
+    let mallas = r.assets_mallas().expect("hay blob");
+    for cmd in lista.cmds() {
+        assert!((cmd.mesh.0 as usize) < mallas, "malla fuera del blob");
+    }
+}
+
 /// **Sin blob no se dibuja nada, y el juego sigue simulando.**
 ///
 /// La geometría es opcional: el motor tiene que poder correr un golden trace sin ella.

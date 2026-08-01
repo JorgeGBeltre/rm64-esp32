@@ -24,7 +24,7 @@ use col_compiler::CollisionCompiler;
 use geo_compiler::{GeoCompiler, Modelo};
 use level_compiler::LevelCompiler;
 use mesh_compiler::MeshCompiler;
-use rm64_assets::{MeshHeader, ModelHeader, ModelPart, MODEL_LEVEL_GLOBAL};
+use rm64_assets::{AreaHeader, MeshHeader, ModelHeader, ModelPart, MODEL_LEVEL_GLOBAL};
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -108,7 +108,13 @@ fn main() {
         let _ = std::fs::create_dir_all(padre);
     }
 
-    let (tabla, piezas) = tabla_de_modelos(&modelos, &geo.por_nombre);
+    // El terreno de cada área, que es la mayor parte de lo que se ve.
+    let areas_crudas = recoge_areas(decomp_path);
+    let (tabla, piezas, tabla_areas) = tabla_de_modelos(&modelos, &areas_crudas, &geo.por_nombre);
+    println!(
+        "  [M11] Terreno: {} areas con geometria.",
+        tabla_areas.len()
+    );
     println!(
         "  [M11] Tabla de modelos: {} entradas (nivel, modelo) con {} piezas.",
         tabla.len(),
@@ -124,6 +130,7 @@ fn main() {
         &surfaces,
         &tabla,
         &piezas,
+        &tabla_areas,
     ) {
         Ok(()) => {
             let bytes = std::fs::metadata(&out_bin).map(|m| m.len()).unwrap_or(0);
@@ -451,10 +458,12 @@ fn nivel_por_carpeta(carpeta: &str) -> u8 {
 /// de descartes se cuenta arriba, en la línea de resolución.
 fn tabla_de_modelos(
     modelos: &[Modelo],
+    areas: &[(u8, u8, Vec<geo_compiler::Pieza>)],
     por_nombre: &std::collections::HashMap<String, u16>,
-) -> (Vec<ModelHeader>, Vec<ModelPart>) {
+) -> (Vec<ModelHeader>, Vec<ModelPart>, Vec<AreaHeader>) {
     let mut tabla = Vec::new();
     let mut piezas = Vec::new();
+    let mut tabla_areas = Vec::new();
 
     for m in modelos {
         let inicio = piezas.len();
@@ -464,18 +473,7 @@ fn tabla_de_modelos(
                 continue;
             };
 
-            piezas.push(ModelPart {
-                mesh,
-                // Q8.8: 256 es 1.0. Se acota a lo que cabe; la escala mayor de la referencia es
-                // ocho, así que el tope no se toca.
-                scale_q8: (p.escala * 256.0).clamp(0.0, 65535.0) as u16,
-                layer: capa_a_numero(&p.capa),
-                branch: p
-                    .rama
-                    .as_ref()
-                    .map_or(ModelPart::SIN_RAMA, |(_, n)| *n as u8),
-                offset: p.offset,
-            });
+            piezas.push(pieza_a_blob(p, mesh));
         }
 
         let Ok(part_count) = u16::try_from(piezas.len() - inicio) else {
@@ -497,10 +495,152 @@ fn tabla_de_modelos(
         });
     }
 
+    // Y el terreno, que comparte el array de piezas: una pieza de área y una de modelo son la
+    // misma cosa —una malla con su sitio— y separarlas duplicaría el código que las lee.
+    for (nivel, area, lista) in areas {
+        let inicio = piezas.len();
+
+        for p in lista {
+            let Some(&mesh) = por_nombre.get(&p.display_list) else {
+                continue;
+            };
+            piezas.push(pieza_a_blob(p, mesh));
+        }
+
+        let Ok(part_count) = u16::try_from(piezas.len() - inicio) else {
+            continue;
+        };
+        if part_count == 0 {
+            continue;
+        }
+        let Ok(part_start) = u16::try_from(inicio) else {
+            continue;
+        };
+
+        tabla_areas.push(AreaHeader {
+            level: *nivel,
+            area: *area,
+            part_start,
+            part_count,
+            _pad: 0,
+        });
+    }
+
     // La búsqueda en la placa es binaria, así que el orden no es cosmético: sin él, `model()`
     // devolvería `None` para modelos que sí están.
     tabla.sort_by_key(|m| (m.level, m.model));
-    (tabla, piezas)
+    tabla_areas.sort_by_key(|a| (a.level, a.area));
+    (tabla, piezas, tabla_areas)
+}
+
+/// Convierte una pieza del compilador de geo layouts a su forma en el blob.
+fn pieza_a_blob(p: &geo_compiler::Pieza, mesh: u16) -> ModelPart {
+    ModelPart {
+        mesh,
+        // Q8.8: 256 es 1.0. Se acota a lo que cabe; la escala mayor de la referencia es ocho,
+        // así que el tope no se toca.
+        scale_q8: (p.escala * 256.0).clamp(0.0, 65535.0) as u16,
+        layer: capa_a_numero(&p.capa),
+        branch: p
+            .rama
+            .as_ref()
+            .map_or(ModelPart::SIN_RAMA, |(_, n)| *n as u8),
+        offset: p.offset,
+    }
+}
+
+/// El terreno de cada área: `(nivel, área, piezas)`.
+///
+/// # De dónde sale
+///
+/// El script de un nivel declara sus áreas con `AREA(índice, geo)`, y ese geo layout es la raíz
+/// de todo lo que se dibuja en ella: el terreno, el cielo y los nodos de cámara. El compilador
+/// de geo layouts ya sabe aplanarlo — no hace falta nada nuevo, solo saber por dónde empezar.
+fn recoge_areas(decomp: &Path) -> Vec<(u8, u8, Vec<geo_compiler::Pieza>)> {
+    let mut layouts = std::collections::HashMap::new();
+    recoge_layouts(&decomp.join("levels"), &mut layouts);
+    recoge_layouts(&decomp.join("actors"), &mut layouts);
+
+    let mut declaradas = Vec::new();
+    recoge_declaraciones_de_area(&decomp.join("levels"), MODEL_LEVEL_GLOBAL, &mut declaradas);
+
+    let mut fuera = Vec::new();
+    for (nivel, area, raiz) in declaradas {
+        // Un área sin nivel conocido no se puede indexar: el terreno no tiene versión global.
+        if nivel == MODEL_LEVEL_GLOBAL {
+            continue;
+        }
+        let piezas = GeoCompiler::aplana(&raiz, &layouts);
+        if !piezas.is_empty() {
+            fuera.push((nivel, area, piezas));
+        }
+    }
+
+    fuera
+}
+
+/// Los `AREA(índice, geo)` de los scripts de nivel, con el nivel de cada uno.
+fn recoge_declaraciones_de_area(dir: &Path, nivel: u8, fuera: &mut Vec<(u8, u8, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let hijo = if nivel == MODEL_LEVEL_GLOBAL {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map_or(MODEL_LEVEL_GLOBAL, nivel_por_carpeta)
+            } else {
+                nivel
+            };
+            recoge_declaraciones_de_area(&path, hijo, fuera);
+            continue;
+        }
+
+        let Ok(contenido) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+
+        for linea in contenido.lines() {
+            let l = linea.trim();
+            let Some(args) = l
+                .strip_prefix("AREA(")
+                .and_then(|r| r.find(')').map(|i| &r[..i]))
+            else {
+                continue;
+            };
+
+            // `AREA(/*index*/ 1, castle_grounds_geo_00073C)`: los comentarios de la referencia
+            // van entre los argumentos, así que se limpian antes de partir por la coma.
+            let limpio = sin_comentarios(args);
+            let mut it = limpio.split(',');
+            let (Some(idx), Some(raiz)) = (it.next(), it.next()) else {
+                continue;
+            };
+            let Ok(idx) = idx.trim().parse::<u8>() else {
+                continue;
+            };
+            fuera.push((nivel, idx, raiz.trim().to_string()));
+        }
+    }
+}
+
+/// Quita los comentarios de bloque de un trozo de argumentos.
+fn sin_comentarios(s: &str) -> String {
+    let mut fuera = String::with_capacity(s.len());
+    let mut resto = s;
+
+    while let Some(i) = resto.find("/*") {
+        fuera.push_str(&resto[..i]);
+        match resto[i..].find("*/") {
+            Some(j) => resto = &resto[i + j + 2..],
+            None => return fuera,
+        }
+    }
+    fuera.push_str(resto);
+    fuera
 }
 
 /// El número de una capa de render a partir de su nombre.
