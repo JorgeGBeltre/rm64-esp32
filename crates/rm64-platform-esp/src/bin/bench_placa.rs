@@ -1,5 +1,12 @@
 //! Mide ciclos por píxel del rasterizador **en la placa**.
 //!
+//! # Se llama `bench_placa` y no `bench_render`, a propósito
+//!
+//! El arnés del anfitrión es `bench-render`, en `rm64-platform-std`. Dos binarios con nombres
+//! que solo se distinguen por un guion son una trampa: `cargo` sugiere el otro cuando te
+//! equivocas, y desde la raíz del workspace **el de la placa ni siquiera es alcanzable**.
+//! El nombre dice dónde corre.
+//!
 //! Es el binario que llena la primera fila de `benches/history.csv`. Todo lo demás del
 //! proyecto se puede medir en el PC; esto no: PERFORMANCE_GUIDE §6 dice que ni los ciclos por
 //! píxel se transfieren entre un x86-64 y un Xtensa LX7, así que el número que decide el
@@ -38,11 +45,14 @@ use core::panic::PanicInfo;
 
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
+use esp_hal::time::{Duration, Instant};
 use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_hal::Blocking;
 
+use core::sync::atomic::{compiler_fence, Ordering};
+
 use rm64_platform_esp::profiler;
-use rm64_render::escena::Escena;
+use rm64_render::escena::{Escena, FRAMES_POR_VUELTA};
 use rm64_render::geometry::TILE_COUNT;
 use rm64_render::{SoftwareRenderer, RENDERIZADOR_INICIAL};
 
@@ -50,7 +60,11 @@ use rm64_render::{SoftwareRenderer, RENDERIZADOR_INICIAL};
 esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Frames que se miden. Mínimo de PERFORMANCE_GUIDE §7.2.
-const FRAMES: usize = 300;
+///
+/// **Y además es una vuelta exacta de la cámara**: la escena elige su paso angular para que
+/// esta ventana cierre el círculo. Cambiarlo aquí sin cambiarlo allí haría que el percentil 99
+/// dejara de ser el peor caso de la escena.
+const FRAMES: usize = FRAMES_POR_VUELTA;
 
 /// Frames de calentamiento que se descartan. §7.2.
 ///
@@ -69,9 +83,20 @@ static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
 static mut CICLOS_FRAME: [u32; FRAMES] = [0; FRAMES];
 static mut CICLOS_GEOM: [u32; FRAMES] = [0; FRAMES];
 static mut CICLOS_RASTER: [u32; FRAMES] = [0; FRAMES];
-/// Ciclos por píxel del peor tile, en centésimas para no perder decimales en un entero.
+/// Ciclos por píxel del tile MÁS CARGADO, en centésimas.
+///
+/// # El peor tile se elige por ciclos absolutos, no por la razón
+///
+/// `render_tile` empieza limpiando doce mil ochocientos bytes, un coste fijo que no depende de
+/// la cobertura. Rankear por ciclos entre píxeles elegiría como «peor» un tile casi vacío,
+/// donde ese coste fijo se reparte entre cuatro píxeles. El caso peor de verdad es el tile que
+/// más tiempo tarda.
 static mut CPP_PEOR_CENT: [u32; FRAMES] = [0; FRAMES];
 /// Ciclos por píxel del frame entero, en centésimas.
+///
+/// **El divisor son píxeles CUBIERTOS, no escritos.** Los noventa y seis mil de §2.1 son
+/// 38 400 × 2,5, y ese 2,5 es el sobredibujado, o sea cubiertos entre escritos. Dividir por
+/// escritos daría un número que empeora cuando la escena mejora.
 static mut CPP_FRAME_CENT: [u32; FRAMES] = [0; FRAMES];
 
 #[main]
@@ -104,6 +129,17 @@ fn main() -> ! {
     let cpp_frame: &'static mut [u32; FRAMES] =
         unsafe { &mut *core::ptr::addr_of_mut!(CPP_FRAME_CENT) };
 
+    // La frecuencia se MIDE, no se supone. Ver `mide_frecuencia_mhz`.
+    let mhz = mide_frecuencia_mhz();
+    con.kv("frecuencia medida (MHz)", mhz);
+    if !(230..=250).contains(&mhz) {
+        con.linea("FALLO: el reloj no esta a 240 MHz. La medicion no vale; ver 7.2.");
+        con.linea("=== fin ===");
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
     let escena = Escena::muro("muro_denso", 4, 3, 3);
     con.kv("objetos en la escena", escena.objetos() as u32);
     con.kv(
@@ -119,48 +155,68 @@ fn main() -> ! {
     con.linea("midiendo...");
 
     let mut trabajo = TrabajoDelFrame::default();
+    // Se lee al final. Su único cometido es impedir que el compilador borre el rasterizado
+    // entero por inobservable; ver `checksum_tile`.
+    let mut checksum = 0_u32;
 
     for i in 0..FRAMES {
         let n = DESCARTADOS + i;
 
+        // Las barreras son de COMPILADOR, no de CPU. `ccount()` está marcado
+        // `options(nomem, nostack)`, que le dice a LLVM que no toca memoria — y con eso puede
+        // mover cargas y escrituras al otro lado del punto de medida. Sin esto, lo que se
+        // cronometra no es necesariamente lo que hay escrito entre las dos lecturas.
+        compiler_fence(Ordering::SeqCst);
         let t_frame = profiler::ccount();
+        compiler_fence(Ordering::SeqCst);
 
         let t_geom = profiler::ccount();
+        compiler_fence(Ordering::SeqCst);
         escena.geometria(render, n);
+        compiler_fence(Ordering::SeqCst);
         ciclos_geom[i] = profiler::cycles_since(t_geom);
 
         // El rasterizado se mide tile a tile: es la única forma de sacar el peor caso, que es
         // lo que decide si el frame llega a tiempo (§3.4).
         let t_raster = profiler::ccount();
-        let mut peor_cent = 0_u32;
-        let mut px_previos = 0_usize;
+        compiler_fence(Ordering::SeqCst);
+
+        let mut peor_ciclos = 0_u32;
+        let mut peor_cubiertos = 0_u32;
 
         for tile in 0..TILE_COUNT {
             let t_tile = profiler::ccount();
-            let _ = render.render_tile(tile);
+            compiler_fence(Ordering::SeqCst);
+            let cuentas = render.render_tile_contado(tile);
+            compiler_fence(Ordering::SeqCst);
             let c = profiler::cycles_since(t_tile);
 
-            let px_ahora = render.stats().pixels;
-            let px = (px_ahora - px_previos) as u32;
-            px_previos = px_ahora;
-
-            // Un tile sin píxeles escritos no tiene ciclos por píxel: dividir daría infinito y
-            // contaminaría el máximo. Se salta, y el tiempo que costó ya está en el total.
-            if let Some(cpp) = c.saturating_mul(100).checked_div(px) {
-                peor_cent = peor_cent.max(cpp);
+            // El peor tile es el que MÁS TARDA. Ver la nota de CPP_PEOR_CENT: rankear por la
+            // razón elegiría un tile vacío, donde el coste fijo del clear no tiene entre qué
+            // repartirse.
+            if c > peor_ciclos {
+                peor_ciclos = c;
+                peor_cubiertos = cuentas.covered as u32;
             }
         }
 
+        compiler_fence(Ordering::SeqCst);
         ciclos_raster[i] = profiler::cycles_since(t_raster);
         ciclos_frame[i] = profiler::cycles_since(t_frame);
-        cpp_peor[i] = peor_cent;
+
+        // Fuera de la ventana medida, a propósito: cuesta unos miles de ciclos por tile.
+        checksum ^= render.checksum_tile();
+
+        cpp_peor[i] = peor_ciclos
+            .saturating_mul(100)
+            .checked_div(peor_cubiertos)
+            .unwrap_or(0);
 
         let s = render.stats();
-        cpp_frame[i] = if s.pixels > 0 {
-            ciclos_raster[i].saturating_mul(100) / s.pixels as u32
-        } else {
-            0
-        };
+        cpp_frame[i] = ciclos_raster[i]
+            .saturating_mul(100)
+            .checked_div(s.pixels_covered as u32)
+            .unwrap_or(0);
 
         // El trabajo es idéntico en todos los frames de una misma cámara, pero se guarda el del
         // último para poder cotejarlo con el del anfitrión.
@@ -219,13 +275,53 @@ fn main() -> ! {
     );
 
     con.linea("");
-    con.linea("AVISO: el segundo nucleo esta parado. Con los dos, la contencion empeora esto.");
-    con.linea("AVISO: sram_pico es solo el tamano estatico del renderizador, no el pico real.");
+    con.kv("checksum de color (no debe ser 0)", checksum);
+    con.linea("");
+    con.linea("AVISOS — leer antes de creerse el numero:");
+    con.linea(
+        " - El segundo nucleo esta PARADO. Con los dos, la contencion de cache empeora esto.",
+    );
+    con.linea("   Es un piso sin contencion, no una prediccion de ADR-017.");
+    con.linea(" - La escena NO tiene texturas. El presupuesto de 10-25 ciclos/px de 2.1 esta");
+    con.linea("   escrito para Z-test MAS textura perspectiva-correcta: falta el coste dominante.");
+    con.linea(" - sram_pico es solo el tamano estatico del renderizador. Falta la marca de agua");
+    con.linea("   de la pila, que nadie ha medido todavia.");
+    con.linea(" - Umbral: 2.2 y 7.4 implican 40 ciclos/px. 2.1 dice 100. El estricto es 40.");
     con.linea("=== fin ===");
 
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// Mide la frecuencia real de la CPU contrastando CCOUNT con el temporizador del sistema.
+///
+/// # Por qué no basta con configurarla
+///
+/// Olvidar `.with_cpu_clock(CpuClock::max())` deja el chip a 80 MHz, y eso **mejora** el número
+/// de ciclos por píxel de todo lo que toque flash o PSRAM: esos buses no bajan con el reloj de
+/// la CPU, así que un fallo de caché cuesta menos ciclos aunque tarde lo mismo. Es un fallo
+/// silencioso y que además favorece al resultado, o sea el peor tipo posible en un bench.
+///
+/// `Instant` sale del temporizador del sistema, que cuelga del cristal y no del PLL de la CPU,
+/// así que las dos referencias son independientes de verdad.
+fn mide_frecuencia_mhz() -> u32 {
+    let t0 = Instant::now();
+    let c0 = profiler::ccount();
+
+    // Cincuenta milisegundos: bastante para que el error de cuantización del temporizador sea
+    // despreciable y poco para no alargar el arranque.
+    while t0.elapsed() < Duration::from_millis(50) {
+        core::hint::spin_loop();
+    }
+
+    let ciclos = profiler::cycles_since(c0);
+    let micros = t0.elapsed().as_micros();
+
+    if micros == 0 {
+        return 0;
+    }
+    (u64::from(ciclos) / micros) as u32
 }
 
 /// Lo que se dibujó, para cotejarlo con el anfitrión.

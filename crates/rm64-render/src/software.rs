@@ -19,7 +19,7 @@ use crate::geometry::{TILE_COUNT, TILE_HEIGHT, TILE_WIDTH};
 use crate::raster;
 use crate::tile::TileBuffer;
 use crate::Renderer;
-use rm64_assets::{DrawList, Vertex};
+use rm64_assets::{mesh_flags, AssetArchive, DrawList, Vertex};
 use rm64_math::{Mat4, Vec3f, Viewport};
 
 /// Renderizador por software para ESP32-S3 y PC.
@@ -36,6 +36,17 @@ pub struct SoftwareRenderer {
     clear_color: u16,
     /// A qué trozo de pantalla se proyecta.
     viewport: Viewport,
+    /// La cadena vista × proyección del frame.
+    view_projection: Mat4,
+    /// El blob de geometría, si se ha cargado.
+    ///
+    /// # Por qué `'static` y no un parámetro de tiempo de vida
+    ///
+    /// En la placa el blob **es** estático: vive en la flash y se lee mapeado, sin copiarlo a
+    /// RAM (ADR-009). Darle un tiempo de vida a `SoftwareRenderer` contagiaría el parámetro a
+    /// todo lo que lo contiene —incluido el `static` del bench— a cambio de nada, porque no
+    /// existe ningún caso en el que el blob viva menos que el renderizador.
+    assets: Option<AssetArchive<'static>>,
     /// Cuentas del frame, para el perfilador.
     stats: FrameStats,
 }
@@ -148,6 +159,8 @@ impl SoftwareRenderer {
                 crate::geometry::WIDTH as f32,
                 crate::geometry::HEIGHT as f32,
             ),
+            view_projection: Mat4::IDENTITY,
+            assets: None,
             stats: FrameStats::new(),
         }
     }
@@ -161,6 +174,22 @@ impl SoftwareRenderer {
     #[must_use]
     pub const fn viewport(&self) -> &Viewport {
         &self.viewport
+    }
+
+    /// Carga el blob de geometría.
+    ///
+    /// Sin él, [`Renderer::draw`] no puede resolver los `MeshRef` de las órdenes y se limita a
+    /// contarlas.
+    pub fn set_assets(&mut self, archive: AssetArchive<'static>) {
+        self.assets = Some(archive);
+    }
+
+    /// Fija la cadena vista × proyección del frame.
+    ///
+    /// Va aparte de las órdenes porque es la misma para todas: componerla una vez por frame es
+    /// lo que evita hacerlo por malla.
+    pub fn set_view_projection(&mut self, m: Mat4) {
+        self.view_projection = m;
     }
 
     /// Lo que costó el último frame.
@@ -222,6 +251,40 @@ impl SoftwareRenderer {
         }
     }
 
+    /// Dibuja una malla tomando el color de sus vértices.
+    ///
+    /// # El color es provisional, y conviene que se note
+    ///
+    /// El rasterizador pinta un color plano por triángulo, así que aquí se toma el del primer
+    /// vértice. La referencia lo resuelve con el combinador de texturas del RDP; hasta que RM64
+    /// texture, esto sirve para ver la geometría, no para juzgar el aspecto.
+    ///
+    /// # Y una malla iluminada NO tiene color que tomar
+    ///
+    /// Con `normales`, esos cuatro bytes son una normal y no un color. Se pinta un gris neutro
+    /// **a propósito**: fabricar un sombreado a partir de la normal se vería como progreso y
+    /// escondería lo que de verdad falta, que son las luces de la escena —las que la referencia
+    /// pasa con `gSPLight`— y que todavía nadie extrae.
+    fn draw_mesh_coloreada(
+        &mut self,
+        mvp: &Mat4,
+        verts: &[Vertex],
+        indices: &[u16],
+        normales: bool,
+    ) {
+        for tri in indices.chunks_exact(3) {
+            let color = if normales {
+                GRIS_SIN_LUCES
+            } else {
+                verts
+                    .get(tri[0] as usize)
+                    .map_or(0xFFFF, |v| rgb565(v.color))
+            };
+
+            self.draw_mesh(mvp, verts, tri, color);
+        }
+    }
+
     /// Un vértice del modelo a coordenadas de pantalla. `None` si queda detrás de la cámara.
     fn a_pantalla(&self, mvp: &Mat4, v: &Vertex) -> Option<Vec3f> {
         let (x, y, z) = (
@@ -268,6 +331,22 @@ impl SoftwareRenderer {
 
     /// Rasteriza un tile individual de 80×40 píxeles.
     pub fn render_tile(&mut self, tile_idx: usize) -> &TileBuffer {
+        let _ = self.render_tile_contado(tile_idx);
+        &self.tile_buffer
+    }
+
+    /// Igual que [`SoftwareRenderer::render_tile`], pero devuelve lo que costó ESE tile.
+    ///
+    /// # Por qué hace falta devolverlo y no basta con `stats()`
+    ///
+    /// Las cuentas del frame suman los doce tiles, así que un bench que quiera emparejar
+    /// ciclos con píxeles **de un tile concreto** —que es lo que pide PERFORMANCE_GUIDE §3.4—
+    /// no puede sacarlo de ahí. Restar el acumulado antes y después funciona para los píxeles
+    /// escritos y no para el máximo, que no es una suma.
+    ///
+    /// Es un cambio de firma que no toca el bucle interior, así que no puede degradar lo que se
+    /// está midiendo.
+    pub fn render_tile_contado(&mut self, tile_idx: usize) -> raster::RasterStats {
         self.tile_buffer.clear(self.clear_color);
 
         let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
@@ -292,7 +371,27 @@ impl SoftwareRenderer {
         self.stats.pixels_covered += cuentas.covered;
         self.stats.worst_tile_covered = self.stats.worst_tile_covered.max(cuentas.covered);
 
-        &self.tile_buffer
+        cuentas
+    }
+
+    /// Suma XOR de los colores del tile activo.
+    ///
+    /// # Existe para que el compilador no borre el rasterizado
+    ///
+    /// Con `opt-level = 3` y LTO, si nadie lee nunca el búfer de color, LLVM puede eliminar las
+    /// escrituras por ser inobservables. Un bench así mediría **el bucle vacío** y daría un
+    /// número espectacular y falso.
+    ///
+    /// Leer el resultado obliga a que las escrituras existan. Cuesta unos pocos miles de ciclos
+    /// por tile, así que se llama **fuera** de la ventana medida.
+    #[must_use]
+    pub fn checksum_tile(&self) -> u32 {
+        let mut x = 0_u32;
+        for &c in &self.tile_buffer.color {
+            x ^= u32::from(c);
+            x = x.rotate_left(1);
+        }
+        x
     }
 }
 
@@ -304,11 +403,30 @@ impl Renderer for SoftwareRenderer {
     }
 
     fn draw(&mut self, list: &DrawList) {
-        // Las órdenes traen un `MeshRef` que hay que resolver contra el blob de assets, y ese
-        // blob todavía no existe. Se cuentan y no se dibuja nada: fingir un triángulo por
-        // orden —que es lo que hacía antes— daba una imagen que no significaba nada y escondía
-        // justo esta pieza que falta.
-        self.stats.unresolved_cmds += list.cmds().len();
+        let Some(archive) = self.assets else {
+            // Sin blob no se puede resolver ningún `MeshRef`. Se cuentan y no se dibuja nada:
+            // fingir un triángulo por orden daría una imagen que no significa nada.
+            self.stats.unresolved_cmds += list.cmds().len();
+            return;
+        };
+
+        for cmd in list.cmds() {
+            let Some((verts, indices)) = archive.mesh(cmd.mesh) else {
+                // Una referencia rota es un dato malo, no un fallo del renderizador: se cuenta
+                // y se sigue dibujando el resto del frame.
+                self.stats.unresolved_cmds += 1;
+                continue;
+            };
+
+            let normales = archive
+                .meshes()
+                .and_then(|m| m.get(cmd.mesh.0 as usize))
+                .is_some_and(|m| m.flags & mesh_flags::NORMALS != 0);
+
+            let modelo = Mat4(cmd.transform);
+            let mvp = modelo.mul(&self.view_projection);
+            self.draw_mesh_coloreada(&mvp, verts, indices, normales);
+        }
     }
 
     fn end_frame(&mut self) {
@@ -317,6 +435,27 @@ impl Renderer for SoftwareRenderer {
             let _buffer = self.render_tile(tile_idx);
         }
     }
+}
+
+/// Lo que se pinta cuando una malla trae normales en vez de color.
+///
+/// Un gris medio, y deliberadamente plano: es la señal visible de que a esa geometría le
+/// faltan las luces.
+const GRIS_SIN_LUCES: u16 = rgb565([0x80, 0x80, 0x80, 0xFF]);
+
+/// Empaqueta un color de vértice a RGB565, que es el formato del panel.
+///
+/// Se descartan los tres bits bajos del rojo y del azul y los dos del verde. El canal alfa se
+/// ignora: el rasterizador todavía no mezcla.
+#[inline]
+const fn rgb565(c: [u8; 4]) -> u16 {
+    // `as` y no `u16::from`: la conversión por trait todavía no es constante, y esto tiene que
+    // poder evaluarse en `const` para `GRIS_SIN_LUCES`. La ampliación de u8 a u16 no pierde
+    // nada, así que el `as` es exacto.
+    let r = (c[0] as u16) >> 3;
+    let g = (c[1] as u16) >> 2;
+    let b = (c[2] as u16) >> 3;
+    (r << 11) | (g << 5) | b
 }
 
 #[cfg(test)]

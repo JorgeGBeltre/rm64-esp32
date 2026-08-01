@@ -54,3 +54,79 @@ Trescientos frames, descartando los treinta primeros, mediana y percentil 99 (§
 escenas son sintéticas y deterministas: el camino de `DrawList` todavía no resuelve mallas
 —falta el blob de assets— así que no hay geometría de verdad que medir. Sirven para cazar
 regresiones, no para dar el número de aceptación.
+
+---
+
+## La medición de placa
+
+```
+cargo esp-flash bench_placa
+```
+
+Desde la raíz del workspace. El alias lleva el `--config` que activa el target Xtensa: sin él,
+`--manifest-path` a secas no carga la configuración del crate y la compilación revienta con un
+reguero de errores en dependencias que no dice cuál es el problema real.
+
+Se llama `bench_placa` y no `bench_render` porque el arnés del anfitrión ya se llama
+`bench-render`, y dos nombres que solo se distinguen por un guion son una trampa: desde la raíz,
+`cargo run --bin bench_render` sugiere el otro y `cargo run --bin bench-render` corre el otro
+sin avisar.
+
+Para solo compilar, sin placa:
+
+```
+cargo esp
+```
+
+Corre **la misma escena** que el anfitrión —vive en `rm64-render/src/escena.rs` precisamente
+para que no haya dos copias que diverjan— y por eso lo primero que imprime son las cuentas de
+trabajo. **Si no coinciden dígito a dígito con `trabajo.csv`, los ciclos no son comparables con
+nada** y hay que mirar eso antes que ninguna otra cosa.
+
+### Contra qué número se compara, que el plan no lo dice claro
+
+- §2.1 da **100 ciclos/píxel** disponibles a 240×160.
+- §2.2 reparte por subsistema e implica unos **41,7**.
+- §7.4 asierta **< 40**.
+
+Difieren en 2,4×. **El estricto es 40**, y es contra ese que hay que leer el resultado.
+Publicar «55 ciclos/px» sin decirlo permite leerlo como holgado o como suspenso según a quién
+se pregunte.
+
+### Cuatro razones por las que ese número será optimista
+
+1. **El segundo núcleo está parado**, y aparcarlo en el S3 es un stall de hardware: no emite
+   transacciones de bus. El juego real reparte entre los dos y comparten caché, así que la
+   contención empeorará lo medido. Es un piso, no una predicción.
+2. **La escena no tiene texturas.** Los 10-25 ciclos/píxel de §2.1 están escritos para «Z-test y
+   textura perspectiva-correcta», y falta justo el coste dominante: un fallo disperso a PSRAM
+   son 100-200 ciclos (§4.4).
+3. **Los triángulos son gigantes.** Setenta y dos cuadrados frente a los 1200 triángulos del
+   punto de diseño: el coste de preparación por triángulo se amortiza mucho mejor de lo que se
+   amortizará.
+4. **`sram_pico` es solo el tamaño estático** del renderizador (67 048 B, medido en el target).
+   Falta la marca de agua de la pila, que nadie ha medido.
+
+### Lo que el binario hace para no mentirse a sí mismo
+
+- **Mide la frecuencia** en vez de suponerla. Olvidar `with_cpu_clock(max)` deja el chip a
+  80 MHz y eso *mejora* los ciclos por píxel de todo lo que toque flash: un fallo silencioso y
+  favorable. Se contrasta CCOUNT contra el temporizador del sistema, que cuelga del cristal y
+  no del PLL de la CPU, y se aborta si no da 240 MHz.
+- **Suma un checksum del búfer de color.** Con LTO, si nadie lee el resultado, el compilador
+  puede borrar las escrituras y se mediría el bucle vacío.
+- **Pone barreras de compilador** alrededor de cada par de lecturas. `ccount()` declara
+  `nomem`, así que LLVM podría mover trabajo al otro lado del punto de medida.
+- **Elige el peor tile por ciclos absolutos**, no por la razón: `render_tile` empieza limpiando
+  12 800 bytes, un coste fijo que rankeando por ciclos/píxel elegiría un tile casi vacío.
+- **Divide por píxeles cubiertos, no escritos.** Los 96 000 de §2.1 son 38 400 × 2,5, y ese 2,5
+  es el sobredibujado. Con el matiz de que así la métrica es ciega al sobredibujado, y por eso
+  nunca puede ser criterio sola: la fila lleva siempre los píxeles cubiertos al lado.
+
+## Nota sobre el histórico
+
+Las filas de `trabajo.csv` anteriores a `ddda6e2` se borraron. Medían la misma escena con un
+paso angular que **no cerraba la órbita**: trescientos frames cubrían 150° y el percentil 99 era
+el peor caso de un arco arbitrario, no el de la escena. Con el paso corregido, el p99 de
+píxeles cubiertos pasó de 72 017 a 80 951 — o sea que el caso peor de verdad era un 12% peor de
+lo que se estaba publicando. Conservarlas habría invitado a compararlas.

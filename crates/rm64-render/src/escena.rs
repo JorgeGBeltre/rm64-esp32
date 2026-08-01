@@ -31,11 +31,24 @@ use crate::{Renderer, SoftwareRenderer};
 /// una pantalla de 240×160 con sobredibujado.
 pub const MAX_OBJETOS: usize = 64;
 
+/// Frames que dura una vuelta completa de la cámara.
+///
+/// Es también el número de frames que mide el bench (§7.2 pide trescientos como mínimo), y no
+/// es casualidad: ver abajo.
+pub const FRAMES_POR_VUELTA: usize = 300;
+
 /// Cuánto avanza la cámara por frame, en ángulo `s16`.
 ///
-/// Un valor fijo y no aleatorio: la reproducibilidad exacta es lo que permite comparar dos
-/// mediciones separadas por meses, y entre dos máquinas distintas.
-pub const GIRO_POR_FRAME: i16 = 91;
+/// # El valor está elegido para que la ventana medida sea una vuelta EXACTA
+///
+/// Un valor fijo y no aleatorio, porque la reproducibilidad es lo que permite comparar dos
+/// mediciones separadas por meses. Pero además tiene que cerrar el círculo: con un paso
+/// cualquiera, trescientos frames cubren un arco arbitrario de la órbita, y entonces el
+/// percentil 99 no significa «el peor caso de la escena» sino «el peor caso de este trozo».
+///
+/// `65536 / 300 = 218`, así que la tanda recorre la vuelta entera y el peor caso medido es el
+/// peor caso de verdad.
+pub const GIRO_POR_FRAME: i16 = (0x1_0000 / FRAMES_POR_VUELTA) as i16;
 
 /// Lado de los cuadrados, en unidades del mundo.
 const LADO: i16 = 600;
@@ -185,6 +198,24 @@ mod tests {
     fn la_camara_es_reproducible() {
         assert_eq!(Escena::camara(137), Escena::camara(137));
         assert_ne!(Escena::camara(137), Escena::camara(138));
+    }
+
+    /// **La tanda de medición recorre una vuelta entera, no un arco.**
+    ///
+    /// Si no cerrara el círculo, el percentil 99 sería el peor caso de un trozo arbitrario de
+    /// la órbita y no el de la escena — y cambiar el número de frames movería el resultado sin
+    /// que nada hubiera cambiado en el rasterizador.
+    #[test]
+    fn la_tanda_cubre_una_vuelta_completa() {
+        let recorrido = FRAMES_POR_VUELTA as i32 * GIRO_POR_FRAME as i32;
+        let vuelta = 0x1_0000_i32;
+
+        // Con 65536 / 300 = 218 sobra un pico: el error no llega a un grado.
+        let sobra = (vuelta - recorrido).abs();
+        assert!(
+            sobra * 360 < vuelta,
+            "se queda a {sobra} unidades de la vuelta"
+        );
     }
 
     /// **La escena dibuja algo de verdad.**

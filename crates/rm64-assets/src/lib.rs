@@ -110,6 +110,25 @@ pub struct MeshRef(pub u16);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Pod, Zeroable)]
 pub struct MaterialRef(pub u16);
 
+/// Banderas de [`MeshHeader::flags`].
+pub mod mesh_flags {
+    /// Los cuatro bytes de color del vértice son en realidad una NORMAL.
+    ///
+    /// # Por qué una malla no sabe de qué color es
+    ///
+    /// El vértice de la referencia guarda cuatro bytes que significan una cosa u otra según el
+    /// bit `G_LIGHTING` del modo de geometría **activo en ese punto de la display list**: con
+    /// él apagado son color RGBA, y con él encendido son una normal de tres `i8` más el alfa.
+    /// No es una propiedad del vértice: es del estado de render que lo dibuja.
+    ///
+    /// Trescientos once ficheros de modelo tocan ese bit. Interpretar una normal como si fuera
+    /// un color no da un color aproximado: da basura, y encima plausible — valores medios que
+    /// parecen tonos grises azulados.
+    ///
+    /// Así que se marca aquí, y quien dibuje decide. Lo que no vale es no saberlo.
+    pub const NORMALS: u16 = 1 << 0;
+}
+
 /// Firma mágica del binario de assets: "RM64BLOB".
 pub const BLOB_MAGIC: [u8; 8] = *b"RM64BLOB";
 
@@ -125,6 +144,17 @@ pub struct BlobHeader {
     pub vertices_offset: u32,
     /// Número de vértices.
     pub vertices_count: u32,
+    /// Offset del slice de índices de triángulo.
+    pub indices_offset: u32,
+    /// Número de índices. Siempre múltiplo de tres.
+    ///
+    /// # Por qué hay índices y no ternas de vértices
+    ///
+    /// La geometría de la referencia reutiliza cada vértice en varios triángulos: emitir tres
+    /// vértices por triángulo triplicaría el blob. Y el formato de origen ya es indexado —las
+    /// display lists cargan una caché y emiten por índice—, así que guardar índices es además
+    /// lo que menos trabajo hace en la extracción.
+    pub indices_count: u32,
     /// Offset de las mallas.
     pub meshes_offset: u32,
     /// Número de mallas.
@@ -145,15 +175,27 @@ pub struct BlobHeader {
 pub struct MeshHeader {
     /// ID de la malla.
     pub mesh_id: u16,
-    /// Relleno de alineación.
-    pub _pad: u16,
+    /// Banderas de la malla. Ver [`mesh_flags`].
+    pub flags: u16,
     /// Offset al primer vértice en el slice global de vértices.
     pub vertex_start: u32,
     /// Cantidad de vértices de la malla.
     pub vertex_count: u32,
+    /// Offset al primer índice en el slice global de índices.
+    pub index_start: u32,
+    /// Cantidad de índices de la malla. Siempre múltiplo de tres.
+    ///
+    /// **Sin esto una malla no se puede dibujar.** Un rango de vértices no dice qué triángulos
+    /// forman: el formato anterior tenía `vertex_start` y `vertex_count` y nada más, con lo que
+    /// era imposible reconstruir una sola cara.
+    pub index_count: u32,
 }
 
 /// Acceso zero-copy al contenido del blob mapeado en memoria (XIP / mmap).
+///
+/// Es `Copy`: no posee nada, son dos referencias. Copiarlo cuesta lo mismo que prestarlo y
+/// evita que quien lo guarde en una estructura tenga que pelear con el préstamo.
+#[derive(Clone, Copy)]
 pub struct AssetArchive<'a> {
     header: &'a BlobHeader,
     bytes: &'a [u8],
@@ -186,15 +228,61 @@ impl<'a> AssetArchive<'a> {
     /// Devuelve el slice de vértices sin deserialización ni copia en RAM.
     #[must_use]
     pub fn vertices(&self) -> Option<&'a [Vertex]> {
-        let start = self.header.vertices_offset as usize;
-        let count = self.header.vertices_count as usize;
-        let end = start + count * core::mem::size_of::<Vertex>();
+        self.seccion(
+            self.header.vertices_offset,
+            self.header.vertices_count as usize * core::mem::size_of::<Vertex>(),
+        )
+        .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
 
-        if end <= self.bytes.len() {
-            bytemuck::try_cast_slice(&self.bytes[start..end]).ok()
-        } else {
-            None
-        }
+    /// Devuelve el slice global de índices, sin copia.
+    #[must_use]
+    pub fn indices(&self) -> Option<&'a [u16]> {
+        self.seccion(
+            self.header.indices_offset,
+            self.header.indices_count as usize * core::mem::size_of::<u16>(),
+        )
+        .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Devuelve las cabeceras de malla, sin copia.
+    #[must_use]
+    pub fn meshes(&self) -> Option<&'a [MeshHeader]> {
+        self.seccion(
+            self.header.meshes_offset,
+            self.header.meshes_count as usize * core::mem::size_of::<MeshHeader>(),
+        )
+        .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Los vértices y los índices de una malla concreta.
+    ///
+    /// **Los índices vienen rebasados a la malla**, o sea que valen `0..vertex_count` y sirven
+    /// tal cual para indexar el slice devuelto. Guardarlos absolutos habría obligado a sumar
+    /// el desplazamiento en cada triángulo, dentro del bucle más caliente que hay.
+    ///
+    /// Devuelve `None` si la referencia no existe o si el blob está truncado. **No entra en
+    /// pánico**: en el target esto se lee de una flash que puede estar a medio escribir.
+    #[must_use]
+    pub fn mesh(&self, mesh: MeshRef) -> Option<(&'a [Vertex], &'a [u16])> {
+        let cab = *self.meshes()?.get(mesh.0 as usize)?;
+
+        let verts = self.vertices()?;
+        let vs = cab.vertex_start as usize;
+        let ve = vs.checked_add(cab.vertex_count as usize)?;
+
+        let indices = self.indices()?;
+        let is = cab.index_start as usize;
+        let ie = is.checked_add(cab.index_count as usize)?;
+
+        Some((verts.get(vs..ve)?, indices.get(is..ie)?))
+    }
+
+    /// Un trozo del blob, comprobando que cabe.
+    fn seccion(&self, offset: u32, len: usize) -> Option<&'a [u8]> {
+        let start = offset as usize;
+        let end = start.checked_add(len)?;
+        self.bytes.get(start..end)
     }
 }
 

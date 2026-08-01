@@ -11,12 +11,28 @@
 #
 # Por eso el target del ESP32 se construye desde DENTRO de su crate:
 #     cd crates/rm64-platform-esp && cargo build --release
-# o con el alias:
-#     cargo esp
+# o con los alias de abajo, que funcionan desde la raíz.
+#
+# ---------------------------------------------------------------------------
+# POR QUÉ LOS ALIAS LLEVAN `--config`, Y NO ES OPCIONAL
+#
+# `--manifest-path` NO basta. Cargo descubre su configuración a partir del
+# DIRECTORIO ACTUAL y sus ancestros, no del directorio del manifiesto: apuntando
+# `--manifest-path` al crate del ESP32 desde la raíz, su `.cargo/config.toml`
+# nunca se lee, `build-std` no se activa, y la compilación revienta con un
+# reguero de «could not compile `nb`/`void`/`embedded-io`» que no dice en ningún
+# momento cuál es el problema.
+#
+# `--config <ruta>` sí carga ese fichero explícitamente. Comprobado: sin él
+# falla, con él enlaza.
+# ---------------------------------------------------------------------------
 
 [alias]
 # Atajos de las tres plataformas. `xtask`-lite: nada de scripts, solo cargo.
-esp = "build --release --manifest-path crates/rm64-platform-esp/Cargo.toml --target xtensa-esp32s3-none-elf"
+esp = "build --release --manifest-path crates/rm64-platform-esp/Cargo.toml --target xtensa-esp32s3-none-elf --config crates/rm64-platform-esp/.cargo/config.toml"
+# Flashea y abre el monitor. Se le pasa el binario detrás:
+#     cargo esp-flash bench_placa
+esp-flash = "run --release --manifest-path crates/rm64-platform-esp/Cargo.toml --target xtensa-esp32s3-none-elf --config crates/rm64-platform-esp/.cargo/config.toml --bin"
 pi = "build --release --target aarch64-unknown-linux-gnu -p rm64-platform-std"
 # Verificación del grafo de dependencias de ARCHITECTURE.md §3.
 graph = "tree --workspace --edges normal"
