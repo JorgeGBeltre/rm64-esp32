@@ -52,7 +52,11 @@ pub enum CannonState {
 
 /// Actualiza la lógica del cañón.
 pub fn step_cannon(state: &mut CannonState, input_stick_x: i8, input_stick_y: i8) {
-    if let CannonState::Aiming { ref mut pitch, ref mut yaw } = state {
+    if let CannonState::Aiming {
+        ref mut pitch,
+        ref mut yaw,
+    } = state
+    {
         *pitch = pitch.wrapping_add((input_stick_y as i16) * 30);
         *yaw = yaw.wrapping_add((input_stick_x as i16) * 30);
     }

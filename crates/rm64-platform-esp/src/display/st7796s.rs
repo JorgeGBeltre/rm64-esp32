@@ -55,7 +55,7 @@ pub const INIT_SEQUENCE: &[(u8, &[u8])] = &[
     (cmd::SLPOUT, &[]),
     (cmd::COLMOD, &[0x55]), // 16-bit RGB565
     (cmd::MADCTL, &[madctl::LANDSCAPE]),
-    (cmd::TEON, &[0x00]),   // Tearing Effect activado en modo V-Blanking
+    (cmd::TEON, &[0x00]), // Tearing Effect activado en modo V-Blanking
     (cmd::INVON, &[]),
     (cmd::NORON, &[]),
     (cmd::DISPON, &[]),

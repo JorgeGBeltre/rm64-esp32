@@ -54,8 +54,8 @@ pub fn act_ledge_grab(mario: &mut MarioState) -> u32 {
 
     if mario.stick_y > 30.0 || (mario.input & buttons::A) != 0 {
         // Subir a la plataforma
-        let sin_y = sins(mario.face_angle.0.0);
-        let cos_y = coss(mario.face_angle.0.0);
+        let sin_y = sins(mario.face_angle.0 .0);
+        let cos_y = coss(mario.face_angle.0 .0);
         mario.pos.x += sin_y * 40.0;
         mario.pos.z += cos_y * 40.0;
         mario.pos.y += 60.0;
@@ -73,8 +73,8 @@ pub fn act_hanging(mario: &mut MarioState) -> u32 {
     mario.vel.y = 0.0;
 
     if mario.stick_x.abs() > 10.0 || mario.stick_y.abs() > 10.0 {
-        let sin_y = sins(mario.face_angle.0.0);
-        let cos_y = coss(mario.face_angle.0.0);
+        let sin_y = sins(mario.face_angle.0 .0);
+        let cos_y = coss(mario.face_angle.0 .0);
         mario.pos.x += sin_y * 8.0;
         mario.pos.z += cos_y * 8.0;
     }

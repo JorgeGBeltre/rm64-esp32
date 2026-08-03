@@ -62,8 +62,8 @@ pub fn act_flying(mario: &mut MarioState, cap: &CapState) -> u32 {
     mario.vel.y += stick_y * 0.15;
     mario.vel.y = mario.vel.y.clamp(-30.0, 40.0);
 
-    let sin_y = sins(mario.face_angle.0.0);
-    let cos_y = coss(mario.face_angle.0.0);
+    let sin_y = sins(mario.face_angle.0 .0);
+    let cos_y = coss(mario.face_angle.0 .0);
 
     mario.pos.x += mario.forward_vel * sin_y;
     mario.pos.z += mario.forward_vel * cos_y;

@@ -117,7 +117,8 @@ pub mod profiler {
     #[inline(always)]
     pub fn record_subsystem_cycles(subsystem: Subsystem, elapsed: u32) {
         unsafe {
-            SUBSYSTEM_CYCLES[subsystem as usize] = SUBSYSTEM_CYCLES[subsystem as usize].wrapping_add(elapsed);
+            SUBSYSTEM_CYCLES[subsystem as usize] =
+                SUBSYSTEM_CYCLES[subsystem as usize].wrapping_add(elapsed);
         }
     }
 

@@ -174,9 +174,15 @@ impl AdpcmDecoder {
         let step = step_table[(self.step_index as usize) & 0x0F] as i32;
 
         let mut diff = step >> 3;
-        if (nibble & 4) != 0 { diff += step; }
-        if (nibble & 2) != 0 { diff += step >> 1; }
-        if (nibble & 1) != 0 { diff += step >> 2; }
+        if (nibble & 4) != 0 {
+            diff += step;
+        }
+        if (nibble & 2) != 0 {
+            diff += step >> 1;
+        }
+        if (nibble & 1) != 0 {
+            diff += step >> 2;
+        }
 
         if (nibble & 8) != 0 {
             self.last_sample = (self.last_sample as i32 - diff).clamp(-32768, 32767) as i16;

@@ -1,2 +1,3 @@
 commit,fecha,escena,ciclos_px_mediana,ciclos_px_p99,frame_ms_mediana,frame_ms_p99,sram_pico
 0ea8758,2026-08-03,muro_denso,149.20,209.57,36.459,58.085,67256
+0ea8758+z-incremental,2026-08-03,muro_denso,154.83,223.36,37.866,61.514,67256

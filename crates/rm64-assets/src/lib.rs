@@ -738,7 +738,11 @@ impl Hud2DList {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            elements: [DrawElement2D::Sprite { x: 0, y: 0, sprite_id: 0 }; 32],
+            elements: [DrawElement2D::Sprite {
+                x: 0,
+                y: 0,
+                sprite_id: 0,
+            }; 32],
             len: 0,
         }
     }

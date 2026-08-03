@@ -43,11 +43,11 @@ pub mod draw;
 pub mod hud;
 pub mod level;
 pub mod mario;
+pub mod menu;
 pub mod objects;
 pub mod save;
 pub mod star;
 pub mod state_machine;
-pub mod menu;
 pub mod trace;
 
 pub use audio::{AudioEngine, AudioSample, MusicTrack, SoundEffect};

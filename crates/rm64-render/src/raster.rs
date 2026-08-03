@@ -186,14 +186,24 @@ pub fn rasterize(
     let inv_area = 1.0 / area;
     let (za, zb, zc) = (z0 * inv_area, z1 * inv_area, z2 * inv_area);
 
-    let mut cuentas = RasterStats::default();
+    // **Contadores en variables locales, no en la estructura.**
+    //
+    // Con `cuentas.covered += 1` dentro del bucle, el desensamblado de la placa mostraba un
+    // `l32i` / `addi.n` / `s32i` contra la pila **en cada píxel**: la estructura vive en memoria
+    // y el compilador no la promociona a registro porque se devuelve al final. Dos `u32` sueltos
+    // sí caben en registros; se empaquetan al salir.
+    let mut covered = 0_u32;
+    let mut written = 0_u32;
 
     for y in min_y..max_y {
         let (mut w12, mut w20, mut w01) = (w12_fila, w20_fila, w01_fila);
 
         for x in min_x..max_x {
-            if dentro(w12, s12) && dentro(w20, s20) && dentro(w01, s01) {
-                cuentas.covered += 1;
+            // `&` y no `&&` por lo mismo que dentro de `dentro`: el cortocircuito entre las tres
+            // aristas añade dos saltos más por píxel, y las tres se van a evaluar igual —son
+            // tres comparaciones de registro, no llamadas con efectos.
+            if dentro(w12, s12) & dentro(w20, s20) & dentro(w01, s01) {
+                covered += 1;
                 let z = w12 * za + w20 * zb + w01 * zc;
                 let d = a_profundidad(z);
 
@@ -205,9 +215,7 @@ pub fn rasterize(
                 } else {
                     tile.draw_pixel_contado(x, y, d, tri.color)
                 };
-                if escrito {
-                    cuentas.written += 1;
-                }
+                written += u32::from(escrito);
             }
 
             w12 += a12;
@@ -220,13 +228,50 @@ pub fn rasterize(
         w01_fila += b01;
     }
 
-    cuentas
+    RasterStats {
+        covered: covered as usize,
+        written: written as usize,
+    }
 }
 
 /// Si el píxel cae del lado bueno de una arista, aplicando el desempate.
+///
+/// # `|` y `&`, no `||` y `&&`, y no es cosmético
+///
+/// La versión con cortocircuito **era el cuello de botella del proyecto entero**. Medido en el
+/// desensamblado de la placa, cada arista y cada píxel producían esto:
+///
+/// ```text
+/// oeq.s  b0, f4, f0     ; w == 0.0
+/// bf     b0, →
+/// movi.n a6, 0
+/// ule.s  b0, f4, f0     ; w > 0.0
+/// bt     b0, →
+/// j      →
+/// movi.n a6, 1
+/// ule.s  b0, f4, f0     ; la MISMA comparación, otra vez
+/// bf     b0, →
+/// or     a13, a11, a6
+/// movi.n a6, 1
+/// and    a13, a13, a6
+/// bnez   a13, →
+/// ```
+///
+/// Trece instrucciones, cinco saltos y tres comparaciones flotantes. Por las tres aristas:
+/// **~39 instrucciones y ~15 saltos condicionales por píxel**, sólo para decidir si el píxel
+/// está dentro.
+///
+/// El cortocircuito obliga al compilador a materializar cada mitad como un `bool` en un registro
+/// —con su `movi`, su salto y su `or`/`and`— porque el lenguaje promete que la segunda no se
+/// evalúa si la primera decide. Con `|` y `&` esa promesa desaparece: las dos comparaciones se
+/// evalúan siempre y el resultado sale de operaciones sobre bits, sin ramificar.
+///
+/// **El valor devuelto es idéntico**: las dos formas son la misma función booleana. Lo único que
+/// cambia es cómo se llega a él, y por eso este cambio no puede alterar un solo píxel — cosa que
+/// `la_imagen_de_una_escena_de_referencia_no_cambia` comprueba.
 #[inline]
 fn dentro(w: f32, superior_o_izquierda: bool) -> bool {
-    w > 0.0 || (w == 0.0 && superior_o_izquierda)
+    (w > 0.0) | (superior_o_izquierda & (w == 0.0))
 }
 
 #[cfg(test)]
@@ -458,5 +503,82 @@ mod tests {
         // que la suma de píxeles escritos delata el solape.
         assert_eq!(n1 + n2, 400, "400 píxeles, cada uno escrito una sola vez");
         assert_eq!(cuenta(&tile, 0x07E0), 400, "y sin agujeros");
+    }
+
+    /// **La imagen no cambia: huella de una escena de referencia, píxel a píxel.**
+    ///
+    /// # Por qué hacía falta esto
+    ///
+    /// Las 924 pruebas del proyecto y los ocho golden traces cubren la **física**, no los
+    /// píxeles: un trace guarda la posición de Mario, no lo que se dibuja. Así que hasta ahora
+    /// nada habría cazado un cambio en la interpolación de Z o en el desempate de aristas —y el
+    /// intento de optimizar el paso de Z alteró justo un píxel sin que ninguna prueba lo notara.
+    ///
+    /// Esto es esa puerta. No comprueba que la imagen sea *bonita*: comprueba que sea **la
+    /// misma**. Un cambio deliberado en el rasterizador la rompe y hay que actualizar las
+    /// constantes a conciencia, que es exactamente el trámite que se quiere.
+    ///
+    /// # Qué se fija y por qué basta
+    ///
+    /// Un checksum FNV-1a de los dos búferes —color y profundidad—. La profundidad va dentro a
+    /// propósito: un error que pinte el color correcto con la Z equivocada es invisible en el
+    /// color y rompe el orden de dibujo en cuanto haya algo delante.
+    #[test]
+    fn la_imagen_de_una_escena_de_referencia_no_cambia() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        // Cuatro triángulos que se cruzan a profundidades distintas, con aristas compartidas y
+        // salidas del tile: ejercita el test de dentro/fuera, el desempate y el Z-buffer.
+        let escena = [
+            tri(
+                [2.0, 2.0, 900.0],
+                [70.0, 6.0, 900.0],
+                [10.0, 34.0, 900.0],
+                0xF800,
+            ),
+            tri(
+                [30.0, 1.0, 400.0],
+                [78.0, 20.0, 400.0],
+                [20.0, 38.0, 400.0],
+                0x07E0,
+            ),
+            tri(
+                [-6.0, 10.0, 650.0],
+                [40.0, -4.0, 650.0],
+                [50.0, 30.0, 650.0],
+                0x001F,
+            ),
+            tri(
+                [12.0, 12.0, 200.0],
+                [26.0, 14.0, 200.0],
+                [14.0, 28.0, 200.0],
+                0xFFE0,
+            ),
+        ];
+
+        let mut escritos = 0;
+        let mut cubiertos = 0;
+        for t in &escena {
+            let c = rasterize(&mut tile, t, 0, 0);
+            escritos += c.written;
+            cubiertos += c.covered;
+        }
+
+        // FNV-1a de 32 bits sobre color y profundidad.
+        let mut h: u32 = 0x811C_9DC5;
+        for v in tile.color.iter().chain(tile.depth.iter()) {
+            for b in v.to_le_bytes() {
+                h ^= u32::from(b);
+                h = h.wrapping_mul(0x0100_0193);
+            }
+        }
+
+        assert_eq!(
+            cubiertos, 2983,
+            "píxeles evaluados dentro de algún triángulo"
+        );
+        assert_eq!(escritos, 2571, "píxeles que pasaron el test de profundidad");
+        assert_eq!(h, 0xAD1A_254B, "huella de la imagen");
     }
 }

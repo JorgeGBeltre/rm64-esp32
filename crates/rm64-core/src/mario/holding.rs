@@ -306,7 +306,10 @@ pub fn act_holding_bowser(mario: &mut super::MarioState, spin_speed: &mut i16) -
         *spin_speed = (*spin_speed * 95) / 100;
     }
 
-    mario.face_angle.0 = mario.face_angle.0.wrapping_add(rm64_math::Angle(*spin_speed));
+    mario.face_angle.0 = mario
+        .face_angle
+        .0
+        .wrapping_add(rm64_math::Angle(*spin_speed));
 
     // Al pulsar B, soltar a Bowser despedido en la dirección actual
     if (mario.input & super::buttons::B) != 0 {

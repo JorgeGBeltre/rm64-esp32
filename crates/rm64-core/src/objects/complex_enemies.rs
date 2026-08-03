@@ -84,12 +84,7 @@ pub enum KoopaState {
 }
 
 /// Lógica de actualización de Koopa Troopa.
-pub fn step_koopa(
-    pos: &mut Vec3f,
-    yaw: &mut i16,
-    state: &mut KoopaState,
-    mario_pos: Vec3f,
-) {
+pub fn step_koopa(pos: &mut Vec3f, yaw: &mut i16, state: &mut KoopaState, mario_pos: Vec3f) {
     match state {
         KoopaState::Patrol => {
             let sin_y = sins(*yaw);
@@ -114,13 +109,7 @@ pub fn step_koopa(
 }
 
 /// Lógica de actualización de Boo.
-pub fn step_boo(
-    pos: &mut Vec3f,
-    yaw: &mut i16,
-    alpha: &mut u8,
-    mario_pos: Vec3f,
-    mario_yaw: i16,
-) {
+pub fn step_boo(pos: &mut Vec3f, yaw: &mut i16, alpha: &mut u8, mario_pos: Vec3f, mario_yaw: i16) {
     let dx = mario_pos.x - pos.x;
     let dz = mario_pos.z - pos.z;
     let angle_to_boo = atan2s(-dz, -dx);
