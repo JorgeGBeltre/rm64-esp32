@@ -6,11 +6,14 @@
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
 pub mod behavior;
+pub mod bosses;
 pub mod cola;
 pub mod collectible;
+pub mod complex_enemies;
 pub mod door;
 pub mod door_interact;
 pub mod enemies;
+pub mod mechanisms;
 pub mod random;
 pub mod step;
 

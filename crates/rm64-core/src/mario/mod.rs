@@ -7,6 +7,8 @@
 pub mod air;
 pub mod airborne;
 pub mod animation;
+pub mod caps;
+pub mod climbing;
 pub mod cutscene;
 pub mod death;
 pub mod health;

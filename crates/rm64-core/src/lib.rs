@@ -47,14 +47,17 @@ pub mod objects;
 pub mod save;
 pub mod star;
 pub mod state_machine;
+pub mod menu;
 pub mod trace;
 
 pub use audio::{AudioEngine, AudioSample, MusicTrack, SoundEffect};
 pub use camera::{Camera, CameraMode};
+pub use dialog::DialogBox;
 pub use draw::FrameDrawListBuilder;
 pub use hud::HudState;
 pub use level::{ActiveLevel, CourseId};
 pub use mario::{actions, MarioState};
+pub use menu::{PauseMenu, PauseOption, SaveSelectMenu, SaveSlot};
 pub use objects::{GameObject, ObjectPool};
 pub use save::SaveFile;
 pub use star::{ActiveStar, StarType};

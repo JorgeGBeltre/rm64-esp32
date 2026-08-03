@@ -10,7 +10,7 @@ use rm64_math::{atan2s, coss, sins, Angle, Mat4, Vec3f};
 const HALF_TURN: i16 = i16::MIN; // 0x8000
 
 /// Modos de cámara de SM64.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum CameraMode {
     /// Modo Lakitu estándar (radial detrás de Mario).
     #[default]
@@ -19,6 +19,13 @@ pub enum CameraMode {
     Fixed,
     /// Modo primera persona de Mario.
     FirstPerson,
+    /// Modo de seguimiento rápido para niveles de tobogán.
+    Slide,
+    /// Modo de cámara amplia para batallas de jefes.
+    BossFight {
+        /// Posición del jefe en el mapa.
+        boss_pos: Vec3f,
+    },
 }
 
 /// Estado y transformación de la cámara.
@@ -115,6 +122,38 @@ impl Camera {
                 let cos_y = coss(mario_face_yaw.0);
                 self.focus = self.pos + Vec3f::new(sin_y * 100.0, 0.0, cos_y * 100.0);
                 self.yaw = mario_face_yaw.wrapping_add(Angle(HALF_TURN));
+            }
+            CameraMode::Slide => {
+                // Seguimiento cercano y bajo para alta velocidad en toboganes
+                self.focus = mario_pos + Vec3f::new(0.0, 80.0, 0.0);
+                let sin_y = sins(mario_face_yaw.0);
+                let cos_y = coss(mario_face_yaw.0);
+                self.pos = Vec3f::new(
+                    self.focus.x - 500.0 * sin_y,
+                    self.focus.y + 150.0,
+                    self.focus.z - 500.0 * cos_y,
+                );
+                self.yaw = mario_face_yaw.wrapping_add(Angle(HALF_TURN));
+            }
+            CameraMode::BossFight { boss_pos } => {
+                // Punto medio entre Mario y el Jefe
+                self.focus = Vec3f::new(
+                    (mario_pos.x + boss_pos.x) * 0.5,
+                    (mario_pos.y + boss_pos.y) * 0.5 + 100.0,
+                    (mario_pos.z + boss_pos.z) * 0.5,
+                );
+                let dx = mario_pos.x - boss_pos.x;
+                let dz = mario_pos.z - boss_pos.z;
+                let dist = libm::sqrtf(dx * dx + dz * dz).clamp(600.0, 1600.0);
+
+                let sin_y = sins(mario_face_yaw.0);
+                let cos_y = coss(mario_face_yaw.0);
+                self.pos = Vec3f::new(
+                    self.focus.x - dist * sin_y,
+                    self.focus.y + 400.0,
+                    self.focus.z - dist * cos_y,
+                );
+                self.yaw = Self::yaw_hacia_camara(self.focus, self.pos);
             }
         }
     }
