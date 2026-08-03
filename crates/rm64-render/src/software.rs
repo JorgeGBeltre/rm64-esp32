@@ -328,14 +328,22 @@ impl SoftwareRenderer {
         mvp: &Mat4,
         verts: &[Vertex],
         indices: &[u16],
-        normales: bool,
-        texturada: bool,
-        layer: rm64_assets::Layer,
+        mat: Material,
     ) {
+        let Material {
+            normales,
+            texturada,
+            luz,
+            layer,
+        } = mat;
+
         for tri in indices.chunks_exact(3) {
             let v0 = verts.get(tri[0] as usize);
 
-            let color = if normales {
+            let color = if let (true, Some((def, dir)), Some(v)) = (normales, luz, v0) {
+                // Iluminada de verdad. Ver `ilumina`.
+                ilumina(&def, dir, v.color)
+            } else if normales {
                 GRIS_SIN_LUCES
             } else if texturada {
                 // **Sin la imagen, el color del vértice miente.** En una malla texturada esos
@@ -541,12 +549,15 @@ impl Renderer for SoftwareRenderer {
                 continue;
             };
 
-            let banderas = archive
-                .meshes()
-                .and_then(|m| m.get(cmd.mesh.0 as usize))
-                .map_or(0, |m| m.flags);
+            let cabecera = archive.meshes().and_then(|m| m.get(cmd.mesh.0 as usize));
+            let banderas = cabecera.map_or(0, |m| m.flags);
             let normales = banderas & mesh_flags::NORMALS != 0;
             let texturada = banderas & mesh_flags::TEXTURED != 0;
+
+            // La luz de la malla, con su dirección ya pasada al espacio del modelo.
+            let luz = cabecera
+                .and_then(|m| archive.light(m.light))
+                .map(|l| (*l, direccion_en_modelo(l.dir, &Mat4(cmd.transform))));
 
             let modelo = Mat4(cmd.transform);
             let mvp = if cmd.flags & rm64_assets::draw_flags::BILLBOARD == 0 {
@@ -557,7 +568,17 @@ impl Renderer for SoftwareRenderer {
             if texturada {
                 self.stats.textured_meshes += 1;
             }
-            self.draw_mesh_coloreada(&mvp, verts, indices, normales, texturada, cmd.layer);
+            self.draw_mesh_coloreada(
+                &mvp,
+                verts,
+                indices,
+                Material {
+                    normales,
+                    texturada,
+                    luz,
+                    layer: cmd.layer,
+                },
+            );
         }
     }
 
@@ -567,6 +588,93 @@ impl Renderer for SoftwareRenderer {
             let _buffer = self.render_tile(tile_idx);
         }
     }
+}
+
+/// Con qué se pinta una malla: de dónde sale su color y en qué capa va.
+///
+/// Existe porque los cuatro viajaban sueltos hasta el rasterizador y ya eran demasiados. Son una
+/// sola cosa —el material resuelto de la malla— y separarlos invitaba a pasarlos en otro orden.
+#[derive(Clone, Copy)]
+struct Material {
+    /// Los cuatro bytes del vértice son una normal, no un color.
+    normales: bool,
+    /// La malla lleva textura, y la textura no está.
+    texturada: bool,
+    /// La luz que la ilumina, con la dirección ya en espacio de modelo.
+    luz: Option<(rm64_assets::LightDef, [f32; 3])>,
+    /// La capa de render.
+    layer: rm64_assets::Layer,
+}
+
+/// La dirección de una luz, pasada del espacio del mundo al del modelo.
+///
+/// # Por qué se mueve la luz y no la normal
+///
+/// La normal es de cada vértice y la dirección es una por malla, así que transformar la dirección
+/// cuesta nueve multiplicaciones por malla en vez de nueve por vértice. Es lo mismo que hace el
+/// RSP y por el mismo motivo.
+///
+/// Se usa la **transpuesta** de la parte lineal, que para una rotación es su inversa. Las
+/// transformadas de este motor son rotación y escala uniforme (`GEO_SCALE` da un solo factor), y
+/// para esas la transpuesta invierte la rotación y deja la escala como un factor común que el
+/// producto escalar normaliza después.
+///
+/// Sin esto la luz gira con el objeto: un Goomba dando vueltas tendría siempre la misma cara
+/// iluminada, que es el artefacto clásico de iluminar en espacio de modelo.
+fn direccion_en_modelo(dir: [i8; 3], modelo: &Mat4) -> [f32; 3] {
+    let (dx, dy, dz) = (f32::from(dir[0]), f32::from(dir[1]), f32::from(dir[2]));
+    let m = &modelo.0;
+
+    let v = Vec3f::new(
+        m[0][0] * dx + m[0][1] * dy + m[0][2] * dz,
+        m[1][0] * dx + m[1][1] * dy + m[1][2] * dz,
+        m[2][0] * dx + m[2][1] * dy + m[2][2] * dz,
+    );
+
+    let n = v.length();
+    if n <= 0.0 {
+        return [0.0, 1.0, 0.0];
+    }
+    [v.x / n, v.y / n, v.z / n]
+}
+
+/// El color de un vértice iluminado por una luz direccional.
+///
+/// # La ecuación es la del RSP, y el RSP no está en la descompilación
+///
+/// Es la única parte de este subsistema que **no** sale de código que se pueda leer: la
+/// iluminación la hace el microcódigo F3D, que en el árbol de la referencia es un blob binario.
+/// Los datos sí están —los nueve números de `gdSPDefLights1`— y el vínculo también, pero la
+/// fórmula viene de la documentación del RSP y no de un fichero `.c`. Conviene que se sepa.
+///
+/// `color = ambiente + difusa · max(0, n·l)`, canal a canal y recortado a 255.
+///
+/// Las normales son bytes **con signo** y se escalan por 127, no por 128: `0x7f` tiene que dar
+/// exactamente uno o una cara perpendicular a la luz saldría un punto por debajo de su brillo.
+fn ilumina(def: &rm64_assets::LightDef, dir: [f32; 3], cn: [u8; 4]) -> u16 {
+    let n = Vec3f::new(
+        f32::from(cn[0] as i8) / 127.0,
+        f32::from(cn[1] as i8) / 127.0,
+        f32::from(cn[2] as i8) / 127.0,
+    );
+
+    let d = (n.x * dir[0] + n.y * dir[1] + n.z * dir[2]).max(0.0);
+
+    let canal = |amb: u8, dif: u8| -> u8 {
+        let v = f32::from(amb) + f32::from(dif) * d;
+        if v >= 255.0 {
+            255
+        } else {
+            v as u8
+        }
+    };
+
+    rgb565([
+        canal(def.ambient[0], def.diffuse[0]),
+        canal(def.ambient[1], def.diffuse[1]),
+        canal(def.ambient[2], def.diffuse[2]),
+        0xFF,
+    ])
 }
 
 /// Lo que se pinta cuando una malla trae normales en vez de color.
@@ -754,5 +862,71 @@ mod tests {
 
         assert_eq!(r.stats().unresolved_cmds, 3);
         assert_eq!(r.stats().triangles, 0, "y no se inventa ninguno");
+    }
+    /// **Una cara de frente a la luz recibe ambiente más difusa; de espaldas, solo ambiente.**
+    ///
+    /// Es la ecuación entera. Si el recorte a cero no estuviera, una cara de espaldas restaría
+    /// del ambiente y saldría más oscura que la sombra, que es el artefacto clásico de olvidar
+    /// el `max(0, ·)`.
+    #[test]
+    fn la_luz_suma_de_frente_y_no_resta_de_espaldas() {
+        let def = rm64_assets::LightDef {
+            ambient: [0x20, 0x20, 0x20],
+            _pad0: 0,
+            diffuse: [0x80, 0x80, 0x80],
+            _pad1: 0,
+            dir: [0, 127, 0],
+            _pad2: 0,
+        };
+        let arriba = [0, 0x7F, 0, 0xFF];
+        let abajo = [0, 0x81, 0, 0xFF]; // 0x81 es -127
+
+        let de_frente = ilumina(&def, [0.0, 1.0, 0.0], arriba);
+        let de_espaldas = ilumina(&def, [0.0, 1.0, 0.0], abajo);
+        let solo_ambiente = rgb565([0x20, 0x20, 0x20, 0xFF]);
+
+        assert_eq!(de_espaldas, solo_ambiente, "de espaldas, solo ambiente");
+        assert!(
+            de_frente > de_espaldas,
+            "de frente tiene que ser más claro: {de_frente:#06X} vs {de_espaldas:#06X}"
+        );
+    }
+
+    /// **La normal se escala por 127 y no por 128.**
+    ///
+    /// Con 128, un `0x7f` daría 0,992 y una cara perpendicular a la luz saldría un punto por
+    /// debajo de su brillo. Se comprueba pidiendo el máximo: ambiente más difusa enteras.
+    #[test]
+    fn la_normal_maxima_da_el_brillo_entero() {
+        let def = rm64_assets::LightDef {
+            ambient: [0x10, 0x10, 0x10],
+            _pad0: 0,
+            diffuse: [0x20, 0x20, 0x20],
+            _pad1: 0,
+            dir: [0, 127, 0],
+            _pad2: 0,
+        };
+
+        let c = ilumina(&def, [0.0, 1.0, 0.0], [0, 0x7F, 0, 0xFF]);
+        assert_eq!(c, rgb565([0x30, 0x30, 0x30, 0xFF]), "0x10 + 0x20 exactos");
+    }
+
+    /// **Girar el modelo gira la luz con él, en sentido contrario.**
+    ///
+    /// Es lo que evita que un Goomba dando vueltas tenga siempre la misma cara iluminada.
+    #[test]
+    fn la_luz_se_pasa_al_espacio_del_modelo() {
+        // Luz apuntando a +X en el mundo.
+        let recta = direccion_en_modelo([127, 0, 0], &Mat4::IDENTITY);
+        assert!((recta[0] - 1.0).abs() < 1e-5, "sin girar sigue en +X");
+
+        // Con el modelo girado un cuarto de vuelta, la luz cae en otro eje.
+        // Un cuarto de vuelta en s16: 0x4000 (ADR-014).
+        let girado = Mat4::from_rotation_y(0x4000);
+        let torcida = direccion_en_modelo([127, 0, 0], &girado);
+        assert!(
+            torcida[0].abs() < 0.01,
+            "girado 90° no puede seguir en +X: {torcida:?}"
+        );
     }
 }

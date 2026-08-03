@@ -200,6 +200,10 @@ pub struct BlobHeader {
     pub spawns_offset: u32,
     /// Cuántos objetos aparecen, sumando todas las áreas.
     pub spawns_count: u32,
+    /// Offset de la tabla de luces.
+    pub lights_offset: u32,
+    /// Cuántas luces distintas hay.
+    pub lights_count: u32,
 }
 
 /// Cabecera de una malla en el blob.
@@ -210,6 +214,14 @@ pub struct MeshHeader {
     pub mesh_id: u16,
     /// Banderas de la malla. Ver [`mesh_flags`].
     pub flags: u16,
+    /// Con qué luz se ilumina, como índice en la tabla de luces.
+    ///
+    /// [`MeshHeader::SIN_LUZ`] si la lista no cargó ninguna. Solo lo miran las mallas marcadas
+    /// con [`mesh_flags::NORMALS`]: en las demás los cuatro bytes del vértice son un color y no
+    /// hay nada que iluminar.
+    pub light: u16,
+    /// Relleno explícito para que el layout sea estable.
+    pub _pad: u16,
     /// Offset al primer vértice en el slice global de vértices.
     pub vertex_start: u32,
     /// Cantidad de vértices de la malla.
@@ -313,6 +325,39 @@ pub struct Spawn {
     pub acts: u8,
     /// Relleno explícito.
     pub _pad: u16,
+}
+
+impl MeshHeader {
+    /// Valor de [`MeshHeader::light`] cuando la lista no cargó ninguna.
+    pub const SIN_LUZ: u16 = u16::MAX;
+}
+
+/// Una luz de la referencia: ambiente, difusa y direccion.
+///
+/// # A diferencia de las texturas, este dato SI esta
+///
+/// Un `Lights1` de la referencia son nueve numeros escritos en el propio codigo C
+/// (`gdSPDefLights1`), no una imagen que haya que sacar de una ROM. Por eso la iluminacion se
+/// puede reconstruir entera y las texturas no.
+///
+/// Son 1.090 definiciones y 2.918 cargas en el juego.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct LightDef {
+    /// Color ambiente, RGB.
+    pub ambient: [u8; 3],
+    /// Relleno explicito.
+    pub _pad0: u8,
+    /// Color de la luz direccional, RGB.
+    pub diffuse: [u8; 3],
+    /// Relleno explicito.
+    pub _pad1: u8,
+    /// Direccion de la luz, en bytes **con signo**.
+    ///
+    /// Leerlos sin signo pondria todas las luces del juego apuntando al mismo octante.
+    pub dir: [i8; 3],
+    /// Relleno explicito.
+    pub _pad2: u8,
 }
 
 /// Una pieza de un modelo: una malla colocada en su sitio.
@@ -505,6 +550,25 @@ impl<'a> AssetArchive<'a> {
         let inicio = cab.part_start as usize;
         let fin = inicio.checked_add(cab.part_count as usize)?;
         piezas.get(inicio..fin)
+    }
+
+    /// Todas las luces del juego, sin copia.
+    #[must_use]
+    pub fn lights(&self) -> Option<&'a [LightDef]> {
+        self.seccion(
+            self.header.lights_offset,
+            self.header.lights_count as usize * core::mem::size_of::<LightDef>(),
+        )
+        .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Una luz por índice.
+    #[must_use]
+    pub fn light(&self, i: u16) -> Option<&'a LightDef> {
+        if i == MeshHeader::SIN_LUZ {
+            return None;
+        }
+        self.lights()?.get(i as usize)
     }
 
     /// Todas las apariciones de objeto del juego, sin copia.

@@ -46,6 +46,11 @@ pub struct CompiledMesh {
     ///
     /// **Solo los metadatos.** Los píxeles no están: ver la nota del módulo.
     pub textura: Option<TexturaActiva>,
+    /// Con qué luz se ilumina, si la lista cargó alguna.
+    ///
+    /// A diferencia de la textura, **el dato sí está entero**: un `Lights1` son nueve números en
+    /// el propio código C, no una imagen que haya que sacar de una ROM.
+    pub luz: Option<LuzActiva>,
 }
 
 impl CompiledMesh {
@@ -73,6 +78,43 @@ const CACHE: usize = 32;
 /// pero el comportamiento al pasarse importa: el RSP **descarta la llamada** y sigue con el
 /// comando siguiente, no aborta.
 const PILA_DL: usize = 10;
+
+/// Una definicion de luz de la referencia: ambiente, difusa y direccion.
+///
+/// # Los nueve numeros de `gdSPDefLights1`
+///
+/// `gdSPDefLights1(ar,ag,ab, r1,g1,b1, x1,y1,z1)` (`include/PR/gbi.h:1485`) monta un `Lights1`
+/// con el color ambiente, el color de la luz direccional y su direccion. La macro duplica cada
+/// color en un segundo campo —`col` y `colc`— porque el RSP lee uno y el RDP el otro, pero el
+/// dato es el mismo y aqui se guarda una vez.
+///
+/// **La direccion son bytes con signo.** Un `0x28` es +40 y un `0xd8` es -40; leerlos sin signo
+/// pondria todas las luces apuntando al mismo octante.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DefinicionLuz {
+    /// Color ambiente, RGB de 0 a 255.
+    pub ambiente: [u8; 3],
+    /// Color de la luz direccional.
+    pub difusa: [u8; 3],
+    /// Direccion de la luz, en bytes con signo.
+    pub direccion: [i8; 3],
+}
+
+/// La luz que el RSP tiene cargada en un punto de la lista.
+///
+/// # Es estado global, igual que la textura y el modo de iluminacion
+///
+/// Se carga con dos comandos seguidos —`gsSPLight(&X.l, 1)` para la direccional y
+/// `gsSPLight(&X.a, 2)` para la ambiental— y los dos apuntan al mismo simbolo `Lights1`, asi que
+/// basta con quedarse con el nombre antes del punto.
+///
+/// Como la textura, atraviesa llamadas y saltos: hay listas que cargan la luz y saltan a otra que
+/// dibuja.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LuzActiva {
+    /// El simbolo C del `Lights1`, que es su identidad.
+    pub simbolo: String,
+}
 
 /// La textura que el RDP tiene puesta en un punto de la lista.
 ///
@@ -113,6 +155,8 @@ struct Estado {
     iluminando: bool,
     /// La textura puesta, si hay alguna. Ver [`TexturaActiva`].
     textura: Option<TexturaActiva>,
+    /// La luz cargada, si hay alguna. Ver [`LuzActiva`].
+    luz: Option<LuzActiva>,
 }
 
 impl Default for Estado {
@@ -123,6 +167,7 @@ impl Default for Estado {
             // color de vértice.
             iluminando: false,
             textura: None,
+            luz: None,
         }
     }
 }
@@ -326,6 +371,7 @@ impl MeshCompiler {
             let l = linea.trim();
             Self::aplica_modo(l, estado);
             Self::aplica_textura(l, estado);
+            Self::aplica_luz(l, estado);
 
             if let Some(args) = Self::llamada(l, "gsSPVertex") {
                 Self::carga_vertices(&args, arrays, &mut estado.cache);
@@ -372,6 +418,113 @@ impl MeshCompiler {
             if !malla.indices.is_empty() && malla.textura.is_none() {
                 malla.textura = estado.textura.clone();
             }
+
+            // La luz, con el mismo criterio: la que estuviera cargada al emitir geometría.
+            if !malla.indices.is_empty() && malla.luz.is_none() {
+                malla.luz = estado.luz.clone();
+            }
+
+            // **Cargar una luz es la prueba de que la malla se ilumina.**
+            //
+            // Mirar solo `G_LIGHTING` deja fuera casi todo: de los 416 ficheros que cargan una
+            // luz, **385 no mencionan `G_LIGHTING` en ninguna parte**. Se enciende una vez, fuera
+            // del modelo, y ya no se vuelve a declarar — así que el bit nunca se ve pasar y la
+            // malla queda marcada como si sus cuatro bytes fueran un color.
+            //
+            // Nadie gasta dos comandos de DMA en cargar una luz que no va a usar. Y el dato lo
+            // confirma: en los ficheros que cargan luz, el **91,6%** de los vértices tienen
+            // `|cn| ≈ 127`, o sea normales unitarias; en los que no la cargan, el 36,7%.
+            //
+            // Sin esto, esas mallas se dibujan usando una normal como si fuera RGB: sale un color
+            // plausible y equivocado, que es la peor clase de error porque no parece uno.
+            if malla.luz.is_some() {
+                malla.normals = true;
+            }
+        }
+    }
+
+    /// Las definiciones `static const Lights1 X = gdSPDefLights1(...)` de un fichero.
+    ///
+    /// Se parsea aparte de las display lists porque son datos y no comandos: viven al principio
+    /// del fichero y nadie las «ejecuta».
+    #[must_use]
+    pub fn luces_de(src: &str) -> Vec<(String, DefinicionLuz)> {
+        let mut fuera = Vec::new();
+
+        for (i, _) in src.match_indices("Lights1 ") {
+            let resto = &src[i + "Lights1 ".len()..];
+
+            let Some(igual) = resto.find('=') else {
+                continue;
+            };
+            let nombre = resto[..igual].trim();
+            if nombre.is_empty() || nombre.contains(char::is_whitespace) {
+                continue;
+            }
+
+            let tras = &resto[igual..];
+            let Some(abre) = tras.find("gdSPDefLights1(") else {
+                continue;
+            };
+            let dentro = &tras[abre + "gdSPDefLights1(".len()..];
+            let Some(cierra) = dentro.find(')') else {
+                continue;
+            };
+
+            // Los nueve números, en hexadecimal o decimal según el fichero.
+            let n: Vec<i32> = dentro[..cierra]
+                .split(',')
+                .filter_map(|t| {
+                    let t = t.trim();
+                    t.strip_prefix("0x")
+                        .and_then(|h| i32::from_str_radix(h, 16).ok())
+                        .or_else(|| t.parse::<i32>().ok())
+                })
+                .collect();
+
+            if n.len() < 9 {
+                continue;
+            }
+
+            fuera.push((
+                nombre.to_string(),
+                DefinicionLuz {
+                    ambiente: [n[0] as u8, n[1] as u8, n[2] as u8],
+                    difusa: [n[3] as u8, n[4] as u8, n[5] as u8],
+                    // Con signo: ver `DefinicionLuz`.
+                    direccion: [n[6] as i8, n[7] as i8, n[8] as i8],
+                },
+            ));
+        }
+
+        fuera
+    }
+
+    /// Aplica a `estado` una carga de luz, si la línea es una.
+    ///
+    /// `gsSPLight(&goomba_seg8_lights_0801AD30.l, 1)` y su pareja `.a` cargan las dos mitades del
+    /// mismo `Lights1`, así que se guarda el símbolo sin el sufijo y la segunda llamada no aporta
+    /// nada nuevo. Son 2.918 cargas en el juego sobre 1.090 definiciones.
+    fn aplica_luz(l: &str, estado: &mut Estado) {
+        let Some(args) = Self::llamada(l, "gsSPLight") else {
+            return;
+        };
+        let Some(primero) = args.split(',').next() else {
+            return;
+        };
+
+        let simbolo = primero
+            .trim()
+            .trim_start_matches('&')
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim();
+
+        if !simbolo.is_empty() {
+            estado.luz = Some(LuzActiva {
+                simbolo: simbolo.to_string(),
+            });
         }
     }
 
@@ -1208,5 +1361,63 @@ const Gfx llano_dl[] = {
 ";
         let mallas = MeshCompiler::parse_content(src);
         assert!(mallas[0].textura.is_none());
+    }
+    /// **Los nueve numeros de una luz se leen en su sitio, y la direccion con signo.**
+    ///
+    /// Leyendo la direccion sin signo, un `0xd8` —que es -40— saldria como 216 y todas las luces
+    /// del juego apuntarian al mismo octante.
+    #[test]
+    fn la_luz_se_lee_con_su_direccion_firmada() {
+        let src = r"
+static const Lights1 goomba_seg8_lights_080194D0 = gdSPDefLights1(
+    0x15, 0x0b, 0x04,
+    0x54, 0x2e, 0x10, 0x28, 0xd8, 0x28
+);
+";
+        let luces = MeshCompiler::luces_de(src);
+        assert_eq!(luces.len(), 1);
+
+        let (nombre, d) = &luces[0];
+        assert_eq!(nombre, "goomba_seg8_lights_080194D0");
+        assert_eq!(d.ambiente, [0x15, 0x0B, 0x04]);
+        assert_eq!(d.difusa, [0x54, 0x2E, 0x10]);
+        assert_eq!(d.direccion, [40, -40, 40], "0xd8 es menos cuarenta");
+    }
+
+    /// **La luz atraviesa el salto, como la textura.**
+    ///
+    /// Y las dos mitades —`.l` y `.a`— apuntan al mismo simbolo, asi que se guarda uno.
+    #[test]
+    fn la_luz_atraviesa_el_salto() {
+        let src = r"
+static const Vtx v[] = {
+    {{{ 0, 0, 0}, 0, { 0, 0}, {0x00, 0x7f, 0x00, 0xff}}},
+    {{{ 1, 0, 0}, 0, { 0, 0}, {0x00, 0x7f, 0x00, 0xff}}},
+    {{{ 0, 1, 0}, 0, { 0, 0}, {0x00, 0x7f, 0x00, 0xff}}},
+};
+
+const Gfx dibuja_dl[] = {
+    gsSPVertex(v, 3, 0),
+    gsSP1Triangle( 0,  1,  2, 0x0),
+    gsSPEndDisplayList(),
+};
+
+const Gfx raiz_dl[] = {
+    gsSPLight(&mi_luz_0801AD30.l, 1),
+    gsSPLight(&mi_luz_0801AD30.a, 2),
+    gsSPBranchList(dibuja_dl),
+};
+";
+        let mallas = MeshCompiler::parse_content(src);
+        let raiz = mallas
+            .iter()
+            .find(|m| m.name == "raiz_dl")
+            .expect("la raiz produce malla");
+
+        assert_eq!(
+            raiz.luz.as_ref().map(|l| l.simbolo.as_str()),
+            Some("mi_luz_0801AD30"),
+            "sin el sufijo .l ni .a"
+        );
     }
 }
