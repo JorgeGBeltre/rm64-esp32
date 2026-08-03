@@ -15,7 +15,7 @@
 
 use bytemuck::bytes_of;
 use rm64_assets::{
-    AreaHeader, BlobHeader, MeshHeader, ModelHeader, ModelPart, Spawn, Vertex, BLOB_MAGIC,
+    AreaHeader, BlobHeader, LightDef, MeshHeader, ModelHeader, ModelPart, Spawn, Vertex, BLOB_MAGIC,
 };
 use std::fs::File;
 use std::io::{Result, Write};
@@ -40,6 +40,7 @@ impl BlobWriter {
         parts: &[ModelPart],
         areas: &[AreaHeader],
         spawns: &[Spawn],
+        lights: &[LightDef],
     ) -> Result<()> {
         let mut file = File::create(path)?;
 
@@ -51,6 +52,7 @@ impl BlobWriter {
         let part_bytes_size = std::mem::size_of_val(parts) as u32;
         let area_bytes_size = std::mem::size_of_val(areas) as u32;
         let spawn_bytes_size = std::mem::size_of_val(spawns) as u32;
+        let light_bytes_size = std::mem::size_of_val(lights) as u32;
 
         // ---------------------------------------------------------------------------------
         // CADA SECCIÓN ARRANCA EN UN MÚLTIPLO DE CUATRO, Y NO ES COSMÉTICO
@@ -75,6 +77,7 @@ impl BlobWriter {
         let model_parts_offset = alinea(models_offset + model_bytes_size);
         let areas_offset = alinea(model_parts_offset + part_bytes_size);
         let spawns_offset = alinea(areas_offset + area_bytes_size);
+        let lights_offset = alinea(spawns_offset + spawn_bytes_size);
 
         let header = BlobHeader {
             magic: BLOB_MAGIC,
@@ -88,7 +91,7 @@ impl BlobWriter {
             meshes_count: meshes.len() as u32,
             collision_offset,
             collision_count: 0,
-            textures_offset: spawns_offset + spawn_bytes_size,
+            textures_offset: lights_offset + light_bytes_size,
             textures_size: 0,
             models_offset,
             models_count: models.len() as u32,
@@ -98,6 +101,8 @@ impl BlobWriter {
             areas_count: areas.len() as u32,
             spawns_offset,
             spawns_count: spawns.len() as u32,
+            lights_offset,
+            lights_count: lights.len() as u32,
         };
 
         // Cuántos bytes hay que rellenar para llegar al siguiente offset declarado.
@@ -161,6 +166,14 @@ impl BlobWriter {
         hasta(&mut file, spawns_offset, &mut escrito)?;
         for s in spawns {
             file.write_all(bytes_of(s))?;
+            escrito += std::mem::size_of::<Spawn>() as u32;
+        }
+
+        // 10. Las luces. Es la última sección: su contador ya no lo lee nadie, pero se mantiene
+        // para que añadir una undécima no obligue a acordarse de reactivarlo.
+        hasta(&mut file, lights_offset, &mut escrito)?;
+        for l in lights {
+            file.write_all(bytes_of(l))?;
         }
 
         file.flush()?;
@@ -188,6 +201,8 @@ mod tests {
         let meshes = vec![MeshHeader {
             mesh_id: 1,
             flags: 0,
+            light: MeshHeader::SIN_LUZ,
+            _pad: 0,
             vertex_start: 0,
             vertex_count: 1,
             index_start: 0,
@@ -199,6 +214,7 @@ mod tests {
             &vertices,
             &[0, 1, 2],
             &meshes,
+            &[],
             &[],
             &[],
             &[],
@@ -236,6 +252,8 @@ mod tests {
             MeshHeader {
                 mesh_id: 0,
                 flags: 0,
+                light: MeshHeader::SIN_LUZ,
+                _pad: 0,
                 vertex_start: 0,
                 vertex_count: 3,
                 index_start: 0,
@@ -244,6 +262,8 @@ mod tests {
             MeshHeader {
                 mesh_id: 1,
                 flags: 0,
+                light: MeshHeader::SIN_LUZ,
+                _pad: 0,
                 vertex_start: 3,
                 vertex_count: 4,
                 index_start: 3,
@@ -251,8 +271,18 @@ mod tests {
             },
         ];
 
-        BlobWriter::write_archive(&bin_path, &vertices, &indices, &meshes, &[], &[], &[], &[])
-            .unwrap();
+        BlobWriter::write_archive(
+            &bin_path,
+            &vertices,
+            &indices,
+            &meshes,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("el blob valida");
@@ -278,7 +308,7 @@ mod tests {
     #[test]
     fn una_malla_inexistente_no_revienta() {
         let bin_path = std::env::temp_dir().join("rm64_malla_inexistente.bin");
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &[], &[], &[]).unwrap();
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &[], &[], &[], &[]).unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");
@@ -324,7 +354,8 @@ mod tests {
             },
         ];
 
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &models, &parts, &[], &[]).unwrap();
+        BlobWriter::write_archive(&bin_path, &[], &[], &[], &models, &parts, &[], &[], &[])
+            .unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");

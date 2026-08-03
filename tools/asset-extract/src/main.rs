@@ -108,6 +108,38 @@ fn main() {
         );
     }
 
+    let (luces, luces_sin_resolver) = geo.resuelve_luces();
+    {
+        let con_luz = geo
+            .meshes
+            .iter()
+            .filter(|m| m.light != MeshHeader::SIN_LUZ)
+            .count();
+        let con_normales = geo
+            .meshes
+            .iter()
+            .filter(|m| m.flags & rm64_assets::mesh_flags::NORMALS != 0)
+            .count();
+        let iluminables = geo
+            .meshes
+            .iter()
+            .filter(|m| {
+                m.flags & rm64_assets::mesh_flags::NORMALS != 0 && m.light != MeshHeader::SIN_LUZ
+            })
+            .count();
+
+        println!(
+            "  [M11] Luces: {} definiciones distintas; {} mallas cargan una ({} sin resolver).",
+            luces.len(),
+            con_luz,
+            luces_sin_resolver
+        );
+        println!(
+            "  [M11]   de las {} mallas con normales, {} ya se pueden iluminar de verdad.",
+            con_normales, iluminables
+        );
+    }
+
     println!(
         "  [M11] Compiladas {} mallas: {} vertices, {} triangulos, de {} ficheros de modelo.",
         geo.meshes.len(),
@@ -166,6 +198,7 @@ fn main() {
         &piezas,
         &tabla_areas,
         &spawns,
+        &luces,
     ) {
         Ok(()) => {
             let bytes = std::fs::metadata(&out_bin).map(|m| m.len()).unwrap_or(0);
@@ -208,6 +241,14 @@ struct Geometria {
     texturas: std::collections::BTreeMap<String, (u32, u16, u16)>,
     /// Cuantas mallas quedaron vinculadas a una textura.
     con_textura: usize,
+    /// Las definiciones de luz vistas, por simbolo.
+    ///
+    /// A diferencia de las texturas, **el dato esta entero**: un `Lights1` son nueve numeros en
+    /// el propio codigo C. Se recogen al leer cada fichero y se resuelven a indice al final,
+    /// porque una malla puede cargar una luz definida mas arriba en su mismo fichero.
+    luces: std::collections::BTreeMap<String, rm64_assets::LightDef>,
+    /// Que luz pidio cada malla, por su indice en `meshes`.
+    luz_de_malla: Vec<Option<String>>,
     /// De nombre de display list a índice de malla.
     ///
     /// Es la costura entre los dos compiladores: el de mallas produce geometría con el nombre
@@ -225,8 +266,14 @@ impl Geometria {
             return;
         };
 
+        self.luz_de_malla
+            .push(m.luz.as_ref().map(|l| l.simbolo.clone()));
+
         self.meshes.push(MeshHeader {
             mesh_id: id,
+            // Se resuelve al final, cuando estan todas las definiciones. Ver `resuelve_luces`.
+            light: MeshHeader::SIN_LUZ,
+            _pad: 0,
             flags: if m.normals {
                 rm64_assets::mesh_flags::NORMALS
             } else {
@@ -293,6 +340,22 @@ fn recoge_mallas(dir: &Path, raices_geo: &std::collections::HashSet<String>, geo
         }
 
         geo.ficheros += 1;
+
+        // Las luces del fichero, antes que sus mallas: son datos y no comandos, viven arriba.
+        for (nombre, d) in MeshCompiler::luces_de(&contenido) {
+            geo.luces.insert(
+                nombre,
+                rm64_assets::LightDef {
+                    ambient: d.ambiente,
+                    _pad0: 0,
+                    diffuse: d.difusa,
+                    _pad1: 0,
+                    dir: d.direccion,
+                    _pad2: 0,
+                },
+            );
+        }
+
         for m in MeshCompiler::parse_content_con_raices(&contenido, raices_geo) {
             geo.anade(&m);
         }
@@ -582,6 +645,40 @@ fn tabla_de_modelos(
     tabla.sort_by_key(|m| (m.level, m.model));
     tabla_areas.sort_by_key(|a| (a.level, a.area));
     (tabla, piezas, tabla_areas)
+}
+
+impl Geometria {
+    /// Convierte los simbolos de luz en indices, y devuelve la tabla.
+    ///
+    /// # Se resuelve al final y no al vuelo
+    ///
+    /// Una display list puede cargar una luz definida en otro fichero —los niveles comparten sus
+    /// `Lights1` entre varias mallas—, asi que al compilar una malla la definicion puede no
+    /// haberse leido todavia. Resolver al final es lo que evita perder esas.
+    ///
+    /// Una malla que pida una luz que no aparece en ninguna parte se queda en
+    /// [`MeshHeader::SIN_LUZ`] y **se cuenta**: es geometria que se vera plana sin que nadie lo
+    /// haya decidido.
+    fn resuelve_luces(&mut self) -> (Vec<rm64_assets::LightDef>, usize) {
+        let tabla: Vec<rm64_assets::LightDef> = self.luces.values().copied().collect();
+        let indice: std::collections::BTreeMap<&String, u16> = self
+            .luces
+            .keys()
+            .enumerate()
+            .filter_map(|(i, k)| u16::try_from(i).ok().map(|i| (k, i)))
+            .collect();
+
+        let mut sin_resolver = 0;
+        for (m, simbolo) in self.meshes.iter_mut().zip(&self.luz_de_malla) {
+            let Some(sim) = simbolo else { continue };
+            match indice.get(sim) {
+                Some(&i) => m.light = i,
+                None => sin_resolver += 1,
+            }
+        }
+
+        (tabla, sin_resolver)
+    }
 }
 
 /// Convierte una pieza del compilador de geo layouts a su forma en el blob.
