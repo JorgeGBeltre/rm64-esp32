@@ -117,6 +117,30 @@ impl BehaviorType {
     pub const fn es_billboard(self) -> bool {
         matches!(self, Self::Coin | Self::Star)
     }
+
+    /// Estado por defecto derivado del tipo de comportamiento.
+    #[must_use]
+    pub fn estado_por_defecto(self) -> ObjectState {
+        match self {
+            Self::Goomba => ObjectState::Goomba {
+                size: enemies::GoombaSize::Regular,
+                act: enemies::GoombaAct::Walk,
+                target_yaw: 0,
+                relative_speed: 4.0 / 3.0,
+                walk_timer: 0,
+            },
+            Self::Bobomb => ObjectState::Bobomb {
+                act: enemies::BobombAct::Patrol,
+                fuse_lit: false,
+                fuse_timer: 0,
+            },
+            Self::Door => ObjectState::Door {
+                kind: door::DoorKind::Normal,
+                state: door::DoorState::default(),
+            },
+            _ => ObjectState::None,
+        }
+    }
 }
 
 /// Representación de un objeto en el mundo.
@@ -478,6 +502,7 @@ impl ObjectPool {
                     model: behavior.modelo_por_defecto(),
                     active: true,
                     home: pos,
+                    state: behavior.estado_por_defecto(),
                     ..GameObject::default()
                 };
                 self.active_count += 1;

@@ -60,7 +60,7 @@ fn main() -> ExitCode {
 
         // Colisión, terreno y objetos, en ese orden y de una vez. Se hace UNA vez, al entrar:
         // llamarlo cada frame duplicaría el mundo.
-        let (superficies, objetos) = runner.entrar_en_area(id, area);
+        let (superficies, objetos, _) = runner.entrar_y_colocar(id, area, 0x0A);
         println!("nivel: {id:?} area {area}");
         println!("  colisión: {superficies} superficies");
         println!("  objetos : {objetos}");
