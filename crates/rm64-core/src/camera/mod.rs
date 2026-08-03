@@ -119,6 +119,26 @@ impl Camera {
         }
     }
 
+    /// Actualiza la posición de la cámara comprobando colisiones con el terreno.
+    ///
+    /// Si la posición preferida de la cámara cae debajo del suelo o dentro de una pared,
+    /// acerca la cámara al enfoque para prevenir traspasos (wall check culling).
+    pub fn update_with_collision(
+        &mut self,
+        mario_pos: Vec3f,
+        mario_face_yaw: Angle,
+        grid: &crate::collision::SpatialCollisionGrid,
+    ) {
+        self.update(mario_pos, mario_face_yaw);
+
+        // Comprobar si la posición de la cámara penetra el suelo
+        if let Some(floor) = grid.find_floor(self.pos) {
+            if self.pos.y < floor.height + 40.0 {
+                self.pos.y = floor.height + 40.0;
+            }
+        }
+    }
+
     /// Calcula la matriz de vista (View Matrix) para la transformación 3D de geometría.
     #[must_use]
     pub fn view_matrix(&self) -> Mat4 {

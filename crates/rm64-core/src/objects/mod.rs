@@ -534,11 +534,9 @@ impl ObjectPool {
                 ObjectState::Bobomb { .. } => obj.step_bobomb(grid, mario_pos),
                 // Una puerta no se mueve ni cae: solo cuenta frames de su animación.
                 ObjectState::Door { ref mut state, .. } => door::door_step(state),
-                // Sin comportamiento propio: se limita a moverse con lo que lleve.
+                // Transpilados del blob o sin estado propio: se procesan con step_transpiled_behavior.
                 ObjectState::None => {
-                    obj.pos.x += obj.vel.x;
-                    obj.pos.y += obj.vel.y;
-                    obj.pos.z += obj.vel.z;
+                    step::step_transpiled_behavior(obj, grid, mario_pos);
                 }
             }
         }
