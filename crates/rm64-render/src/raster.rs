@@ -195,15 +195,40 @@ pub fn rasterize(
     let mut covered = 0_u32;
     let mut written = 0_u32;
 
-    for y in min_y..max_y {
-        let (mut w12, mut w20, mut w01) = (w12_fila, w20_fila, w01_fila);
+    // Recíprocos de los incrementos, una vez por triángulo. Resolver el span necesita dividir
+    // por ellos y en el Xtensa la división flotante es una llamada a `__divsf3`: tres por
+    // triángulo se pagan, tres por línea no.
+    let inv12 = si_no_cero(a12);
+    let inv20 = si_no_cero(a20);
+    let inv01 = si_no_cero(a01);
 
-        for x in min_x..max_x {
-            // `&` y no `&&` por lo mismo que dentro de `dentro`: el cortocircuito entre las tres
-            // aristas añade dos saltos más por píxel, y las tres se van a evaluar igual —son
-            // tres comparaciones de registro, no llamadas con efectos.
-            if dentro(w12, s12) & dentro(w20, s20) & dentro(w01, s01) {
-                covered += 1;
+    let ancho = max_x - min_x;
+
+    for y in min_y..max_y {
+        // **El span se resuelve, no se busca píxel a píxel.**
+        //
+        // Cada arista es lineal en x, así que la condición «este píxel está dentro» es un
+        // intervalo de x, no un predicado que haya que preguntar en cada uno. Las que crecen con
+        // x ponen el borde izquierdo, las que decrecen el derecho, y una arista horizontal
+        // decide la línea entera de una vez.
+        let (mut lo, mut hi) = (0usize, ancho);
+
+        recorta(&mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho);
+        recorta(&mut lo, &mut hi, w20_fila, a20, inv20, s20, ancho);
+        recorta(&mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho);
+
+        if lo < hi {
+            // Las tres aristas en el primer píxel del span. La Z se deja **exactamente** como
+            // estaba —tres multiplicaciones desde las baricéntricas— porque cambiarla a un paso
+            // incremental ya se midió y salió peor: encadena la latencia de la FPU.
+            let salto = lo as f32;
+            let mut w12 = w12_fila + a12 * salto;
+            let mut w20 = w20_fila + a20 * salto;
+            let mut w01 = w01_fila + a01 * salto;
+
+            covered += (hi - lo) as u32;
+
+            for x in (min_x + lo)..(min_x + hi) {
                 let z = w12 * za + w20 * zb + w01 * zc;
                 let d = a_profundidad(z);
 
@@ -216,11 +241,11 @@ pub fn rasterize(
                     tile.draw_pixel_contado(x, y, d, tri.color)
                 };
                 written += u32::from(escrito);
-            }
 
-            w12 += a12;
-            w20 += a20;
-            w01 += a01;
+                w12 += a12;
+                w20 += a20;
+                w01 += a01;
+            }
         }
 
         w12_fila += b12;
@@ -231,6 +256,80 @@ pub fn rasterize(
     RasterStats {
         covered: covered as usize,
         written: written as usize,
+    }
+}
+
+/// El recíproco de un incremento de arista, o cero si el incremento lo es.
+///
+/// Cero significa «arista horizontal»: no acota el span por ningún lado y [`recorta`] la trata
+/// aparte. Se devuelve cero en vez de infinito para que ninguna cuenta posterior lo propague.
+#[inline]
+fn si_no_cero(a: f32) -> f32 {
+    if a == 0.0 {
+        0.0
+    } else {
+        1.0 / a
+    }
+}
+
+/// El entero más grande que no supera a `t`, para `t` ya acotado al rango del span.
+///
+/// El cast de `f32` a `i32` trunca hacia cero, que para negativos no es lo mismo que redondear
+/// hacia abajo. Se corrige explícitamente en vez de tirar de `libm`: son dos instrucciones y
+/// evita una dependencia en el crate del rasterizador.
+#[inline]
+fn suelo(t: f32) -> i32 {
+    let n = t as i32;
+    if (n as f32) > t {
+        n - 1
+    } else {
+        n
+    }
+}
+
+/// Recorta `[lo, hi)` con la condición de una arista.
+///
+/// # Por qué esto sustituye al test por píxel
+///
+/// `w(k) = w0 + k·a` es lineal, así que «el píxel `k` está dentro por esta arista» no es una
+/// pregunta por píxel: es un intervalo. Si `a > 0` la arista sólo puede empujar el borde
+/// izquierdo; si `a < 0`, sólo el derecho; y si `a == 0` la línea entera entra o no entra.
+///
+/// Resolver los tres intervalos cuesta unas pocas operaciones **por línea**, y a cambio el bucle
+/// de píxel se queda sin ninguna comparación de dentro/fuera y sin visitar un solo píxel de los
+/// que la caja envolvente cubre y el triángulo no.
+///
+/// El desempate de arriba-izquierda entra aquí como la diferencia entre `>=` y `>`, que es un
+/// `+1` en el índice y no un salto en el bucle.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn recorta(lo: &mut usize, hi: &mut usize, w0: f32, a: f32, inv_a: f32, s: bool, ancho: usize) {
+    if a == 0.0 {
+        // Arista paralela a la línea: no acota nada, pero puede vaciarla entera.
+        if !dentro(w0, s) {
+            *lo = *hi;
+        }
+        return;
+    }
+
+    // `k` donde la arista cambia de signo. Con `a` negativo la desigualdad se da la vuelta al
+    // dividir, y por eso los dos casos no son simétricos.
+    let t = -w0 * inv_a;
+    let piso = suelo(t);
+    let exacto = (piso as f32) == t;
+
+    if a > 0.0 {
+        // Creciente: la condición se cumple a partir de cierto k.
+        let k = if s && exacto { piso } else { piso + 1 };
+        if k > 0 {
+            *lo = (*lo).max(k.min(ancho as i32) as usize);
+        }
+    } else {
+        // Decreciente: la condición se cumple hasta cierto k.
+        let ultimo = if s || !exacto { piso } else { piso - 1 };
+        if ultimo < ancho as i32 {
+            *hi = (*hi).min((ultimo + 1).max(0) as usize);
+        }
     }
 }
 
@@ -261,17 +360,24 @@ pub fn rasterize(
 /// **~39 instrucciones y ~15 saltos condicionales por píxel**, sólo para decidir si el píxel
 /// está dentro.
 ///
-/// El cortocircuito obliga al compilador a materializar cada mitad como un `bool` en un registro
-/// —con su `movi`, su salto y su `or`/`and`— porque el lenguaje promete que la segunda no se
-/// evalúa si la primera decide. Con `|` y `&` esa promesa desaparece: las dos comparaciones se
-/// evalúan siempre y el resultado sale de operaciones sobre bits, sin ramificar.
+/// # Se probó a quitar el cortocircuito y salió PEOR — medido
 ///
-/// **El valor devuelto es idéntico**: las dos formas son la misma función booleana. Lo único que
-/// cambia es cómo se llega a él, y por eso este cambio no puede alterar un solo píxel — cosa que
-/// `la_imagen_de_una_escena_de_referencia_no_cambia` comprueba.
+/// La conclusión aparente de ese desensamblado era que el cortocircuito es el problema: obliga a
+/// materializar cada mitad como un `bool` en un registro, con su `movi`, su salto y su `or`.
+/// Escrito con `|` y `&` —misma función booleana, bit a bit el mismo resultado— la placa dio
+/// **169,41 ciclos/píxel frente a 149,20**: un 13 % peor en la mediana y un 23 % en el p99.
+///
+/// El error de razonamiento fue **contar instrucciones en vez de caminos**. `w > 0.0` es cierto
+/// para casi todos los píxeles del interior, así que el cortocircuito **nunca llega a evaluar**
+/// la comparación con cero. Quitarlo no elimina trabajo: añade una comparación flotante por
+/// arista y por píxel que antes se saltaba. Y el salto que ahorra es de los baratos, porque
+/// dentro de un span el resultado se repite y el predictor acierta.
+///
+/// La lección, que costó tres intentos y tres regresiones: en este bucle **el coste lo decide
+/// qué caminos se toman, no cuántas instrucciones hay escritas**. Ver `benches/history.csv`.
 #[inline]
 fn dentro(w: f32, superior_o_izquierda: bool) -> bool {
-    (w > 0.0) | (superior_o_izquierda & (w == 0.0))
+    w > 0.0 || (w == 0.0 && superior_o_izquierda)
 }
 
 #[cfg(test)]
