@@ -34,6 +34,11 @@
 // rendimiento. EspressoOS declara la misma feature en su `main.rs`.
 #![feature(asm_experimental_arch)]
 
+/// Drivers de pantalla ST7796S e i8080 LCD_CAM.
+pub mod display;
+/// Drivers de controles 74HC165 y ADC1.
+pub mod input;
+
 /// Instrumentación de ciclos. Ver PERFORMANCE_GUIDE.md §3.
 pub mod profiler {
     /// Lee `CCOUNT`, el contador de ciclos del LX7.
