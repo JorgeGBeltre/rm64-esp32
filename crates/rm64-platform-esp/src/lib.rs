@@ -60,16 +60,116 @@ pub mod profiler {
     }
 
     /// Ciclos transcurridos desde una lectura previa de [`ccount`].
-    ///
-    /// `wrapping_sub` es **obligatorio**. Una resta normal produce medidas absurdas
-    /// al cruzar el wrap de los ~18 s, y el bug es intermitente — o sea, de los que
-    /// cuestan una tarde en encontrar. Está en la tabla de diagnóstico de
-    /// PERFORMANCE_GUIDE §8 por ese motivo.
     #[inline(always)]
     #[must_use]
     pub fn cycles_since(start: u32) -> u32 {
         ccount().wrapping_sub(start)
     }
+
+    /// Subsistemas cuantificados para presupuestos de ciclos (ADR-024).
+    #[repr(u8)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Subsystem {
+        /// Física y máquina de estados de Mario.
+        Mario = 0,
+        /// Colisión espacial y consultas de superficie.
+        Collision = 1,
+        /// Cálculo de matriz de cámara.
+        Camera = 2,
+        /// Comportamiento de entidades y objetos.
+        Objects = 3,
+        /// Rasterización por software y binning de tiles.
+        Raster = 4,
+        /// Transferencia DMA y sincronización TE con la pantalla.
+        DMA = 5,
+    }
+
+    /// Presupuesto estricto de ciclos por subsistema (ADR-024).
+    pub struct FrameBudget {
+        /// Presupuesto de Mario (<= 8,000 ciclos).
+        pub mario: u32,
+        /// Presupuesto de colisión (<= 15,000 ciclos).
+        pub collision: u32,
+        /// Presupuesto de cámara (<= 4,000 ciclos).
+        pub camera: u32,
+        /// Presupuesto de objetos (<= 25,000 ciclos).
+        pub objects: u32,
+        /// Presupuesto del rasterizador por tile (<= 1,200,000 ciclos).
+        pub raster: u32,
+        /// Presupuesto de DMA (<= 500 ciclos).
+        pub dma: u32,
+    }
+
+    /// Contrato oficial de presupuestos de ciclos para ESP32-S3 (ADR-024).
+    pub const BUDGET_ESP32S3: FrameBudget = FrameBudget {
+        mario: 8_000,
+        collision: 15_000,
+        camera: 4_000,
+        objects: 25_000,
+        raster: 1_200_000,
+        dma: 500,
+    };
+
+    /// Contadores estáticos de ciclos medidos por subsistema en el frame activo.
+    static mut SUBSYSTEM_CYCLES: [u32; 6] = [0; 6];
+
+    /// Registra la muestra de ciclos transcurridos para un subsistema.
+    #[inline(always)]
+    pub fn record_subsystem_cycles(subsystem: Subsystem, elapsed: u32) {
+        unsafe {
+            SUBSYSTEM_CYCLES[subsystem as usize] = SUBSYSTEM_CYCLES[subsystem as usize].wrapping_add(elapsed);
+        }
+    }
+
+    /// Retorna los ciclos acumulados en el frame para un subsistema dado.
+    #[inline(always)]
+    pub fn get_subsystem_cycles(subsystem: Subsystem) -> u32 {
+        unsafe { SUBSYSTEM_CYCLES[subsystem as usize] }
+    }
+
+    /// Resetea los acumuladores de ciclos por subsistema para el nuevo frame.
+    #[inline(always)]
+    pub fn reset_subsystem_cycles() {
+        unsafe {
+            SUBSYSTEM_CYCLES = [0; 6];
+        }
+    }
+
+    /// Guard de perfilado RAII zero-overhead en no_std (ADR-024).
+    pub struct ProfileGuard {
+        /// Subsistema bajo medición.
+        pub subsystem: Subsystem,
+        /// Ciclo de inicio.
+        pub start: u32,
+    }
+
+    impl ProfileGuard {
+        /// Crea una nueva guarda de perfilado.
+        #[inline(always)]
+        #[must_use]
+        pub fn new(subsystem: Subsystem) -> Self {
+            Self {
+                subsystem,
+                start: ccount(),
+            }
+        }
+    }
+
+    impl Drop for ProfileGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            let elapsed = cycles_since(self.start);
+            record_subsystem_cycles(self.subsystem, elapsed);
+        }
+    }
+}
+
+/// Macro para perfilar un ámbito mediante RAII sin costo en release cuando no se usa (ADR-024).
+#[macro_export]
+macro_rules! profile_scope {
+    ($subsystem:expr) => {
+        let _guard = $crate::profiler::ProfileGuard::new($subsystem);
+    };
 }
 
 pub mod save_flash;

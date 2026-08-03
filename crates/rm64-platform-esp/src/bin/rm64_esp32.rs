@@ -74,10 +74,14 @@ fn main() -> ! {
     let mut last_ccount = profiler::ccount();
 
     loop {
+        profiler::reset_subsystem_cycles();
         let t0 = profiler::ccount();
 
-        // Muestrear entradas (Mando + Joystick)
-        let _input = poll_esp_input(0, 2048, 2048);
+        {
+            let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
+            // Muestrear entradas (Mando + Joystick)
+            let _input = poll_esp_input(0, 2048, 2048);
+        }
 
         // Medición de rendimiento CCOUNT
         let t1 = profiler::ccount();
@@ -85,11 +89,15 @@ fn main() -> ! {
 
         frame_count = frame_count.wrapping_add(1);
         if frame_count % 300 == 0 {
+            let mario_c = profiler::get_subsystem_cycles(profiler::Subsystem::Mario);
+            let objects_c = profiler::get_subsystem_cycles(profiler::Subsystem::Objects);
             let _ = writeln!(
                 uart0,
-                "[FRAME {}] Core 0 Physics & Binning: {} cycles | Total delta: {} cycles",
+                "[FRAME {}] Total Core 0: {} cycles | Objects: {} c | Mario: {} c | Delta: {} c",
                 frame_count,
                 elapsed,
+                objects_c,
+                mario_c,
                 profiler::cycles_since(last_ccount)
             );
             last_ccount = t1;
