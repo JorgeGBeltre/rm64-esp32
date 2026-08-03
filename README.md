@@ -97,7 +97,7 @@ The canonical milestone roadmap spans from **M0 to M14** (Phase 1: Graphics engi
 | **M8** | Playable Mario on ESP32 | Pending | Fixed 30 Hz timestep, dual-core pipeline with SPSC queue, bit-exact UART verification. |
 | **M9** | PIE SIMD Optimization | Pending | Inner loop spans in `asm!`, horizontal SIMD unpack, LOD/frustum tuning. |
 | **M10** | Core Engine Release | Pending | Documentation, hardware schematics, playable MVP engine release. |
-| **M11** | Behavior Compiler & Camera | Pending | Build-time static behavior compiler, Lakitu & fixed camera partitioning (`docs/CAMERA-PARTITION.md`). |
+| **M11** | Behavior Compiler & Camera | Pending | Build-time static behavior compiler, Lakitu & fixed camera partitioning. |
 | **M12** | Menus, HUD & NVS Save | Pending | Star HUD, pause/file selection menus, NVS flash save state connector. |
 | **M13** | 15 Courses & 120 Stars | Pending | Zero-copy XIP asset extraction & PSRAM texture atlas management for all 15 levels. |
 | **M14** | I2S Audio & Full Release | Pending | `no_std` audio synthesizer over I2S DMA, full 120-star release v1.0. |
@@ -133,7 +133,7 @@ Milestone M0 is **100% Complete**. All infrastructure deliverables, dependency c
 │   ├── Complete Mario action state machine (Airborne, Moving, Stationary, Water, Sliding, Knockback, Death, Holding, Jumps).
 │   ├── Spatial triangle collision engine (Floor, Wall, Ceiling, Water bounds, Cell partitioning).
 │   ├── Object behavior & entity system (Goombas, Coins, Star, Collectibles, Random generator).
-│   ├── Camera system (Lakitu radial & Fixed modes, partitioned per docs/CAMERA-PARTITION.md).
+│   ├── Camera system (Lakitu radial & Fixed modes, partitioned structurally).
 │   ├── Level loading & Warp transition engine.
 │   └── Save state manager & HUD overlay state.
 ├── Sort-middle software tile rasterizer in `rm64-render` (80×40 tiles, 16-bit Z-buffer, binning).
@@ -464,7 +464,9 @@ All structural decisions are formally recorded in the system architecture:
 | **ADR-019** | Frozen Scope (MVP) | MVP frozen to Bob-omb Battlefield, 1 Star, playable Mario, no menus/music. |
 | **ADR-020** | `libm` Exclusive to `sqrtf` | Permits only `libm::sqrtf` under soft-floats to ensure IEEE 754 bit-exactness. |
 | **ADR-021** | `DrawList` Location in Assets | Places `DrawList` inside `rm64-assets` as a shared vocabulary contract. |
-| **ADR-022** | Camera Module Partitioning | Structurally isolates Lakitu radial and Fixed camera modes (`docs/CAMERA-PARTITION.md`). |
+| **ADR-022** | Camera Module Partitioning | Structurally isolates Lakitu radial and Fixed camera modes. |
+| **ADR-023** | Behavior Script Compiler | Transpiles N64 behavior scripts to static Rust code at build time (`tools/asset-extract`). |
+| **ADR-024** | Reference vs Acceleration & Cycle Budgets | Enforces strict Reference/Acceleration separation, cycle budgets, typed profiling, and performance golden traces. |
 
 ---
 
