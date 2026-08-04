@@ -990,7 +990,6 @@ mod tests {
             "el borde es estricto"
         );
     }
-    use super::*;
 
     fn cmd() -> DrawCmd {
         DrawCmd {
