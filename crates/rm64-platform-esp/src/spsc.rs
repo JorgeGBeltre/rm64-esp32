@@ -45,7 +45,6 @@ impl DualCoreFrameQueue {
         }
     }
 
-
     /// (Core 0) Obtiene un puntero mutable al buffer de escritura del frame actual.
     #[inline]
     #[allow(clippy::mut_from_ref)] // Mutabilidad interior por UnsafeCell para la cola SPSC lock-free (ADR-017)
@@ -91,5 +90,3 @@ impl DualCoreFrameQueue {
         self.read_index.load(Ordering::Relaxed)
     }
 }
-
-

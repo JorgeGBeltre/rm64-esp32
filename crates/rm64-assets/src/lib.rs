@@ -595,7 +595,10 @@ impl<'a> AssetArchive<'a> {
     /// Devuelve el slice del atlas de texturas directamente desde el blob en Flash/mmap (zero-copy).
     #[must_use]
     pub fn textures(&self) -> Option<&'a [u8]> {
-        self.seccion(self.header.textures_offset, self.header.textures_size as usize)
+        self.seccion(
+            self.header.textures_offset,
+            self.header.textures_size as usize,
+        )
     }
 
     /// Un trozo del blob, comprobando que cabe.
@@ -651,7 +654,6 @@ impl<'a> TextureAtlas<'a> {
         u16::from_le_bytes([b0, b1])
     }
 }
-
 
 /// Capa de render, que determina el orden de dibujo.
 ///
@@ -841,7 +843,6 @@ impl DrawList {
     /// Lista vacía.
     #[must_use]
     pub const fn new() -> Self {
-
         Self {
             cmds: [DrawCmd {
                 transform: [[0.0f32; 4]; 4],
@@ -917,7 +918,6 @@ mod tests {
         assert_eq!(atlas.sample_rgb565(0, 2, 2, 0.0, 1.0), 0x001F);
         assert_eq!(atlas.sample_rgb565(0, 2, 2, 1.0, 1.0), 0xFFFF);
     }
-
 
     /// **Las cajas de agua se extraen y responden.**
     #[test]
@@ -1503,6 +1503,3 @@ pub mod warps {
             })
     }
 }
-
-
-

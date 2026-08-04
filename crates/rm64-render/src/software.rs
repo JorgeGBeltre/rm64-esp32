@@ -78,7 +78,6 @@ pub struct SoftwareRenderer {
     stats: FrameStats,
 }
 
-
 /// Lo que costó el frame, en unidades que se pueden comparar entre versiones.
 ///
 /// # Por qué se cuenta esto y no solo el tiempo
@@ -95,7 +94,6 @@ pub struct FrameStats {
     pub culled_backface: usize,
     /// Triángulos descartados por quedar fuera de la pantalla (Frustum Culling 2D).
     pub culled_frustum: usize,
-
 
     /// Triángulos descartados por quedar detrás del plano cercano.
     pub clipped_near: usize,
@@ -144,7 +142,6 @@ impl FrameStats {
             worst_tile_covered: 0,
         }
     }
-
 
     /// Sobredibujado: píxeles cubiertos por cada píxel que se queda en pantalla.
     ///
@@ -196,7 +193,6 @@ impl SoftwareRenderer {
             layer: rm64_assets::Layer::Opaque as u8,
         };
 
-
         Self {
             tile_buffer: TileBuffer::const_new(),
             binning: TileBinning::const_new(),
@@ -231,8 +227,6 @@ impl SoftwareRenderer {
     pub fn set_early_z(&mut self, enable: bool) {
         self.enable_early_z = enable;
     }
-
-
 
     /// Establece el color de fondo para limpiar los tiles.
     pub fn set_clear_color(&mut self, color: u16) {
@@ -346,7 +340,6 @@ impl SoftwareRenderer {
                 }
             }
 
-
             self.push_triangle(ScreenTriangle {
                 v0: [p0.x, p0.y, p0.z],
                 v1: [p1.x, p1.y, p1.z],
@@ -358,8 +351,6 @@ impl SoftwareRenderer {
                 alpha,
                 layer: layer as u8,
             });
-
-
         }
     }
 
@@ -554,7 +545,6 @@ impl SoftwareRenderer {
         if !self.binning.add_triangle(idx, &tri) {
             self.stats.culled_frustum += 1;
         }
-
     }
 
     /// Rasteriza un tile individual de 80×40 píxeles.
@@ -587,9 +577,6 @@ impl SoftwareRenderer {
             self.tile_buffer.enable_early_z = self.enable_early_z;
             self.stats.tiles_touched += 1;
         }
-
-
-
 
         // **Dos pasadas: primero lo que escribe profundidad, después lo que mezcla.**
         //

@@ -67,17 +67,16 @@ impl TileBuffer {
     /// Comprueba si un triángulo con profundidad mínima `z_min` queda totalmente ocluido (Early-Z).
     #[inline]
     pub fn should_cull_early_z(&self, z_min: u16) -> bool {
-        self.enable_early_z && (self.opaque_pixels as usize) >= (TILE_WIDTH * TILE_HEIGHT) && z_min > self.max_depth
+        self.enable_early_z
+            && (self.opaque_pixels as usize) >= (TILE_WIDTH * TILE_HEIGHT)
+            && z_min > self.max_depth
     }
-
-
 
     /// Limpia el buffer de color a un color de fondo y resetea el Z-buffer a `u16::MAX`.
     pub fn clear(&mut self, clear_color: u16) {
         self.clear_color(clear_color);
         self.clear_depth();
     }
-
 
     /// Escribe un píxel si pasa el test de Z-buffer (menor profundidad = más cercano).
     #[inline]
@@ -108,7 +107,6 @@ impl TileBuffer {
         }
     }
 
-
     /// Escribe un píxel por coordenadas 2D si pasa el test de Z-buffer.
     #[inline]
     pub fn draw_pixel_contado(&mut self, x: usize, y: usize, z: u16, pixel_color: u16) -> bool {
@@ -138,7 +136,6 @@ impl TileBuffer {
     /// Mezcla un píxel translúcido por coordenadas 2D.
     #[inline]
     pub fn blend_pixel_contado(
-
         &mut self,
         x: usize,
         y: usize,
@@ -152,7 +149,6 @@ impl TileBuffer {
             false
         }
     }
-
 }
 
 /// Mezcla dos colores RGB565: `src·a + dst·(1-a)`, canal a canal.

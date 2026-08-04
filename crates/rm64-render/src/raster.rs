@@ -131,7 +131,6 @@ pub fn rasterize_atlas(
     tile_y: usize,
     atlas: Option<&rm64_assets::TextureAtlas>,
 ) -> RasterStats {
-
     // Si este triángulo se mezcla en vez de escribir. Ver `TileBuffer::blend_pixel_contado`.
     let mezcla = rm64_assets::Layer::COUNT > 0 && capa_mezcla(tri.layer);
 
@@ -144,7 +143,6 @@ pub fn rasterize_atlas(
     let (mut x1, mut y1, mut z1) = (tri.v1[0] - ox, tri.v1[1] - oy, tri.v1[2]);
     let (mut x2, mut y2, mut z2) = (tri.v2[0] - ox, tri.v2[1] - oy, tri.v2[2]);
     let (mut _uv0, mut _uv1, mut _uv2) = (tri.uv0, tri.uv1, tri.uv2);
-
 
     let mut area = edge(x0, y0, x1, y1, x2, y2);
 
@@ -167,7 +165,6 @@ pub fn rasterize_atlas(
         area = -area;
     }
 
-
     // Caja envolvente, acotada al tile. `max(0)` antes del cast: un `f32` negativo convertido a
     // `usize` satura a cero en Rust, pero escribirlo aquí deja claro que es intencional.
     let min_x = x0.min(x1).min(x2).max(0.0) as usize;
@@ -187,7 +184,6 @@ pub fn rasterize_atlas(
     if tile.should_cull_early_z(min_z_u16) {
         return RasterStats::default();
     }
-
 
     // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
     // bucle interior en tres sumas.
@@ -276,7 +272,7 @@ pub fn rasterize_atlas(
                 w01 += a01;
             }
 
-            let mut pixel_idx = y * TILE_WIDTH + min_x + lo;
+            let row_offset = y * TILE_WIDTH;
             covered += (hi - lo) as u32;
 
             let (mut uz, mut vz, mut iz) = if tiene_uv {
@@ -289,7 +285,8 @@ pub fn rasterize_atlas(
                 (0.0, 0.0, 0.0)
             };
 
-            for _ in (min_x + lo)..(min_x + hi) {
+            for px in (min_x + lo)..(min_x + hi) {
+                let pixel_idx = row_offset + px;
                 let z = w12 * za + w20 * zb + w01 * zc;
                 let d = a_profundidad(z);
 
@@ -320,20 +317,13 @@ pub fn rasterize_atlas(
                 w12 += a12;
                 w20 += a20;
                 w01 += a01;
-                pixel_idx += 1;
             }
         }
-
-
-
 
         w12_fila += b12;
         w20_fila += b20;
         w01_fila += b01;
     }
-
-
-
 
     RasterStats {
         covered: covered as usize,
@@ -553,8 +543,6 @@ mod tests {
         let stats = rasterize_atlas(&mut tile, &tri, 0, 0, Some(&atlas));
         assert!(stats.written > 0);
     }
-
-
 
     /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**
 

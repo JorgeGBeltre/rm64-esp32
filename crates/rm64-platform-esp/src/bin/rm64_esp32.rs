@@ -16,7 +16,6 @@ use esp_hal::main;
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::uart::{Config as UartConfig, Uart};
 
-
 use rm64_platform_esp::input::poll_esp_input;
 use rm64_platform_esp::profiler;
 use rm64_platform_esp::DualCoreFrameQueue;
@@ -37,7 +36,6 @@ static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
 /// Driver de pantalla ST7796S global.
 static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDriver<'static>> = None;
 
-
 /// Cola SPSC lock-free para intercambio de DrawList entre cores (ADR-017).
 static FRAME_QUEUE: DualCoreFrameQueue = DualCoreFrameQueue::new();
 
@@ -54,9 +52,9 @@ static CORE1_CULLED_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::At
 /// Registro atómico de triángulos descartados por Frustum Culling 2D en Core 1.
 static CORE1_FRUSTUM_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Registro atómico del peor tile (ciclos y su índice) en Core 1.
-static CORE1_WORST_TILE_CYCLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static CORE1_WORST_TILE_CYCLES: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 static CORE1_WORST_TILE_IDX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-
 
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
 fn app_core_main() {
@@ -64,7 +62,6 @@ fn app_core_main() {
         if FRAME_QUEUE.has_new_frame() {
             let t0 = profiler::ccount();
             let cmd_list = FRAME_QUEUE.consume_frame();
-
 
             let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
             let lcd_ref = unsafe { &mut *core::ptr::addr_of_mut!(LCD_DRIVER) };
@@ -89,7 +86,6 @@ fn app_core_main() {
                     escena.geometria(render_ref, frame_num as usize);
                 }
 
-
                 let mut worst_c = 0u32;
                 let mut worst_idx = 0u8;
 
@@ -104,7 +100,6 @@ fn app_core_main() {
                         worst_idx = tile_idx as u8;
                     }
                 }
-
 
                 let elapsed = profiler::cycles_since(t0);
                 let stats = render_ref.stats();
@@ -125,10 +120,6 @@ fn app_core_main() {
     }
 }
 
-
-
-
-
 #[main]
 fn main() -> ! {
     // 1. Inicialización del chip a la frecuencia máxima (240 MHz) (ADR-018)
@@ -137,7 +128,10 @@ fn main() -> ! {
 
     // 2. Inicialización de UART para trazado de ciclos
     let mut uart0 = Uart::new(peripherals.UART0, UartConfig::default()).unwrap();
-    let _ = writeln!(uart0, "\r\n=== RM64 ESP32-S3 Bare-Metal Runtime (Dual-Core ADR-017) ===");
+    let _ = writeln!(
+        uart0,
+        "\r\n=== RM64 ESP32-S3 Bare-Metal Runtime (Dual-Core ADR-017) ==="
+    );
     let _ = writeln!(uart0, "CPU Clock: 240 MHz | RAM: 512 KB Internal SRAM");
 
     // 3. Inicialización del Driver LCD ST7796S
@@ -145,25 +139,76 @@ fn main() -> ! {
     let mut delay = esp_hal::delay::Delay::new();
 
     let data_pins = [
-        esp_hal::gpio::Output::new(peripherals.GPIO4, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
-        esp_hal::gpio::Output::new(peripherals.GPIO5, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
-        esp_hal::gpio::Output::new(peripherals.GPIO6, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
-        esp_hal::gpio::Output::new(peripherals.GPIO7, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
-        esp_hal::gpio::Output::new(peripherals.GPIO15, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
-        esp_hal::gpio::Output::new(peripherals.GPIO16, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
-        esp_hal::gpio::Output::new(peripherals.GPIO17, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
-        esp_hal::gpio::Output::new(peripherals.GPIO18, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+        esp_hal::gpio::Output::new(
+            peripherals.GPIO4,
+            esp_hal::gpio::Level::Low,
+            esp_hal::gpio::OutputConfig::default(),
+        ),
+        esp_hal::gpio::Output::new(
+            peripherals.GPIO5,
+            esp_hal::gpio::Level::Low,
+            esp_hal::gpio::OutputConfig::default(),
+        ),
+        esp_hal::gpio::Output::new(
+            peripherals.GPIO6,
+            esp_hal::gpio::Level::Low,
+            esp_hal::gpio::OutputConfig::default(),
+        ),
+        esp_hal::gpio::Output::new(
+            peripherals.GPIO7,
+            esp_hal::gpio::Level::Low,
+            esp_hal::gpio::OutputConfig::default(),
+        ),
+        esp_hal::gpio::Output::new(
+            peripherals.GPIO15,
+            esp_hal::gpio::Level::Low,
+            esp_hal::gpio::OutputConfig::default(),
+        ),
+        esp_hal::gpio::Output::new(
+            peripherals.GPIO16,
+            esp_hal::gpio::Level::Low,
+            esp_hal::gpio::OutputConfig::default(),
+        ),
+        esp_hal::gpio::Output::new(
+            peripherals.GPIO17,
+            esp_hal::gpio::Level::Low,
+            esp_hal::gpio::OutputConfig::default(),
+        ),
+        esp_hal::gpio::Output::new(
+            peripherals.GPIO18,
+            esp_hal::gpio::Level::Low,
+            esp_hal::gpio::OutputConfig::default(),
+        ),
     ];
 
-    let cs = esp_hal::gpio::Output::new(peripherals.GPIO9, esp_hal::gpio::Level::High, esp_hal::gpio::OutputConfig::default());
-    let dc = esp_hal::gpio::Output::new(peripherals.GPIO10, esp_hal::gpio::Level::High, esp_hal::gpio::OutputConfig::default());
-    let wr = esp_hal::gpio::Output::new(peripherals.GPIO11, esp_hal::gpio::Level::High, esp_hal::gpio::OutputConfig::default());
-    let rst = esp_hal::gpio::Output::new(peripherals.GPIO12, esp_hal::gpio::Level::High, esp_hal::gpio::OutputConfig::default());
-    let bl = esp_hal::gpio::Output::new(peripherals.GPIO14, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default());
-
-    let mut lcd_driver = rm64_platform_esp::display::St7796sDriver::new(
-        data_pins, cs, dc, wr, rst, bl
+    let cs = esp_hal::gpio::Output::new(
+        peripherals.GPIO9,
+        esp_hal::gpio::Level::High,
+        esp_hal::gpio::OutputConfig::default(),
     );
+    let dc = esp_hal::gpio::Output::new(
+        peripherals.GPIO10,
+        esp_hal::gpio::Level::High,
+        esp_hal::gpio::OutputConfig::default(),
+    );
+    let wr = esp_hal::gpio::Output::new(
+        peripherals.GPIO11,
+        esp_hal::gpio::Level::High,
+        esp_hal::gpio::OutputConfig::default(),
+    );
+    let rst = esp_hal::gpio::Output::new(
+        peripherals.GPIO12,
+        esp_hal::gpio::Level::High,
+        esp_hal::gpio::OutputConfig::default(),
+    );
+    let bl = esp_hal::gpio::Output::new(
+        peripherals.GPIO14,
+        esp_hal::gpio::Level::Low,
+        esp_hal::gpio::OutputConfig::default(),
+    );
+
+    let mut lcd_driver =
+        rm64_platform_esp::display::St7796sDriver::new(data_pins, cs, dc, wr, rst, bl);
 
     lcd_driver.init(&mut delay);
     let _ = writeln!(uart0, "ST7796S LCD inicializado correctamente.");
@@ -175,7 +220,6 @@ fn main() -> ! {
 
     let _ = writeln!(uart0, "Poniendo en marcha tubería Dual-Core (Fase 2A)...");
 
-
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
     let app_stack: &'static mut Stack<APP_CORE_STACK_SIZE> =
         unsafe { &mut *core::ptr::addr_of_mut!(APP_CORE_STACK) };
@@ -184,7 +228,10 @@ fn main() -> ! {
 
     if let Ok(guard) = cpu_control.start_app_core(app_stack, app_core_main) {
         core::mem::forget(guard);
-        let _ = writeln!(uart0, "Core 1 (AppCpu / Rasterizador) iniciado correctamente.");
+        let _ = writeln!(
+            uart0,
+            "Core 1 (AppCpu / Rasterizador) iniciado correctamente."
+        );
     }
 
     // 5. Bucle principal de Core 0 (ProCpu): Entrada, Físicas, Lógica de Juego y Publicación SPSC
@@ -252,14 +299,10 @@ fn main() -> ! {
                 profiler::cycles_since(last_ccount)
             );
 
-
             last_ccount = t1;
         }
-
     }
 }
-
-
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {

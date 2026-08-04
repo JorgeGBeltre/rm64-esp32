@@ -310,5 +310,3 @@ impl<'a> St7796sDriver<'a> {
         }
     }
 }
-
-

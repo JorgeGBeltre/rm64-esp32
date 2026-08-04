@@ -31,7 +31,14 @@ pub struct ScreenTriangle {
 impl ScreenTriangle {
     /// Crea un nuevo triángulo de pantalla con coordenadas UV en cero por defecto.
     #[must_use]
-    pub fn nuevo(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], color: u16, alpha: u8, layer: u8) -> Self {
+    pub fn nuevo(
+        v0: [f32; 3],
+        v1: [f32; 3],
+        v2: [f32; 3],
+        color: u16,
+        alpha: u8,
+        layer: u8,
+    ) -> Self {
         Self {
             v0,
             v1,
@@ -50,8 +57,6 @@ const _: () = assert!(
     core::mem::size_of::<ScreenTriangle>() == 52,
     "el presupuesto de `MAX_VISIBLE_TRIS` asume 52 bytes por triángulo con UVs"
 );
-
-
 
 /// Contenedor de listas de binning para los 12 tiles (6 KB en SRAM interna).
 pub struct TileBinning {
@@ -92,13 +97,10 @@ impl TileBinning {
         let min_y = tri.v0[1].min(tri.v1[1]).min(tri.v2[1]);
         let max_y = tri.v0[1].max(tri.v1[1]).max(tri.v2[1]);
 
-
-
         // Culling básico fuera de pantalla
         if max_x < 0.0 || min_x >= WIDTH as f32 || max_y < 0.0 || min_y >= HEIGHT as f32 {
             return false;
         }
-
 
         let tile_min_x = ((min_x.max(0.0) as usize) / TILE_WIDTH).min(2);
         let tile_max_x = ((max_x.max(0.0) as usize) / TILE_WIDTH).min(2);
@@ -117,7 +119,6 @@ impl TileBinning {
         }
         true
     }
-
 
     /// Obtiene la lista de índices de triángulos asignados a un tile concreto.
     #[must_use]
@@ -170,7 +171,6 @@ mod tests {
             255,
             rm64_assets::Layer::Opaque as u8,
         );
-
 
         binning.add_triangle(0, &tri);
 
