@@ -51,6 +51,10 @@ pub struct SoftwareRenderer {
     view: Mat4,
     /// Ver [`SoftwareRenderer::view`].
     projection: Mat4,
+    /// Orden de dibujo del frame, de delante hacia atrás. Ver `orden_de_dibujo`.
+    orden: [u16; DrawList::CAPACITY],
+    /// Profundidad de cámara de cada orden, la clave del ordenado.
+    claves: [f32; DrawList::CAPACITY],
     /// Si el frame trae algún triángulo que haya que mezclar.
     ///
     /// Sin esto, la segunda pasada de [`SoftwareRenderer::render_tile_contado`] recorre el bin
@@ -188,6 +192,8 @@ impl SoftwareRenderer {
             view_projection: Mat4::IDENTITY,
             view: Mat4::IDENTITY,
             projection: Mat4::IDENTITY,
+            orden: [0; DrawList::CAPACITY],
+            claves: [0.0; DrawList::CAPACITY],
             hay_translucido: false,
             assets: None,
             stats: FrameStats::new(),
@@ -368,6 +374,69 @@ impl SoftwareRenderer {
         }
     }
 
+    /// En qué orden dibujar las órdenes del frame, de delante hacia atrás.
+    ///
+    /// # Qué ahorra esto y qué NO ahorra
+    ///
+    /// Dibujando lo cercano primero, el Z-buffer ya está poblado cuando llega lo lejano y sus
+    /// píxeles fallan el test. **Pero el píxel ya se ha rasterizado**: se ha interpolado su Z, se
+    /// ha convertido a entero y se ha comparado. Lo único que se ahorra es la escritura de color
+    /// y de profundidad.
+    ///
+    /// O sea que esto baja `written`, no `covered`, y el sobredibujado medido —2,43× en la escena
+    /// del bench— es el cociente de los dos. Para bajar `covered` haría falta rechazar antes de
+    /// rasterizar: un Z jerárquico por tile, o una pasada previa de profundidad. Eso es otro
+    /// trabajo y esto no lo sustituye.
+    ///
+    /// # Sólo lo opaco se ordena
+    ///
+    /// Las capas translúcidas se mezclan con lo que ya hay detrás, así que su orden **es** el
+    /// resultado: reordenarlas cambia la imagen. Se dejan al final y en el orden en que vinieron,
+    /// que es lo que hace la referencia recorriendo sus ocho capas.
+    ///
+    /// # Sin asignar
+    ///
+    /// El orden vive en un array fijo del renderizador y `sort_unstable_by` ordena en el sitio
+    /// (ADR-012). La clave es la profundidad en espacio de cámara del origen del modelo: una
+    /// transformación por orden de dibujo, no por vértice.
+    fn orden_de_dibujo(&mut self, list: &DrawList) -> usize {
+        let n = list.cmds().len().min(DrawList::CAPACITY);
+
+        for (i, cmd) in list.cmds().iter().take(n).enumerate() {
+            let m = &cmd.transform;
+            let v = &self.view.0;
+
+            // Z en espacio de cámara del origen del modelo. Sólo la tercera columna: las otras
+            // dos no deciden quién está delante.
+            let z = m[3][0] * v[0][2] + m[3][1] * v[1][2] + m[3][2] * v[2][2] + v[3][2];
+
+            self.claves[i] = z;
+            self.orden[i] = i as u16;
+        }
+
+        // Lo opaco primero y por profundidad; lo translúcido después y sin tocar su orden.
+        let claves = &self.claves;
+        let opaco = |i: u16| !raster::capa_mezcla(list.cmds()[i as usize].layer as u8);
+
+        self.orden[..n].sort_unstable_by(|&a, &b| {
+            match (opaco(a), opaco(b)) {
+                (true, false) => core::cmp::Ordering::Less,
+                (false, true) => core::cmp::Ordering::Greater,
+                // Entre translúcidos se conserva el orden de llegada.
+                (false, false) => a.cmp(&b),
+                (true, true) => {
+                    // Menor Z de cámara es más cerca. `total_cmp` porque un `NaN` en la clave
+                    // —una transformada degenerada— dejaría el orden indefinido con `partial_cmp`.
+                    claves[a as usize]
+                        .total_cmp(&claves[b as usize])
+                        .then(a.cmp(&b))
+                }
+            }
+        });
+
+        n
+    }
+
     /// La cadena completa de una malla que mira siempre a la cámara.
     ///
     /// # Qué se conserva de la transformada original y qué no
@@ -541,7 +610,14 @@ impl Renderer for SoftwareRenderer {
             return;
         };
 
-        for cmd in list.cmds() {
+        // Devuelve cuántas y las deja en `self.orden`: un slice prestado de `self` impediría
+        // tocar `self.stats` dentro del bucle.
+        let n = self.orden_de_dibujo(list);
+
+        for k in 0..n {
+            let Some(cmd) = list.cmds().get(self.orden[k] as usize) else {
+                continue;
+            };
             let Some((verts, indices)) = archive.mesh(cmd.mesh) else {
                 // Una referencia rota es un dato malo, no un fallo del renderizador: se cuenta
                 // y se sigue dibujando el resto del frame.
