@@ -88,6 +88,7 @@ fn main() -> ! {
         let elapsed = profiler::cycles_since(t0);
 
         frame_count = frame_count.wrapping_add(1);
+        #[allow(clippy::manual_is_multiple_of)]
         if frame_count % 300 == 0 {
             let mario_c = profiler::get_subsystem_cycles(profiler::Subsystem::Mario);
             let objects_c = profiler::get_subsystem_cycles(profiler::Subsystem::Objects);
