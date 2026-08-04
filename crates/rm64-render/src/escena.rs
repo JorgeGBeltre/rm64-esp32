@@ -235,4 +235,61 @@ mod tests {
             "cubiertos incluye a los escritos"
         );
     }
+
+    /// **La imagen del bench, los doce tiles y los trescientos frames, en un número.**
+    ///
+    /// # Por qué la puerta anterior no bastaba
+    ///
+    /// Había un test de huella en `raster.rs`, pero cubría **un tile con cuatro triángulos**. La
+    /// escena del bench son 72 triángulos sobre doce tiles y trescientos frames girando. Un
+    /// cambio pasó ese test y aun así movió la imagen en la placa: se descubrió porque el
+    /// checksum del bench cambió, no porque ninguna prueba lo dijera.
+    ///
+    /// Esto es la puerta ancha. Reproduce **exactamente** lo que hace `bench_placa`: la misma
+    /// escena, los mismos frames descartados, los doce tiles por frame, y el mismo
+    /// `checksum_tile()` acumulado con XOR. Así el número de aquí y el que imprime la placa
+    /// hablan del mismo objeto, y una diferencia se puede bisecar en el PC sin flashear.
+    ///
+    /// # Qué hacer si falla
+    ///
+    /// **No actualizar la constante sin entender por qué.** Este rasterizador tiene libertad de
+    /// diseño —no hay RDP que replicar bit a bit—, así que una imagen distinta puede ser
+    /// legítima; pero tiene que ser una decisión, no un efecto lateral. Si el cambio es
+    /// deliberado, se apunta aquí el motivo junto al número nuevo.
+    #[test]
+    fn la_imagen_del_bench_no_cambia() {
+        // Los mismos que `bench_placa`: `Escena::muro("muro_denso", 4, 3, 3)`, 30 descartados.
+        const DESCARTADOS: usize = 30;
+
+        let e = Escena::muro("muro_denso", 4, 3, 3);
+        let mut r = SoftwareRenderer::new();
+
+        let mut checksum = 0_u32;
+        let mut cubiertos = 0_usize;
+        let mut escritos = 0_usize;
+
+        for i in 0..FRAMES_POR_VUELTA {
+            e.geometria(&mut r, DESCARTADOS + i);
+            for tile in 0..crate::geometry::TILE_COUNT {
+                r.render_tile(tile);
+            }
+            // Igual que el bench: se acumula el del último tile renderizado.
+            checksum ^= r.checksum_tile();
+
+            let s = r.stats();
+            cubiertos += s.pixels_covered;
+            escritos += s.pixels;
+        }
+
+        // El trabajo, que es lo que el bench compara contra el anfitrión frame a frame.
+        assert_eq!(
+            cubiertos, 16_577_251,
+            "píxeles cubiertos en la vuelta entera"
+        );
+        assert_eq!(escritos, 9_564_043, "píxeles escritos en la vuelta entera");
+        assert_eq!(
+            checksum, 1_167_958_893,
+            "huella de la imagen del bench: es el MISMO numero que imprime bench_placa"
+        );
+    }
 }

@@ -218,13 +218,28 @@ pub fn rasterize(
         recorta(&mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho);
 
         if lo < hi {
-            // Las tres aristas en el primer píxel del span. La Z se deja **exactamente** como
-            // estaba —tres multiplicaciones desde las baricéntricas— porque cambiarla a un paso
-            // incremental ya se midió y salió peor: encadena la latencia de la FPU.
-            let salto = lo as f32;
-            let mut w12 = w12_fila + a12 * salto;
-            let mut w20 = w20_fila + a20 * salto;
-            let mut w01 = w01_fila + a01 * salto;
+            // **Al primer píxel del span se llega SUMANDO, no multiplicando.**
+            //
+            // `w_fila + a * lo` parece lo mismo que sumar `a` un total de `lo` veces, y en
+            // aritmética real lo es. En `f32` no: la suma repetida acumula redondeos y el
+            // producto no, así que las dos rutas llegan con bits distintos en la última posición.
+            //
+            // No es teórico. La primera versión de este bucle usaba el producto y la placa
+            // devolvió un checksum de color distinto **con el mismo número de píxeles cubiertos y
+            // escritos**: los mismos píxeles, una z distinta en el último bit, y algún test de
+            // profundidad resuelto al revés donde dos triángulos casi coinciden.
+            //
+            // El bucle de rechazo cuesta `lo` sumas por línea, que son las mismas que hacía el
+            // rasterizador de caja envolvente en esos píxeles — menos el test de dentro/fuera y
+            // menos la escritura. Sigue ganando y además da la imagen exacta.
+            let mut w12 = w12_fila;
+            let mut w20 = w20_fila;
+            let mut w01 = w01_fila;
+            for _ in 0..lo {
+                w12 += a12;
+                w20 += a20;
+                w01 += a01;
+            }
 
             covered += (hi - lo) as u32;
 
@@ -272,15 +287,31 @@ fn si_no_cero(a: f32) -> f32 {
     }
 }
 
-/// El entero más grande que no supera a `t`, para `t` ya acotado al rango del span.
+/// El entero más grande que no supera a `t`.
 ///
-/// El cast de `f32` a `i32` trunca hacia cero, que para negativos no es lo mismo que redondear
-/// hacia abajo. Se corrige explícitamente en vez de tirar de `libm`: son dos instrucciones y
-/// evita una dependencia en el crate del rasterizador.
+/// # Se acota antes de convertir, y no es defensivo: pasa
+///
+/// `t` sale de dividir por el incremento de una arista, y una arista casi horizontal da un
+/// incremento diminuto y un cociente enorme. El cast de `f32` a `i32` **satura** en Rust, así que
+/// `t` gigante llega como `i32::MIN` o `i32::MAX` — y el `-1` de la corrección desbordaba.
+///
+/// En `debug` eso es un pánico y en `release` una vuelta silenciosa, que es peor: da un span
+/// disparatado sin avisar. La primera ejecución de la puerta ancha lo encontró.
+///
+/// Acotar al ancho de un tile no pierde nada: el span vive en `[0, 80)` y cualquier valor fuera
+/// de ahí ya está saturado para lo que decide.
+///
+/// El cast trunca hacia cero, que para negativos no es redondear hacia abajo; se corrige a mano
+/// en vez de tirar de `libm`, que este crate no necesita para nada más.
 #[inline]
 fn suelo(t: f32) -> i32 {
-    let n = t as i32;
-    if (n as f32) > t {
+    // Margen de sobra sobre el ancho del tile, y lejos de los extremos de `i32`.
+    const TOPE: f32 = 1_000_000.0;
+
+    let acotado = t.clamp(-TOPE, TOPE);
+
+    let n = acotado as i32;
+    if (n as f32) > acotado {
         n - 1
     } else {
         n
