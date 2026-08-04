@@ -159,9 +159,7 @@ impl<'a> St7796sDriver<'a> {
             if !data.is_empty() {
                 self.send_data_bytes(data);
             }
-            if command == cmd::SWRESET {
-                delay.delay_millis(120);
-            } else if command == cmd::SLPOUT {
+            if command == cmd::SWRESET || command == cmd::SLPOUT {
                 delay.delay_millis(120);
             }
         }
