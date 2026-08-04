@@ -214,7 +214,6 @@ pub fn rasterize(
 
     let ancho = max_x - min_x;
 
-
     for y in min_y..max_y {
         // **El span se resuelve, no se busca píxel a píxel.**
         let (mut lo, mut hi) = (0usize, ancho);
@@ -254,15 +253,14 @@ pub fn rasterize(
                 w01 += a01;
                 pixel_idx += 1;
             }
-
         }
-
 
 
         w12_fila += b12;
         w20_fila += b20;
         w01_fila += b01;
     }
+
 
 
 
