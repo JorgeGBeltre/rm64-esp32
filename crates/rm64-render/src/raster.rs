@@ -240,15 +240,43 @@ pub fn rasterize(
             let mut pixel_idx = y * TILE_WIDTH + min_x + lo;
             covered += (hi - lo) as u32;
 
+            let tiene_uv = tri.uv0 != [0, 0] || tri.uv1 != [0, 0] || tri.uv2 != [0, 0];
+            let inv_z0 = if z0 != 0.0 { 1.0 / z0 } else { 1.0 };
+            let inv_z1 = if z1 != 0.0 { 1.0 / z1 } else { 1.0 };
+            let inv_z2 = if z2 != 0.0 { 1.0 / z2 } else { 1.0 };
+
+            let uz0 = (tri.uv0[0] as f32) * inv_z0 * inv_area;
+            let uz1 = (tri.uv1[0] as f32) * inv_z1 * inv_area;
+            let uz2 = (tri.uv2[0] as f32) * inv_z2 * inv_area;
+
+            let vz0 = (tri.uv0[1] as f32) * inv_z0 * inv_area;
+            let vz1 = (tri.uv1[1] as f32) * inv_z1 * inv_area;
+            let vz2 = (tri.uv2[1] as f32) * inv_z2 * inv_area;
+
+            let iz0 = inv_z0 * inv_area;
+            let iz1 = inv_z1 * inv_area;
+            let iz2 = inv_z2 * inv_area;
+
             for _ in (min_x + lo)..(min_x + hi) {
                 let z = w12 * za + w20 * zb + w01 * zc;
                 let d = a_profundidad(z);
 
+                let color_pixel = if tiene_uv {
+                    let iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
+                    let z_recip = if iz != 0.0 { 1.0 / iz } else { 1.0 };
+                    let u = (w12 * uz0 + w20 * uz1 + w01 * uz2) * z_recip;
+                    let v = (w12 * vz0 + w20 * vz1 + w01 * vz2) * z_recip;
+                    let texel = sample_checkerboard(u, v);
+                    modulate_color(tri.color, texel)
+                } else {
+                    tri.color
+                };
+
                 // La capa decide el modo, y se decide **fuera** de la comparación por píxel:
                 let escrito = if mezcla {
-                    tile.blend_pixel_idx_contado(pixel_idx, d, tri.color, tri.alpha)
+                    tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
                 } else {
-                    tile.draw_pixel_idx_contado(pixel_idx, d, tri.color)
+                    tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
                 };
                 written += u32::from(escrito);
 
@@ -258,6 +286,7 @@ pub fn rasterize(
                 pixel_idx += 1;
             }
         }
+
 
 
         w12_fila += b12;
@@ -411,20 +440,6 @@ fn dentro(w: f32, superior_o_izquierda: bool) -> bool {
     w > 0.0 || (w == 0.0 && superior_o_izquierda)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Cuenta los píxeles pintados de un color dado en el tile.
-    fn cuenta(tile: &TileBuffer, color: u16) -> usize {
-        tile.color.iter().filter(|&&c| c == color).count()
-    }
-
-    fn tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], color: u16) -> ScreenTriangle {
-        ScreenTriangle::nuevo(v0, v1, v2, color, 255, rm64_assets::Layer::Opaque as u8)
-    }
-
-
 /// Muestrea un patrón de textura ajedrezado RGB565 sintético en coordenadas UV.
 #[must_use]
 #[inline]
@@ -438,12 +453,45 @@ pub fn sample_checkerboard(u: f32, v: f32) -> u16 {
     }
 }
 
+/// Multiplica dos colores RGB565 píxel a píxel (modulación de iluminación y textura).
+#[must_use]
+#[inline]
+pub fn modulate_color(c1: u16, c2: u16) -> u16 {
+    let r1 = (c1 >> 11) & 0x1F;
+    let g1 = (c1 >> 5) & 0x3F;
+    let b1 = c1 & 0x1F;
+
+    let r2 = (c2 >> 11) & 0x1F;
+    let g2 = (c2 >> 5) & 0x3F;
+    let b2 = c2 & 0x1F;
+
+    let r = ((r1 as u32 * r2 as u32) >> 5) as u16;
+    let g = ((g1 as u32 * g2 as u32) >> 6) as u16;
+    let b = ((b1 as u32 * b2 as u32) >> 5) as u16;
+
+    (r << 11) | (g << 5) | b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cuenta los píxeles pintados de un color dado en el tile.
+    fn cuenta(tile: &TileBuffer, color: u16) -> usize {
+        tile.color.iter().filter(|&&c| c == color).count()
+    }
+
+    fn tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], color: u16) -> ScreenTriangle {
+        ScreenTriangle::nuevo(v0, v1, v2, color, 255, rm64_assets::Layer::Opaque as u8)
+    }
+
     #[test]
     fn test_sample_checkerboard_patron() {
         assert_eq!(sample_checkerboard(0.0, 0.0), 0xF800);
         assert_eq!(sample_checkerboard(20.0, 0.0), 0x07E0);
         assert_eq!(sample_checkerboard(20.0, 20.0), 0xF800);
     }
+
 
     /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**
 
