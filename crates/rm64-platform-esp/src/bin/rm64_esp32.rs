@@ -63,7 +63,8 @@ fn app_core_main() {
     loop {
         if FRAME_QUEUE.has_new_frame() {
             let t0 = profiler::ccount();
-            let _cmd_list = FRAME_QUEUE.consume_frame();
+            let cmd_list = FRAME_QUEUE.consume_frame();
+
 
             let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
             let lcd_ref = unsafe { &mut *core::ptr::addr_of_mut!(LCD_DRIVER) };
@@ -74,10 +75,20 @@ fn app_core_main() {
                 render_ref.set_backface_culling(true);
                 render_ref.set_early_z(true);
 
-                let frame_num = FRAME_QUEUE.read_index();
+                if let Some(list) = cmd_list {
+                    if !list.cmds().is_empty() {
+                        render_ref.draw(list);
+                    } else {
+                        let frame_num = FRAME_QUEUE.read_index();
+                        let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
+                        escena.geometria(render_ref, frame_num as usize);
+                    }
+                } else {
+                    let frame_num = FRAME_QUEUE.read_index();
+                    let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
+                    escena.geometria(render_ref, frame_num as usize);
+                }
 
-                let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
-                escena.geometria(render_ref, frame_num as usize);
 
                 let mut worst_c = 0u32;
                 let mut worst_idx = 0u8;
@@ -93,6 +104,7 @@ fn app_core_main() {
                         worst_idx = tile_idx as u8;
                     }
                 }
+
 
                 let elapsed = profiler::cycles_since(t0);
                 let stats = render_ref.stats();
