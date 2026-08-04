@@ -41,6 +41,17 @@ static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDriver<'static>
 /// Cola SPSC lock-free para intercambio de DrawList entre cores (ADR-017).
 static FRAME_QUEUE: DualCoreFrameQueue = DualCoreFrameQueue::new();
 
+/// Registro atómico de ciclos consumidos por el Core 1 (Raster/DMA).
+static CORE1_RASTER_CYCLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Registro atómico de píxeles escritos por el Core 1.
+static CORE1_WRITTEN_PIXELS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Registro atómico de píxeles cubiertos por el Core 1.
+static CORE1_COVERED_PIXELS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Registro atómico de triángulos rasterizados por el Core 1.
+static CORE1_RASTERIZED_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Registro atómico de triángulos descartados por Backface Culling en Core 1.
+static CORE1_CULLED_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
 fn app_core_main() {
     loop {
@@ -54,9 +65,13 @@ fn app_core_main() {
             if let Some(lcd) = lcd_ref.as_mut() {
                 render_ref.begin_frame();
                 render_ref.set_clear_color(rm64_platform_esp::display::color565::BLACK);
+                render_ref.set_backface_culling(true);
+
+                let frame_num = FRAME_QUEUE.read_index();
+
 
                 let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
-                escena.geometria(render_ref, 0);
+                escena.geometria(render_ref, frame_num as usize);
 
                 for tile_idx in 0..12 {
                     render_ref.render_tile_contado(tile_idx);
@@ -65,7 +80,13 @@ fn app_core_main() {
                 }
 
                 let elapsed = profiler::cycles_since(t0);
-                profiler::record_subsystem_cycles(profiler::Subsystem::Raster, elapsed);
+                let stats = render_ref.stats();
+
+                CORE1_RASTER_CYCLES.store(elapsed, Ordering::Relaxed);
+                CORE1_WRITTEN_PIXELS.store(stats.pixels as u32, Ordering::Relaxed);
+                CORE1_COVERED_PIXELS.store(stats.pixels_covered as u32, Ordering::Relaxed);
+                CORE1_RASTERIZED_TRIS.store(stats.triangles as u32, Ordering::Relaxed);
+                CORE1_CULLED_TRIS.store(stats.culled_backface as u32, Ordering::Relaxed);
             }
         } else {
             core::hint::spin_loop();
@@ -73,6 +94,8 @@ fn app_core_main() {
         compiler_fence(Ordering::SeqCst);
     }
 }
+
+
 
 #[main]
 fn main() -> ! {
@@ -162,21 +185,37 @@ fn main() -> ! {
         frame_count = frame_count.wrapping_add(1);
         #[allow(clippy::manual_is_multiple_of)]
         if frame_count % 300 == 0 {
-            let mario_c = profiler::get_subsystem_cycles(profiler::Subsystem::Mario);
-            let objects_c = profiler::get_subsystem_cycles(profiler::Subsystem::Objects);
-            let raster_c = profiler::get_subsystem_cycles(profiler::Subsystem::Raster);
+            let _mario_c = profiler::get_subsystem_cycles(profiler::Subsystem::Mario);
+            let _objects_c = profiler::get_subsystem_cycles(profiler::Subsystem::Objects);
+
+            let raster_c = CORE1_RASTER_CYCLES.load(Ordering::Relaxed);
+            let written_px = CORE1_WRITTEN_PIXELS.load(Ordering::Relaxed);
+            let covered_px = CORE1_COVERED_PIXELS.load(Ordering::Relaxed);
+            let raster_tris = CORE1_RASTERIZED_TRIS.load(Ordering::Relaxed);
+            let culled_tris = CORE1_CULLED_TRIS.load(Ordering::Relaxed);
+
+            let cpp = if written_px > 0 {
+                raster_c / written_px
+            } else {
+                0
+            };
+
             let _ = writeln!(
                 uart0,
-                "[FRAME {}] Core 0 (Físicas): {} c | Core 1 (Raster/DMA): {} c | Objects: {} c | Mario: {} c | Delta: {} c",
+                "[FRAME {}] Core 0: {} c | Core 1: {} c | CPP: {} c/px | Tris: {} rast / {} culled | Pixels: {} cov / {} wr | Delta: {} c",
                 frame_count,
                 elapsed,
                 raster_c,
-                objects_c,
-                mario_c,
+                cpp,
+                raster_tris,
+                culled_tris,
+                covered_px,
+                written_px,
                 profiler::cycles_since(last_ccount)
             );
             last_ccount = t1;
         }
+
     }
 }
 

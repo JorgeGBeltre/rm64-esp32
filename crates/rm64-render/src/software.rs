@@ -70,6 +70,8 @@ pub struct SoftwareRenderer {
     /// todo lo que lo contiene —incluido el `static` del bench— a cambio de nada, porque no
     /// existe ningún caso en el que el blob viva menos que el renderizador.
     assets: Option<AssetArchive<'static>>,
+    /// Si se descartan las caras orientadas en sentido contrario (Backface Culling).
+    pub enable_backface_culling: bool,
     /// Cuentas del frame, para el perfilador.
     stats: FrameStats,
 }
@@ -86,6 +88,9 @@ pub struct SoftwareRenderer {
 pub struct FrameStats {
     /// Triángulos que llegaron a la lista tras proyectar.
     pub triangles: usize,
+    /// Triángulos descartados por estar orientados hacia atrás (Backface Culling).
+    pub culled_backface: usize,
+
     /// Triángulos descartados por quedar detrás del plano cercano.
     pub clipped_near: usize,
     /// Triángulos descartados porque la lista estaba llena.
@@ -120,6 +125,7 @@ impl FrameStats {
     pub const fn new() -> Self {
         Self {
             triangles: 0,
+            culled_backface: 0,
             clipped_near: 0,
             dropped: 0,
             unresolved_cmds: 0,
@@ -130,6 +136,7 @@ impl FrameStats {
             worst_tile_covered: 0,
         }
     }
+
 
     /// Sobredibujado: píxeles cubiertos por cada píxel que se queda en pantalla.
     ///
@@ -196,9 +203,17 @@ impl SoftwareRenderer {
             claves: [0.0; DrawList::CAPACITY],
             hay_translucido: false,
             assets: None,
+            enable_backface_culling: false,
             stats: FrameStats::new(),
         }
     }
+
+
+    /// Activa o desactiva el descarte de caras traseras (Backface Culling).
+    pub fn set_backface_culling(&mut self, enable: bool) {
+        self.enable_backface_culling = enable;
+    }
+
 
     /// Establece el color de fondo para limpiar los tiles.
     pub fn set_clear_color(&mut self, color: u16) {
@@ -303,6 +318,15 @@ impl SoftwareRenderer {
                 self.stats.clipped_near += 1;
                 continue;
             };
+
+            if self.enable_backface_culling {
+                let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+                if area <= 0.0 {
+                    self.stats.culled_backface += 1;
+                    continue;
+                }
+            }
+
 
             self.push_triangle(ScreenTriangle {
                 v0: [p0.x, p0.y, p0.z],

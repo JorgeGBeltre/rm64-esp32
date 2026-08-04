@@ -84,5 +84,12 @@ impl DualCoreFrameQueue {
         let read_idx = self.read_index.load(Ordering::Relaxed);
         write_idx > read_idx
     }
+
+    /// Devuelve el índice del frame actual en lectura.
+    #[inline]
+    pub fn read_index(&self) -> u32 {
+        self.read_index.load(Ordering::Relaxed)
+    }
 }
+
 
