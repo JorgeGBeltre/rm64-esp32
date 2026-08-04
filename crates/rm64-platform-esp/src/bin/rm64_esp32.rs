@@ -115,7 +115,8 @@ fn main() -> ! {
 
     // Escena activa de diagnóstico (Fase 1 / Hitos 0..4)
     const ACTIVE_SCENE: rm64_platform_esp::display::DebugScene =
-        rm64_platform_esp::display::DebugScene::Cube;
+        rm64_platform_esp::display::DebugScene::BobOmb;
+
 
     match ACTIVE_SCENE {
         rm64_platform_esp::display::DebugScene::Checkerboard => {
@@ -226,7 +227,6 @@ fn main() -> ! {
         }
     }
 
-
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
     let app_stack: &'static mut Stack<APP_CORE_STACK_SIZE> =
         unsafe { &mut *core::ptr::addr_of_mut!(APP_CORE_STACK) };
@@ -238,10 +238,9 @@ fn main() -> ! {
         let _ = writeln!(uart0, "Core 1 (AppCpu) iniciado correctamente.");
     }
 
-    // 5. Bucle principal de Core 0 (ProCpu): Entrada, Físicas, Colisiones y Binning
+    // 5. Bucle principal de Core 0 (ProCpu): Entrada, Físicas, Renderizado 3D en vivo y Binning
     let mut frame_count: u32 = 0;
     let mut last_ccount = profiler::ccount();
-
 
     loop {
         profiler::reset_subsystem_cycles();
@@ -251,6 +250,19 @@ fn main() -> ! {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
             // Muestrear entradas (Mando + Joystick)
             let _input = poll_esp_input(0, 2048, 2048);
+        }
+
+        // Renderizar escena 3D animada frame a frame hacia la pantalla ST7796S
+        if ACTIVE_SCENE == rm64_platform_esp::display::DebugScene::BobOmb || ACTIVE_SCENE == rm64_platform_esp::display::DebugScene::Mesh {
+            let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
+            let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
+            escena.geometria(render_ref, frame_count as usize);
+
+            for tile_idx in 0..12 {
+                render_ref.render_tile_contado(tile_idx);
+                let tile_buf = render_ref.render_tile(tile_idx);
+                lcd_driver.draw_tile_2x(tile_idx, &tile_buf.color);
+            }
         }
 
         // Medición de rendimiento CCOUNT
@@ -275,6 +287,7 @@ fn main() -> ! {
         }
     }
 }
+
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
