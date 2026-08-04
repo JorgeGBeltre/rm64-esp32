@@ -13,6 +13,12 @@ pub struct TileBuffer {
     pub color: [u16; TILE_WIDTH * TILE_HEIGHT],
     /// Buffer de profundidad Z a 16 bits (0 = cercano, 65535 = lejano).
     pub depth: [u16; TILE_WIDTH * TILE_HEIGHT],
+    /// Máxima profundidad Z escrita hasta el momento en el tile.
+    pub max_depth: u16,
+    /// Cantidad de píxeles cubiertos con geometría opaca.
+    pub opaque_pixels: u16,
+    /// Si se activa el rechazo temprano por Z (Early-Z por Tile).
+    pub enable_early_z: bool,
 }
 
 impl Default for TileBuffer {
@@ -20,6 +26,9 @@ impl Default for TileBuffer {
         Self {
             color: [0u16; TILE_WIDTH * TILE_HEIGHT],
             depth: [u16::MAX; TILE_WIDTH * TILE_HEIGHT],
+            max_depth: 0,
+            opaque_pixels: 0,
+            enable_early_z: false,
         }
     }
 }
@@ -37,6 +46,9 @@ impl TileBuffer {
         Self {
             color: [0u16; TILE_WIDTH * TILE_HEIGHT],
             depth: [u16::MAX; TILE_WIDTH * TILE_HEIGHT],
+            max_depth: 0,
+            opaque_pixels: 0,
+            enable_early_z: false,
         }
     }
 
@@ -48,7 +60,17 @@ impl TileBuffer {
     /// Limpia solo el Z-buffer a `u16::MAX`.
     pub fn clear_depth(&mut self) {
         self.depth.fill(u16::MAX);
+        self.max_depth = 0;
+        self.opaque_pixels = 0;
     }
+
+    /// Comprueba si un triángulo con profundidad mínima `z_min` queda totalmente ocluido (Early-Z).
+    #[inline]
+    pub fn should_cull_early_z(&self, z_min: u16) -> bool {
+        self.enable_early_z && (self.opaque_pixels as usize) >= (TILE_WIDTH * TILE_HEIGHT) && z_min > self.max_depth
+    }
+
+
 
     /// Limpia el buffer de color a un color de fondo y resetea el Z-buffer a `u16::MAX`.
     pub fn clear(&mut self, clear_color: u16) {
@@ -72,13 +94,20 @@ impl TileBuffer {
     #[inline]
     pub fn draw_pixel_idx_contado(&mut self, idx: usize, z: u16, pixel_color: u16) -> bool {
         if z <= self.depth[idx] {
+            if self.depth[idx] == u16::MAX {
+                self.opaque_pixels += 1;
+            }
             self.depth[idx] = z;
             self.color[idx] = pixel_color;
+            if z > self.max_depth {
+                self.max_depth = z;
+            }
             true
         } else {
             false
         }
     }
+
 
     /// Escribe un píxel por coordenadas 2D si pasa el test de Z-buffer.
     #[inline]

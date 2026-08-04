@@ -163,6 +163,16 @@ pub fn rasterize(
         return RasterStats::default();
     }
 
+    // **Rechazo temprano por Z (Early-Z por Tile)**:
+    // Si el tile ya está 100% cubierto por geometría opaca y el punto más cercano de este
+    // triángulo es más lejano que el píxel más lejano del tile, la superficie está 100% ocluida.
+    let min_z_f = z0.min(z1).min(z2);
+    let min_z_u16 = a_profundidad(min_z_f);
+    if tile.should_cull_early_z(min_z_u16) {
+        return RasterStats::default();
+    }
+
+
     // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
     // bucle interior en tres sumas.
     let (a12, b12) = (y1 - y2, x2 - x1);

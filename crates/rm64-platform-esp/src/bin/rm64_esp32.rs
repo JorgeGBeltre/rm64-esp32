@@ -68,8 +68,10 @@ fn app_core_main() {
                 render_ref.begin_frame();
                 render_ref.set_clear_color(rm64_platform_esp::display::color565::BLACK);
                 render_ref.set_backface_culling(true);
+                render_ref.set_early_z(true);
 
                 let frame_num = FRAME_QUEUE.read_index();
+
 
                 let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
                 escena.geometria(render_ref, frame_num as usize);

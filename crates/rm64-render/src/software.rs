@@ -72,9 +72,12 @@ pub struct SoftwareRenderer {
     assets: Option<AssetArchive<'static>>,
     /// Si se descartan las caras orientadas en sentido contrario (Backface Culling).
     pub enable_backface_culling: bool,
+    /// Si se activa el rechazo temprano por Z a nivel de tile (Early-Z).
+    pub enable_early_z: bool,
     /// Cuentas del frame, para el perfilador.
     stats: FrameStats,
 }
+
 
 /// Lo que costó el frame, en unidades que se pueden comparar entre versiones.
 ///
@@ -209,15 +212,21 @@ impl SoftwareRenderer {
             hay_translucido: false,
             assets: None,
             enable_backface_culling: false,
+            enable_early_z: false,
             stats: FrameStats::new(),
         }
     }
-
 
     /// Activa o desactiva el descarte de caras traseras (Backface Culling).
     pub fn set_backface_culling(&mut self, enable: bool) {
         self.enable_backface_culling = enable;
     }
+
+    /// Activa o desactiva el rechazo temprano por Z a nivel de tile (Early-Z).
+    pub fn set_early_z(&mut self, enable: bool) {
+        self.enable_early_z = enable;
+    }
+
 
 
     /// Establece el color de fondo para limpiar los tiles.
@@ -565,8 +574,10 @@ impl SoftwareRenderer {
 
         if n > 0 {
             self.tile_buffer.clear_depth();
+            self.tile_buffer.enable_early_z = self.enable_early_z;
             self.stats.tiles_touched += 1;
         }
+
 
 
 
