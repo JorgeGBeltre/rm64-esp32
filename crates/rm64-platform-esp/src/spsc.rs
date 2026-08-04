@@ -34,9 +34,17 @@ impl Default for DualCoreFrameQueue {
 impl DualCoreFrameQueue {
     /// Crea una nueva cola dual-core lock-free.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            buffers: [
+                UnsafeCell::new(DrawList::new()),
+                UnsafeCell::new(DrawList::new()),
+            ],
+            read_index: AtomicU32::new(0),
+            write_index: AtomicU32::new(0),
+        }
     }
+
 
     /// (Core 0) Obtiene un puntero mutable al buffer de escritura del frame actual.
     #[inline]
@@ -68,4 +76,13 @@ impl DualCoreFrameQueue {
             None
         }
     }
+
+    /// (Core 1) Comprueba si hay un frame publicado pendiente de consumir.
+    #[inline]
+    pub fn has_new_frame(&self) -> bool {
+        let write_idx = self.write_index.load(Ordering::Acquire);
+        let read_idx = self.read_index.load(Ordering::Relaxed);
+        write_idx > read_idx
+    }
 }
+

@@ -787,7 +787,8 @@ impl DrawList {
 
     /// Lista vacía.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
+
         Self {
             cmds: [DrawCmd {
                 transform: [[0.0f32; 4]; 4],
