@@ -53,6 +53,10 @@ static CORE1_RASTERIZED_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic
 static CORE1_CULLED_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Registro atómico de triángulos descartados por Frustum Culling 2D en Core 1.
 static CORE1_FRUSTUM_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Registro atómico del peor tile (ciclos y su índice) en Core 1.
+static CORE1_WORST_TILE_CYCLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static CORE1_WORST_TILE_IDX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
 fn app_core_main() {
@@ -72,14 +76,22 @@ fn app_core_main() {
 
                 let frame_num = FRAME_QUEUE.read_index();
 
-
                 let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
                 escena.geometria(render_ref, frame_num as usize);
 
+                let mut worst_c = 0u32;
+                let mut worst_idx = 0u8;
+
                 for tile_idx in 0..12 {
+                    let tile_t0 = profiler::ccount();
                     render_ref.render_tile_contado(tile_idx);
                     let tile_buf = render_ref.render_tile(tile_idx);
                     lcd.draw_tile_2x(tile_idx, &tile_buf.color);
+                    let tile_c = profiler::cycles_since(tile_t0);
+                    if tile_c > worst_c {
+                        worst_c = tile_c;
+                        worst_idx = tile_idx as u8;
+                    }
                 }
 
                 let elapsed = profiler::cycles_since(t0);
@@ -91,6 +103,8 @@ fn app_core_main() {
                 CORE1_RASTERIZED_TRIS.store(stats.triangles as u32, Ordering::Relaxed);
                 CORE1_CULLED_TRIS.store(stats.culled_backface as u32, Ordering::Relaxed);
                 CORE1_FRUSTUM_TRIS.store(stats.culled_frustum as u32, Ordering::Relaxed);
+                CORE1_WORST_TILE_CYCLES.store(worst_c, Ordering::Relaxed);
+                CORE1_WORST_TILE_IDX.store(worst_idx, Ordering::Relaxed);
             }
         } else {
             core::hint::spin_loop();
@@ -98,6 +112,7 @@ fn app_core_main() {
         compiler_fence(Ordering::SeqCst);
     }
 }
+
 
 
 
@@ -199,6 +214,8 @@ fn main() -> ! {
             let raster_tris = CORE1_RASTERIZED_TRIS.load(Ordering::Relaxed);
             let culled_tris = CORE1_CULLED_TRIS.load(Ordering::Relaxed);
             let frustum_tris = CORE1_FRUSTUM_TRIS.load(Ordering::Relaxed);
+            let worst_tile_c = CORE1_WORST_TILE_CYCLES.load(Ordering::Relaxed);
+            let worst_tile_idx = CORE1_WORST_TILE_IDX.load(Ordering::Relaxed);
 
             let cpp = if written_px > 0 {
                 raster_c / written_px
@@ -208,10 +225,12 @@ fn main() -> ! {
 
             let _ = writeln!(
                 uart0,
-                "[FRAME {}] Core 0: {} c | Core 1: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta: {} c",
+                "[FRAME {}] Core 0: {} c | Core 1: {} c | Worst Tile #{}: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta: {} c",
                 frame_count,
                 elapsed,
                 raster_c,
+                worst_tile_idx,
+                worst_tile_c,
                 cpp,
                 raster_tris,
                 culled_tris,
@@ -220,6 +239,7 @@ fn main() -> ! {
                 written_px,
                 profiler::cycles_since(last_ccount)
             );
+
 
             last_ccount = t1;
         }
