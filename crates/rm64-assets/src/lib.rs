@@ -592,6 +592,12 @@ impl<'a> AssetArchive<'a> {
             .filter(move |s| s.level == level && s.area == area)
     }
 
+    /// Devuelve el slice del atlas de texturas directamente desde el blob en Flash/mmap (zero-copy).
+    #[must_use]
+    pub fn textures(&self) -> Option<&'a [u8]> {
+        self.seccion(self.header.textures_offset, self.header.textures_size as usize)
+    }
+
     /// Un trozo del blob, comprobando que cabe.
     fn seccion(&self, offset: u32, len: usize) -> Option<&'a [u8]> {
         let start = offset as usize;
@@ -599,6 +605,53 @@ impl<'a> AssetArchive<'a> {
         self.bytes.get(start..end)
     }
 }
+
+/// Atlas de texturas zero-copy mapeado directamente en la memoria Flash (XIP) o `mmap`.
+#[derive(Clone, Copy, Debug)]
+pub struct TextureAtlas<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> TextureAtlas<'a> {
+    /// Crea una vista zero-copy sobre los bytes del atlas de texturas.
+    #[must_use]
+    pub const fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+
+    /// Devuelve los bytes crudos del atlas.
+    #[must_use]
+    pub const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Muestrea un téxel RGB565 desde un offset de textura de dimensiones `width x height`.
+    #[must_use]
+    pub fn sample_rgb565(&self, offset: usize, width: usize, height: usize, u: f32, v: f32) -> u16 {
+        if width == 0 || height == 0 {
+            return 0x0000;
+        }
+        let bytes_necesarios = match (width * height).checked_mul(2) {
+            Some(b) => b,
+            None => return 0x0000,
+        };
+        let fin = match offset.checked_add(bytes_necesarios) {
+            Some(f) => f,
+            None => return 0x0000,
+        };
+        if self.data.len() < fin {
+            return 0xF800;
+        }
+
+        let ui = (u.max(0.0) as usize) % width;
+        let vi = (v.max(0.0) as usize) % height;
+        let idx = offset + (vi * width + ui) * 2;
+        let b0 = self.data[idx];
+        let b1 = self.data[idx + 1];
+        u16::from_le_bytes([b0, b1])
+    }
+}
+
 
 /// Capa de render, que determina el orden de dibujo.
 ///
@@ -847,6 +900,24 @@ impl Default for DrawList {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn test_texture_atlas_sample_rgb565() {
+        let tex_bytes = [
+            0x00, 0xF8, // Rojo
+            0xE0, 0x07, // Verde
+            0x1F, 0x00, // Azul
+            0xFF, 0xFF, // Blanco
+        ];
+        let atlas = TextureAtlas::new(&tex_bytes);
+
+        assert_eq!(atlas.sample_rgb565(0, 2, 2, 0.0, 0.0), 0xF800);
+        assert_eq!(atlas.sample_rgb565(0, 2, 2, 1.0, 0.0), 0x07E0);
+        assert_eq!(atlas.sample_rgb565(0, 2, 2, 0.0, 1.0), 0x001F);
+        assert_eq!(atlas.sample_rgb565(0, 2, 2, 1.0, 1.0), 0xFFFF);
+    }
+
 
     /// **Las cajas de agua se extraen y responden.**
     #[test]
@@ -1432,3 +1503,6 @@ pub mod warps {
             })
     }
 }
+
+
+

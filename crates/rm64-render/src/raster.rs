@@ -120,6 +120,18 @@ pub fn rasterize(
     tile_x: usize,
     tile_y: usize,
 ) -> RasterStats {
+    rasterize_atlas(tile, tri, tile_x, tile_y, None)
+}
+
+/// Convierte un triángulo 2D recortado en píxeles con su profundidad y muestreo de atlas.
+pub fn rasterize_atlas(
+    tile: &mut TileBuffer,
+    tri: &ScreenTriangle,
+    tile_x: usize,
+    tile_y: usize,
+    atlas: Option<&rm64_assets::TextureAtlas>,
+) -> RasterStats {
+
     // Si este triángulo se mezcla en vez de escribir. Ver `TileBuffer::blend_pixel_contado`.
     let mezcla = rm64_assets::Layer::COUNT > 0 && capa_mezcla(tri.layer);
 
@@ -266,7 +278,11 @@ pub fn rasterize(
                     let z_recip = if iz != 0.0 { 1.0 / iz } else { 1.0 };
                     let u = (w12 * uz0 + w20 * uz1 + w01 * uz2) * z_recip;
                     let v = (w12 * vz0 + w20 * vz1 + w01 * vz2) * z_recip;
-                    let texel = sample_checkerboard(u, v);
+                    let texel = match atlas {
+                        Some(a) => a.sample_rgb565(0, 32, 32, u, v),
+                        None => sample_checkerboard(u, v),
+                    };
+
                     modulate_color(tri.color, texel)
                 } else {
                     tri.color
@@ -491,6 +507,31 @@ mod tests {
         assert_eq!(sample_checkerboard(20.0, 0.0), 0x07E0);
         assert_eq!(sample_checkerboard(20.0, 20.0), 0xF800);
     }
+
+    #[test]
+    fn test_rasterize_con_texture_atlas() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        let mut tri = ScreenTriangle::nuevo(
+            [0.0, 0.0, 100.0],
+            [32.0, 0.0, 100.0],
+            [0.0, 32.0, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+        tri.uv0 = [0, 0];
+        tri.uv1 = [32, 0];
+        tri.uv2 = [0, 32];
+
+        let tex_bytes = [0x1F, 0x00];
+        let atlas = rm64_assets::TextureAtlas::new(&tex_bytes);
+
+        let stats = rasterize_atlas(&mut tile, &tri, 0, 0, Some(&atlas));
+        assert!(stats.written > 0);
+    }
+
 
 
     /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**
