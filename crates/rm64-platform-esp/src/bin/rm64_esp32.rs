@@ -59,7 +59,56 @@ fn main() -> ! {
     let _ = writeln!(uart0, "\r\n=== RM64 ESP32-S3 Bare-Metal Runtime ===");
     let _ = writeln!(uart0, "CPU Clock: 240 MHz | RAM: 512 KB Internal SRAM");
 
-    // 3. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
+    // 3. Inicialización del Driver LCD ST7796S (Fase 1 — Primer Frame Visible)
+    let _ = writeln!(uart0, "Inicializando ST7796S LCD Driver (8-bit i80)...");
+    let mut delay = esp_hal::delay::Delay::new();
+
+    let data_pins = [
+        esp_hal::gpio::Output::new(peripherals.GPIO4, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+        esp_hal::gpio::Output::new(peripherals.GPIO5, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+        esp_hal::gpio::Output::new(peripherals.GPIO6, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+        esp_hal::gpio::Output::new(peripherals.GPIO7, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+        esp_hal::gpio::Output::new(peripherals.GPIO15, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+        esp_hal::gpio::Output::new(peripherals.GPIO16, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+        esp_hal::gpio::Output::new(peripherals.GPIO17, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+        esp_hal::gpio::Output::new(peripherals.GPIO18, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default()),
+    ];
+
+    let cs = esp_hal::gpio::Output::new(peripherals.GPIO9, esp_hal::gpio::Level::High, esp_hal::gpio::OutputConfig::default());
+    let dc = esp_hal::gpio::Output::new(peripherals.GPIO10, esp_hal::gpio::Level::High, esp_hal::gpio::OutputConfig::default());
+    let wr = esp_hal::gpio::Output::new(peripherals.GPIO11, esp_hal::gpio::Level::High, esp_hal::gpio::OutputConfig::default());
+    let rst = esp_hal::gpio::Output::new(peripherals.GPIO12, esp_hal::gpio::Level::High, esp_hal::gpio::OutputConfig::default());
+    let bl = esp_hal::gpio::Output::new(peripherals.GPIO14, esp_hal::gpio::Level::Low, esp_hal::gpio::OutputConfig::default());
+
+
+    let mut lcd_driver = rm64_platform_esp::display::St7796sDriver::new(
+        data_pins, cs, dc, wr, rst, bl
+    );
+
+    lcd_driver.init(&mut delay);
+    let _ = writeln!(uart0, "ST7796S LCD inicializado correctamente.");
+
+    // Secuencia de verificación visual incremental: Rojo -> Verde -> Azul -> Blanco -> Negro -> Checkerboard
+    let _ = writeln!(uart0, "Ejecutando secuencia de prueba visual...");
+    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::RED);
+    delay.delay_millis(300);
+    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::GREEN);
+    delay.delay_millis(300);
+    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::BLUE);
+    delay.delay_millis(300);
+    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::WHITE);
+    delay.delay_millis(300);
+    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::BLACK);
+    delay.delay_millis(300);
+
+    // Patrón Checkerboard
+    lcd_driver.fill_checkerboard(
+        rm64_platform_esp::display::color565::WHITE,
+        rm64_platform_esp::display::color565::BLUE,
+    );
+    let _ = writeln!(uart0, "Patrón Checkerboard desplegado en pantalla.");
+
+    // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
     let app_stack: &'static mut Stack<APP_CORE_STACK_SIZE> =
         unsafe { &mut *core::ptr::addr_of_mut!(APP_CORE_STACK) };
 
@@ -69,9 +118,10 @@ fn main() -> ! {
         let _ = writeln!(uart0, "Core 1 (AppCpu) iniciado correctamente.");
     }
 
-    // 4. Bucle principal de Core 0 (ProCpu): Entrada, Físicas, Colisiones y Binning
+    // 5. Bucle principal de Core 0 (ProCpu): Entrada, Físicas, Colisiones y Binning
     let mut frame_count: u32 = 0;
     let mut last_ccount = profiler::ccount();
+
 
     loop {
         profiler::reset_subsystem_cycles();
