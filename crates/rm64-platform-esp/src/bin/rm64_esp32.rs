@@ -28,8 +28,32 @@ esp_bootloader_esp_idf::esp_app_desc!();
 /// Tamaño del stack estático para el Core 1 (8 KB).
 const APP_CORE_STACK_SIZE: usize = 8192;
 
+/// Vértices 3D de un Cubo estático de prueba (Hito 3).
+const CUBE_VERTS: [rm64_assets::Vertex; 8] = [
+    rm64_assets::Vertex { pos: [-50, -50,  50], uv: [0, 0], color: [255, 0, 0, 255], _pad: [0, 0] },
+    rm64_assets::Vertex { pos: [ 50, -50,  50], uv: [0, 0], color: [0, 255, 0, 255], _pad: [0, 0] },
+    rm64_assets::Vertex { pos: [ 50,  50,  50], uv: [0, 0], color: [0, 0, 255, 255], _pad: [0, 0] },
+    rm64_assets::Vertex { pos: [-50,  50,  50], uv: [0, 0], color: [255, 255, 0, 255], _pad: [0, 0] },
+    rm64_assets::Vertex { pos: [-50, -50, -50], uv: [0, 0], color: [0, 255, 255, 255], _pad: [0, 0] },
+    rm64_assets::Vertex { pos: [ 50, -50, -50], uv: [0, 0], color: [255, 0, 255, 255], _pad: [0, 0] },
+    rm64_assets::Vertex { pos: [ 50,  50, -50], uv: [0, 0], color: [255, 255, 255, 255], _pad: [0, 0] },
+    rm64_assets::Vertex { pos: [-50,  50, -50], uv: [0, 0], color: [128, 128, 128, 255], _pad: [0, 0] },
+];
+
+
+/// Índices de triángulos (12 triángulos = 36 índices) del Cubo 3D (Hito 3).
+const CUBE_INDICES: [u16; 36] = [
+    0, 1, 2,  0, 2, 3, // Frontal
+    1, 5, 6,  1, 6, 2, // Derecha
+    5, 4, 7,  5, 7, 6, // Trasera
+    4, 0, 3,  4, 3, 7, // Izquierda
+    3, 2, 6,  3, 6, 7, // Superior
+    4, 5, 1,  4, 1, 0, // Inferior
+];
+
 /// Pila estática para el Core 1 (AppCpu).
 static mut APP_CORE_STACK: Stack<APP_CORE_STACK_SIZE> = Stack::new();
+
 
 /// Renderizador global en BSS.
 static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
@@ -91,7 +115,7 @@ fn main() -> ! {
 
     // Escena activa de diagnóstico (Fase 1 / Hitos 0..4)
     const ACTIVE_SCENE: rm64_platform_esp::display::DebugScene =
-        rm64_platform_esp::display::DebugScene::Triangle;
+        rm64_platform_esp::display::DebugScene::Cube;
 
     match ACTIVE_SCENE {
         rm64_platform_esp::display::DebugScene::Checkerboard => {
@@ -107,18 +131,17 @@ fn main() -> ! {
             lcd_driver.fill_gradient_tiles();
             let _ = writeln!(uart0, "Hito 1 completado: 12 tiles renderizados en pantalla.");
         }
-        rm64_platform_esp::display::DebugScene::Triangle | _ => {
+        rm64_platform_esp::display::DebugScene::Triangle => {
             let _ = writeln!(uart0, "Ejecutando Hito 2: Triangle (SoftwareRenderer -> 1er Triángulo en pantalla)...");
             
-            // Configurar SoftwareRenderer para renderizar un triángulo directo
             let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
             render_ref.begin_frame();
             render_ref.set_clear_color(rm64_platform_esp::display::color565::BLACK);
 
             let tri = rm64_render::binning::ScreenTriangle {
-                v0: [120.0, 20.0, 100.0],  // Vértice superior (centro X=120, Y=20)
-                v1: [40.0, 140.0, 100.0],  // Vértice inferior izquierdo
-                v2: [200.0, 140.0, 100.0], // Vértice inferior derecho
+                v0: [120.0, 20.0, 100.0],
+                v1: [40.0, 140.0, 100.0],
+                v2: [200.0, 140.0, 100.0],
                 color: rm64_platform_esp::display::color565::RED,
                 alpha: 255,
                 layer: rm64_assets::Layer::Opaque as u8,
@@ -126,7 +149,6 @@ fn main() -> ! {
 
             render_ref.push_triangle(tri);
 
-            // Rasterizar y transmitir los 12 tiles al display ST7796S
             let mut total_pixels = 0;
             for tile_idx in 0..12 {
                 let raster_stats = render_ref.render_tile_contado(tile_idx);
@@ -143,7 +165,67 @@ fn main() -> ! {
                 stats.worst_tile_covered
             );
         }
+        rm64_platform_esp::display::DebugScene::Cube => {
+            let _ = writeln!(uart0, "Ejecutando Hito 3: Cube (Malla 3D con Perspectiva + Z-Buffer)...");
+
+            let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
+            render_ref.begin_frame();
+            render_ref.set_clear_color(rm64_platform_esp::display::color565::BLACK);
+
+            let rot = rm64_math::Mat4::from_rotation_y(0);
+            let view = rm64_math::Mat4::look_at(
+                rm64_math::Vec3f::new(80.0, 80.0, 180.0),
+                rm64_math::Vec3f::new(0.0, 0.0, 0.0),
+                0,
+            );
+            let proj = rm64_math::Mat4::perspective(45.0, 240.0 / 160.0, 10.0, 1000.0, 1.0);
+            let mvp = rot.mul(&view).mul(&proj);
+
+            render_ref.draw_mesh(&mvp, &CUBE_VERTS, &CUBE_INDICES, rm64_platform_esp::display::color565::YELLOW);
+
+            let mut total_pixels = 0;
+            for tile_idx in 0..12 {
+                let raster_stats = render_ref.render_tile_contado(tile_idx);
+                total_pixels += raster_stats.written;
+                let tile_buf = render_ref.render_tile(tile_idx);
+                lcd_driver.draw_tile_2x(tile_idx, &tile_buf.color);
+            }
+
+            let stats = render_ref.stats();
+            let _ = writeln!(
+                uart0,
+                "Hito 3 completado: Cubo 3D renderizado en pantalla (Píxeles: {}, Triángulos: {}, Worst Tile: {}).",
+                total_pixels,
+                stats.triangles,
+                stats.worst_tile_covered
+            );
+        }
+        rm64_platform_esp::display::DebugScene::Mesh | rm64_platform_esp::display::DebugScene::BobOmb => {
+            let _ = writeln!(uart0, "Ejecutando Hito 4: SM64 Mesh / Bob-omb Battlefield Scene...");
+
+            let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
+            let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
+            escena.geometria(render_ref, 0);
+
+            let mut total_pixels = 0;
+            for tile_idx in 0..12 {
+                let raster_stats = render_ref.render_tile_contado(tile_idx);
+                total_pixels += raster_stats.written;
+                let tile_buf = render_ref.render_tile(tile_idx);
+                lcd_driver.draw_tile_2x(tile_idx, &tile_buf.color);
+            }
+
+            let stats = render_ref.stats();
+            let _ = writeln!(
+                uart0,
+                "Hito 4 completado: Escena 3D de SM64 renderizada en pantalla (Píxeles: {}, Triángulos: {}, Worst Tile: {}).",
+                total_pixels,
+                stats.triangles,
+                stats.worst_tile_covered
+            );
+        }
     }
+
 
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
     let app_stack: &'static mut Stack<APP_CORE_STACK_SIZE> =
