@@ -34,10 +34,14 @@ impl PauseMenu {
 /// Ranura de guardado seleccionada (Save Slot A, B, C, D).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SaveSlot {
+    /// Ranura A.
     #[default]
     SlotA = 0,
+    /// Ranura B.
     SlotB = 1,
+    /// Ranura C.
     SlotC = 2,
+    /// Ranura D.
     SlotD = 3,
 }
 

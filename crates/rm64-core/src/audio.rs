@@ -151,20 +151,12 @@ impl AudioEngine {
 }
 
 /// Decodificador de muestras comprimidas ADPCM de 4-bits a PCM 16-bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct AdpcmDecoder {
     /// Última muestra PCM sintetizada.
     pub last_sample: i16,
     /// Índice de paso predictor (0..=88).
     pub step_index: i8,
-}
-
-impl Default for AdpcmDecoder {
-    fn default() -> Self {
-        Self {
-            last_sample: 0,
-            step_index: 0,
-        }
-    }
 }
 
 impl AdpcmDecoder {

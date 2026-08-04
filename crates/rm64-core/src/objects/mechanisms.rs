@@ -10,7 +10,10 @@ pub enum SwitchState {
     /// Sin presionar (sobresale del suelo).
     Unpressed,
     /// Presionado por Mario (temporizador activo).
-    Pressed { timer: u16 },
+    Pressed {
+        /// Temporizador en frames de activación del interruptor.
+        timer: u16,
+    },
 }
 
 /// Actualiza un interruptor.
@@ -45,7 +48,12 @@ pub enum CannonState {
     /// Trampilla abierta lista para recibir a Mario.
     Ready,
     /// Mario dentro apuntando (inclinación pitch y yaw).
-    Aiming { pitch: i16, yaw: i16 },
+    Aiming {
+        /// Ángulo de inclinación vertical (pitch).
+        pitch: i16,
+        /// Ángulo de rotación horizontal (yaw).
+        yaw: i16,
+    },
     /// Tras el disparo balístico.
     Fired,
 }
