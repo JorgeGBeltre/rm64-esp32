@@ -690,6 +690,83 @@ pub mod draw_flags {
     pub const BILLBOARD: u8 = 1 << 0;
 }
 
+/// Elemento 2D para overlay de HUD/diálogos (ADR-012).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DrawElement2D {
+    /// Icono / Sprite.
+    Sprite {
+        /// Posición X en pantalla.
+        x: i16,
+        /// Posición Y en pantalla.
+        y: i16,
+        /// ID del sprite (0 = Moneda, 1 = Estrella, 2 = Mario).
+        sprite_id: u8,
+    },
+    /// Glifo / Carácter numérico.
+    Text {
+        /// Posición X en pantalla.
+        x: i16,
+        /// Posición Y en pantalla.
+        y: i16,
+        /// Código de carácter.
+        char_code: u8,
+        /// Escala de renderizado.
+        scale: u8,
+    },
+    /// Medidor de salud.
+    HealthPie {
+        /// Posición X en pantalla.
+        x: i16,
+        /// Posición Y en pantalla.
+        y: i16,
+        /// Cuñas de energía (0..=8).
+        health_wedges: u8,
+    },
+}
+
+/// Lista fija de elementos 2D por frame (sin allocs).
+#[derive(Clone, Copy, Debug)]
+pub struct Hud2DList {
+    /// Búfer estático de elementos 2D.
+    pub elements: [DrawElement2D; 32],
+    /// Cantidad de elementos activos.
+    pub len: usize,
+}
+
+impl Hud2DList {
+    /// Crea una lista 2D vacía.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            elements: [DrawElement2D::Sprite {
+                x: 0,
+                y: 0,
+                sprite_id: 0,
+            }; 32],
+            len: 0,
+        }
+    }
+
+    /// Añade un elemento 2D.
+    pub fn push(&mut self, elem: DrawElement2D) {
+        if self.len < 32 {
+            self.elements[self.len] = elem;
+            self.len += 1;
+        }
+    }
+
+    /// Limpia la lista 2D.
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl Default for Hud2DList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Órdenes de dibujo de un frame.
 ///
 /// Capacidad fija: cero asignación dinámica durante el frame (ADR-012). Al llenarse
@@ -700,15 +777,12 @@ pub struct DrawList {
     cmds: [DrawCmd; Self::CAPACITY],
     len: usize,
     dropped: u32,
+    /// Elementos 2D de HUD para el frame (ADR-012).
+    pub hud_2d: Hud2DList,
 }
 
 impl DrawList {
     /// Máximo de órdenes por frame.
-    ///
-    /// Deriva del presupuesto de triángulos visibles de ARCHITECTURE.md §4.1: 1200
-    /// triángulos tras culling reparten entre bastantes menos mallas, porque una
-    /// malla aporta decenas de triángulos. 512 da margen sobrado sin que el array
-    /// pese: 512 × 80 B ≈ 40 KB.
     pub const CAPACITY: usize = 512;
 
     /// Lista vacía.
@@ -725,6 +799,7 @@ impl DrawList {
             }; Self::CAPACITY],
             len: 0,
             dropped: 0,
+            hud_2d: Hud2DList::new(),
         }
     }
 
@@ -732,6 +807,7 @@ impl DrawList {
     pub fn clear(&mut self) {
         self.len = 0;
         self.dropped = 0;
+        self.hud_2d.clear();
     }
 
     /// Añade una orden. Si la lista está llena, la descarta y lo contabiliza.

@@ -6,11 +6,14 @@
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
 pub mod behavior;
+pub mod bosses;
 pub mod cola;
 pub mod collectible;
+pub mod complex_enemies;
 pub mod door;
 pub mod door_interact;
 pub mod enemies;
+pub mod mechanisms;
 pub mod random;
 pub mod step;
 
@@ -534,11 +537,9 @@ impl ObjectPool {
                 ObjectState::Bobomb { .. } => obj.step_bobomb(grid, mario_pos),
                 // Una puerta no se mueve ni cae: solo cuenta frames de su animación.
                 ObjectState::Door { ref mut state, .. } => door::door_step(state),
-                // Sin comportamiento propio: se limita a moverse con lo que lleve.
+                // Transpilados del blob o sin estado propio: se procesan con step_transpiled_behavior.
                 ObjectState::None => {
-                    obj.pos.x += obj.vel.x;
-                    obj.pos.y += obj.vel.y;
-                    obj.pos.z += obj.vel.z;
+                    step::step_transpiled_behavior(obj, grid, mario_pos);
                 }
             }
         }

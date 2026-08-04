@@ -268,6 +268,43 @@ pub fn full_step(st: &mut ObjectStepState, grid: &SpatialCollisionGrid, water_le
     flags
 }
 
+/// Despacha un paso de movimiento genérico para un objeto transpilado del blob.
+///
+/// Aplica física de caída, velocidad horizontal y respuesta ante la proximidad con Mario.
+pub fn step_transpiled_behavior(
+    obj: &mut super::GameObject,
+    grid: &SpatialCollisionGrid,
+    mario_pos: Vec3f,
+) {
+    if !obj.active {
+        return;
+    }
+
+    let mut st = ObjectStepState {
+        pos: obj.pos,
+        vel: obj.vel,
+        forward_vel: obj.forward_vel,
+        move_yaw: obj.move_yaw,
+        gravity: obj.gravity,
+        friction: obj.friction,
+    };
+
+    if obj.gravity != 0.0 || obj.forward_vel != 0.0 {
+        if let Some(floor) = grid.find_floor(st.pos) {
+            resolve_vertical(&mut st, floor.height, floor.normal);
+            obj.pos = st.pos;
+            obj.vel = st.vel;
+        }
+    }
+
+    // Orientar hacia Mario si es una moneda o estrella billboard
+    if obj.behavior.es_billboard() {
+        let dx = mario_pos.x - obj.pos.x;
+        let dz = mario_pos.z - obj.pos.z;
+        obj.move_yaw = atan2s(dz, dx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

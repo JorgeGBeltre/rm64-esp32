@@ -291,6 +291,34 @@ pub fn check_common_hold_action_exits(input: u16) -> Option<u32> {
     None
 }
 
+/// Acción de sujetar y hacer girar a Bowser por la cola (`ACT_HOLDING_BOWSER`).
+pub fn act_holding_bowser(mario: &mut super::MarioState, spin_speed: &mut i16) -> u32 {
+    let stick_mag = mario.stick_x * mario.stick_x + mario.stick_y * mario.stick_y;
+
+    if stick_mag > 400.0 {
+        // Aumentar la velocidad de rotación angular del giro de Bowser
+        *spin_speed = spin_speed.saturating_add(0x0400);
+        if *spin_speed > 0x3000 {
+            *spin_speed = 0x3000;
+        }
+    } else {
+        // Desacelerar giro
+        *spin_speed = (*spin_speed * 95) / 100;
+    }
+
+    mario.face_angle.0 = mario
+        .face_angle
+        .0
+        .wrapping_add(rm64_math::Angle(*spin_speed));
+
+    // Al pulsar B, soltar a Bowser despedido en la dirección actual
+    if (mario.input & super::buttons::B) != 0 {
+        return super::moving::ids::WALKING;
+    }
+
+    0x0000_0506 // ACT_HOLDING_BOWSER
+}
+
 /// Dónde acaba un objeto al soltarlo.
 ///
 /// Equivalente a `mario_drop_held_object`.

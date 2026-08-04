@@ -150,6 +150,42 @@ impl AudioEngine {
     }
 }
 
+/// Decodificador de muestras comprimidas ADPCM de 4-bits a PCM 16-bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct AdpcmDecoder {
+    /// Última muestra PCM sintetizada.
+    pub last_sample: i16,
+    /// Índice de paso predictor (0..=88).
+    pub step_index: i8,
+}
+
+impl AdpcmDecoder {
+    /// Decodifica un nibble ADPCM de 4 bits produciendo una muestra PCM de 16 bits.
+    pub fn decode_nibble(&mut self, nibble: u8) -> i16 {
+        let step_table: [i16; 16] = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31];
+        let step = step_table[(self.step_index as usize) & 0x0F] as i32;
+
+        let mut diff = step >> 3;
+        if (nibble & 4) != 0 {
+            diff += step;
+        }
+        if (nibble & 2) != 0 {
+            diff += step >> 1;
+        }
+        if (nibble & 1) != 0 {
+            diff += step >> 2;
+        }
+
+        if (nibble & 8) != 0 {
+            self.last_sample = (self.last_sample as i32 - diff).clamp(-32768, 32767) as i16;
+        } else {
+            self.last_sample = (self.last_sample as i32 + diff).clamp(-32768, 32767) as i16;
+        }
+
+        self.last_sample
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

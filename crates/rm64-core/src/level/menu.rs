@@ -121,7 +121,7 @@ pub fn save_menu_ready(anim_past_end: bool, option: MenuOption) -> bool {
 #[must_use]
 pub fn resolve_save_menu(
     option: MenuOption,
-    dialog: u16,
+    dialog: i16,
     idle_action: u32,
     dialog_action: u32,
 ) -> SaveMenuOutcome {
@@ -146,9 +146,9 @@ pub fn resolve_save_menu(
         quit: false,
         resume_time: true,
         flip_facing: true,
-        peach_jingle: dialog != 0,
-        next_action: Some(if dialog != 0 {
-            (dialog_action, u32::from(dialog))
+        peach_jingle: dialog > 0,
+        next_action: Some(if dialog > 0 {
+            (dialog_action, dialog as u32)
         } else {
             (idle_action, 0)
         }),

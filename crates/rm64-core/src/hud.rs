@@ -57,6 +57,58 @@ impl HudState {
     pub fn heal_full(&mut self) {
         self.health_wedges = 8;
     }
+
+    /// Emite los elementos 2D a la lista de dibujo (monedas, estrellas, medidor de salud y vidas).
+    pub fn emit_2d_elements(&self, list: &mut rm64_assets::Hud2DList) {
+        if !self.visible {
+            return;
+        }
+
+        // 1. Icono de estrella e icono de moneda en la parte superior derecha
+        list.push(rm64_assets::DrawElement2D::Sprite {
+            x: 200,
+            y: 15,
+            sprite_id: 1,
+        }); // Estrella
+        list.push(rm64_assets::DrawElement2D::Text {
+            x: 215,
+            y: 15,
+            char_code: self.stars,
+            scale: 1,
+        });
+
+        list.push(rm64_assets::DrawElement2D::Sprite {
+            x: 200,
+            y: 30,
+            sprite_id: 0,
+        }); // Moneda
+        list.push(rm64_assets::DrawElement2D::Text {
+            x: 215,
+            y: 30,
+            char_code: self.coins as u8,
+            scale: 1,
+        });
+
+        // 2. Medidor de Salud (8 cuñas de energía) centrado superior
+        list.push(rm64_assets::DrawElement2D::HealthPie {
+            x: 120,
+            y: 25,
+            health_wedges: self.health_wedges,
+        });
+
+        // 3. Vidas en la parte inferior izquierda
+        list.push(rm64_assets::DrawElement2D::Sprite {
+            x: 15,
+            y: 140,
+            sprite_id: 2,
+        }); // Mario
+        list.push(rm64_assets::DrawElement2D::Text {
+            x: 30,
+            y: 140,
+            char_code: self.lives as u8,
+            scale: 1,
+        });
+    }
 }
 
 #[cfg(test)]
