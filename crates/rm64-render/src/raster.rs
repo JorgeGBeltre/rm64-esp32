@@ -545,7 +545,6 @@ mod tests {
     }
 
     /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**
-
     ///
     /// Es la diferencia entre rasterizar y rellenar una caja envolvente, que es lo que hacía la
     /// versión anterior.
