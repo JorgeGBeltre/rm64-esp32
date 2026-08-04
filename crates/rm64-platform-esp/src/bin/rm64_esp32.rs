@@ -19,7 +19,8 @@ use esp_hal::uart::{Config as UartConfig, Uart};
 use rm64_platform_esp::display::LcdController;
 use rm64_platform_esp::input::poll_esp_input;
 use rm64_platform_esp::profiler;
-use rm64_render::{SoftwareRenderer, RENDERIZADOR_INICIAL};
+use rm64_render::{Renderer, SoftwareRenderer, RENDERIZADOR_INICIAL};
+
 
 // Descriptor de aplicación de ESP-IDF.
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -88,31 +89,68 @@ fn main() -> ! {
     lcd_driver.init(&mut delay);
     let _ = writeln!(uart0, "ST7796S LCD inicializado correctamente.");
 
-    // Secuencia de verificación visual incremental: Rojo -> Verde -> Azul -> Blanco -> Negro -> Checkerboard
-    let _ = writeln!(uart0, "Ejecutando secuencia de prueba visual...");
-    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::RED);
-    delay.delay_millis(300);
-    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::GREEN);
-    delay.delay_millis(300);
-    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::BLUE);
-    delay.delay_millis(300);
-    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::WHITE);
-    delay.delay_millis(300);
-    lcd_driver.fill_solid_color(rm64_platform_esp::display::color565::BLACK);
-    delay.delay_millis(300);
+    // Escena activa de diagnóstico (Fase 1 / Hitos 0..4)
+    const ACTIVE_SCENE: rm64_platform_esp::display::DebugScene =
+        rm64_platform_esp::display::DebugScene::Triangle;
 
-    // Patrón Checkerboard
-    lcd_driver.fill_checkerboard(
-        rm64_platform_esp::display::color565::WHITE,
-        rm64_platform_esp::display::color565::BLUE,
-    );
-    let _ = writeln!(uart0, "Patrón Checkerboard desplegado en pantalla.");
+    match ACTIVE_SCENE {
+        rm64_platform_esp::display::DebugScene::Checkerboard => {
+            let _ = writeln!(uart0, "Ejecutando escena: Checkerboard...");
+            lcd_driver.fill_checkerboard(
+                rm64_platform_esp::display::color565::WHITE,
+                rm64_platform_esp::display::color565::BLUE,
+            );
+            let _ = writeln!(uart0, "Patrón Checkerboard desplegado en pantalla.");
+        }
+        rm64_platform_esp::display::DebugScene::GradientTiles => {
+            let _ = writeln!(uart0, "Ejecutando Hito 1: GradientTiles (12 tiles aislados)...");
+            lcd_driver.fill_gradient_tiles();
+            let _ = writeln!(uart0, "Hito 1 completado: 12 tiles renderizados en pantalla.");
+        }
+        rm64_platform_esp::display::DebugScene::Triangle | _ => {
+            let _ = writeln!(uart0, "Ejecutando Hito 2: Triangle (SoftwareRenderer -> 1er Triángulo en pantalla)...");
+            
+            // Configurar SoftwareRenderer para renderizar un triángulo directo
+            let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
+            render_ref.begin_frame();
+            render_ref.set_clear_color(rm64_platform_esp::display::color565::BLACK);
+
+            let tri = rm64_render::binning::ScreenTriangle {
+                v0: [120.0, 20.0, 100.0],  // Vértice superior (centro X=120, Y=20)
+                v1: [40.0, 140.0, 100.0],  // Vértice inferior izquierdo
+                v2: [200.0, 140.0, 100.0], // Vértice inferior derecho
+                color: rm64_platform_esp::display::color565::RED,
+                alpha: 255,
+                layer: rm64_assets::Layer::Opaque as u8,
+            };
+
+            render_ref.push_triangle(tri);
+
+            // Rasterizar y transmitir los 12 tiles al display ST7796S
+            let mut total_pixels = 0;
+            for tile_idx in 0..12 {
+                let raster_stats = render_ref.render_tile_contado(tile_idx);
+                total_pixels += raster_stats.written;
+                let tile_buf = render_ref.render_tile(tile_idx);
+                lcd_driver.draw_tile_2x(tile_idx, &tile_buf.color);
+            }
+
+            let stats = render_ref.stats();
+            let _ = writeln!(
+                uart0,
+                "Hito 2 completado: Primer Triángulo renderizado en pantalla (Píxeles: {}, Worst Tile: {}).",
+                total_pixels,
+                stats.worst_tile_covered
+            );
+        }
+    }
 
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
     let app_stack: &'static mut Stack<APP_CORE_STACK_SIZE> =
         unsafe { &mut *core::ptr::addr_of_mut!(APP_CORE_STACK) };
 
     let mut cpu_control = CpuControl::new(peripherals.CPU_CTRL);
+
     if let Ok(guard) = cpu_control.start_app_core(app_stack, app_core_main) {
         core::mem::forget(guard);
         let _ = writeln!(uart0, "Core 1 (AppCpu) iniciado correctamente.");

@@ -240,5 +240,75 @@ impl<'a> St7796sDriver<'a> {
         }
         self.cs.set_high();
     }
+
+    /// Transfiere un tile de 80×40 píxeles escalándolo 2× horizontal y 2× verticalmente
+    /// a la posición correspondiente en el panel ST7796S de 480×320 (cuadrícula 3×4 tiles de 160×80).
+    pub fn draw_tile_2x(&mut self, tile_idx: usize, src_tile: &[u16; 80 * 40]) {
+        let col = (tile_idx % 3) as u16;
+        let row = (tile_idx / 3) as u16;
+
+        let x0 = col * 160;
+        let y0 = row * 80;
+        let x1 = x0 + 159;
+        let y1 = y0 + 79;
+
+        self.set_window(x0, y0, x1, y1);
+
+        self.dc.set_high();
+        self.cs.set_low();
+        for y in 0..40 {
+            let row_start = y * 80;
+            // Duplicación vertical 2x
+            for _dup in 0..2 {
+                for x in 0..80 {
+                    let color = src_tile[row_start + x];
+                    let hi = (color >> 8) as u8;
+                    let lo = (color & 0xFF) as u8;
+                    // Duplicación horizontal 2x
+                    self.write_bus(hi);
+                    self.write_bus(lo);
+                    self.write_bus(hi);
+                    self.write_bus(lo);
+                }
+            }
+        }
+        self.cs.set_high();
+    }
+
+    /// Hito 1: Genera y dibuja 12 tiles individuales con gradientes de color diferenciados
+    /// para comprobar la colocación exacta de la cuadrícula 3×4 (0..=11) en pantalla.
+    pub fn fill_gradient_tiles(&mut self) {
+        let mut temp_tile = [0u16; 80 * 40];
+        let tile_colors = [
+            color565::RED,
+            color565::GREEN,
+            color565::BLUE,
+            color565::YELLOW,
+            color565::CYAN,
+            color565::MAGENTA,
+            color565::WHITE,
+            0xF81F, // Rosa
+            0x07E0, // Verde brillante
+            0xF800, // Rojo puro
+            0x7BE0, // Verde oliva
+            0x001F, // Azul puro
+        ];
+
+        for tile_idx in 0..12 {
+            let base_color = tile_colors[tile_idx % tile_colors.len()];
+            for y in 0..40 {
+                for x in 0..80 {
+                    // Marco de 1 píxel alrededor del tile para verificar alineación de bordes
+                    if x == 0 || x == 79 || y == 0 || y == 39 {
+                        temp_tile[y * 80 + x] = color565::WHITE;
+                    } else {
+                        temp_tile[y * 80 + x] = base_color;
+                    }
+                }
+            }
+            self.draw_tile_2x(tile_idx, &temp_tile);
+        }
+    }
 }
+
 
