@@ -228,6 +228,33 @@ pub fn rasterize_atlas(
     let inv20 = si_no_cero(a20);
     let inv01 = si_no_cero(a01);
 
+    let tiene_uv = tri.uv0 != [0, 0] || tri.uv1 != [0, 0] || tri.uv2 != [0, 0];
+    let (uz0, uz1, uz2, vz0, vz1, vz2, iz0, iz1, iz2, d_uz, d_vz, d_iz) = if tiene_uv {
+        let inv_z0 = if z0 != 0.0 { 1.0 / z0 } else { 1.0 };
+        let inv_z1 = if z1 != 0.0 { 1.0 / z1 } else { 1.0 };
+        let inv_z2 = if z2 != 0.0 { 1.0 / z2 } else { 1.0 };
+
+        let u0 = (tri.uv0[0] as f32) * inv_z0 * inv_area;
+        let u1 = (tri.uv1[0] as f32) * inv_z1 * inv_area;
+        let u2 = (tri.uv2[0] as f32) * inv_z2 * inv_area;
+
+        let v0 = (tri.uv0[1] as f32) * inv_z0 * inv_area;
+        let v1 = (tri.uv1[1] as f32) * inv_z1 * inv_area;
+        let v2 = (tri.uv2[1] as f32) * inv_z2 * inv_area;
+
+        let i0 = inv_z0 * inv_area;
+        let i1 = inv_z1 * inv_area;
+        let i2 = inv_z2 * inv_area;
+
+        let du = a12 * u0 + a20 * u1 + a01 * u2;
+        let dv = a12 * v0 + a20 * v1 + a01 * v2;
+        let di = a12 * i0 + a20 * i1 + a01 * i2;
+
+        (u0, u1, u2, v0, v1, v2, i0, i1, i2, du, dv, di)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+
     let ancho = max_x - min_x;
 
     for y in min_y..max_y {
@@ -252,37 +279,31 @@ pub fn rasterize_atlas(
             let mut pixel_idx = y * TILE_WIDTH + min_x + lo;
             covered += (hi - lo) as u32;
 
-            let tiene_uv = tri.uv0 != [0, 0] || tri.uv1 != [0, 0] || tri.uv2 != [0, 0];
-            let inv_z0 = if z0 != 0.0 { 1.0 / z0 } else { 1.0 };
-            let inv_z1 = if z1 != 0.0 { 1.0 / z1 } else { 1.0 };
-            let inv_z2 = if z2 != 0.0 { 1.0 / z2 } else { 1.0 };
-
-            let uz0 = (tri.uv0[0] as f32) * inv_z0 * inv_area;
-            let uz1 = (tri.uv1[0] as f32) * inv_z1 * inv_area;
-            let uz2 = (tri.uv2[0] as f32) * inv_z2 * inv_area;
-
-            let vz0 = (tri.uv0[1] as f32) * inv_z0 * inv_area;
-            let vz1 = (tri.uv1[1] as f32) * inv_z1 * inv_area;
-            let vz2 = (tri.uv2[1] as f32) * inv_z2 * inv_area;
-
-            let iz0 = inv_z0 * inv_area;
-            let iz1 = inv_z1 * inv_area;
-            let iz2 = inv_z2 * inv_area;
+            let (mut uz, mut vz, mut iz) = if tiene_uv {
+                (
+                    w12 * uz0 + w20 * uz1 + w01 * uz2,
+                    w12 * vz0 + w20 * vz1 + w01 * vz2,
+                    w12 * iz0 + w20 * iz1 + w01 * iz2,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
 
             for _ in (min_x + lo)..(min_x + hi) {
                 let z = w12 * za + w20 * zb + w01 * zc;
                 let d = a_profundidad(z);
 
                 let color_pixel = if tiene_uv {
-                    let iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
                     let z_recip = if iz != 0.0 { 1.0 / iz } else { 1.0 };
-                    let u = (w12 * uz0 + w20 * uz1 + w01 * uz2) * z_recip;
-                    let v = (w12 * vz0 + w20 * vz1 + w01 * vz2) * z_recip;
+                    let u = uz * z_recip;
+                    let v = vz * z_recip;
                     let texel = match atlas {
                         Some(a) => a.sample_rgb565(0, 32, 32, u, v),
                         None => sample_checkerboard(u, v),
                     };
-
+                    uz += d_uz;
+                    vz += d_vz;
+                    iz += d_iz;
                     modulate_color(tri.color, texel)
                 } else {
                     tri.color
@@ -302,6 +323,7 @@ pub fn rasterize_atlas(
                 pixel_idx += 1;
             }
         }
+
 
 
 
