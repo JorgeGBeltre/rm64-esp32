@@ -40,11 +40,22 @@ impl TileBuffer {
         }
     }
 
-    /// Limpia el buffer de color a un color de fondo y resetea el Z-buffer a `u16::MAX`.
-    pub fn clear(&mut self, clear_color: u16) {
+    /// Limpia solo el buffer de color a un color de fondo.
+    pub fn clear_color(&mut self, clear_color: u16) {
         self.color.fill(clear_color);
+    }
+
+    /// Limpia solo el Z-buffer a `u16::MAX`.
+    pub fn clear_depth(&mut self) {
         self.depth.fill(u16::MAX);
     }
+
+    /// Limpia el buffer de color a un color de fondo y resetea el Z-buffer a `u16::MAX`.
+    pub fn clear(&mut self, clear_color: u16) {
+        self.clear_color(clear_color);
+        self.clear_depth();
+    }
+
 
     /// Escribe un píxel si pasa el test de Z-buffer (menor profundidad = más cercano).
     #[inline]

@@ -556,16 +556,19 @@ impl SoftwareRenderer {
     /// Es un cambio de firma que no toca el bucle interior, así que no puede degradar lo que se
     /// está midiendo.
     pub fn render_tile_contado(&mut self, tile_idx: usize) -> raster::RasterStats {
-        self.tile_buffer.clear(self.clear_color);
-
         let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
         let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
         let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
 
         let n = self.binning.tile_len(tile_idx);
+        self.tile_buffer.clear_color(self.clear_color);
+
         if n > 0 {
+            self.tile_buffer.clear_depth();
             self.stats.tiles_touched += 1;
         }
+
+
 
         // **Dos pasadas: primero lo que escribe profundidad, después lo que mezcla.**
         //
