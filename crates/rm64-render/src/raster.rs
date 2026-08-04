@@ -131,6 +131,8 @@ pub fn rasterize(
     let (x0, y0, z0) = (tri.v0[0] - ox, tri.v0[1] - oy, tri.v0[2]);
     let (mut x1, mut y1, mut z1) = (tri.v1[0] - ox, tri.v1[1] - oy, tri.v1[2]);
     let (mut x2, mut y2, mut z2) = (tri.v2[0] - ox, tri.v2[1] - oy, tri.v2[2]);
+    let (mut _uv0, mut _uv1, mut _uv2) = (tri.uv0, tri.uv1, tri.uv2);
+
 
     let mut area = edge(x0, y0, x1, y1, x2, y2);
 
@@ -149,8 +151,10 @@ pub fn rasterize(
         core::mem::swap(&mut x1, &mut x2);
         core::mem::swap(&mut y1, &mut y2);
         core::mem::swap(&mut z1, &mut z2);
+        core::mem::swap(&mut _uv1, &mut _uv2);
         area = -area;
     }
+
 
     // Caja envolvente, acotada al tile. `max(0)` antes del cast: un `f32` negativo convertido a
     // `usize` satura a cero en Rust, pero escribirlo aquí deja claro que es intencional.
@@ -417,17 +421,32 @@ mod tests {
     }
 
     fn tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], color: u16) -> ScreenTriangle {
-        ScreenTriangle {
-            v0,
-            v1,
-            v2,
-            color,
-            alpha: 255,
-            layer: rm64_assets::Layer::Opaque as u8,
-        }
+        ScreenTriangle::nuevo(v0, v1, v2, color, 255, rm64_assets::Layer::Opaque as u8)
+    }
+
+
+/// Muestrea un patrón de textura ajedrezado RGB565 sintético en coordenadas UV.
+#[must_use]
+#[inline]
+pub fn sample_checkerboard(u: f32, v: f32) -> u16 {
+    let ui = ((u.max(0.0) as usize) / 16) & 1;
+    let vi = ((v.max(0.0) as usize) / 16) & 1;
+    if (ui ^ vi) == 0 {
+        0xF800 // Rojo RGB565
+    } else {
+        0x07E0 // Verde RGB565
+    }
+}
+
+    #[test]
+    fn test_sample_checkerboard_patron() {
+        assert_eq!(sample_checkerboard(0.0, 0.0), 0xF800);
+        assert_eq!(sample_checkerboard(20.0, 0.0), 0x07E0);
+        assert_eq!(sample_checkerboard(20.0, 20.0), 0xF800);
     }
 
     /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**
+
     ///
     /// Es la diferencia entre rasterizar y rellenar una caja envolvente, que es lo que hacía la
     /// versión anterior.

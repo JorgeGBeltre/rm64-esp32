@@ -188,10 +188,15 @@ impl SoftwareRenderer {
             v0: [0.0, 0.0, 0.0],
             v1: [0.0, 0.0, 0.0],
             v2: [0.0, 0.0, 0.0],
+            uv0: [0, 0],
+            uv1: [0, 0],
+            uv2: [0, 0],
             color: 0,
             alpha: 255,
             layer: rm64_assets::Layer::Opaque as u8,
         };
+
+
         Self {
             tile_buffer: TileBuffer::const_new(),
             binning: TileBinning::const_new(),
@@ -346,10 +351,15 @@ impl SoftwareRenderer {
                 v0: [p0.x, p0.y, p0.z],
                 v1: [p1.x, p1.y, p1.z],
                 v2: [p2.x, p2.y, p2.z],
+                uv0: a.uv,
+                uv1: b.uv,
+                uv2: c.uv,
                 color,
                 alpha,
                 layer: layer as u8,
             });
+
+
         }
     }
 
@@ -946,14 +956,15 @@ mod tests {
         let mut r = SoftwareRenderer::new();
         r.begin_frame();
 
-        let t = ScreenTriangle {
-            v0: [0.0, 0.0, 100.0],
-            v1: [10.0, 0.0, 100.0],
-            v2: [0.0, 10.0, 100.0],
-            color: 0xFFFF,
-            alpha: 255,
-            layer: rm64_assets::Layer::Opaque as u8,
-        };
+        let t = ScreenTriangle::nuevo(
+            [0.0, 0.0, 100.0],
+            [10.0, 0.0, 100.0],
+            [0.0, 10.0, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+
         for _ in 0..MAX_VISIBLE_TRIS + 5 {
             r.push_triangle(t);
         }

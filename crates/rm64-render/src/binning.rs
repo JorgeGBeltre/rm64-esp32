@@ -5,7 +5,7 @@
 use crate::budget::BIN_CAPACITY;
 use crate::geometry::{HEIGHT, TILE_COUNT, TILE_HEIGHT, TILE_WIDTH, WIDTH};
 
-/// Triángulo proyectado en pantalla en espacio de pantalla 2D.
+/// Triángulo proyectado en pantalla en espacio de pantalla 2D con coordenadas UV.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenTriangle {
     /// Vértice 0 (x, y, z en coordenadas de pantalla).
@@ -14,28 +14,44 @@ pub struct ScreenTriangle {
     pub v1: [f32; 3],
     /// Vértice 2.
     pub v2: [f32; 3],
+    /// Coordenadas UV del vértice 0 (i16).
+    pub uv0: [i16; 2],
+    /// Coordenadas UV del vértice 1 (i16).
+    pub uv1: [i16; 2],
+    /// Coordenadas UV del vértice 2 (i16).
+    pub uv2: [i16; 2],
     /// Color RGB565 del triángulo.
     pub color: u16,
     /// Opacidad, de 0 (invisible) a 255 (opaco).
-    ///
-    /// Sale del cuarto byte del color de vértice, que es donde la referencia lo lleva cuando la
-    /// malla no está iluminada. Solo lo miran las capas que mezclan.
     pub alpha: u8,
     /// La capa de render, como número de [`rm64_assets::Layer`].
-    ///
-    /// # Va en el triángulo y no en la malla
-    ///
-    /// El binning reparte triángulos sueltos por tiles y pierde de vista de qué orden vinieron,
-    /// así que el rasterizador no tiene a quién preguntarle. Un byte por triángulo cabe: la
-    /// estructura eran 38 bytes redondeados a 40 por alineación, y estos dos ocupan justo el
-    /// relleno que ya se estaba pagando.
     pub layer: u8,
 }
 
+impl ScreenTriangle {
+    /// Crea un nuevo triángulo de pantalla con coordenadas UV en cero por defecto.
+    #[must_use]
+    pub fn nuevo(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], color: u16, alpha: u8, layer: u8) -> Self {
+        Self {
+            v0,
+            v1,
+            v2,
+            uv0: [0, 0],
+            uv1: [0, 0],
+            uv2: [0, 0],
+            color,
+            alpha,
+            layer,
+        }
+    }
+}
+
 const _: () = assert!(
-    core::mem::size_of::<ScreenTriangle>() == 40,
-    "el presupuesto de `MAX_VISIBLE_TRIS` asume 40 bytes por triángulo"
+    core::mem::size_of::<ScreenTriangle>() == 52,
+    "el presupuesto de `MAX_VISIBLE_TRIS` asume 52 bytes por triángulo con UVs"
 );
+
+
 
 /// Contenedor de listas de binning para los 12 tiles (6 KB en SRAM interna).
 pub struct TileBinning {
@@ -75,6 +91,8 @@ impl TileBinning {
         let max_x = tri.v0[0].max(tri.v1[0]).max(tri.v2[0]);
         let min_y = tri.v0[1].min(tri.v1[1]).min(tri.v2[1]);
         let max_y = tri.v0[1].max(tri.v1[1]).max(tri.v2[1]);
+
+
 
         // Culling básico fuera de pantalla
         if max_x < 0.0 || min_x >= WIDTH as f32 || max_y < 0.0 || min_y >= HEIGHT as f32 {
@@ -144,14 +162,15 @@ mod tests {
     #[test]
     fn test_binning_asigna_triangulo_al_tile_correcto() {
         let mut binning = TileBinning::default();
-        let tri = ScreenTriangle {
-            v0: [10.0, 10.0, 100.0],
-            v1: [50.0, 10.0, 100.0],
-            v2: [30.0, 30.0, 100.0],
-            color: 0xFFFF,
-            alpha: 255,
-            layer: rm64_assets::Layer::Opaque as u8,
-        };
+        let tri = ScreenTriangle::nuevo(
+            [10.0, 10.0, 100.0],
+            [50.0, 10.0, 100.0],
+            [30.0, 30.0, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+
 
         binning.add_triangle(0, &tri);
 
