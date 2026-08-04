@@ -13,6 +13,12 @@ pub struct TileBuffer {
     pub color: [u16; TILE_WIDTH * TILE_HEIGHT],
     /// Buffer de profundidad Z a 16 bits (0 = cercano, 65535 = lejano).
     pub depth: [u16; TILE_WIDTH * TILE_HEIGHT],
+    /// Máxima profundidad Z escrita hasta el momento en el tile.
+    pub max_depth: u16,
+    /// Cantidad de píxeles cubiertos con geometría opaca.
+    pub opaque_pixels: u16,
+    /// Si se activa el rechazo temprano por Z (Early-Z por Tile).
+    pub enable_early_z: bool,
 }
 
 impl Default for TileBuffer {
@@ -20,6 +26,9 @@ impl Default for TileBuffer {
         Self {
             color: [0u16; TILE_WIDTH * TILE_HEIGHT],
             depth: [u16::MAX; TILE_WIDTH * TILE_HEIGHT],
+            max_depth: 0,
+            opaque_pixels: 0,
+            enable_early_z: false,
         }
     }
 }
@@ -37,13 +46,36 @@ impl TileBuffer {
         Self {
             color: [0u16; TILE_WIDTH * TILE_HEIGHT],
             depth: [u16::MAX; TILE_WIDTH * TILE_HEIGHT],
+            max_depth: 0,
+            opaque_pixels: 0,
+            enable_early_z: false,
         }
+    }
+
+    /// Limpia solo el buffer de color a un color de fondo.
+    pub fn clear_color(&mut self, clear_color: u16) {
+        self.color.fill(clear_color);
+    }
+
+    /// Limpia solo el Z-buffer a `u16::MAX`.
+    pub fn clear_depth(&mut self) {
+        self.depth.fill(u16::MAX);
+        self.max_depth = 0;
+        self.opaque_pixels = 0;
+    }
+
+    /// Comprueba si un triángulo con profundidad mínima `z_min` queda totalmente ocluido (Early-Z).
+    #[inline]
+    pub fn should_cull_early_z(&self, z_min: u16) -> bool {
+        self.enable_early_z
+            && (self.opaque_pixels as usize) >= (TILE_WIDTH * TILE_HEIGHT)
+            && z_min > self.max_depth
     }
 
     /// Limpia el buffer de color a un color de fondo y resetea el Z-buffer a `u16::MAX`.
     pub fn clear(&mut self, clear_color: u16) {
-        self.color.fill(clear_color);
-        self.depth.fill(u16::MAX);
+        self.clear_color(clear_color);
+        self.clear_depth();
     }
 
     /// Escribe un píxel si pasa el test de Z-buffer (menor profundidad = más cercano).
@@ -57,39 +89,51 @@ impl TileBuffer {
     /// **El número que devuelve es el que hay que medir.** Un rasterizador que evalúa muchos
     /// píxeles y escribe pocos está dibujando de atrás hacia delante, y eso no se arregla
     /// optimizando el bucle: se arregla ordenando. Sin este dato, las dos situaciones se ven
-    /// igual en el perfilador.
+    /// Escribe un píxel por índice directo si pasa el test de Z-buffer.
+    #[inline]
+    pub fn draw_pixel_idx_contado(&mut self, idx: usize, z: u16, pixel_color: u16) -> bool {
+        if z <= self.depth[idx] {
+            if self.depth[idx] == u16::MAX {
+                self.opaque_pixels += 1;
+            }
+            self.depth[idx] = z;
+            self.color[idx] = pixel_color;
+            if z > self.max_depth {
+                self.max_depth = z;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Escribe un píxel por coordenadas 2D si pasa el test de Z-buffer.
     #[inline]
     pub fn draw_pixel_contado(&mut self, x: usize, y: usize, z: u16, pixel_color: u16) -> bool {
         if x < TILE_WIDTH && y < TILE_HEIGHT {
-            let idx = y * TILE_WIDTH + x;
-            if z <= self.depth[idx] {
-                self.depth[idx] = z;
-                self.color[idx] = pixel_color;
-                return true;
-            }
+            self.draw_pixel_idx_contado(y * TILE_WIDTH + x, z, pixel_color)
+        } else {
+            false
         }
-        false
     }
 
-    /// Mezcla un píxel translúcido. Dice si llegó a escribir.
-    ///
-    /// # Compara la profundidad pero NO la escribe, y eso es del original
-    ///
-    /// El modo de render de las capas translúcidas es `RM_AA_ZB_XLU_SURF`
-    /// (`include/PR/gbi.h:735`), que trae `Z_CMP` y **no** trae `Z_UPD`; el opaco
-    /// (`RM_AA_ZB_OPA_SURF`) trae los dos. La propia descompilación lo subraya definiendo un
-    /// `RM_CUSTOM_AA_ZB_XLU_SURF` cuyo único añadido es `Z_UPD`, con el comentario de que es una
-    /// versión *custom*.
-    ///
-    /// Sin esa asimetría, un cristal translúcido taparía por Z lo que se ve **a través de él**, y
-    /// dos superficies translúcidas superpuestas dejarían de mezclarse entre sí.
-    ///
-    /// # La mezcla es la del RDP
-    ///
-    /// `GBL_c1(G_BL_CLR_IN, G_BL_A_IN, G_BL_CLR_MEM, G_BL_1MA)` es `src·a + dst·(1-a)`, canal a
-    /// canal. Se hace sobre los cinco y seis bits de RGB565 directamente en vez de expandir a
-    /// ocho y volver: el bucle de píxel es lo que decide si el frame cabe, y expandir cuesta dos
-    /// desplazamientos y una máscara por canal para ganar un error de menos de un paso de cuantización.
+    /// Mezcla un píxel translúcido por índice directo.
+    #[inline]
+    pub fn blend_pixel_idx_contado(
+        &mut self,
+        idx: usize,
+        z: u16,
+        pixel_color: u16,
+        alpha: u8,
+    ) -> bool {
+        if z > self.depth[idx] {
+            return false;
+        }
+        self.color[idx] = mezcla_rgb565(pixel_color, self.color[idx], alpha);
+        true
+    }
+
+    /// Mezcla un píxel translúcido por coordenadas 2D.
     #[inline]
     pub fn blend_pixel_contado(
         &mut self,
@@ -99,18 +143,11 @@ impl TileBuffer {
         pixel_color: u16,
         alpha: u8,
     ) -> bool {
-        if x >= TILE_WIDTH || y >= TILE_HEIGHT {
-            return false;
+        if x < TILE_WIDTH && y < TILE_HEIGHT {
+            self.blend_pixel_idx_contado(y * TILE_WIDTH + x, z, pixel_color, alpha)
+        } else {
+            false
         }
-        let idx = y * TILE_WIDTH + x;
-
-        // Se compara pero no se actualiza. Ver el comentario de arriba.
-        if z > self.depth[idx] {
-            return false;
-        }
-
-        self.color[idx] = mezcla_rgb565(pixel_color, self.color[idx], alpha);
-        true
     }
 }
 

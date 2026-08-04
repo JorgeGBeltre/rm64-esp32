@@ -120,6 +120,17 @@ pub fn rasterize(
     tile_x: usize,
     tile_y: usize,
 ) -> RasterStats {
+    rasterize_atlas(tile, tri, tile_x, tile_y, None)
+}
+
+/// Convierte un triángulo 2D recortado en píxeles con su profundidad y muestreo de atlas.
+pub fn rasterize_atlas(
+    tile: &mut TileBuffer,
+    tri: &ScreenTriangle,
+    tile_x: usize,
+    tile_y: usize,
+    atlas: Option<&rm64_assets::TextureAtlas>,
+) -> RasterStats {
     // Si este triángulo se mezcla en vez de escribir. Ver `TileBuffer::blend_pixel_contado`.
     let mezcla = rm64_assets::Layer::COUNT > 0 && capa_mezcla(tri.layer);
 
@@ -131,6 +142,7 @@ pub fn rasterize(
     let (x0, y0, z0) = (tri.v0[0] - ox, tri.v0[1] - oy, tri.v0[2]);
     let (mut x1, mut y1, mut z1) = (tri.v1[0] - ox, tri.v1[1] - oy, tri.v1[2]);
     let (mut x2, mut y2, mut z2) = (tri.v2[0] - ox, tri.v2[1] - oy, tri.v2[2]);
+    let (mut _uv0, mut _uv1, mut _uv2) = (tri.uv0, tri.uv1, tri.uv2);
 
     let mut area = edge(x0, y0, x1, y1, x2, y2);
 
@@ -149,6 +161,7 @@ pub fn rasterize(
         core::mem::swap(&mut x1, &mut x2);
         core::mem::swap(&mut y1, &mut y2);
         core::mem::swap(&mut z1, &mut z2);
+        core::mem::swap(&mut _uv1, &mut _uv2);
         area = -area;
     }
 
@@ -160,6 +173,15 @@ pub fn rasterize(
     let max_y = (y0.max(y1).max(y2).max(0.0) as usize + 1).min(TILE_HEIGHT);
 
     if min_x >= max_x || min_y >= max_y {
+        return RasterStats::default();
+    }
+
+    // **Rechazo temprano por Z (Early-Z por Tile)**:
+    // Si el tile ya está 100% cubierto por geometría opaca y el punto más cercano de este
+    // triángulo es más lejano que el píxel más lejano del tile, la superficie está 100% ocluida.
+    let min_z_f = z0.min(z1).min(z2);
+    let min_z_u16 = a_profundidad(min_z_f);
+    if tile.should_cull_early_z(min_z_u16) {
         return RasterStats::default();
     }
 
@@ -202,15 +224,37 @@ pub fn rasterize(
     let inv20 = si_no_cero(a20);
     let inv01 = si_no_cero(a01);
 
+    let tiene_uv = tri.uv0 != [0, 0] || tri.uv1 != [0, 0] || tri.uv2 != [0, 0];
+    let (uz0, uz1, uz2, vz0, vz1, vz2, iz0, iz1, iz2, d_uz, d_vz, d_iz) = if tiene_uv {
+        let inv_z0 = if z0 != 0.0 { 1.0 / z0 } else { 1.0 };
+        let inv_z1 = if z1 != 0.0 { 1.0 / z1 } else { 1.0 };
+        let inv_z2 = if z2 != 0.0 { 1.0 / z2 } else { 1.0 };
+
+        let u0 = (tri.uv0[0] as f32) * inv_z0 * inv_area;
+        let u1 = (tri.uv1[0] as f32) * inv_z1 * inv_area;
+        let u2 = (tri.uv2[0] as f32) * inv_z2 * inv_area;
+
+        let v0 = (tri.uv0[1] as f32) * inv_z0 * inv_area;
+        let v1 = (tri.uv1[1] as f32) * inv_z1 * inv_area;
+        let v2 = (tri.uv2[1] as f32) * inv_z2 * inv_area;
+
+        let i0 = inv_z0 * inv_area;
+        let i1 = inv_z1 * inv_area;
+        let i2 = inv_z2 * inv_area;
+
+        let du = a12 * u0 + a20 * u1 + a01 * u2;
+        let dv = a12 * v0 + a20 * v1 + a01 * v2;
+        let di = a12 * i0 + a20 * i1 + a01 * i2;
+
+        (u0, u1, u2, v0, v1, v2, i0, i1, i2, du, dv, di)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+
     let ancho = max_x - min_x;
 
     for y in min_y..max_y {
         // **El span se resuelve, no se busca píxel a píxel.**
-        //
-        // Cada arista es lineal en x, así que la condición «este píxel está dentro» es un
-        // intervalo de x, no un predicado que haya que preguntar en cada uno. Las que crecen con
-        // x ponen el borde izquierdo, las que decrecen el derecho, y una arista horizontal
-        // decide la línea entera de una vez.
         let (mut lo, mut hi) = (0usize, ancho);
 
         recorta(&mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho);
@@ -219,19 +263,6 @@ pub fn rasterize(
 
         if lo < hi {
             // **Al primer píxel del span se llega SUMANDO, no multiplicando.**
-            //
-            // `w_fila + a * lo` parece lo mismo que sumar `a` un total de `lo` veces, y en
-            // aritmética real lo es. En `f32` no: la suma repetida acumula redondeos y el
-            // producto no, así que las dos rutas llegan con bits distintos en la última posición.
-            //
-            // No es teórico. La primera versión de este bucle usaba el producto y la placa
-            // devolvió un checksum de color distinto **con el mismo número de píxeles cubiertos y
-            // escritos**: los mismos píxeles, una z distinta en el último bit, y algún test de
-            // profundidad resuelto al revés donde dos triángulos casi coinciden.
-            //
-            // El bucle de rechazo cuesta `lo` sumas por línea, que son las mismas que hacía el
-            // rasterizador de caja envolvente en esos píxeles — menos el test de dentro/fuera y
-            // menos la escritura. Sigue ganando y además da la imagen exacta.
             let mut w12 = w12_fila;
             let mut w20 = w20_fila;
             let mut w01 = w01_fila;
@@ -241,19 +272,45 @@ pub fn rasterize(
                 w01 += a01;
             }
 
+            let row_offset = y * TILE_WIDTH;
             covered += (hi - lo) as u32;
 
-            for x in (min_x + lo)..(min_x + hi) {
+            let (mut uz, mut vz, mut iz) = if tiene_uv {
+                (
+                    w12 * uz0 + w20 * uz1 + w01 * uz2,
+                    w12 * vz0 + w20 * vz1 + w01 * vz2,
+                    w12 * iz0 + w20 * iz1 + w01 * iz2,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            for px in (min_x + lo)..(min_x + hi) {
+                let pixel_idx = row_offset + px;
                 let z = w12 * za + w20 * zb + w01 * zc;
                 let d = a_profundidad(z);
 
-                // La capa decide el modo, y se decide **fuera** de la comparación por píxel:
-                // `mezcla` es constante para todo el triángulo, así que el predictor de saltos
-                // acierta siempre y no cuesta lo que costaría comprobarlo de verdad por píxel.
-                let escrito = if mezcla {
-                    tile.blend_pixel_contado(x, y, d, tri.color, tri.alpha)
+                let color_pixel = if tiene_uv {
+                    let z_recip = if iz != 0.0 { 1.0 / iz } else { 1.0 };
+                    let u = uz * z_recip;
+                    let v = vz * z_recip;
+                    let texel = match atlas {
+                        Some(a) => a.sample_rgb565(0, 32, 32, u, v),
+                        None => sample_checkerboard(u, v),
+                    };
+                    uz += d_uz;
+                    vz += d_vz;
+                    iz += d_iz;
+                    modulate_color(tri.color, texel)
                 } else {
-                    tile.draw_pixel_contado(x, y, d, tri.color)
+                    tri.color
+                };
+
+                // La capa decide el modo, y se decide **fuera** de la comparación por píxel:
+                let escrito = if mezcla {
+                    tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
+                } else {
+                    tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
                 };
                 written += u32::from(escrito);
 
@@ -411,6 +468,38 @@ fn dentro(w: f32, superior_o_izquierda: bool) -> bool {
     w > 0.0 || (w == 0.0 && superior_o_izquierda)
 }
 
+/// Muestrea un patrón de textura ajedrezado RGB565 sintético en coordenadas UV.
+#[must_use]
+#[inline]
+pub fn sample_checkerboard(u: f32, v: f32) -> u16 {
+    let ui = ((u.max(0.0) as usize) / 16) & 1;
+    let vi = ((v.max(0.0) as usize) / 16) & 1;
+    if (ui ^ vi) == 0 {
+        0xF800 // Rojo RGB565
+    } else {
+        0x07E0 // Verde RGB565
+    }
+}
+
+/// Multiplica dos colores RGB565 píxel a píxel (modulación de iluminación y textura).
+#[must_use]
+#[inline]
+pub fn modulate_color(c1: u16, c2: u16) -> u16 {
+    let r1 = (c1 >> 11) & 0x1F;
+    let g1 = (c1 >> 5) & 0x3F;
+    let b1 = c1 & 0x1F;
+
+    let r2 = (c2 >> 11) & 0x1F;
+    let g2 = (c2 >> 5) & 0x3F;
+    let b2 = c2 & 0x1F;
+
+    let r = ((r1 as u32 * r2 as u32) >> 5) as u16;
+    let g = ((g1 as u32 * g2 as u32) >> 6) as u16;
+    let b = ((b1 as u32 * b2 as u32) >> 5) as u16;
+
+    (r << 11) | (g << 5) | b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,14 +510,38 @@ mod tests {
     }
 
     fn tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], color: u16) -> ScreenTriangle {
-        ScreenTriangle {
-            v0,
-            v1,
-            v2,
-            color,
-            alpha: 255,
-            layer: rm64_assets::Layer::Opaque as u8,
-        }
+        ScreenTriangle::nuevo(v0, v1, v2, color, 255, rm64_assets::Layer::Opaque as u8)
+    }
+
+    #[test]
+    fn test_sample_checkerboard_patron() {
+        assert_eq!(sample_checkerboard(0.0, 0.0), 0xF800);
+        assert_eq!(sample_checkerboard(20.0, 0.0), 0x07E0);
+        assert_eq!(sample_checkerboard(20.0, 20.0), 0xF800);
+    }
+
+    #[test]
+    fn test_rasterize_con_texture_atlas() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        let mut tri = ScreenTriangle::nuevo(
+            [0.0, 0.0, 100.0],
+            [32.0, 0.0, 100.0],
+            [0.0, 32.0, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+        tri.uv0 = [0, 0];
+        tri.uv1 = [32, 0];
+        tri.uv2 = [0, 32];
+
+        let tex_bytes = [0x1F, 0x00];
+        let atlas = rm64_assets::TextureAtlas::new(&tex_bytes);
+
+        let stats = rasterize_atlas(&mut tile, &tri, 0, 0, Some(&atlas));
+        assert!(stats.written > 0);
     }
 
     /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**

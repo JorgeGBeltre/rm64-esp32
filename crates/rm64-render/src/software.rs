@@ -70,6 +70,10 @@ pub struct SoftwareRenderer {
     /// todo lo que lo contiene —incluido el `static` del bench— a cambio de nada, porque no
     /// existe ningún caso en el que el blob viva menos que el renderizador.
     assets: Option<AssetArchive<'static>>,
+    /// Si se descartan las caras orientadas en sentido contrario (Backface Culling).
+    pub enable_backface_culling: bool,
+    /// Si se activa el rechazo temprano por Z a nivel de tile (Early-Z).
+    pub enable_early_z: bool,
     /// Cuentas del frame, para el perfilador.
     stats: FrameStats,
 }
@@ -86,6 +90,11 @@ pub struct SoftwareRenderer {
 pub struct FrameStats {
     /// Triángulos que llegaron a la lista tras proyectar.
     pub triangles: usize,
+    /// Triángulos descartados por estar orientados hacia atrás (Backface Culling).
+    pub culled_backface: usize,
+    /// Triángulos descartados por quedar fuera de la pantalla (Frustum Culling 2D).
+    pub culled_frustum: usize,
+
     /// Triángulos descartados por quedar detrás del plano cercano.
     pub clipped_near: usize,
     /// Triángulos descartados porque la lista estaba llena.
@@ -120,8 +129,11 @@ impl FrameStats {
     pub const fn new() -> Self {
         Self {
             triangles: 0,
+            culled_backface: 0,
+            culled_frustum: 0,
             clipped_near: 0,
             dropped: 0,
+
             unresolved_cmds: 0,
             textured_meshes: 0,
             pixels: 0,
@@ -173,10 +185,14 @@ impl SoftwareRenderer {
             v0: [0.0, 0.0, 0.0],
             v1: [0.0, 0.0, 0.0],
             v2: [0.0, 0.0, 0.0],
+            uv0: [0, 0],
+            uv1: [0, 0],
+            uv2: [0, 0],
             color: 0,
             alpha: 255,
             layer: rm64_assets::Layer::Opaque as u8,
         };
+
         Self {
             tile_buffer: TileBuffer::const_new(),
             binning: TileBinning::const_new(),
@@ -196,8 +212,20 @@ impl SoftwareRenderer {
             claves: [0.0; DrawList::CAPACITY],
             hay_translucido: false,
             assets: None,
+            enable_backface_culling: false,
+            enable_early_z: false,
             stats: FrameStats::new(),
         }
+    }
+
+    /// Activa o desactiva el descarte de caras traseras (Backface Culling).
+    pub fn set_backface_culling(&mut self, enable: bool) {
+        self.enable_backface_culling = enable;
+    }
+
+    /// Activa o desactiva el rechazo temprano por Z a nivel de tile (Early-Z).
+    pub fn set_early_z(&mut self, enable: bool) {
+        self.enable_early_z = enable;
     }
 
     /// Establece el color de fondo para limpiar los tiles.
@@ -304,10 +332,21 @@ impl SoftwareRenderer {
                 continue;
             };
 
+            if self.enable_backface_culling {
+                let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+                if area <= 0.0 {
+                    self.stats.culled_backface += 1;
+                    continue;
+                }
+            }
+
             self.push_triangle(ScreenTriangle {
                 v0: [p0.x, p0.y, p0.z],
                 v1: [p1.x, p1.y, p1.z],
                 v2: [p2.x, p2.y, p2.z],
+                uv0: a.uv,
+                uv1: b.uv,
+                uv2: c.uv,
                 color,
                 alpha,
                 layer: layer as u8,
@@ -503,7 +542,9 @@ impl SoftwareRenderer {
         self.stats.triangles += 1;
         self.hay_translucido |= raster::capa_mezcla(tri.layer);
 
-        self.binning.add_triangle(idx, &tri);
+        if !self.binning.add_triangle(idx, &tri) {
+            self.stats.culled_frustum += 1;
+        }
     }
 
     /// Rasteriza un tile individual de 80×40 píxeles.
@@ -524,14 +565,16 @@ impl SoftwareRenderer {
     /// Es un cambio de firma que no toca el bucle interior, así que no puede degradar lo que se
     /// está midiendo.
     pub fn render_tile_contado(&mut self, tile_idx: usize) -> raster::RasterStats {
-        self.tile_buffer.clear(self.clear_color);
-
         let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
         let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
         let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
 
         let n = self.binning.tile_len(tile_idx);
+        self.tile_buffer.clear_color(self.clear_color);
+
         if n > 0 {
+            self.tile_buffer.clear_depth();
+            self.tile_buffer.enable_early_z = self.enable_early_z;
             self.stats.tiles_touched += 1;
         }
 
@@ -900,14 +943,15 @@ mod tests {
         let mut r = SoftwareRenderer::new();
         r.begin_frame();
 
-        let t = ScreenTriangle {
-            v0: [0.0, 0.0, 100.0],
-            v1: [10.0, 0.0, 100.0],
-            v2: [0.0, 10.0, 100.0],
-            color: 0xFFFF,
-            alpha: 255,
-            layer: rm64_assets::Layer::Opaque as u8,
-        };
+        let t = ScreenTriangle::nuevo(
+            [0.0, 0.0, 100.0],
+            [10.0, 0.0, 100.0],
+            [0.0, 10.0, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+
         for _ in 0..MAX_VISIBLE_TRIS + 5 {
             r.push_triangle(t);
         }
