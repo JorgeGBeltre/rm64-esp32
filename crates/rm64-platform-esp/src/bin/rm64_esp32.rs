@@ -276,11 +276,7 @@ fn main() -> ! {
             let worst_tile_c = CORE1_WORST_TILE_CYCLES.load(Ordering::Relaxed);
             let worst_tile_idx = CORE1_WORST_TILE_IDX.load(Ordering::Relaxed);
 
-            let cpp = if written_px > 0 {
-                raster_c / written_px
-            } else {
-                0
-            };
+            let cpp = raster_c.checked_div(written_px).unwrap_or(0);
 
             let _ = writeln!(
                 uart0,
