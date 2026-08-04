@@ -204,13 +204,9 @@ pub fn rasterize(
 
     let ancho = max_x - min_x;
 
+
     for y in min_y..max_y {
         // **El span se resuelve, no se busca píxel a píxel.**
-        //
-        // Cada arista es lineal en x, así que la condición «este píxel está dentro» es un
-        // intervalo de x, no un predicado que haya que preguntar en cada uno. Las que crecen con
-        // x ponen el borde izquierdo, las que decrecen el derecho, y una arista horizontal
-        // decide la línea entera de una vez.
         let (mut lo, mut hi) = (0usize, ancho);
 
         recorta(&mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho);
@@ -219,19 +215,6 @@ pub fn rasterize(
 
         if lo < hi {
             // **Al primer píxel del span se llega SUMANDO, no multiplicando.**
-            //
-            // `w_fila + a * lo` parece lo mismo que sumar `a` un total de `lo` veces, y en
-            // aritmética real lo es. En `f32` no: la suma repetida acumula redondeos y el
-            // producto no, así que las dos rutas llegan con bits distintos en la última posición.
-            //
-            // No es teórico. La primera versión de este bucle usaba el producto y la placa
-            // devolvió un checksum de color distinto **con el mismo número de píxeles cubiertos y
-            // escritos**: los mismos píxeles, una z distinta en el último bit, y algún test de
-            // profundidad resuelto al revés donde dos triángulos casi coinciden.
-            //
-            // El bucle de rechazo cuesta `lo` sumas por línea, que son las mismas que hacía el
-            // rasterizador de caja envolvente en esos píxeles — menos el test de dentro/fuera y
-            // menos la escritura. Sigue ganando y además da la imagen exacta.
             let mut w12 = w12_fila;
             let mut w20 = w20_fila;
             let mut w01 = w01_fila;
@@ -241,32 +224,37 @@ pub fn rasterize(
                 w01 += a01;
             }
 
+            let mut pixel_idx = y * TILE_WIDTH + min_x + lo;
             covered += (hi - lo) as u32;
 
-            for x in (min_x + lo)..(min_x + hi) {
+            for _ in (min_x + lo)..(min_x + hi) {
                 let z = w12 * za + w20 * zb + w01 * zc;
                 let d = a_profundidad(z);
 
                 // La capa decide el modo, y se decide **fuera** de la comparación por píxel:
-                // `mezcla` es constante para todo el triángulo, así que el predictor de saltos
-                // acierta siempre y no cuesta lo que costaría comprobarlo de verdad por píxel.
                 let escrito = if mezcla {
-                    tile.blend_pixel_contado(x, y, d, tri.color, tri.alpha)
+                    tile.blend_pixel_idx_contado(pixel_idx, d, tri.color, tri.alpha)
                 } else {
-                    tile.draw_pixel_contado(x, y, d, tri.color)
+                    tile.draw_pixel_idx_contado(pixel_idx, d, tri.color)
                 };
                 written += u32::from(escrito);
 
                 w12 += a12;
                 w20 += a20;
                 w01 += a01;
+                pixel_idx += 1;
             }
+
         }
+
+
 
         w12_fila += b12;
         w20_fila += b20;
         w01_fila += b01;
     }
+
+
 
     RasterStats {
         covered: covered as usize,

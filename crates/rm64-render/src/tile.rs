@@ -57,41 +57,48 @@ impl TileBuffer {
     /// **El número que devuelve es el que hay que medir.** Un rasterizador que evalúa muchos
     /// píxeles y escribe pocos está dibujando de atrás hacia delante, y eso no se arregla
     /// optimizando el bucle: se arregla ordenando. Sin este dato, las dos situaciones se ven
-    /// igual en el perfilador.
+    /// Escribe un píxel por índice directo si pasa el test de Z-buffer.
+    #[inline]
+    pub fn draw_pixel_idx_contado(&mut self, idx: usize, z: u16, pixel_color: u16) -> bool {
+        if z <= self.depth[idx] {
+            self.depth[idx] = z;
+            self.color[idx] = pixel_color;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Escribe un píxel por coordenadas 2D si pasa el test de Z-buffer.
     #[inline]
     pub fn draw_pixel_contado(&mut self, x: usize, y: usize, z: u16, pixel_color: u16) -> bool {
         if x < TILE_WIDTH && y < TILE_HEIGHT {
-            let idx = y * TILE_WIDTH + x;
-            if z <= self.depth[idx] {
-                self.depth[idx] = z;
-                self.color[idx] = pixel_color;
-                return true;
-            }
+            self.draw_pixel_idx_contado(y * TILE_WIDTH + x, z, pixel_color)
+        } else {
+            false
         }
-        false
     }
 
-    /// Mezcla un píxel translúcido. Dice si llegó a escribir.
-    ///
-    /// # Compara la profundidad pero NO la escribe, y eso es del original
-    ///
-    /// El modo de render de las capas translúcidas es `RM_AA_ZB_XLU_SURF`
-    /// (`include/PR/gbi.h:735`), que trae `Z_CMP` y **no** trae `Z_UPD`; el opaco
-    /// (`RM_AA_ZB_OPA_SURF`) trae los dos. La propia descompilación lo subraya definiendo un
-    /// `RM_CUSTOM_AA_ZB_XLU_SURF` cuyo único añadido es `Z_UPD`, con el comentario de que es una
-    /// versión *custom*.
-    ///
-    /// Sin esa asimetría, un cristal translúcido taparía por Z lo que se ve **a través de él**, y
-    /// dos superficies translúcidas superpuestas dejarían de mezclarse entre sí.
-    ///
-    /// # La mezcla es la del RDP
-    ///
-    /// `GBL_c1(G_BL_CLR_IN, G_BL_A_IN, G_BL_CLR_MEM, G_BL_1MA)` es `src·a + dst·(1-a)`, canal a
-    /// canal. Se hace sobre los cinco y seis bits de RGB565 directamente en vez de expandir a
-    /// ocho y volver: el bucle de píxel es lo que decide si el frame cabe, y expandir cuesta dos
-    /// desplazamientos y una máscara por canal para ganar un error de menos de un paso de cuantización.
+    /// Mezcla un píxel translúcido por índice directo.
+    #[inline]
+    pub fn blend_pixel_idx_contado(
+        &mut self,
+        idx: usize,
+        z: u16,
+        pixel_color: u16,
+        alpha: u8,
+    ) -> bool {
+        if z > self.depth[idx] {
+            return false;
+        }
+        self.color[idx] = mezcla_rgb565(pixel_color, self.color[idx], alpha);
+        true
+    }
+
+    /// Mezcla un píxel translúcido por coordenadas 2D.
     #[inline]
     pub fn blend_pixel_contado(
+
         &mut self,
         x: usize,
         y: usize,
@@ -99,19 +106,13 @@ impl TileBuffer {
         pixel_color: u16,
         alpha: u8,
     ) -> bool {
-        if x >= TILE_WIDTH || y >= TILE_HEIGHT {
-            return false;
+        if x < TILE_WIDTH && y < TILE_HEIGHT {
+            self.blend_pixel_idx_contado(y * TILE_WIDTH + x, z, pixel_color, alpha)
+        } else {
+            false
         }
-        let idx = y * TILE_WIDTH + x;
-
-        // Se compara pero no se actualiza. Ver el comentario de arriba.
-        if z > self.depth[idx] {
-            return false;
-        }
-
-        self.color[idx] = mezcla_rgb565(pixel_color, self.color[idx], alpha);
-        true
     }
+
 }
 
 /// Mezcla dos colores RGB565: `src·a + dst·(1-a)`, canal a canal.

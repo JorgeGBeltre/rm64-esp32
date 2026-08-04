@@ -90,6 +90,9 @@ pub struct FrameStats {
     pub triangles: usize,
     /// Triángulos descartados por estar orientados hacia atrás (Backface Culling).
     pub culled_backface: usize,
+    /// Triángulos descartados por quedar fuera de la pantalla (Frustum Culling 2D).
+    pub culled_frustum: usize,
+
 
     /// Triángulos descartados por quedar detrás del plano cercano.
     pub clipped_near: usize,
@@ -126,8 +129,10 @@ impl FrameStats {
         Self {
             triangles: 0,
             culled_backface: 0,
+            culled_frustum: 0,
             clipped_near: 0,
             dropped: 0,
+
             unresolved_cmds: 0,
             textured_meshes: 0,
             pixels: 0,
@@ -527,7 +532,10 @@ impl SoftwareRenderer {
         self.stats.triangles += 1;
         self.hay_translucido |= raster::capa_mezcla(tri.layer);
 
-        self.binning.add_triangle(idx, &tri);
+        if !self.binning.add_triangle(idx, &tri) {
+            self.stats.culled_frustum += 1;
+        }
+
     }
 
     /// Rasteriza un tile individual de 80×40 píxeles.

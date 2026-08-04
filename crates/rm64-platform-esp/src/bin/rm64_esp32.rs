@@ -51,6 +51,8 @@ static CORE1_COVERED_PIXELS: core::sync::atomic::AtomicU32 = core::sync::atomic:
 static CORE1_RASTERIZED_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Registro atómico de triángulos descartados por Backface Culling en Core 1.
 static CORE1_CULLED_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Registro atómico de triángulos descartados por Frustum Culling 2D en Core 1.
+static CORE1_FRUSTUM_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
 fn app_core_main() {
@@ -69,7 +71,6 @@ fn app_core_main() {
 
                 let frame_num = FRAME_QUEUE.read_index();
 
-
                 let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
                 escena.geometria(render_ref, frame_num as usize);
 
@@ -87,6 +88,7 @@ fn app_core_main() {
                 CORE1_COVERED_PIXELS.store(stats.pixels_covered as u32, Ordering::Relaxed);
                 CORE1_RASTERIZED_TRIS.store(stats.triangles as u32, Ordering::Relaxed);
                 CORE1_CULLED_TRIS.store(stats.culled_backface as u32, Ordering::Relaxed);
+                CORE1_FRUSTUM_TRIS.store(stats.culled_frustum as u32, Ordering::Relaxed);
             }
         } else {
             core::hint::spin_loop();
@@ -94,6 +96,7 @@ fn app_core_main() {
         compiler_fence(Ordering::SeqCst);
     }
 }
+
 
 
 
@@ -193,6 +196,7 @@ fn main() -> ! {
             let covered_px = CORE1_COVERED_PIXELS.load(Ordering::Relaxed);
             let raster_tris = CORE1_RASTERIZED_TRIS.load(Ordering::Relaxed);
             let culled_tris = CORE1_CULLED_TRIS.load(Ordering::Relaxed);
+            let frustum_tris = CORE1_FRUSTUM_TRIS.load(Ordering::Relaxed);
 
             let cpp = if written_px > 0 {
                 raster_c / written_px
@@ -202,17 +206,19 @@ fn main() -> ! {
 
             let _ = writeln!(
                 uart0,
-                "[FRAME {}] Core 0: {} c | Core 1: {} c | CPP: {} c/px | Tris: {} rast / {} culled | Pixels: {} cov / {} wr | Delta: {} c",
+                "[FRAME {}] Core 0: {} c | Core 1: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta: {} c",
                 frame_count,
                 elapsed,
                 raster_c,
                 cpp,
                 raster_tris,
                 culled_tris,
+                frustum_tris,
                 covered_px,
                 written_px,
                 profiler::cycles_since(last_ccount)
             );
+
             last_ccount = t1;
         }
 

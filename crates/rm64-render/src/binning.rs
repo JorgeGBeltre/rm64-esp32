@@ -69,8 +69,8 @@ impl TileBinning {
         self.counts.fill(0);
     }
 
-    /// Asigna un triángulo a los tiles que solapa su bounding box 2D.
-    pub fn add_triangle(&mut self, tri_idx: u16, tri: &ScreenTriangle) {
+    /// Asigna un triángulo a los tiles que solapa su bounding box 2D. Devuelve false si quedó fuera de pantalla.
+    pub fn add_triangle(&mut self, tri_idx: u16, tri: &ScreenTriangle) -> bool {
         let min_x = tri.v0[0].min(tri.v1[0]).min(tri.v2[0]);
         let max_x = tri.v0[0].max(tri.v1[0]).max(tri.v2[0]);
         let min_y = tri.v0[1].min(tri.v1[1]).min(tri.v2[1]);
@@ -78,8 +78,9 @@ impl TileBinning {
 
         // Culling básico fuera de pantalla
         if max_x < 0.0 || min_x >= WIDTH as f32 || max_y < 0.0 || min_y >= HEIGHT as f32 {
-            return;
+            return false;
         }
+
 
         let tile_min_x = ((min_x.max(0.0) as usize) / TILE_WIDTH).min(2);
         let tile_max_x = ((max_x.max(0.0) as usize) / TILE_WIDTH).min(2);
@@ -96,7 +97,9 @@ impl TileBinning {
                 }
             }
         }
+        true
     }
+
 
     /// Obtiene la lista de índices de triángulos asignados a un tile concreto.
     #[must_use]
