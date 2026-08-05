@@ -234,12 +234,16 @@ static TRIS_PERDIDOS: AtomicU32 = AtomicU32::new(0);
 
 /// Mete en el renderizador la geometría de colisión del área y a Mario.
 ///
-/// # Se dibuja la colisión porque las mallas no están en la placa
+/// # Se sigue dibujando la colisión aunque las mallas ya estén en la placa
 ///
-/// `assets.bin` son 2,1 MB de mallas de render que **no** están en la flash: no hay código que
-/// las cargue. La colisión sí, compilada dentro del binario. Es lo único con lo que hoy se puede
-/// enseñar el mundo de verdad, y no es lo mismo que el juego — ver
-/// `rm64_core::simulacion::color_de_superficie`.
+/// `assets.bin` ya viaja en la flash (`rm64_platform_esp::assets_flash`) y el área instancia sus
+/// objetos, pero el dibujo todavía va por aquí y no por `DrawList` + `Renderer::draw`. El motivo
+/// es de presupuesto, no de cableado: la escena con mallas son ~12 000 triángulos contra los
+/// `MAX_VISIBLE_TRIS = 1200` del rasterizador, así que cambiar el dibujo hoy da un mundo con
+/// agujeros. Se cambia cuando el presupuesto lo aguante.
+///
+/// Lo que se dibuja mientras tanto es la colisión, que va compilada dentro del binario y no es lo
+/// mismo que el juego — ver `rm64_core::simulacion::color_de_superficie`.
 fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simulacion) {
     use rm64_math::Mat4;
 
@@ -534,11 +538,43 @@ fn main() -> ! {
     unsafe {
         LCD_DRIVER = Some(lcd_driver);
     }
-    // 3 bis. **El mundo.** Antes de arrancar el segundo núcleo, que solo lo lee.
+    // 3 bis. **Los recursos.** Van incrustados en `.rodata`, o sea en la flash mapeada; esto
+    // no copia nada, solo comprueba la cabecera.
+    //
+    // Se vuelca antes de tocar el mundo porque los tres modos de fallo se distinguen por lo
+    // que sale aquí: si la placa no llega a imprimir esta línea, no es el blob — es que el
+    // gestor de arranque no ha mapeado los 2,8 MB de DROM. Si la imprime y dice FALLO, es la
+    // alineación o la magia. Y si imprime números buenos pero luego el área carga 0 objetos,
+    // es la tabla de apariciones.
+    let archivo = rm64_platform_esp::assets_flash::archivo();
+    match &archivo {
+        Some(a) => {
+            let h = a.header();
+            let _ = writeln!(
+                uart0,
+                "Recursos: {} B, v{} | {} verts, {} indices, {} mallas, {} modelos, {} apariciones",
+                rm64_platform_esp::assets_flash::bytes().len(),
+                h.version,
+                h.vertices_count,
+                h.indices_count,
+                h.meshes_count,
+                h.models_count,
+                h.spawns_count
+            );
+        }
+        None => {
+            let _ = writeln!(
+                uart0,
+                "FALLO: assets.bin no analiza (magia o alineacion). Se sigue sin mallas."
+            );
+        }
+    }
+
+    // 3 ter. **El mundo.** Antes de arrancar el segundo núcleo, que solo lo lee.
     //
     // SAFETY: una sola vez, y el segundo núcleo todavía no existe.
     let mundo = unsafe { inicializa_el_juego() };
-    let (superficies, objetos) = mundo.entrar_en_area(NIVEL, AREA, None);
+    let (superficies, objetos) = mundo.entrar_en_area(NIVEL, AREA, archivo.as_ref());
     let colocado = mundo.colocar_a_mario(NIVEL, AREA, NODO);
 
     let _ = writeln!(

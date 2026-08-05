@@ -30,6 +30,26 @@
 # sitio para un segundo sector el día que haga falta.
 #
 # ---------------------------------------------------------------------------
+# POR QUÉ NO HAY UNA PARTICIÓN «assets»
+#
+# 0x10000 + 0xFF0000 = 0x1000000: los dieciséis megabytes EXACTOS del chip. No
+# queda un byte libre, así que una partición de recursos obligaría a encoger
+# «factory» y a reordenar la tabla — el cambio que más fácilmente deja la placa
+# sin arrancar, según el bloque de arriba.
+#
+# Y no compraría nada. El blob acabaría igual en la misma flash NOR mapeada en
+# 0x3C00_0000 y leída por la misma caché de datos; mapearlo a mano exigiría
+# programar la MMU (esp-hal 1.1.1 no expone ningún equivalente a
+# esp_partition_mmap) para llegar al mismo sitio por un camino con `unsafe`.
+#
+# Así que el blob va incrustado en .rodata con include_bytes!, dentro de
+# «factory». Ver crates/rm64-platform-esp/build.rs y src/assets_flash.rs.
+#
+# Lo que se paga es el reflasheo: la imagen pasa de ~0,85 MB a ~3,1 MB. Si algún
+# día eso duele, la partición se talla de «factory» y el trabajo es acotado —
+# `AssetArchive::parse` toma un `&[u8]` y le da igual de dónde salga.
+# ---------------------------------------------------------------------------
+#
 # Los tamaños se escriben «0xFF0000» o «16M», nunca «16MB»: el sufijo es de UNA
 # letra y «MB» se rechaza con un error que no dice cuál es el problema.
 # ---------------------------------------------------------------------------

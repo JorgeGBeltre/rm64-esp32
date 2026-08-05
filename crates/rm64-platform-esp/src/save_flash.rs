@@ -69,6 +69,57 @@ const _: () = assert!(
     "partitions.csv no declara la partición de la partida"
 );
 
+/// Que el `espflash.toml` de la raíz siga apuntando a esta tabla y a los dieciséis megabytes.
+///
+/// # Por qué hace falta un guardián para un fichero de configuración
+///
+/// espflash busca su configuración en el directorio de trabajo y en el padre inmediato, y el
+/// directorio de trabajo del runner es aquel desde el que se invocó cargo. Como el proyecto
+/// documenta dos formas de flashear —desde el crate y desde la raíz con el alias—, hacen falta
+/// **dos** `espflash.toml`, y nada obliga a que digan lo mismo.
+///
+/// Si divergen, el fallo es mudo: espflash cae a sus valores por defecto, escribe una cabecera de
+/// 4 MB y una partición de aplicación de 1 MB, y no dice nada. La placa arranca, imprime
+/// «SPI Flash Size: 4MB» y [`SetupError::MissingPartition`] aparece semanas después. Ese fue el
+/// estado real de la placa hasta que se añadió el fichero de la raíz.
+const _: () = {
+    let raiz = include_str!("../../../espflash.toml");
+    assert!(
+        contiene(raiz, "crates/rm64-platform-esp/partitions.csv"),
+        "el espflash.toml de la raíz no apunta a partitions.csv"
+    );
+    assert!(
+        contiene(raiz, "size = \"16MB\""),
+        "el espflash.toml de la raíz no fija el tamaño de flash en 16MB"
+    );
+};
+
+/// Si `aguja` aparece en algún punto de `pajar`. Búsqueda ingenua, en `const`.
+///
+/// No distingue comentarios: encontrar la cadena dentro de un `#` sería un falso positivo. Se
+/// acepta porque el coste de equivocarse por exceso es un guardián que no salta, no uno que
+/// impide compilar algo correcto — y porque los comentarios de esos ficheros explican
+/// precisamente por qué las claves valen lo que valen.
+const fn contiene(pajar: &str, aguja: &str) -> bool {
+    let (pajar, aguja) = (pajar.as_bytes(), aguja.as_bytes());
+    if aguja.len() > pajar.len() {
+        return false;
+    }
+
+    let mut i = 0;
+    while i <= pajar.len() - aguja.len() {
+        let mut j = 0;
+        while j < aguja.len() && pajar[i + j] == aguja[j] {
+            j += 1;
+        }
+        if j == aguja.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Busca una etiqueta al principio de alguna línea no comentada del CSV.
 ///
 /// Comprueba el nombre y no el resto de la fila: el desplazamiento y el tamaño se leen de la

@@ -34,6 +34,8 @@
 // rendimiento. EspressoOS declara la misma feature en su `main.rs`.
 #![feature(asm_experimental_arch)]
 
+/// El blob de recursos incrustado en la flash mapeada.
+pub mod assets_flash;
 /// Drivers de pantalla ST7796S e i8080 LCD_CAM.
 pub mod display;
 /// Drivers de controles 74HC165 y ADC1.
