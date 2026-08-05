@@ -116,7 +116,8 @@ fn todos_los_objetos_llegan_a_su_comportamiento() {
 
     assert!(total >= 873, "el mundo tenía 873 objetos, ahora {total}");
     assert_eq!(
-        resueltos, total,
+        resueltos,
+        total,
         "{} objetos sin comportamiento compilado: el índice del blob no resuelve",
         total - resueltos
     );
@@ -162,7 +163,8 @@ fn la_fisica_de_los_objetos_es_la_de_la_referencia() {
 
             // El valor del script tiene que haber llegado al objeto, no quedarse en la tabla.
             assert_eq!(
-                obj.gravity, gravedad,
+                obj.gravity,
+                gravedad,
                 "la gravedad de «{}» no llegó al objeto",
                 obj.comportamiento().map_or("?", |_| "el comportamiento")
             );
@@ -211,10 +213,7 @@ fn la_deuda_de_comportamientos_no_crece() {
 
     por_cada_area(|r, _, _| {
         for obj in r.sim.objects.active_objects() {
-            if obj
-                .comportamiento()
-                .is_some_and(|b| !b.loop_fn.is_empty())
-            {
+            if obj.comportamiento().is_some_and(|b| !b.loop_fn.is_empty()) {
                 sin_ejecutor += 1;
             }
         }
@@ -353,12 +352,20 @@ fn mario_viaja_con_la_plataforma() {
         .expect("la referencia trae esta plataforma");
 
     let id = r
-        .sim.objects
-        .spawn_del_nivel(Vec3f::new(0.0, 0.0, 0.0), BehaviorType::MovingPlatform, 0, 0, bhv as u16)
+        .sim
+        .objects
+        .spawn_del_nivel(
+            Vec3f::new(0.0, 0.0, 0.0),
+            BehaviorType::MovingPlatform,
+            0,
+            0,
+            bhv as u16,
+        )
         .expect("cabe en el pool");
 
     assert!(
-        r.sim.objects
+        r.sim
+            .objects
             .get(id)
             .and_then(rm64_core::objects::GameObject::malla_de_colision)
             .is_some(),
@@ -421,5 +428,8 @@ fn ningun_area_desborda_el_pool() {
         peor = peor.max(declarados);
     });
 
-    assert!(peor >= 74, "el área más poblada tenía 74 objetos, ahora {peor}");
+    assert!(
+        peor >= 74,
+        "el área más poblada tenía 74 objetos, ahora {peor}"
+    );
 }

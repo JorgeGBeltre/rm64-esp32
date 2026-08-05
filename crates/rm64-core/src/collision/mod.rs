@@ -984,7 +984,14 @@ impl<'a> SpatialCollisionGrid<'a> {
         // Es el bug *Unreferenced Walls* del original mirado desde el otro lado, y decide contra
         // qué pared cree Mario que ha chocado.
         if let Some(d) = self.dinamica {
-            Self::paredes_de_lista(d.superficies(), d.paredes_en(cx, cz), true, (x, y, z), radius, &mut out);
+            Self::paredes_de_lista(
+                d.superficies(),
+                d.paredes_en(cx, cz),
+                true,
+                (x, y, z),
+                radius,
+                &mut out,
+            );
         }
 
         Self::paredes_de_lista(
@@ -1364,10 +1371,20 @@ mod tests {
     /// El suelo grande del nivel, a `y = 0`.
     fn suelo_del_nivel() -> [Surface; 2] {
         [
-            Surface::new([-4000, 0, -4000], [-4000, 0, 4000], [4000, 0, -4000], SurfaceType::DEFAULT)
-                .expect("el suelo de prueba tiene plano"),
-            Surface::new([-4000, 0, 4000], [4000, 0, 4000], [4000, 0, -4000], SurfaceType::DEFAULT)
-                .expect("el suelo de prueba tiene plano"),
+            Surface::new(
+                [-4000, 0, -4000],
+                [-4000, 0, 4000],
+                [4000, 0, -4000],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el suelo de prueba tiene plano"),
+            Surface::new(
+                [-4000, 0, 4000],
+                [4000, 0, 4000],
+                [4000, 0, -4000],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el suelo de prueba tiene plano"),
         ]
     }
 
@@ -1382,7 +1399,11 @@ mod tests {
         let mut d = DynamicSurfaces::new();
 
         // La plataforma, a 300 de altura.
-        d.cargar_malla(&LOSA, &rm64_math::Mat4::from_translation(0.0, 300.0, 0.0), 4);
+        d.cargar_malla(
+            &LOSA,
+            &rm64_math::Mat4::from_translation(0.0, 300.0, 0.0),
+            4,
+        );
 
         let sin = SpatialCollisionGrid::new(&nivel);
         let con = SpatialCollisionGrid::new(&nivel).con_dinamica(&d);

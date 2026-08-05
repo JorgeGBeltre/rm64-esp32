@@ -161,13 +161,25 @@ fn main() -> ! {
         render,
         &escena,
         false,
-        (ciclos_frame, ciclos_geom, ciclos_raster, cpp_peor, cpp_frame),
+        (
+            ciclos_frame,
+            ciclos_geom,
+            ciclos_raster,
+            cpp_peor,
+            cpp_frame,
+        ),
     );
     let con_ez = mide(
         render,
         &escena,
         true,
-        (ciclos_frame, ciclos_geom, ciclos_raster, cpp_peor, cpp_frame),
+        (
+            ciclos_frame,
+            ciclos_geom,
+            ciclos_raster,
+            cpp_peor,
+            cpp_frame,
+        ),
     );
 
     con.linea("");

@@ -377,7 +377,10 @@ mod tests {
         // Los dos se quedan a cero en algún frame, y ese es el resultado: ordenar no lo arregla.
         // Se fija porque es la conclusión medida, no un accidente que convenga que cambie sin que
         // nadie se entere.
-        assert_eq!(peor_a, 0, "sin ordenar hay frames donde early-Z no salta nada");
+        assert_eq!(
+            peor_a, 0,
+            "sin ordenar hay frames donde early-Z no salta nada"
+        );
         assert_eq!(
             peor_b, 0,
             "ordenar tampoco los arregla: si esto deja de ser cero, la conclusión de la nota \

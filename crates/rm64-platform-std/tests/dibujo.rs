@@ -67,7 +67,8 @@ fn un_goomba_produce_ordenes_de_dibujo() {
         return;
     };
 
-    r.sim.objects
+    r.sim
+        .objects
         .spawn(Vec3f::new(0.0, 0.0, -800.0), BehaviorType::Goomba)
         .expect("cabe en el pool");
 
@@ -101,7 +102,8 @@ fn un_goomba_acaba_pintando_pixeles() {
     };
 
     // Delante de la cámara, que arranca mirando desde atrás hacia el origen.
-    r.sim.objects
+    r.sim
+        .objects
         .spawn(Vec3f::new(0.0, 0.0, 0.0), BehaviorType::Goomba)
         .expect("cabe");
 
@@ -221,7 +223,8 @@ fn el_area_se_puebla_con_sus_objetos() {
 #[test]
 fn sin_blob_el_juego_simula_igual() {
     let mut r = HostRunner::new();
-    r.sim.objects
+    r.sim
+        .objects
         .spawn(Vec3f::new(0.0, 0.0, -500.0), BehaviorType::Goomba)
         .expect("cabe");
 
@@ -295,7 +298,10 @@ fn la_rejilla_reparte_el_area_en_celdas() {
     let mut r = HostRunner::new();
 
     let bob = rm64_core::level::LevelId::from_u8(9).expect("existe");
-    let superficies = r.sim.level_surfaces.load_area(bob.folder().expect("bob"), 1);
+    let superficies = r
+        .sim
+        .level_surfaces
+        .load_area(bob.folder().expect("bob"), 1);
     assert!(superficies > 0);
 
     let entradas = r.sim.level_surfaces.entradas_de_celda();

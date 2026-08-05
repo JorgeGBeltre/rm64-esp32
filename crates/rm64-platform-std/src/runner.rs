@@ -617,7 +617,10 @@ mod tests_cableado {
 
         r.step_simulation(ControllerState::NEUTRAL);
 
-        assert!(r.sim.mario.floor.is_some(), "debería haber suelo identificado");
+        assert!(
+            r.sim.mario.floor.is_some(),
+            "debería haber suelo identificado"
+        );
         assert_eq!(
             r.sim.mario.floor_info.normal_y, 1.0,
             "el suelo de prueba es plano"
@@ -673,7 +676,9 @@ mod tests_cableado {
     fn la_gravedad_real_actua_en_el_aire() {
         let mut r = con_pared();
         r.sim.mario.pos = Vec3f::new(0.0, 1000.0, 0.0);
-        r.sim.mario.set_action(rm64_core::mario::actions::ACT_FREEFALL);
+        r.sim
+            .mario
+            .set_action(rm64_core::mario::actions::ACT_FREEFALL);
         r.sim.mario.vel.y = 0.0;
 
         r.step_simulation(ControllerState::NEUTRAL);
@@ -686,13 +691,18 @@ mod tests_cableado {
     fn cayendo_desde_alto_acaba_aterrizando() {
         let mut r = con_pared();
         r.sim.mario.pos = Vec3f::new(0.0, 800.0, 0.0);
-        r.sim.mario.set_action(rm64_core::mario::actions::ACT_FREEFALL);
+        r.sim
+            .mario
+            .set_action(rm64_core::mario::actions::ACT_FREEFALL);
 
         for _ in 0..120 {
             r.step_simulation(ControllerState::NEUTRAL);
         }
 
-        assert_eq!(r.sim.mario.pos.y, 0.0, "debería haber aterrizado en el suelo");
+        assert_eq!(
+            r.sim.mario.pos.y, 0.0,
+            "debería haber aterrizado en el suelo"
+        );
     }
 
     /// La simulación sigue siendo determinista tras el cableado.
@@ -754,7 +764,10 @@ mod tests_ciclo_de_aviso {
         let mut r = en_bob();
         let superficies_bob = r.sim.level_surfaces.len();
 
-        assert!(r.sim.mario.warp.trigger(WarpOp::Death, 3), "se arma el aviso");
+        assert!(
+            r.sim.mario.warp.trigger(WarpOp::Death, 3),
+            "se arma el aviso"
+        );
 
         // Cuarenta y ocho para disparar, y uno más para servirlo: servir es lo primero del
         // frame siguiente, no lo último del que dispara.
@@ -795,7 +808,9 @@ mod tests_ciclo_de_aviso {
         w.trigger(WarpOp::Death, 3);
         r.sim.level.pending_warp = Some(w);
 
-        r.sim.level.serve_warp(&mut r.sim.mario, &mut r.sim.level_surfaces);
+        r.sim
+            .level
+            .serve_warp(&mut r.sim.mario, &mut r.sim.level_surfaces);
 
         assert_eq!(
             r.sim.mario.action,
@@ -829,7 +844,10 @@ mod tests_ciclo_de_aviso {
         for _ in 0..15 {
             r.step_simulation(ControllerState::NEUTRAL);
         }
-        assert_eq!(r.sim.mario.vel.y, 0.0, "durante la espera no hay ni gravedad");
+        assert_eq!(
+            r.sim.mario.vel.y, 0.0,
+            "durante la espera no hay ni gravedad"
+        );
 
         // Y luego cae hasta tocar suelo.
         let mut aterrizo = false;
@@ -912,7 +930,8 @@ mod tests_ciclo_de_aviso {
 
         let antes = r.sim.level_surfaces.len();
         let destino = r
-            .sim.level
+            .sim
+            .level
             .serve_warp(&mut r.sim.mario, &mut r.sim.level_surfaces)
             .expect("resuelve");
 
@@ -948,7 +967,8 @@ mod tests_ciclo_de_aviso {
 
         let sitio = r.sim.mario.pos;
         assert!(r
-            .sim.level
+            .sim
+            .level
             .serve_warp(&mut r.sim.mario, &mut r.sim.level_surfaces)
             .is_none());
 
@@ -1028,7 +1048,8 @@ mod tests_ciclo_de_aviso {
             param: 1,
             action: 0,
         });
-        r.sim.mario
+        r.sim
+            .mario
             .set_action(rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR);
 
         let mut frames = 0;
@@ -1130,7 +1151,9 @@ mod tests_ciclo_de_aviso {
 
         let mut r = con_puerta(DoorKind::Normal, 0, 0.0, 0.0);
         r.sim.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
-        r.sim.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim
+            .mario
+            .set_action(rm64_core::mario::actions::ACT_WALKING);
 
         r.step_simulation(ControllerState::NEUTRAL);
 
@@ -1152,7 +1175,9 @@ mod tests_ciclo_de_aviso {
 
         let mut r = con_puerta(DoorKind::Normal, 8, 0.0, 0.0);
         r.sim.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
-        r.sim.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim
+            .mario
+            .set_action(rm64_core::mario::actions::ACT_WALKING);
 
         r.step_simulation(ControllerState::NEUTRAL);
 
@@ -1174,7 +1199,9 @@ mod tests_ciclo_de_aviso {
 
         let mut r = con_puerta(DoorKind::Normal, 8, 0.0, 0.0);
         r.sim.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
-        r.sim.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim
+            .mario
+            .set_action(rm64_core::mario::actions::ACT_WALKING);
         r.step_simulation(ControllerState::NEUTRAL);
         assert!(r.sim.objects.showing_door_text);
 
@@ -1232,7 +1259,8 @@ mod tests_ciclo_de_aviso {
         r.sim.mario.num_coins = 12;
         r.sim.mario.num_stars = 40;
         r.sim.mario.prev_num_stars_for_dialog = 40;
-        r.sim.mario
+        r.sim
+            .mario
             .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
 
         // La escena abre la pantalla en su primer frame.
@@ -1299,7 +1327,8 @@ mod tests_ciclo_de_aviso {
         r.sim.mario.floor_height = 0.0;
         r.sim.mario.num_coins = 100;
         let vidas = r.sim.mario.num_lives;
-        r.sim.mario
+        r.sim
+            .mario
             .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
 
         for _ in 0..102 {
@@ -1325,7 +1354,8 @@ mod tests_ciclo_de_aviso {
 
         let mut r = HostRunner::new();
         r.sim.mario.floor_height = 0.0;
-        r.sim.mario
+        r.sim
+            .mario
             .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
 
         let mut pulsando = ControllerState::NEUTRAL;
@@ -1338,6 +1368,10 @@ mod tests_ciclo_de_aviso {
         }
 
         assert!(r.course_complete.is_none(), "la pantalla se cerró");
-        assert_ne!(r.sim.mario.save_option, MenuOption::None, "y la elección sigue");
+        assert_ne!(
+            r.sim.mario.save_option,
+            MenuOption::None,
+            "y la elección sigue"
+        );
     }
 }

@@ -44,7 +44,10 @@ fn main() {
     }
 
     println!("RM64 — cuánto mundo está simulado");
-    println!("{FRAMES} frames por área, {} áreas con geometría\n", rm64_assets::collision::AREA_COUNT);
+    println!(
+        "{FRAMES} frames por área, {} áreas con geometría\n",
+        rm64_assets::collision::AREA_COUNT
+    );
 
     let mut t = Totales::default();
 
@@ -134,22 +137,45 @@ fn main() {
     println!("{}", "-".repeat(62));
     println!(
         "{:<16} {:>3} {:>7} {:>5} {:>6} {:>6} {:>6} {:>6}",
-        "TOTAL", t.areas, t.superficies, t.objetos, t.movidos, t.con_fisica, t.con_caja, t.con_bucle
+        "TOTAL",
+        t.areas,
+        t.superficies,
+        t.objetos,
+        t.movidos,
+        t.con_fisica,
+        t.con_caja,
+        t.con_bucle
     );
 
     let pct = |n: usize| (n * 100).checked_div(t.objetos).unwrap_or(0);
 
     println!();
     println!("De los {} objetos que entraron en el mundo:", t.objetos);
-    println!("  {:>4} ({:>2}%) se movieron en {FRAMES} frames", t.movidos, pct(t.movidos));
-    println!("  {:>4} ({:>2}%) traen física de la referencia", t.con_fisica, pct(t.con_fisica));
+    println!(
+        "  {:>4} ({:>2}%) se movieron en {FRAMES} frames",
+        t.movidos,
+        pct(t.movidos)
+    );
+    println!(
+        "  {:>4} ({:>2}%) traen física de la referencia",
+        t.con_fisica,
+        pct(t.con_fisica)
+    );
     println!(
         "  {:>4} ({:>2}%) de esos con gravedad distinta de cero",
         t.con_gravedad,
         pct(t.con_gravedad)
     );
-    println!("  {:>4} ({:>2}%) traen caja de colisión", t.con_caja, pct(t.con_caja));
-    println!("  {:>4} ({:>2}%) tienen función de bucle SIN ejecutor", t.con_bucle, pct(t.con_bucle));
+    println!(
+        "  {:>4} ({:>2}%) traen caja de colisión",
+        t.con_caja,
+        pct(t.con_caja)
+    );
+    println!(
+        "  {:>4} ({:>2}%) tienen función de bucle SIN ejecutor",
+        t.con_bucle,
+        pct(t.con_bucle)
+    );
 
     if t.declarados > t.objetos {
         println!(
@@ -343,7 +369,10 @@ fn reparto_de_bucles(bucles: &std::collections::HashMap<&'static str, usize>) {
     v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
 
     let total: usize = v.iter().map(|(_, n)| n).sum();
-    println!("\n{} funciones de bucle distintas cubren {total} objetos.", v.len());
+    println!(
+        "\n{} funciones de bucle distintas cubren {total} objetos.",
+        v.len()
+    );
     println!("Las que más mundo desbloquean:\n");
 
     let mut acumulado = 0;
@@ -365,7 +394,10 @@ fn reparto_de_bucles(bucles: &std::collections::HashMap<&'static str, usize>) {
             break;
         }
     }
-    println!("\n  {mitad} de las {} cubren la mitad de los objetos.", v.len());
+    println!(
+        "\n  {mitad} de las {} cubren la mitad de los objetos.",
+        v.len()
+    );
 }
 
 /// Lo que se mira de un objeto, para no quedarse con una referencia prestada al pool.

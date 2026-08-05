@@ -375,21 +375,45 @@ fn main() -> ! {
 
     con.linea("");
     con.linea("-- trabajo (tiene que ser el MISMO en las dos tandas) --");
-    con.dos("un nucleo   cubiertos / escritos", trabajo_uno.0, trabajo_uno.1);
-    con.dos("dos nucleos cubiertos / escritos", trabajo_dos.0, trabajo_dos.1);
+    con.dos(
+        "un nucleo   cubiertos / escritos",
+        trabajo_uno.0,
+        trabajo_uno.1,
+    );
+    con.dos(
+        "dos nucleos cubiertos / escritos",
+        trabajo_dos.0,
+        trabajo_dos.1,
+    );
     if trabajo_uno != trabajo_dos {
         con.linea("FALLO: el trabajo no coincide. Los dos nucleos no dibujaron lo mismo.");
     }
 
     con.linea("");
     con.linea("-- ciclos de frame --");
-    con.dos("un nucleo    mediana / p99", mediana(ciclos_uno), p99(ciclos_uno));
-    con.dos("dos nucleos  mediana / p99", mediana(ciclos_dos), p99(ciclos_dos));
+    con.dos(
+        "un nucleo    mediana / p99",
+        mediana(ciclos_uno),
+        p99(ciclos_uno),
+    );
+    con.dos(
+        "dos nucleos  mediana / p99",
+        mediana(ciclos_dos),
+        p99(ciclos_dos),
+    );
 
     con.linea("");
     con.linea("-- milisegundos de frame (240 MHz) --");
-    con.ms("un nucleo    mediana / p99", mediana(ciclos_uno), p99(ciclos_uno));
-    con.ms("dos nucleos  mediana / p99", mediana(ciclos_dos), p99(ciclos_dos));
+    con.ms(
+        "un nucleo    mediana / p99",
+        mediana(ciclos_uno),
+        p99(ciclos_uno),
+    );
+    con.ms(
+        "dos nucleos  mediana / p99",
+        mediana(ciclos_dos),
+        p99(ciclos_dos),
+    );
 
     // La aceleración en centésimas, para no imprimir coma flotante.
     let acel_med = mediana(ciclos_uno)
@@ -410,17 +434,37 @@ fn main() -> ! {
     // ---------------------------------------------------------------------
     con.linea("");
     con.linea("-- rasterizado solo, sin geometria (ciclos) --");
-    con.dos("un nucleo        mediana / p99", mediana(raster_uno), p99(raster_uno));
-    con.dos("nucleo 0 (pares) mediana / p99", mediana(raster_pro), p99(raster_pro));
-    con.dos("nucleo 1 (impar) mediana / p99", mediana(raster_app), p99(raster_app));
+    con.dos(
+        "un nucleo        mediana / p99",
+        mediana(raster_uno),
+        p99(raster_uno),
+    );
+    con.dos(
+        "nucleo 0 (pares) mediana / p99",
+        mediana(raster_pro),
+        p99(raster_pro),
+    );
+    con.dos(
+        "nucleo 1 (impar) mediana / p99",
+        mediana(raster_app),
+        p99(raster_app),
+    );
     con.dos("los dos sumados  mediana / p99", mediana(&suma), p99(&suma));
 
     con.linea("");
     con.linea("-- de que se pierde el 2x --");
     con.linea("CONTENCION = (nucleo0 + nucleo1) - un nucleo. Mismo trabajo, mas ciclos.");
-    con.dos("contencion       mediana / p99", mediana(&contencion), p99(&contencion));
+    con.dos(
+        "contencion       mediana / p99",
+        mediana(&contencion),
+        p99(&contencion),
+    );
     con.linea("REPARTO = ciclos que el nucleo 0 pasa PARADO en la barrera.");
-    con.dos("espera nucleo 0  mediana / p99", mediana(espera_pro), p99(espera_pro));
+    con.dos(
+        "espera nucleo 0  mediana / p99",
+        mediana(espera_pro),
+        p99(espera_pro),
+    );
 
     // En porcentaje del rasterizado de un núcleo, que es contra lo que se comparan.
     let base = mediana(raster_uno).max(1);

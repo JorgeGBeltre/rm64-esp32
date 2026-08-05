@@ -133,7 +133,6 @@ impl Simulacion {
         }
     }
 
-
     /// Un frame de simulación.
     ///
     /// # El orden es el de la referencia, y cada paso tiene su motivo

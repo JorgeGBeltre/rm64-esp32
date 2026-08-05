@@ -698,12 +698,18 @@ fn emitir_tabla_de_colisiones(src: &mut String, colisiones: &[ObjetoCollision]) 
         src,
         "/// Triángulos de la malla más grande. **Es la cota del búfer de transformación.**"
     );
-    let _ = writeln!(src, "pub const OBJECT_COLLISION_MAX_TRIS: usize = {peor_t};");
+    let _ = writeln!(
+        src,
+        "pub const OBJECT_COLLISION_MAX_TRIS: usize = {peor_t};"
+    );
     let _ = writeln!(
         src,
         "/// Vértices de la malla más grande. La referencia reserva 600 en la pila; aquí se sabe."
     );
-    let _ = writeln!(src, "pub const OBJECT_COLLISION_MAX_VERTS: usize = {peor_v};\n");
+    let _ = writeln!(
+        src,
+        "pub const OBJECT_COLLISION_MAX_VERTS: usize = {peor_v};\n"
+    );
 
     let _ = writeln!(
         src,
@@ -919,7 +925,9 @@ fn arrays_de_colision(texto: &str) -> Vec<(String, &str)> {
 
     while let Some(i) = resto.find("const Collision ") {
         let tras = &resto[i + "const Collision ".len()..];
-        let Some(corchete) = tras.find('[') else { break };
+        let Some(corchete) = tras.find('[') else {
+            break;
+        };
         let nombre = tras[..corchete].trim().to_string();
 
         let Some(llave) = tras.find('{') else { break };
@@ -982,7 +990,10 @@ fn parsear_colision_de_objeto(
     // Un índice fuera de la lista de vértices sería un triángulo que lee basura. Aquí se puede
     // comprobar y es gratis; en el motor costaría una rama por triángulo y por frame.
     let n = verts.len() as u16;
-    if let Some(mal) = tris.iter().find(|(a, b, c, _)| *a >= n || *b >= n || *c >= n) {
+    if let Some(mal) = tris
+        .iter()
+        .find(|(a, b, c, _)| *a >= n || *b >= n || *c >= n)
+    {
         panic!("«{nombre}»: el triángulo {mal:?} referencia un vértice fuera de sus {n}");
     }
 

@@ -856,7 +856,10 @@ fn informe_comportamientos(spawns: &[Spawn]) {
         return;
     }
 
-    let con_bhv = spawns.iter().filter(|s| s.comportamiento().is_some()).count();
+    let con_bhv = spawns
+        .iter()
+        .filter(|s| s.comportamiento().is_some())
+        .count();
     let con_fisica = spawns
         .iter()
         .filter_map(Spawn::comportamiento)

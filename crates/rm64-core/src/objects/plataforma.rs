@@ -223,7 +223,11 @@ mod tests {
     /// **Una plataforma que se traslada lleva a Mario con ella.**
     #[test]
     fn la_traslacion_arrastra() {
-        let p = plataforma(Vec3f::new(10.0, 0.0, -5.0), Vec3s::default(), Vec3s::default());
+        let p = plataforma(
+            Vec3f::new(10.0, 0.0, -5.0),
+            Vec3s::default(),
+            Vec3s::default(),
+        );
         let a = arrastre(&p, Vec3f::new(100.0, 50.0, 100.0), 0);
 
         assert_eq!(a.pos, Vec3f::new(110.0, 50.0, 95.0));
@@ -236,7 +240,11 @@ mod tests {
     /// no empujándolo: sumar `oVelY` aquí lo haría despegar.
     #[test]
     fn la_velocidad_vertical_no_arrastra() {
-        let p = plataforma(Vec3f::new(0.0, 100.0, 0.0), Vec3s::default(), Vec3s::default());
+        let p = plataforma(
+            Vec3f::new(0.0, 100.0, 0.0),
+            Vec3s::default(),
+            Vec3s::default(),
+        );
         let a = arrastre(&p, Vec3f::new(0.0, 50.0, 0.0), 0);
 
         assert_eq!(a.pos.y, 50.0, "la Y de Mario no la toca la plataforma");
@@ -251,8 +259,16 @@ mod tests {
         let cuarto = 0x4000_i16;
         let p = plataforma(
             Vec3f::ZERO,
-            Vec3s { x: 0, y: cuarto, z: 0 },
-            Vec3s { x: 0, y: cuarto, z: 0 },
+            Vec3s {
+                x: 0,
+                y: cuarto,
+                z: 0,
+            },
+            Vec3s {
+                x: 0,
+                y: cuarto,
+                z: 0,
+            },
         );
 
         let a = arrastre(&p, Vec3f::new(100.0, 0.0, 0.0), 0);
@@ -285,7 +301,11 @@ mod tests {
         for n in 0..600 {
             let p = plataforma(
                 Vec3f::ZERO,
-                Vec3s { x: 0, y: paso, z: 0 },
+                Vec3s {
+                    x: 0,
+                    y: paso,
+                    z: 0,
+                },
                 Vec3s {
                     x: 0,
                     y: paso.wrapping_mul(n + 1),

@@ -369,9 +369,8 @@ pub fn rasterize_atlas(
                     let z = w12 * za + w20 * zb + w01 * zc;
                     let d = a_profundidad(z);
 
-                    written += u32::from(tile.blend_pixel_idx_contado(
-                        pixel_idx, d, tri.color, tri.alpha,
-                    ));
+                    written +=
+                        u32::from(tile.blend_pixel_idx_contado(pixel_idx, d, tri.color, tri.alpha));
 
                     w12 += a12;
                     w20 += a20;

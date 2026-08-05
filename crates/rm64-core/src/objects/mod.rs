@@ -333,9 +333,13 @@ impl GameObject {
     /// que la resuelven en código nativo —19 comportamientos con tablas indexadas por su
     /// parámetro— siguen devolviendo `None`.
     #[must_use]
-    pub fn malla_de_colision(&self) -> Option<&'static rm64_assets::behaviors::ObjectCollisionMesh> {
+    pub fn malla_de_colision(
+        &self,
+    ) -> Option<&'static rm64_assets::behaviors::ObjectCollisionMesh> {
         let i = self.comportamiento()?.collision?;
-        rm64_assets::behaviors::OBJECT_COLLISION.get(i).map(|(_, m)| m)
+        rm64_assets::behaviors::OBJECT_COLLISION
+            .get(i)
+            .map(|(_, m)| m)
     }
 
     /// Si este objeto se dibuja siempre de cara a la cámara.

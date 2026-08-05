@@ -57,7 +57,8 @@ fn abrir_puerta_con_llave(r: &mut HostRunner) {
         param: 1,
         action: 0,
     });
-    r.sim.mario
+    r.sim
+        .mario
         .set_action(rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR);
 
     let mut frames = 0;
@@ -77,7 +78,8 @@ fn salir_del_curso_y_guardar(r: &mut HostRunner) -> u32 {
     r.sim.mario.num_coins = 3;
     r.sim.mario.num_stars = 40;
     r.sim.mario.prev_num_stars_for_dialog = 40;
-    r.sim.mario
+    r.sim
+        .mario
         .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
 
     let mut pulsando = ControllerState::NEUTRAL;

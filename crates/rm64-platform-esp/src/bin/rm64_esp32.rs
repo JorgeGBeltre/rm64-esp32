@@ -241,20 +241,32 @@ fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simu
 }
 
 /// Un cubo sólido, para marcar dónde está algo que no tiene malla.
-fn dibuja_cubo(r: &mut SoftwareRenderer, vp: &rm64_math::Mat4, centro: rm64_math::Vec3f, lado: f32, color: u16) {
+fn dibuja_cubo(
+    r: &mut SoftwareRenderer,
+    vp: &rm64_math::Mat4,
+    centro: rm64_math::Vec3f,
+    lado: f32,
+    color: u16,
+) {
     let h = (lado / 2.0) as i16;
     let v = |x: i16, y: i16, z: i16| rm64_assets::Vertex {
         pos: [x, y, z],
         ..rm64_assets::Vertex::default()
     };
     let verts = [
-        v(-h, -h, -h), v(h, -h, -h), v(h, h, -h), v(-h, h, -h),
-        v(-h, -h, h), v(h, -h, h), v(h, h, h), v(-h, h, h),
+        v(-h, -h, -h),
+        v(h, -h, -h),
+        v(h, h, -h),
+        v(-h, h, -h),
+        v(-h, -h, h),
+        v(h, -h, h),
+        v(h, h, h),
+        v(-h, h, h),
     ];
     // Las seis caras, dos triángulos cada una.
     const IDX: [u16; 36] = [
-        0, 1, 2, 0, 2, 3, 5, 4, 7, 5, 7, 6, 4, 0, 3, 4, 3, 7,
-        1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6, 7, 4, 5, 1, 4, 1, 0,
+        0, 1, 2, 0, 2, 3, 5, 4, 7, 5, 7, 6, 4, 0, 3, 4, 3, 7, 1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6, 7,
+        4, 5, 1, 4, 1, 0,
     ];
     let modelo = rm64_math::Mat4::from_translation(centro.x, centro.y, centro.z);
     r.draw_mesh(&modelo.mul(vp), &verts, &IDX, color);
