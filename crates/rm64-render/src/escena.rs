@@ -270,6 +270,18 @@ mod tests {
 
         for i in 0..FRAMES_POR_VUELTA {
             e.geometria(&mut r, DESCARTADOS + i);
+
+            // **La escena del bench no tiene texturas, y de eso depende el número.**
+            //
+            // Las UV viven en un array paralelo que solo se toca cuando alguna malla las trae.
+            // Si esta escena empezara a traerlas, el bench mediría un camino distinto del que
+            // midió la placa y las filas de `benches/history.csv` dejarían de ser comparables
+            // — sin que nada fallara.
+            assert!(
+                !r.hay_uv(),
+                "la escena del bench no debe traer UV: ver ScreenTriangle"
+            );
+
             for tile in 0..crate::geometry::TILE_COUNT {
                 r.render_tile(tile);
             }

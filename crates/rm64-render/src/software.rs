@@ -30,6 +30,24 @@ pub struct SoftwareRenderer {
     binning: TileBinning,
     /// Pool estático de triángulos del frame actual.
     triangles: [ScreenTriangle; MAX_VISIBLE_TRIS],
+    /// Las UV de cada triángulo, en paralelo a `triangles`.
+    ///
+    /// # Por qué en paralelo y no dentro del triángulo
+    ///
+    /// Porque el bucle de rasterizado copia `triangles[idx]` **por triángulo y por tile**, y esos
+    /// doce bytes multiplicados por 1 200 son 14 KiB de conjunto de trabajo que se paga aunque no
+    /// haya ni una textura. Se midió en la placa: la escena del bench, que no tiene ninguna, se
+    /// puso un **9,6 % más lenta** solo por llevarlas dentro.
+    ///
+    /// Aquí no se tocan mientras `hay_uv` sea falso, que es el caso de todo lo que el proyecto
+    /// dibuja hoy. Cuando haya texturas se tocarán, y entonces el coste será por usarlas.
+    uvs: [crate::binning::TriUv; MAX_VISIBLE_TRIS],
+    /// Si algún triángulo del frame trae UV distintas de cero.
+    ///
+    /// Mismo patrón que `hay_translucido`: una comprobación por frame en vez de doce por
+    /// triángulo. Sin ella habría que mirar el array paralelo para descubrir que está vacío, que
+    /// es justamente lo que se quería evitar.
+    hay_uv: bool,
     /// Cantidad de triángulos del frame actual.
     triangle_count: usize,
     /// Color de fondo del frame.
@@ -185,9 +203,6 @@ impl SoftwareRenderer {
             v0: [0.0, 0.0, 0.0],
             v1: [0.0, 0.0, 0.0],
             v2: [0.0, 0.0, 0.0],
-            uv0: [0, 0],
-            uv1: [0, 0],
-            uv2: [0, 0],
             color: 0,
             alpha: 255,
             layer: rm64_assets::Layer::Opaque as u8,
@@ -197,6 +212,8 @@ impl SoftwareRenderer {
             tile_buffer: TileBuffer::const_new(),
             binning: TileBinning::const_new(),
             triangles: [DUMMY_TRI; MAX_VISIBLE_TRIS],
+            uvs: [crate::binning::SIN_UV; MAX_VISIBLE_TRIS],
+            hay_uv: false,
             triangle_count: 0,
             clear_color: 0x0000,
             // El viewport de rasterizado son 240×160, no los 320×240 de la consola: se
@@ -340,17 +357,17 @@ impl SoftwareRenderer {
                 }
             }
 
-            self.push_triangle(ScreenTriangle {
-                v0: [p0.x, p0.y, p0.z],
-                v1: [p1.x, p1.y, p1.z],
-                v2: [p2.x, p2.y, p2.z],
-                uv0: a.uv,
-                uv1: b.uv,
-                uv2: c.uv,
-                color,
-                alpha,
-                layer: layer as u8,
-            });
+            self.push_triangle_con_uv(
+                ScreenTriangle {
+                    v0: [p0.x, p0.y, p0.z],
+                    v1: [p1.x, p1.y, p1.z],
+                    v2: [p2.x, p2.y, p2.z],
+                    color,
+                    alpha,
+                    layer: layer as u8,
+                },
+                [a.uv, b.uv, c.uv],
+            );
         }
     }
 
@@ -531,6 +548,14 @@ impl SoftwareRenderer {
     /// pánico (ADR-012 y CODING_GUIDELINES §4). Un frame que descarta es un frame que hay que
     /// mirar, y por eso el número sale en [`FrameStats`] en lugar de perderse.
     pub fn push_triangle(&mut self, tri: ScreenTriangle) {
+        self.push_triangle_con_uv(tri, crate::binning::SIN_UV);
+    }
+
+    /// Igual que [`SoftwareRenderer::push_triangle`], con las UV del triángulo.
+    ///
+    /// Las UV van por separado porque viven en un array paralelo: ver `SoftwareRenderer::uvs`.
+    /// Quien no dibuje mallas texturadas usa la otra y no paga nada.
+    pub fn push_triangle_con_uv(&mut self, tri: ScreenTriangle, uv: crate::binning::TriUv) {
         if self.triangle_count >= MAX_VISIBLE_TRIS {
             self.stats.dropped += 1;
             return;
@@ -538,9 +563,12 @@ impl SoftwareRenderer {
 
         let idx = self.triangle_count as u16;
         self.triangles[self.triangle_count] = tri;
+        self.uvs[self.triangle_count] = uv;
         self.triangle_count += 1;
         self.stats.triangles += 1;
         self.hay_translucido |= raster::capa_mezcla(tri.layer);
+        // Una vez por triángulo al meterlo, no doce veces al rasterizarlo.
+        self.hay_uv |= uv != crate::binning::SIN_UV;
 
         if !self.binning.add_triangle(idx, &tri) {
             self.stats.culled_frustum += 1;
@@ -627,7 +655,19 @@ impl SoftwareRenderer {
                 if raster::capa_mezcla(tri.layer) != mezcla {
                     continue;
                 }
-                cuentas.add(raster::rasterize(&mut self.tile_buffer, &tri, tx, ty));
+                // **El array paralelo solo se toca si el frame trae texturas.** `hay_uv` se
+                // resuelve una vez por frame al meter los triángulos; sin él habría que leer
+                // doce bytes por triángulo y por tile para descubrir que están a cero, que es
+                // exactamente el coste que se quitó de `ScreenTriangle`.
+                let uv = self.hay_uv.then(|| &self.uvs[idx as usize]);
+                cuentas.add(raster::rasterize_atlas(
+                    &mut self.tile_buffer,
+                    &tri,
+                    tx,
+                    ty,
+                    None,
+                    uv,
+                ));
             }
         }
 
@@ -636,6 +676,16 @@ impl SoftwareRenderer {
         self.stats.worst_tile_covered = self.stats.worst_tile_covered.max(cuentas.covered);
 
         cuentas
+    }
+
+    /// Si el frame trae alguna malla texturada.
+    ///
+    /// Existe para poder **fijar en una prueba** que la escena del bench no toca el array
+    /// paralelo de UV: si algún día lo tocara, el número que se compara con el histórico dejaría
+    /// de medir lo mismo sin que nadie lo notara.
+    #[must_use]
+    pub const fn hay_uv(&self) -> bool {
+        self.hay_uv
     }
 
     /// Suma XOR de los colores del tile activo.
@@ -665,6 +715,9 @@ impl Renderer for SoftwareRenderer {
         self.binning.clear();
         self.stats = FrameStats::new();
         self.hay_translucido = false;
+        // Igual que la de arriba: sin esto, el primer frame con una malla texturada dejaría la
+        // bandera encendida para siempre y todos los demás pagarían el array paralelo.
+        self.hay_uv = false;
     }
 
     fn draw(&mut self, list: &DrawList) {
@@ -993,16 +1046,20 @@ mod tests {
             )
         };
 
-        // El que de verdad importa: se multiplica por 1 200 y lo lee el bucle interior.
+        // **El que de verdad importa.** Se multiplica por 1 200 y el bucle de rasterizado lo
+        // copia por triángulo y por tile: son 48 KiB de conjunto de trabajo caliente. A 52 bytes
+        // eran 62 KiB y la placa perdió un 9,6 %.
         assert!(
-            size_of::<ScreenTriangle>() <= 52,
+            size_of::<ScreenTriangle>() <= 40,
             "ScreenTriangle son {} bytes × {MAX_VISIBLE_TRIS}. Desglose {:?}",
             size_of::<ScreenTriangle>(),
             desglose(size_of::<SoftwareRenderer>())
         );
 
+        // El total incluye el array paralelo de UV, que ocupa lo mismo que ocupaban dentro del
+        // triángulo. **Esto no baja la SRAM**: la saca del camino caliente, que es otra cosa.
         assert!(
-            size_of::<SoftwareRenderer>() <= 88_000,
+            size_of::<SoftwareRenderer>() <= 86_000,
             "el renderizador ocupa {} bytes. (total, ScreenTriangle, TileBuffer, TileBinning) = {:?}",
             size_of::<SoftwareRenderer>(),
             desglose(size_of::<SoftwareRenderer>())

@@ -5,7 +5,20 @@
 use crate::budget::BIN_CAPACITY;
 use crate::geometry::{HEIGHT, TILE_COUNT, TILE_HEIGHT, TILE_WIDTH, WIDTH};
 
-/// Triángulo proyectado en pantalla en espacio de pantalla 2D con coordenadas UV.
+/// Triángulo proyectado en espacio de pantalla 2D.
+///
+/// # Las UV no están aquí, y el motivo es de rendimiento medido
+///
+/// Estuvieron: eran tres `[i16; 2]` dentro de esta estructura, y la dejaban en **52 bytes**. Como
+/// hay [`MAX_VISIBLE_TRIS`](crate::budget::MAX_VISIBLE_TRIS) de estos, esos doce bytes eran 14 KiB
+/// de conjunto de trabajo que el bucle de rasterizado recorre por triángulo y por tile.
+///
+/// La placa lo notó: **111,51 → 122,22 ciclos por píxel, un 9,6 % peor**, en la misma escena que
+/// no tiene ni una textura. Las UV valían cero, el bloque de interpolación ni se ejecutaba, y aun
+/// así costaban — por estar ahí, no por leerse.
+///
+/// Ahora viven en un array paralelo del renderizador, que solo se toca cuando el frame trae
+/// alguna malla texturada. Ver `SoftwareRenderer::uvs`.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenTriangle {
     /// Vértice 0 (x, y, z en coordenadas de pantalla).
@@ -14,12 +27,6 @@ pub struct ScreenTriangle {
     pub v1: [f32; 3],
     /// Vértice 2.
     pub v2: [f32; 3],
-    /// Coordenadas UV del vértice 0 (i16).
-    pub uv0: [i16; 2],
-    /// Coordenadas UV del vértice 1 (i16).
-    pub uv1: [i16; 2],
-    /// Coordenadas UV del vértice 2 (i16).
-    pub uv2: [i16; 2],
     /// Color RGB565 del triángulo.
     pub color: u16,
     /// Opacidad, de 0 (invisible) a 255 (opaco).
@@ -28,10 +35,18 @@ pub struct ScreenTriangle {
     pub layer: u8,
 }
 
+/// Las tres coordenadas UV de un triángulo, en el orden de sus vértices.
+///
+/// Vive fuera de [`ScreenTriangle`] a propósito. Ver la nota de esa estructura.
+pub type TriUv = [[i16; 2]; 3];
+
+/// Un triángulo sin textura: las tres coordenadas a cero.
+pub const SIN_UV: TriUv = [[0, 0], [0, 0], [0, 0]];
+
 impl ScreenTriangle {
-    /// Crea un nuevo triángulo de pantalla con coordenadas UV en cero por defecto.
+    /// Crea un triángulo de pantalla.
     #[must_use]
-    pub fn nuevo(
+    pub const fn nuevo(
         v0: [f32; 3],
         v1: [f32; 3],
         v2: [f32; 3],
@@ -43,9 +58,6 @@ impl ScreenTriangle {
             v0,
             v1,
             v2,
-            uv0: [0, 0],
-            uv1: [0, 0],
-            uv2: [0, 0],
             color,
             alpha,
             layer,
@@ -54,8 +66,9 @@ impl ScreenTriangle {
 }
 
 const _: () = assert!(
-    core::mem::size_of::<ScreenTriangle>() == 52,
-    "el presupuesto de `MAX_VISIBLE_TRIS` asume 52 bytes por triángulo con UVs"
+    core::mem::size_of::<ScreenTriangle>() == 40,
+    "cada byte de aquí se multiplica por MAX_VISIBLE_TRIS y se paga en la placa: \
+     con 52 el bench subió un 9,6 %"
 );
 
 /// Contenedor de listas de binning para los 12 tiles (6 KB en SRAM interna).
