@@ -492,10 +492,26 @@ impl SoftwareRenderer {
                 // Entre translúcidos se conserva el orden de llegada.
                 (false, false) => a.cmp(&b),
                 (true, true) => {
-                    // Menor Z de cámara es más cerca. `total_cmp` porque un `NaN` en la clave
-                    // —una transformada degenerada— dejaría el orden indefinido con `partial_cmp`.
-                    claves[a as usize]
-                        .total_cmp(&claves[b as usize])
+                    // **MAYOR Z de cámara es más cerca, y esto estuvo al revés.**
+                    //
+                    // `Mat4::look_at` normaliza la dirección de mirada con `-1/longitud`
+                    // (`mat.rs:253`), así que el eje Z de la cámara apunta **hacia atrás**: un
+                    // punto delante tiene Z negativa, y cuanto más cerca, menos negativa.
+                    //
+                    // Ordenando de menor a mayor se dibujaba de atrás hacia delante, que es
+                    // justo lo contrario de lo que esta función dice hacer — y lo peor posible,
+                    // porque maximiza el sobredibujado y deja al rechazo temprano por Z sin nada
+                    // que rechazar.
+                    //
+                    // No lo cazó ninguna medición porque el bench dibuja con `draw_mesh` y no
+                    // pasa por aquí. Lo cazó comprobar, sobre la escena del bench y con early-Z
+                    // activado, que ordenar «hacia delante» daba **exactamente** los mismos
+                    // píxeles cubiertos que no ordenar: 16 577 251, ni uno menos. Cero rechazos.
+                    //
+                    // `total_cmp` porque un `NaN` en la clave —una transformada degenerada—
+                    // dejaría el orden indefinido con `partial_cmp`.
+                    claves[b as usize]
+                        .total_cmp(&claves[a as usize])
                         .then(a.cmp(&b))
                 }
             }
@@ -684,7 +700,8 @@ impl SoftwareRenderer {
 
         self.stats.pixels += cuentas.written;
         self.stats.pixels_covered += cuentas.covered;
-        self.stats.culled_early_z += cuentas.culled_early_z;
+        // Del tile y no de `cuentas`: se lee una vez por tile en vez de sumarse por triángulo.
+        self.stats.culled_early_z += self.tile_buffer.culled_early_z as usize;
         self.stats.worst_tile_covered = self.stats.worst_tile_covered.max(cuentas.covered);
 
         cuentas

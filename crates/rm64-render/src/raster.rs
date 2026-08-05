@@ -89,26 +89,13 @@ pub struct RasterStats {
     pub covered: usize,
     /// Píxeles que llegaron a escribirse, tras el test de profundidad.
     pub written: usize,
-    /// Si el rechazo temprano por Z se saltó el triángulo entero.
-    ///
-    /// Va aquí y no en un contador global porque el rasterizado es por tile: el mismo triángulo
-    /// puede saltarse en un tile y dibujarse en otro, y sumarlo fuera perdería esa distinción.
-    pub culled_early_z: usize,
 }
 
 impl RasterStats {
-    /// Las cuentas de un triángulo que el rechazo temprano se saltó entero.
-    const SALTADO: Self = Self {
-        covered: 0,
-        written: 0,
-        culled_early_z: 1,
-    };
-
     /// Suma las cuentas de otro rasterizado.
     pub const fn add(&mut self, otro: Self) {
         self.covered += otro.covered;
         self.written += otro.written;
-        self.culled_early_z += otro.culled_early_z;
     }
 }
 
@@ -213,7 +200,15 @@ pub fn rasterize_atlas(
     let min_z_f = z0.min(z1).min(z2);
     let min_z_u16 = a_profundidad(min_z_f);
     if tile.should_cull_early_z(min_z_u16) {
-        return RasterStats::SALTADO;
+        // **El contador vive en el tile y no en el valor de vuelta.**
+        //
+        // Estuvo en `RasterStats` un rato, y en ese mismo build el bench subió un 4,6 % — no está
+        // demostrado que fuera esto, pero el `RasterStats` que sale de aquí se construye y se
+        // devuelve por cada triángulo y por cada tile, así que engordarlo es tocar el camino
+        // caliente para obtener un dato de diagnóstico. El tile ya está prestado como `&mut` y ya
+        // está en caché: sumarle un contador no cuesta nada que no se estuviera pagando.
+        tile.culled_early_z += 1;
+        return RasterStats::default();
     }
 
     // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
@@ -408,7 +403,6 @@ pub fn rasterize_atlas(
     RasterStats {
         covered: covered as usize,
         written: written as usize,
-        culled_early_z: 0,
     }
 }
 

@@ -167,6 +167,77 @@ impl Escena {
         }
     }
 
+    /// La misma geometría, dibujada **de delante hacia atrás**.
+    ///
+    /// # Existe para medir de qué depende el rechazo temprano por Z
+    ///
+    /// Early-Z solo puede saltarse un triángulo si su tile **ya** está cubierto por geometría más
+    /// cercana. Con la escena dibujada en orden de índice —que es lo que hace
+    /// [`Escena::geometria`]— eso ocurre a veces y a veces no: medido, se salta 30 de 72
+    /// triángulos en la mediana y **cero en el peor frame**, que es justo el que decide si se
+    /// llega a tiempo.
+    ///
+    /// Esto ordena por profundidad de cámara antes de dibujar, que es la condición en la que
+    /// early-Z tiene algo que morder siempre. Sirve para responder a una pregunta concreta: si el
+    /// ordenado arregla el peor caso o no.
+    ///
+    /// # No sustituye a `geometria`
+    ///
+    /// La escena histórica es la otra, y tiene que seguir siendo la otra: `benches/history.csv`
+    /// tiene nueve filas medidas con ella y compararlas contra una escena que dibuja en otro
+    /// orden sería comparar dos cosas distintas.
+    pub fn geometria_ordenada(&self, r: &mut SoftwareRenderer, n: usize) {
+        let camara = Self::camara(n);
+        let vista = camara.mul(&Self::proyeccion());
+
+        // La profundidad en espacio de cámara de cada objeto. Una transformación por objeto, no
+        // por vértice: para ordenar basta con el origen del modelo.
+        let mut orden = [0_u16; MAX_OBJETOS];
+        let mut clave = [0.0_f32; MAX_OBJETOS];
+        let c = &camara.0;
+
+        for i in 0..self.objetos {
+            let p = self.posiciones[i];
+            orden[i] = i as u16;
+            clave[i] = p.x * c[0][2] + p.y * c[1][2] + p.z * c[2][2] + c[3][2];
+        }
+
+        // **De MAYOR a menor Z de cámara, que es de cerca a lejos.** `Mat4::look_at` normaliza
+        // con `-1/longitud`, así que el eje Z de la cámara mira hacia atrás y un punto delante
+        // tiene Z negativa: cuanto más cerca, menos negativa.
+        //
+        // Ordenar al revés no da «un poco peor»: deja a early-Z sin nada que rechazar y los
+        // píxeles cubiertos salen exactamente iguales que sin ordenar. Así se descubrió que
+        // `orden_de_dibujo` lo tenía invertido.
+        //
+        // Inserción y no `sort_unstable_by`: son 36 objetos, esto es `no_std` y una ordenación
+        // por inserción sobre una lista casi ordenada —la cámara se mueve poco entre frames— es
+        // más barata que la genérica. Y es estable, que hace el resultado reproducible.
+        for i in 1..self.objetos {
+            let (o, k) = (orden[i], clave[i]);
+            let mut j = i;
+            while j > 0 && clave[j - 1] < k {
+                orden[j] = orden[j - 1];
+                clave[j] = clave[j - 1];
+                j -= 1;
+            }
+            orden[j] = o;
+            clave[j] = k;
+        }
+
+        r.begin_frame();
+        for &o in orden.iter().take(self.objetos) {
+            let idx = o as usize;
+            let p = self.posiciones[idx];
+            let modelo = Mat4::from_translation(p.x, p.y, p.z);
+            // El color sigue atado al índice del objeto y no a su puesto en el orden: si
+            // dependiera del orden, la imagen cambiaría por el ordenado y la comparación de
+            // checksums no diría nada.
+            let color = (idx as u16).wrapping_mul(2731) | 0x0821;
+            r.draw_mesh(&modelo.mul(&vista), &self.verts, &self.indices, color);
+        }
+    }
+
     /// Rasteriza los doce tiles.
     pub fn rasterizado(r: &mut SoftwareRenderer) {
         r.end_frame();
@@ -233,6 +304,95 @@ mod tests {
         assert!(
             s.pixels_covered >= s.pixels,
             "cubiertos incluye a los escritos"
+        );
+    }
+
+    /// **Ordenar ayuda, pero NO le arregla a early-Z su peor frame.**
+    ///
+    /// # La hipótesis que esto refutó
+    ///
+    /// Con la escena en orden de índice, early-Z se salta 30 de 72 triángulos en la mediana y
+    /// **cero en el frame que menos**. La hipótesis era que el culpable fuese el orden de dibujo,
+    /// y que ordenando de delante hacia atrás ningún frame se quedara a cero.
+    ///
+    /// **Es falsa**, y se probó en los dos sentidos de ordenación por si acaso: sigue habiendo
+    /// frames con cero. La causa es otra y es más simple: early-Z exige que el tile esté
+    /// **cubierto del todo**, y en esta escena hay ángulos de cámara en los que el muro no llena
+    /// ni un tile — se ve fondo en todos. Sin cobertura completa no hay nada que rechazar, venga
+    /// la geometría en el orden que venga.
+    ///
+    /// # Y por qué eso importa menos de lo que parece
+    ///
+    /// Es una propiedad de **esta** escena: un muro flotante con fondo alrededor. Un nivel de
+    /// verdad tiene suelo y paredes llenando la pantalla, así que la cobertura completa es el
+    /// caso normal y no la excepción. La escena del bench **subestima** lo que early-Z vale en el
+    /// juego, y eso hay que tenerlo en cuenta antes de descartarlo por este número.
+    ///
+    /// Lo que sí queda demostrado es que ordenar reduce el trabajo por su cuenta.
+    ///
+    /// # Y una limitación del bench que conviene tener escrita
+    ///
+    /// Ordenar **sí cambia la imagen de esta escena**, y no es un fallo del ordenado: el muro se
+    /// construye con las doce piezas de cada capa a la **misma Z exacta**, y el test de
+    /// profundidad usa `z <= depth`, así que en un empate gana el último en llegar. Cambiar el
+    /// orden cambia cuál gana.
+    ///
+    /// Consecuencia práctica: **el checksum del bench no sirve para validar cambios de orden de
+    /// dibujo.** Sirve —y mucho— para todo lo demás, que es de lo que ha tirado toda la serie de
+    /// optimizaciones; pero aquí hay que comparar trabajo y no imagen.
+    #[test]
+    fn ordenar_le_da_a_early_z_su_peor_caso() {
+        const DESCARTADOS: usize = 30;
+
+        let e = Escena::muro("muro_denso", 4, 3, 3);
+        let mut sin_orden = SoftwareRenderer::new();
+        let mut con_orden = SoftwareRenderer::new();
+        sin_orden.set_early_z(true);
+        con_orden.set_early_z(true);
+
+        let (mut peor_a, mut peor_b) = (usize::MAX, usize::MAX);
+        let (mut cub_a, mut cub_b) = (0_usize, 0_usize);
+        let (mut esc_a, mut esc_b) = (0_usize, 0_usize);
+
+        for i in 0..FRAMES_POR_VUELTA {
+            let n = DESCARTADOS + i;
+
+            e.geometria(&mut sin_orden, n);
+            e.geometria_ordenada(&mut con_orden, n);
+
+            for tile in 0..crate::geometry::TILE_COUNT {
+                sin_orden.render_tile(tile);
+                con_orden.render_tile(tile);
+            }
+
+            let (a, b) = (sin_orden.stats(), con_orden.stats());
+            peor_a = peor_a.min(a.culled_early_z);
+            peor_b = peor_b.min(b.culled_early_z);
+            cub_a += a.pixels_covered;
+            cub_b += b.pixels_covered;
+            esc_a += a.pixels;
+            esc_b += b.pixels;
+        }
+
+        // Los dos se quedan a cero en algún frame, y ese es el resultado: ordenar no lo arregla.
+        // Se fija porque es la conclusión medida, no un accidente que convenga que cambie sin que
+        // nadie se entere.
+        assert_eq!(peor_a, 0, "sin ordenar hay frames donde early-Z no salta nada");
+        assert_eq!(
+            peor_b, 0,
+            "ordenar tampoco los arregla: si esto deja de ser cero, la conclusión de la nota \
+             ha cambiado y hay que reescribirla"
+        );
+
+        assert!(
+            cub_b < cub_a,
+            "los píxeles cubiertos tienen que bajar al ordenar: {cub_b} vs {cub_a}"
+        );
+        // Y los escritos también, que es lo que hace de verdad el ordenado: dibujar antes lo
+        // cercano hace que lo lejano falle el test en vez de escribirse y ser tapado después.
+        assert!(
+            esc_b <= esc_a,
+            "los escritos no pueden subir al ordenar de delante hacia atrás: {esc_b} vs {esc_a}"
         );
     }
 

@@ -8,3 +8,5 @@ commit,fecha,escena,ciclos_px_mediana,ciclos_px_p99,frame_ms_mediana,frame_ms_p9
 66c54f6+uv-fuera-del-triangulo,2026-08-05,muro_denso,121.02,137.02,30.513,40.904,84744
 a1f2c3d+sin-rama-tiene-uv,2026-08-05,muro_denso,110.43,125.39,27.892,37.217,84744
 bc68ed1+sin-rama-mezcla,2026-08-05,muro_denso,102.53,121.41,26.048,34.400,84744
+d4e5f6a+contador-early-z,2026-08-05,muro_denso,107.28,126.94,27.357,35.966,84748
+d4e5f6a+early-z-ACTIVADO,2026-08-05,muro_denso,118.24,141.73,25.314,35.967,84748
