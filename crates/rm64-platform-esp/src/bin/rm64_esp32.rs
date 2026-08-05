@@ -173,11 +173,11 @@ static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDma<'static>> =
 /// del driver para que sus 25 600 bytes **se vean en el mapa de memoria**: es el precio de la
 /// expansión 2×, que LCD_CAM no sabe hacer.
 static mut DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
-    rm64_platform_esp::display::st7796s_dma::DESCRIPTORES] =
+    rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2] =
     [esp_hal::dma::DmaDescriptor::EMPTY;
-        rm64_platform_esp::display::st7796s_dma::DESCRIPTORES];
-static mut DMA_BUFFER: [u8; rm64_platform_esp::display::st7796s_dma::BYTES_2X] =
-    [0; rm64_platform_esp::display::st7796s_dma::BYTES_2X];
+        rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2];
+static mut DMA_BUFFER: [u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES] =
+    [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES];
 
 /// El número de frame que el núcleo 0 ha dejado listo para dibujar.
 ///
@@ -373,6 +373,23 @@ fn app_core_main() {
                         worst_idx = tile_idx as u8;
                     }
                 }
+
+                // **Cerrar la última transferencia antes de medir el frame.**
+                //
+                // Con el DMA solapado, `draw_tile_2x` vuelve con el último trozo todavía
+                // viajando. Dos motivos para esperarlo aquí:
+                //
+                // 1. **Corrección.** Si el frame siguiente empezara a rasterizar y a expandir sin
+                //    esperar, escribiría encima de bytes que el DMA aún está leyendo, y el
+                //    síntoma serían tiles con dos frames mezclados — que parece un fallo de
+                //    rasterizado.
+                // 2. **Honestidad del número.** Ese tiempo es del frame. Medirlo después de
+                //    `elapsed` lo dejaría fuera y el frame saldría más corto de lo que dura.
+                let t_ultimo_panel = profiler::ccount();
+                if !lcd.termina() {
+                    DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
+                }
+                ciclos_panel += profiler::cycles_since(t_ultimo_panel);
 
                 let elapsed = profiler::cycles_since(t0);
                 let stats = render_ref.stats();

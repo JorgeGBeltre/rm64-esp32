@@ -18,6 +18,11 @@ pub mod cmd {
     pub const CASET: u8 = 0x2A;
     pub const RASET: u8 = 0x2B;
     pub const RAMWR: u8 = 0x2C;
+    /// Continúa escribiendo donde lo dejó el `RAMWR` anterior, sin reiniciar la ventana.
+    ///
+    /// Lo que permite mandar un tile en varios trozos: con `RAMWR` cada envío volvería al
+    /// origen de la ventana y los trozos se pisarían unos a otros.
+    pub const RAMWRC: u8 = 0x3C;
     pub const MADCTL: u8 = 0x36;
     pub const COLMOD: u8 = 0x3A;
     pub const TEON: u8 = 0x35;

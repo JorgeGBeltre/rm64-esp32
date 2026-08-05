@@ -51,10 +51,20 @@ pub const TILE_W_2X: usize = TILE_W * 2;
 /// Alto del tile ya expandido 2×.
 pub const TILE_H_2X: usize = TILE_H * 2;
 
-/// Píxeles de un tile expandido.
-pub const PIXELES_2X: usize = TILE_W_2X * TILE_H_2X;
-/// Bytes que ocupa. Es el tamaño del búfer de DMA.
-pub const BYTES_2X: usize = PIXELES_2X * 2;
+/// Filas de origen que van en cada mitad.
+///
+/// **El tile viaja en dos trozos y no entero**, y no es por el panel: es por memoria. Solapar el
+/// DMA con la CPU pide dos búferes, y dos tiles enteros son 51 200 bytes que **no caben** — la
+/// pila del núcleo 0 son 30 236 y el marco de `main` ya ocupa 8 672, así que quitarle 25 600 la
+/// dejaría en 4 636. Con medias alturas los dos búferes suman los mismos 25 600 de cuando había
+/// uno solo, y el solapamiento sale igual.
+pub const MITAD_H: usize = TILE_H / 2;
+
+/// Bytes de media altura de tile ya expandida. Es el tamaño de **cada** búfer.
+pub const BYTES_MITAD: usize = TILE_W_2X * (MITAD_H * 2) * 2;
+
+/// Los dos búferes juntos, que es lo que hay que reservar.
+pub const BYTES_TOTALES: usize = BYTES_MITAD * 2;
 
 /// Frecuencia del reloj de píxel.
 ///
@@ -68,15 +78,15 @@ pub const BYTES_2X: usize = PIXELES_2X * 2;
 /// el peor caso da píxeles corruptos que parecen un fallo del rasterizador.
 const RELOJ: Rate = Rate::from_mhz(20);
 
-/// Cuántos descriptores de DMA hacen falta para el búfer de un tile.
+/// Descriptores de DMA **por búfer**.
 ///
-/// Cada descriptor cubre como mucho 4 092 bytes, y hay que redondear hacia arriba: con
-/// [`BYTES_2X`] = 25 600 salen siete.
+/// Cada uno cubre como mucho 4 092 bytes, y hay que redondear hacia arriba: con [`BYTES_MITAD`]
+/// = 12 800 salen cuatro.
 ///
-/// Se expone para que quien declare los `static` no tenga que rehacer la cuenta — y para que si
-/// [`BYTES_2X`] cambia, el número de descriptores cambie con él en vez de quedarse corto en
-/// silencio, que es un DMA que transfiere de menos y una pantalla con la mitad del tile viejo.
-pub const DESCRIPTORES: usize = BYTES_2X.div_ceil(4092);
+/// Se expone para que si el tamaño cambia, el número de descriptores cambie con él en vez de
+/// quedarse corto en silencio — que es un DMA que transfiere de menos y media pantalla del frame
+/// anterior.
+pub const DESCRIPTORES: usize = BYTES_MITAD.div_ceil(4092);
 
 /// El panel por LCD_CAM.
 pub struct St7796sDma<'d> {
@@ -84,8 +94,16 @@ pub struct St7796sDma<'d> {
     cs: Output<'d>,
     rst: Output<'d>,
     bl: Output<'d>,
-    /// El búfer que lee el DMA, con el tile ya expandido.
-    buf: Option<DmaTxBuf>,
+    /// Los búferes que **no** están en vuelo.
+    ///
+    /// Son dos y se turnan: mientras el DMA lee de uno, la CPU llena el otro. Es todo el
+    /// solapamiento, y por eso son dos y no uno.
+    libres: [Option<DmaTxBuf>; 2],
+    /// La transferencia en curso, si la hay.
+    ///
+    /// Mientras está aquí, el periférico y su búfer son suyos: el tipo impide tocar la ventana o
+    /// lanzar otra encima, que es justo lo que no se puede hacer.
+    vuelo: Option<esp_hal::lcd_cam::lcd::i8080::I8080Transfer<'d, DmaTxBuf, Blocking>>,
 }
 
 impl<'d> St7796sDma<'d> {
@@ -98,6 +116,7 @@ impl<'d> St7796sDma<'d> {
     /// # Errors
     ///
     /// Si la configuración del reloj no es representable, o si el búfer no vale para DMA.
+    /// Los dos búferes se parten aquí dentro, de una tira de [`BYTES_TOTALES`] y sus descriptores.
     pub fn new(
         i8080: I8080<'d, Blocking>,
         cs: Output<'d>,
@@ -106,14 +125,41 @@ impl<'d> St7796sDma<'d> {
         descriptores: &'static mut [DmaDescriptor],
         memoria: &'static mut [u8],
     ) -> Result<Self, esp_hal::dma::DmaBufError> {
-        let buf = DmaTxBuf::new(descriptores, memoria)?;
+        let (desc_a, desc_b) = descriptores.split_at_mut(DESCRIPTORES);
+        let (mem_a, mem_b) = memoria.split_at_mut(BYTES_MITAD);
+
+        // El orden de los dos da igual: se turnan.
+        let libres = [
+            Some(DmaTxBuf::new(desc_a, mem_a)?),
+            Some(DmaTxBuf::new(desc_b, mem_b)?),
+        ];
+
         Ok(Self {
             i8080: Some(i8080),
             cs,
             rst,
             bl,
-            buf: Some(buf),
+            libres,
+            vuelo: None,
         })
+    }
+
+    /// Saca uno de los dos búferes libres, el que haya.
+    ///
+    /// Devuelve `None` si los dos están ocupados, que solo puede pasar si alguien lanza dos
+    /// transferencias sin cerrar ninguna — y entonces lo correcto es no dibujar, no esperar a
+    /// ciegas.
+    fn coge_libre(&mut self) -> Option<DmaTxBuf> {
+        self.libres[0].take().or_else(|| self.libres[1].take())
+    }
+
+    /// Devuelve un búfer al turno.
+    fn deja_libre(&mut self, buf: DmaTxBuf) {
+        if self.libres[0].is_none() {
+            self.libres[0] = Some(buf);
+        } else {
+            self.libres[1] = Some(buf);
+        }
     }
 
     /// La configuración del periférico que este panel necesita.
@@ -157,8 +203,15 @@ impl<'d> St7796sDma<'d> {
     /// camino que los píxeles sí**: si los comandos fueran por GPIO a mano haría falta que dos
     /// dueños distintos se turnaran los mismos pines, y ese es el tipo de cosa que funciona hasta
     /// que deja de funcionar en el arranque.
+    ///
+    /// **Es bloqueante a propósito.** Un comando es de cuatro bytes: solaparlo no ahorra nada y
+    /// dejaría la ventana en el aire mientras alguien manda píxeles, que es la forma exacta de
+    /// pintar un tile en el sitio del anterior.
     fn manda(&mut self, comando: u8, datos: &[u8]) {
-        let (Some(i8080), Some(mut buf)) = (self.i8080.take(), self.buf.take()) else {
+        // Cerrar lo que hubiera en vuelo: el periférico solo admite una transferencia.
+        self.cierra_envio();
+
+        let (Some(i8080), Some(mut buf)) = (self.i8080.take(), self.coge_libre()) else {
             return;
         };
 
@@ -171,14 +224,14 @@ impl<'d> St7796sDma<'d> {
             Ok(transferencia) => {
                 let (_resultado, i8080, buf) = transferencia.wait();
                 self.i8080 = Some(i8080);
-                self.buf = Some(buf);
+                self.deja_libre(buf);
             }
             Err((_, i8080, buf)) => {
                 // Un fallo de DMA aquí deja el panel a medio configurar. Se devuelven las piezas
                 // para que el siguiente comando pueda intentarlo en vez de dejar el driver
                 // inutilizable, y quien mire la pantalla verá que algo va mal.
                 self.i8080 = Some(i8080);
-                self.buf = Some(buf);
+                self.deja_libre(buf);
             }
         }
     }
@@ -195,35 +248,14 @@ impl<'d> St7796sDma<'d> {
         );
     }
 
-    /// Vuelca un tile expandido 2× al panel.
+    /// Expande media altura del tile en el búfer que se le dé.
     ///
-    /// Devuelve `false` si el DMA falló, para que quien llame pueda contarlo.
-    pub fn draw_tile_2x(&mut self, tile_idx: usize, src: &[u16; TILE_W * TILE_H]) -> bool {
-        // Tres tiles por fila, igual que el rasterizador (240 / 80).
-        let col = (tile_idx % 3) as u16;
-        let fila = (tile_idx / 3) as u16;
-        let x0 = col * TILE_W_2X as u16;
-        let y0 = fila * TILE_H_2X as u16;
-
-        self.ventana(
-            x0,
-            y0,
-            x0 + TILE_W_2X as u16 - 1,
-            y0 + TILE_H_2X as u16 - 1,
-        );
-
-        let (Some(i8080), Some(mut buf)) = (self.i8080.take(), self.buf.take()) else {
-            return false;
-        };
-
-        // **La expansión 2× la hace la CPU, y es lo que queda de trabajo.**
-        //
-        // Cada píxel del tile se escribe cuatro veces —dos en horizontal, dos en vertical— y en
-        // big-endian, que es como el panel espera el RGB565.
-        buf.set_length(BYTES_2X);
-        let destino = buf.as_mut_slice();
-        for y in 0..TILE_H {
-            let fila_src = &src[y * TILE_W..(y + 1) * TILE_W];
+    /// Cada píxel se escribe cuatro veces —dos en horizontal, dos en vertical— y en big-endian,
+    /// que es como el panel espera el RGB565.
+    fn expande(destino: &mut [u8], src: &[u16; TILE_W * TILE_H], mitad: usize) {
+        for y in 0..MITAD_H {
+            let fila = mitad * MITAD_H + y;
+            let fila_src = &src[fila * TILE_W..(fila + 1) * TILE_W];
             let base = y * 2 * TILE_W_2X * 2;
 
             for (x, &px) in fila_src.iter().enumerate() {
@@ -235,27 +267,100 @@ impl<'d> St7796sDma<'d> {
                 destino[o + 3] = bajo;
             }
 
-            // La segunda línea es copia de la primera: copiar una rodaja es mucho más barato que
-            // volver a expandir píxel a píxel.
+            // La segunda línea es copia de la primera: copiar una rodaja sale mucho más barato
+            // que volver a expandir píxel a píxel.
             let (arriba, abajo) = destino.split_at_mut(base + TILE_W_2X * 2);
             abajo[..TILE_W_2X * 2].copy_from_slice(&arriba[base..base + TILE_W_2X * 2]);
         }
+    }
 
-        match i8080.send(cmd::RAMWR, 0, buf) {
-            Ok(transferencia) => {
-                // El resultado del DMA no se ignora: un fallo aquí es un tile que no llegó al
-                // panel, y sin devolverlo la pantalla se quedaría con basura del frame anterior
-                // sin que nadie lo supiera.
-                let (resultado, i8080, buf) = transferencia.wait();
-                self.i8080 = Some(i8080);
-                self.buf = Some(buf);
-                resultado.is_ok()
+    /// Espera a que termine el envío que hubiera en vuelo y recupera las piezas.
+    ///
+    /// Devuelve `false` si esa transferencia falló.
+    fn cierra_envio(&mut self) -> bool {
+        let Some(transferencia) = self.vuelo.take() else {
+            return true;
+        };
+        let (resultado, i8080, buf) = transferencia.wait();
+        self.i8080 = Some(i8080);
+        self.deja_libre(buf);
+        resultado.is_ok()
+    }
+
+    /// Vuelca un tile expandido 2×, **solapando el DMA con el trabajo de la CPU**.
+    ///
+    /// # Qué se solapa y qué no
+    ///
+    /// El tile va en dos mitades, cada una en su búfer. Mientras el DMA transfiere la primera, la
+    /// CPU expande la segunda; y mientras transfiere la última mitad de un tile, quien llama
+    /// puede rasterizar el siguiente — por eso esto **no espera al final**, y hay que cerrar la
+    /// secuencia con [`St7796sDma::termina`].
+    ///
+    /// # Dos mitades y no dos tiles enteros, por memoria
+    ///
+    /// Solapar pide dos búferes. Con tiles enteros serían 51 200 bytes y **no caben**: la pila
+    /// del núcleo 0 son 30 236 y el marco de `main` ya son 8 672, así que quitarle 25 600 la
+    /// dejaría en 4 636. Con medias alturas los dos búferes suman los mismos 25 600 de antes y el
+    /// solapamiento sale igual.
+    ///
+    /// La segunda mitad va con `RAMWRC` y no con `RAMWR`: el segundo continúa donde lo dejó el
+    /// primero, mientras que `RAMWR` volvería al origen de la ventana y las dos mitades se
+    /// pisarían.
+    pub fn draw_tile_2x(&mut self, tile_idx: usize, src: &[u16; TILE_W * TILE_H]) -> bool {
+        // Tres tiles por fila, igual que el rasterizador (240 / 80).
+        let col = (tile_idx % 3) as u16;
+        let fila = (tile_idx / 3) as u16;
+        let x0 = col * TILE_W_2X as u16;
+        let y0 = fila * TILE_H_2X as u16;
+
+        let mut bien = true;
+
+        for mitad in 0..2 {
+            // **Expandir ANTES de esperar**: esto es lo que corre mientras el DMA anterior viaja.
+            let Some(mut buf) = self.coge_libre() else {
+                return false;
+            };
+            buf.set_length(BYTES_MITAD);
+            Self::expande(buf.as_mut_slice(), src, mitad);
+
+            // Ahora sí, esperar al anterior: el periférico no admite dos a la vez, y la ventana
+            // no se puede tocar con una transferencia en curso.
+            bien &= self.cierra_envio();
+
+            if mitad == 0 {
+                self.ventana(
+                    x0,
+                    y0,
+                    x0 + TILE_W_2X as u16 - 1,
+                    y0 + TILE_H_2X as u16 - 1,
+                );
             }
-            Err((_, i8080, buf)) => {
-                self.i8080 = Some(i8080);
-                self.buf = Some(buf);
-                false
+
+            let Some(i8080) = self.i8080.take() else {
+                return false;
+            };
+            let comando = if mitad == 0 { cmd::RAMWR } else { cmd::RAMWRC };
+
+            match i8080.send(comando, 0, buf) {
+                Ok(t) => self.vuelo = Some(t),
+                Err((_, i8080, buf)) => {
+                    self.i8080 = Some(i8080);
+                    self.deja_libre(buf);
+                    bien = false;
+                }
             }
         }
+
+        bien
+    }
+
+    /// Cierra la última transferencia del frame.
+    ///
+    /// **Hay que llamarla antes de volver a tocar el renderizador**, porque el DMA sigue leyendo
+    /// del búfer hasta que termina. Sin esto, el frame siguiente empezaría a expandir encima de
+    /// bytes que todavía viajan al panel — y el síntoma serían tiles con dos frames mezclados,
+    /// que parece un fallo de rasterizado.
+    pub fn termina(&mut self) -> bool {
+        self.cierra_envio()
     }
 }
