@@ -18,6 +18,11 @@ pub mod cmd {
     pub const CASET: u8 = 0x2A;
     pub const RASET: u8 = 0x2B;
     pub const RAMWR: u8 = 0x2C;
+    /// Continúa escribiendo donde lo dejó el `RAMWR` anterior, sin reiniciar la ventana.
+    ///
+    /// Lo que permite mandar un tile en varios trozos: con `RAMWR` cada envío volvería al
+    /// origen de la ventana y los trozos se pisarían unos a otros.
+    pub const RAMWRC: u8 = 0x3C;
     pub const MADCTL: u8 = 0x36;
     pub const COLMOD: u8 = 0x3A;
     pub const TEON: u8 = 0x35;
@@ -50,6 +55,11 @@ pub const RENDER_HEIGHT: u16 = 160;
 /// Secuencia de inicialización del panel ST7796S.
 ///
 /// Retorna la secuencia de (comando, datos_bytes) que se envían al panel durante la fase de init.
+/// La secuencia de arranque del panel.
+///
+/// **La comparten los dos drivers**, el de GPIO y el de DMA. Dos tablas del mismo panel se
+/// separan en cuanto alguien toca una, y el síntoma —colores invertidos, la pantalla girada— no
+/// apunta a que haya dos.
 pub const INIT_SEQUENCE: &[(u8, &[u8])] = &[
     (cmd::SWRESET, &[]),
     (cmd::SLPOUT, &[]),

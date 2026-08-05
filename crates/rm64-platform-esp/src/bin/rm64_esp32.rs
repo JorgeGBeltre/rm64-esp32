@@ -25,19 +25,14 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Tamaño de la pila del Core 1.
 ///
-/// # Estaba al 99 %, y lo dijo la marca de agua el primer día que existió
+/// # Medido: usa 1 152 bytes
 ///
-/// Eran 8 KiB, elegidos cuando el núcleo 1 solo rasterizaba. Con la geometría del mundo dentro
-/// —mil sesenta triángulos por `draw_mesh`, más el rasterizado— la primera medición dio **8 132
-/// de 8 192 usados**. Sesenta bytes de margen.
+/// El núcleo 1 corre la geometría del mundo —mil sesenta triángulos por `draw_mesh`— y el
+/// rasterizado de los doce tiles. La marca de agua dice **1 152 bytes**, así que ocho kilobytes
+/// dan siete veces de margen.
 ///
-/// Desbordarla no habría dado ningún error: habría pisado lo que hubiera al lado, y el síntoma
-/// —imagen corrupta, reinicio raro— no apunta aquí. Se subió a 32 KiB para tener sitio y **volver
-/// a medir**: el número que importa no es este, es el que reporte la marca de agua con holgura de
-/// sobra.
-///
-/// Lo que se le quita a la pila del núcleo 0, que tenía 56 100 y usa mucho menos.
-const APP_CORE_STACK_SIZE: usize = 32768;
+/// Ese número costó dos mediciones falsas antes de salir. Ver [`PATRON_PILA`].
+const APP_CORE_STACK_SIZE: usize = 8192;
 
 /// Pila estática para el Core 1 (AppCpu).
 static mut APP_CORE_STACK: Stack<APP_CORE_STACK_SIZE> = Stack::new();
@@ -56,7 +51,34 @@ static mut APP_CORE_STACK: Stack<APP_CORE_STACK_SIZE> = Stack::new();
 ///
 /// La técnica es la de siempre: rellenar, dejar correr, y contar cuántas palabras siguen con el
 /// patrón. El valor está elegido para no parecerse a un puntero de la placa (`0x3fc…`) ni a cero.
+///
+/// # Y costó dos mediciones falsas antes de salir
+///
+/// La primera versión contaba las palabras teñidas **seguidas desde la base**, razonando que la
+/// pila crece hacia abajo y lo intacto queda en las direcciones bajas. Pero `esp-hal` escribe el
+/// cierre de entrada del segundo núcleo justo ahí (`multi_core.rs:292`), así que el barrido
+/// chocaba con él a los pocos bytes y siempre decía «99 % usado».
+///
+/// Dio ese 99 % con 8 KiB **y con 32 KiB**: 8 192 − 8 132 = 60, y 32 768 − 32 708 = 60. Los
+/// mismos sesenta bytes libres con dos tamaños distintos no es una medición, es una constante — y
+/// se reportó dos veces como hallazgo crítico antes de que nadie mirara la resta.
+///
+/// La versión buena cuenta **todas** las palabras teñidas, esté donde esté lo que las pise. Con
+/// ella el número real salió a la primera: 1 152 bytes.
 const PATRON_PILA: u32 = 0xC0DE_BEEF;
+
+/// Transferencias de DMA al panel que fallaron, desde el arranque.
+///
+/// Cualquier valor distinto de cero significa tiles que no llegaron a la pantalla.
+static DMA_FALLIDOS: AtomicU32 = AtomicU32::new(0);
+
+/// Ciclos que la geometría pasa DENTRO de `draw_mesh`, sin contar leer el blob.
+///
+/// La diferencia con el total de la fase es lo que cuesta sacar los vértices de la flash. Sin
+/// separarlos, «la geometría cuesta 8 ms» no dice qué hay que arreglar.
+static GEOM_DIBUJO: AtomicU32 = AtomicU32::new(0);
+/// Ciclos totales de la fase de geometría.
+static GEOM_TOTAL: AtomicU32 = AtomicU32::new(0);
 
 /// Cuántos bytes de la pila del Core 1 se han llegado a tocar.
 static PILA_APP_USADA: AtomicU32 = AtomicU32::new(0);
@@ -147,8 +169,22 @@ const AREA: u8 = 1;
 /// El nodo de aparición: el que el propio juego usa para entrar.
 const NODO: u8 = 0x0A;
 
-/// Driver de pantalla ST7796S global.
-static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDriver<'static>> = None;
+/// Driver de pantalla ST7796S global, por LCD_CAM y DMA.
+static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDma<'static>> = None;
+
+/// Descriptores y memoria del DMA del panel.
+///
+/// # Estáticos y no locales, a propósito
+///
+/// El DMA lee de aquí mientras la CPU sigue, así que la memoria tiene que sobrevivir a la
+/// función que lanza la transferencia. Y van declarados en el binario y no escondidos dentro
+/// del driver para que sus 25 600 bytes **se vean en el mapa de memoria**: es el precio de la
+/// expansión 2×, que LCD_CAM no sabe hacer.
+static mut DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
+    rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2] =
+    [esp_hal::dma::DmaDescriptor::EMPTY; rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2];
+static mut DMA_BUFFER: [u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES] =
+    [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES];
 
 /// El número de frame que el núcleo 0 ha dejado listo para dibujar.
 ///
@@ -221,9 +257,25 @@ fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simu
 
     r.begin_frame();
 
+    // **Cuánto de la geometría es leer el blob y cuánto es transformar.**
+    //
+    // La fase cuesta 8 ms para 1 072 triángulos: **1 790 ciclos cada uno**, y transformar tres
+    // vértices por una matriz de 4×4 son unos pocos cientos. El resto está en otro sitio, y
+    // hasta saber en cuál cualquier optimización sería a ciegas.
+    //
+    // Los dos sospechosos son leer el blob —vive en flash, mapeada y con caché pequeña— y el
+    // coste por llamada de `draw_mesh`, que aquí se invoca **una vez por triángulo** en vez de
+    // una por malla. El cronómetro solo mide dentro del cierre, así que la diferencia con el
+    // total es lo que cuesta sacar los vértices de la flash.
+    let mut ciclos_dibujo = 0_u32;
+
     juego.dibuja_colision(NIVEL, AREA, |v, color| {
+        let t = profiler::ccount();
         r.draw_mesh(&vp, v, &[0, 1, 2], color);
+        ciclos_dibujo += profiler::cycles_since(t);
     });
+
+    GEOM_DIBUJO.store(ciclos_dibujo, Ordering::Relaxed);
 
     // **Perdidos son los que la lista no admitió, no los que se descartaron.**
     //
@@ -301,7 +353,9 @@ fn app_core_main() {
                 // SAFETY: préstamo compartido. El núcleo 0 solo escribe `JUEGO` antes de publicar
                 // `FRAME_LISTO`, y esta lectura va después del `Acquire` sobre ese mismo dato.
                 if let Some(juego) = juego() {
+                    let t_geom = profiler::ccount();
                     dibuja_el_mundo(render_ref, juego);
+                    GEOM_TOTAL.store(profiler::cycles_since(t_geom), Ordering::Relaxed);
                 }
 
                 let mut worst_c = 0u32;
@@ -330,7 +384,12 @@ fn app_core_main() {
                     let t_panel = profiler::ccount();
                     ciclos_raster += profiler::cycles_since(tile_t0);
 
-                    lcd.draw_tile_2x(tile_idx, &render_ref.tile_buffer().color);
+                    // **Un DMA que falla no se ignora.** Si la transferencia no llega, el panel
+                    // conserva lo que hubiera del frame anterior en esa zona, y eso se ve como
+                    // una imagen medio congelada sin ninguna pista de por qué.
+                    if !lcd.draw_tile_2x(tile_idx, &render_ref.tile_buffer().color) {
+                        DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
+                    }
                     ciclos_panel += profiler::cycles_since(t_panel);
 
                     let tile_c = profiler::cycles_since(tile_t0);
@@ -339,6 +398,23 @@ fn app_core_main() {
                         worst_idx = tile_idx as u8;
                     }
                 }
+
+                // **Cerrar la última transferencia antes de medir el frame.**
+                //
+                // Con el DMA solapado, `draw_tile_2x` vuelve con el último trozo todavía
+                // viajando. Dos motivos para esperarlo aquí:
+                //
+                // 1. **Corrección.** Si el frame siguiente empezara a rasterizar y a expandir sin
+                //    esperar, escribiría encima de bytes que el DMA aún está leyendo, y el
+                //    síntoma serían tiles con dos frames mezclados — que parece un fallo de
+                //    rasterizado.
+                // 2. **Honestidad del número.** Ese tiempo es del frame. Medirlo después de
+                //    `elapsed` lo dejaría fuera y el frame saldría más corto de lo que dura.
+                let t_ultimo_panel = profiler::ccount();
+                if !lcd.termina() {
+                    DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
+                }
+                ciclos_panel += profiler::cycles_since(t_ultimo_panel);
 
                 let elapsed = profiler::cycles_since(t0);
                 let stats = render_ref.stats();
@@ -382,61 +458,14 @@ fn main() -> ! {
     let _ = writeln!(uart0, "Inicializando ST7796S LCD Driver (8-bit i80)...");
     let mut delay = esp_hal::delay::Delay::new();
 
-    let data_pins = [
-        esp_hal::gpio::Output::new(
-            peripherals.GPIO4,
-            esp_hal::gpio::Level::Low,
-            esp_hal::gpio::OutputConfig::default(),
-        ),
-        esp_hal::gpio::Output::new(
-            peripherals.GPIO5,
-            esp_hal::gpio::Level::Low,
-            esp_hal::gpio::OutputConfig::default(),
-        ),
-        esp_hal::gpio::Output::new(
-            peripherals.GPIO6,
-            esp_hal::gpio::Level::Low,
-            esp_hal::gpio::OutputConfig::default(),
-        ),
-        esp_hal::gpio::Output::new(
-            peripherals.GPIO7,
-            esp_hal::gpio::Level::Low,
-            esp_hal::gpio::OutputConfig::default(),
-        ),
-        esp_hal::gpio::Output::new(
-            peripherals.GPIO15,
-            esp_hal::gpio::Level::Low,
-            esp_hal::gpio::OutputConfig::default(),
-        ),
-        esp_hal::gpio::Output::new(
-            peripherals.GPIO16,
-            esp_hal::gpio::Level::Low,
-            esp_hal::gpio::OutputConfig::default(),
-        ),
-        esp_hal::gpio::Output::new(
-            peripherals.GPIO17,
-            esp_hal::gpio::Level::Low,
-            esp_hal::gpio::OutputConfig::default(),
-        ),
-        esp_hal::gpio::Output::new(
-            peripherals.GPIO18,
-            esp_hal::gpio::Level::Low,
-            esp_hal::gpio::OutputConfig::default(),
-        ),
-    ];
-
+    // **El panel por LCD_CAM y DMA, no por GPIO a mano.**
+    //
+    // Los mismos pines: el periférico los enruta por la matriz de GPIO. Lo que cambia es quién
+    // los mueve — antes la CPU byte a byte, ahora el hardware con el DMA leyendo de un búfer.
+    //
+    // CS, RST y BL siguen siendo GPIO normales: LCD_CAM saca datos, WR y DC, y nada más.
     let cs = esp_hal::gpio::Output::new(
         peripherals.GPIO9,
-        esp_hal::gpio::Level::High,
-        esp_hal::gpio::OutputConfig::default(),
-    );
-    let dc = esp_hal::gpio::Output::new(
-        peripherals.GPIO10,
-        esp_hal::gpio::Level::High,
-        esp_hal::gpio::OutputConfig::default(),
-    );
-    let wr = esp_hal::gpio::Output::new(
-        peripherals.GPIO11,
         esp_hal::gpio::Level::High,
         esp_hal::gpio::OutputConfig::default(),
     );
@@ -451,17 +480,60 @@ fn main() -> ! {
         esp_hal::gpio::OutputConfig::default(),
     );
 
-    let mut lcd_driver =
-        rm64_platform_esp::display::St7796sDriver::new(data_pins, cs, dc, wr, rst, bl);
+    let lcd_cam = esp_hal::lcd_cam::LcdCam::new(peripherals.LCD_CAM);
+    let i8080 = match esp_hal::lcd_cam::lcd::i8080::I8080::new(
+        lcd_cam.lcd,
+        peripherals.DMA_CH0,
+        rm64_platform_esp::display::St7796sDma::config(),
+    ) {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = writeln!(uart0, "FALLO: no se pudo configurar LCD_CAM: {e:?}");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    };
+
+    let i8080 = i8080
+        .with_dc(peripherals.GPIO10)
+        .with_wrx(peripherals.GPIO11)
+        .with_data0(peripherals.GPIO4)
+        .with_data1(peripherals.GPIO5)
+        .with_data2(peripherals.GPIO6)
+        .with_data3(peripherals.GPIO7)
+        .with_data4(peripherals.GPIO15)
+        .with_data5(peripherals.GPIO16)
+        .with_data6(peripherals.GPIO17)
+        .with_data7(peripherals.GPIO18);
+
+    // SAFETY: se toman una vez, aquí, y no los nombra nadie más.
+    let descriptores = unsafe { &mut *core::ptr::addr_of_mut!(DMA_DESCRIPTORES) };
+    let memoria = unsafe { &mut *core::ptr::addr_of_mut!(DMA_BUFFER) };
+
+    let mut lcd_driver = match rm64_platform_esp::display::St7796sDma::new(
+        i8080,
+        cs,
+        rst,
+        bl,
+        descriptores,
+        memoria,
+    ) {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = writeln!(uart0, "FALLO: el bufer de DMA no vale: {e:?}");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    };
 
     lcd_driver.init(&mut delay);
-    let _ = writeln!(uart0, "ST7796S LCD inicializado correctamente.");
+    let _ = writeln!(uart0, "ST7796S por LCD_CAM + DMA inicializado.");
 
-    // Guardar driver globalmente para el Core 1
     unsafe {
         LCD_DRIVER = Some(lcd_driver);
     }
-
     // 3 bis. **El mundo.** Antes de arrancar el segundo núcleo, que solo lo lee.
     //
     // SAFETY: una sola vez, y el segundo núcleo todavía no existe.
@@ -674,7 +746,7 @@ fn main() -> ! {
                 let panel = CORE1_PANEL.load(Ordering::Relaxed);
                 let _ = writeln!(
                     uart0,
-                    "  Reparto: raster {} c ({} ms) | panel {} c ({} ms) | panel = {}% del frame",
+                    "  Reparto: raster {} c ({} ms) | panel {} c ({} ms) | panel = {}% del frame | DMA fallidos: {}",
                     solo_raster,
                     solo_raster / 240_000,
                     panel,
@@ -682,6 +754,25 @@ fn main() -> ! {
                     panel
                         .saturating_mul(100)
                         .checked_div(solo_raster.saturating_add(panel))
+                        .unwrap_or(0),
+                    DMA_FALLIDOS.load(Ordering::Relaxed),
+                );
+
+                let g_total = GEOM_TOTAL.load(Ordering::Relaxed);
+                let g_dibujo = GEOM_DIBUJO.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    uart0,
+                    "  Geometria: {} c ({} ms) = draw_mesh {} c ({}%) + leer blob {} c | {} c por triangulo ENVIADO",
+                    g_total,
+                    g_total / 240_000,
+                    g_dibujo,
+                    g_dibujo.saturating_mul(100).checked_div(g_total.max(1)).unwrap_or(0),
+                    g_total.saturating_sub(g_dibujo),
+                    // **Enviados, no rasterizados.** Dividir por `raster_tris` —que ya ha pasado
+                    // el descarte— reparte el coste entre menos triángulos de los que se
+                    // trabajaron y da un número inflado: 3 273 en vez de 1 706.
+                    g_total
+                        .checked_div((raster_tris + culled_tris).max(1))
                         .unwrap_or(0),
                 );
 
