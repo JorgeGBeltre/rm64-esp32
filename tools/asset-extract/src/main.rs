@@ -182,6 +182,7 @@ fn main() {
     // Y quién aparece en cada área.
     let spawns = recoge_spawns(decomp_path, &ids_de_modelo(decomp_path));
     println!("  [M14] Apariciones de objeto: {}.", spawns.len());
+    informe_comportamientos(&spawns);
 
     // **La colisión no va en este blob.** La extrae `rm64-assets/build.rs` a `collision.bin`, y
     // tener dos extractores de lo mismo era peor que tener uno: `col_compiler.rs` contaba 44.010
@@ -841,6 +842,90 @@ fn ids_de_modelo(decomp: &Path) -> std::collections::HashMap<String, u16> {
         .unwrap_or_default()
 }
 
+/// Qué se sabe de los objetos del mundo, en números.
+///
+/// # Por qué se imprime y no se supone
+///
+/// «Los objetos están extraídos» y «los objetos hacen algo» son dos cosas distintas, y la
+/// diferencia entre las dos es justo lo que estas líneas miden: cuántos objetos llegan a un
+/// comportamiento compilado, cuántos traen física de la referencia y cuántos siguen siendo un
+/// modelo quieto en su sitio.
+fn informe_comportamientos(spawns: &[Spawn]) {
+    let total = spawns.len();
+    if total == 0 {
+        return;
+    }
+
+    let con_bhv = spawns
+        .iter()
+        .filter(|s| s.comportamiento().is_some())
+        .count();
+    let con_fisica = spawns
+        .iter()
+        .filter_map(Spawn::comportamiento)
+        .filter(|b| b.physics.is_some())
+        .count();
+    let con_caja = spawns
+        .iter()
+        .filter_map(Spawn::comportamiento)
+        .filter(|b| b.hitbox.is_some())
+        .count();
+    let con_bucle = spawns
+        .iter()
+        .filter_map(Spawn::comportamiento)
+        .filter(|b| !b.loop_fn.is_empty())
+        .count();
+    let simulados = spawns.iter().filter(|s| s.behavior != 0).count();
+
+    // Cuántos comportamientos DISTINTOS se usan: es el tamaño real del trabajo que queda, no el
+    // número de objetos. Doscientos Goombas son un comportamiento.
+    let mut distintos: Vec<u16> = spawns
+        .iter()
+        .map(|s| s.bhv)
+        .filter(|&b| b != Spawn::SIN_COMPORTAMIENTO)
+        .collect();
+    distintos.sort_unstable();
+    distintos.dedup();
+
+    let pct = |n: usize| n * 100 / total;
+
+    println!(
+        "  [M14]   con comportamiento compilado: {con_bhv} ({}%), de {} distintos.",
+        pct(con_bhv),
+        distintos.len()
+    );
+    println!(
+        "  [M14]   de esos: {con_fisica} traen fisica, {con_caja} caja, {con_bucle} funcion de bucle.",
+    );
+    println!(
+        "  [M14]   el motor simula {simulados} ({}%); el resto se dibuja quieto en su sitio.",
+        pct(simulados)
+    );
+
+    let sin = total - con_bhv;
+    if sin > 0 {
+        println!("  [M14]   {sin} sin comportamiento en la tabla: entran como estaticos.");
+    }
+}
+
+/// El índice del comportamiento en `rm64_assets::behaviors::BEHAVIORS`.
+///
+/// # Se busca en la tabla del motor, no en una propia
+///
+/// Este binario depende de `rm64-assets`, y `BEHAVIORS` la genera el `build.rs` de ese crate a
+/// partir de la misma referencia. Buscar aquí significa que el índice que se escribe en el blob
+/// apunta, por construcción, a la entrada que el motor va a leer.
+///
+/// La alternativa —compilar los scripts otra vez aquí y numerarlos— habría dado dos tablas que
+/// solo coinciden mientras las dos se ordenen igual. Un cambio en cualquiera de los dos
+/// generadores desplazaría los índices y cada objeto ejecutaría el comportamiento del de al
+/// lado, sin ningún error por el camino.
+fn indice_de_comportamiento(nombre: &str) -> u16 {
+    rm64_assets::behaviors::BEHAVIORS
+        .binary_search_by_key(&nombre, |(n, _)| n)
+        .map_or(Spawn::SIN_COMPORTAMIENTO, |i| i as u16)
+}
+
 /// De comportamiento de la referencia al número de `BehaviorType` del motor.
 ///
 /// Solo se reconocen los siete que el motor sabe simular. **El resto entra como estático**, que
@@ -917,7 +1002,7 @@ fn junta_spawns(
                     yaw: o.yaw,
                     param: 0,
                     acts: o.actos,
-                    _pad: 0,
+                    bhv: indice_de_comportamiento(&o.comportamiento),
                 });
             }
         }

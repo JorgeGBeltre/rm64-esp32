@@ -33,8 +33,10 @@
 
 use rm64_math::Vec3f;
 
+pub mod dinamica;
 pub mod particion;
 
+pub use dinamica::DynamicSurfaces;
 pub use particion::SurfacePartition;
 
 /// Búfer de interacción con el suelo, en unidades del juego.
@@ -232,6 +234,48 @@ pub fn classify_surface(normal_y: f32) -> SurfaceClass {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SurfaceRef(pub u16);
 
+impl SurfaceRef {
+    /// Bit que distingue una superficie de objeto de una del nivel.
+    ///
+    /// # Sin él dos superficies distintas se compararían iguales
+    ///
+    /// `SurfaceRef` se usa para **identidad**: `last_wall` compara la pared de este frame con la
+    /// del anterior, y `MarioState` guarda su suelo para saber si ha cambiado. Con dos depósitos
+    /// numerados desde cero, la superficie 7 del nivel y la 7 de una plataforma serían la misma
+    /// para todo el que compare — y Mario dejaría de notar que se ha bajado de la plataforma.
+    ///
+    /// El bit cabe de sobra: el nivel tiene un tope de 2 300 superficies y el depósito dinámico
+    /// de 512, los dos muy por debajo de 0x8000.
+    const DINAMICA: u16 = 0x8000;
+
+    /// Referencia a una superficie del nivel.
+    #[must_use]
+    pub const fn estatica(i: u16) -> Self {
+        Self(i)
+    }
+
+    /// Referencia a una superficie de objeto.
+    #[must_use]
+    pub const fn dinamica(i: u16) -> Self {
+        Self(i | Self::DINAMICA)
+    }
+
+    /// Si es de un objeto y no del nivel.
+    ///
+    /// Es el equivalente de `SURFACE_FLAG_DYNAMIC`. La referencia lo consume en tres sitios: el
+    /// aplastamiento, el dormirse de pie y Bowser.
+    #[must_use]
+    pub const fn es_dinamica(self) -> bool {
+        self.0 & Self::DINAMICA != 0
+    }
+
+    /// El índice dentro de su depósito.
+    #[must_use]
+    pub const fn indice(self) -> usize {
+        (self.0 & !Self::DINAMICA) as usize
+    }
+}
+
 /// Una superficie triangular.
 ///
 /// Los vértices son `i16`, como en la referencia. **No es un detalle de memoria**: el test
@@ -263,6 +307,23 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Una superficie sin geometría, para rellenar arrays estáticos.
+    ///
+    /// No es una superficie válida: su normal es cero, así que no clasifica ni como suelo ni
+    /// como techo, y ninguna consulta la devolvería aunque la alcanzara. Existe porque los
+    /// depósitos son arrays fijos (ADR-012) y hay que inicializarlos con algo.
+    pub const VACIA: Self = Self {
+        surface_type: SurfaceType::DEFAULT,
+        vertex1: [0; 3],
+        vertex2: [0; 3],
+        vertex3: [0; 3],
+        normal: Vec3f::ZERO,
+        origin_offset: 0.0,
+        lower_y: 0.0,
+        upper_y: 0.0,
+        x_projection: false,
+    };
+
     /// Umbral por debajo del cual un triángulo no tiene plano.
     ///
     /// El de la referencia, literal. Es la comprobación de división por cero: sin ella la normal
@@ -466,6 +527,12 @@ pub struct SpatialCollisionGrid<'a> {
     particion: Option<&'a SurfacePartition>,
     floor_order: Option<&'a [u16]>,
     ceil_order: Option<&'a [u16]>,
+    /// Lo que aportan los objetos este frame, si alguien lo ha cargado.
+    ///
+    /// Va aparte y no mezclado con `surfaces` porque la referencia también lo tiene aparte, y
+    /// las reglas de combinación **no son la unión de las dos listas**: ver
+    /// [`SpatialCollisionGrid::find_floor`].
+    dinamica: Option<&'a DynamicSurfaces>,
 }
 
 /// Los índices que una consulta tiene que visitar, en el orden en que hay que visitarlos.
@@ -534,6 +601,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             particion: None,
             floor_order: None,
             ceil_order: None,
+            dinamica: None,
         }
     }
 
@@ -549,6 +617,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             particion: None,
             floor_order: Some(floor_order),
             ceil_order: Some(ceil_order),
+            dinamica: None,
         }
     }
 
@@ -565,7 +634,25 @@ impl<'a> SpatialCollisionGrid<'a> {
             particion: Some(particion),
             floor_order: None,
             ceil_order: None,
+            dinamica: None,
         }
+    }
+
+    /// La misma rejilla, mirando además la colisión que aportan los objetos.
+    ///
+    /// # Por qué es un método aparte y no un parámetro más
+    ///
+    /// La geometría del nivel se carga una vez al entrar en el área y la de los objetos cambia
+    /// cada frame. Son dos ciclos de vida distintos, y juntarlos en un constructor obligaría a
+    /// rehacer la rejilla entera cuando solo se ha movido una plataforma.
+    ///
+    /// Así, [`LevelSurfaces::grid`] sigue devolviendo lo de siempre y quien tenga colisión
+    /// dinámica la añade encima. Sin llamar a esto, nada cambia — que es lo que hace que el
+    /// resto del motor no se entere de que esto existe hasta que le interese.
+    #[must_use]
+    pub const fn con_dinamica(mut self, dinamica: &'a DynamicSurfaces) -> Self {
+        self.dinamica = Some(dinamica);
+        self
     }
 
     /// Los suelos que hay que mirar para una consulta en `(x, z)`.
@@ -641,20 +728,71 @@ impl<'a> SpatialCollisionGrid<'a> {
     /// Es un bug del juego de 1996 y es **obligatorio replicarlo**. Devolver el más alto
     /// sería "mejor" y divergiría del original en cuanto dos triángulos se solapen — que en
     /// Bob-omb Battlefield ocurre.
+    ///
+    /// # Entre las dos listas sí gana el más alto
+    ///
+    /// «El primero y no el más alto» vale **dentro** de cada lista. Entre la del nivel y la de
+    /// los objetos, la referencia compara alturas: `if (dynamicHeight > height)`
+    /// (`surface_collision.c:571`). El de objeto gana solo si es **estrictamente** más alto, así
+    /// que un empate exacto se lo lleva el nivel.
+    ///
+    /// No es una sutileza: una plataforma apoyada justo sobre el suelo devuelve el suelo, y eso
+    /// decide sobre qué está Mario.
     #[must_use]
     pub fn find_floor(&self, pos: Vec3f) -> Option<FloorHit> {
+        let estatico = self.find_floor_estatico(pos);
+
+        let Some(d) = self.dinamica else {
+            return estatico;
+        };
+
+        let x = trunca_coord(pos.x);
+        let z = trunca_coord(pos.z);
+        if !dentro_del_mundo(x, z) {
+            return estatico;
+        }
+
+        let dinamico = Self::suelo_de_lista(d.superficies(), d.suelos_en(x, z), pos, true);
+
+        match (estatico, dinamico) {
+            // Estrictamente más alto. El empate es del nivel.
+            (Some(e), Some(dn)) if dn.height > e.height => Some(dn),
+            (None, dn) => dn,
+            (e, _) => e,
+        }
+    }
+
+    /// El suelo que da la geometría del nivel, sin mirar los objetos.
+    fn find_floor_estatico(&self, pos: Vec3f) -> Option<FloorHit> {
         // La referencia trunca la posición a `s16` antes de nada. Ver `trunca_coord`.
         let x = trunca_coord(pos.x);
         let z = trunca_coord(pos.z);
-        let y = pos.y;
 
         // Fuera del mundo no hay suelo, y se sabe sin mirar ninguna superficie.
         if !dentro_del_mundo(x, z) {
             return None;
         }
 
-        for i in self.suelos_en(x, z) {
-            let surf = &self.surfaces[i];
+        Self::suelo_de_lista(self.surfaces, self.suelos_en(x, z), pos, false)
+    }
+
+    /// El primer suelo válido de una lista. Equivalente a `find_floor_from_list`.
+    ///
+    /// Se comparte entre la lista del nivel y la de los objetos a propósito: dos copias del
+    /// mismo bucle se desincronizan, y este trae cuatro descartes que hay que hacer en el mismo
+    /// orden para dar el mismo suelo.
+    fn suelo_de_lista(
+        surfaces: &[Surface],
+        lista: impl Iterator<Item = usize>,
+        pos: Vec3f,
+        dinamica: bool,
+    ) -> Option<FloorHit> {
+        let x = trunca_coord(pos.x);
+        let z = trunca_coord(pos.z);
+        let y = pos.y;
+
+        for i in lista {
+            let surf = &surfaces[i];
 
             // Solo la lista de suelos. Ver `SurfaceClass`.
             if classify_surface(surf.normal.y) != SurfaceClass::Floor {
@@ -688,7 +826,11 @@ impl<'a> SpatialCollisionGrid<'a> {
                 height,
                 normal: surf.normal,
                 surface_type: surf.surface_type,
-                surface: SurfaceRef(i as u16),
+                surface: if dinamica {
+                    SurfaceRef::dinamica(i as u16)
+                } else {
+                    SurfaceRef::estatica(i as u16)
+                },
             });
         }
 
@@ -699,18 +841,58 @@ impl<'a> SpatialCollisionGrid<'a> {
     ///
     /// Mismo criterio de "el primero, no el más bajo" que [`SpatialCollisionGrid::find_floor`],
     /// con el sentido de giro y el signo del búfer invertidos.
+    ///
+    /// Y entre las dos listas gana el más **bajo**, también estrictamente:
+    /// `if (dynamicHeight < height)` (`surface_collision.c:344`). El empate se lo lleva el nivel,
+    /// igual que en el suelo.
     #[must_use]
     pub fn find_ceil(&self, pos: Vec3f) -> Option<FloorHit> {
+        let estatico = self.find_ceil_estatico(pos);
+
+        let Some(d) = self.dinamica else {
+            return estatico;
+        };
+
         let x = trunca_coord(pos.x);
         let z = trunca_coord(pos.z);
-        let y = pos.y;
+        if !dentro_del_mundo(x, z) {
+            return estatico;
+        }
+
+        let dinamico = Self::techo_de_lista(d.superficies(), d.techos_en(x, z), pos, true);
+
+        match (estatico, dinamico) {
+            (Some(e), Some(dn)) if dn.height < e.height => Some(dn),
+            (None, dn) => dn,
+            (e, _) => e,
+        }
+    }
+
+    /// El techo que da la geometría del nivel, sin mirar los objetos.
+    fn find_ceil_estatico(&self, pos: Vec3f) -> Option<FloorHit> {
+        let x = trunca_coord(pos.x);
+        let z = trunca_coord(pos.z);
 
         if !dentro_del_mundo(x, z) {
             return None;
         }
 
-        for i in self.techos_en(x, z) {
-            let surf = &self.surfaces[i];
+        Self::techo_de_lista(self.surfaces, self.techos_en(x, z), pos, false)
+    }
+
+    /// El primer techo válido de una lista. Equivalente a `find_ceil_from_list`.
+    fn techo_de_lista(
+        surfaces: &[Surface],
+        lista: impl Iterator<Item = usize>,
+        pos: Vec3f,
+        dinamica: bool,
+    ) -> Option<FloorHit> {
+        let x = trunca_coord(pos.x);
+        let z = trunca_coord(pos.z);
+        let y = pos.y;
+
+        for i in lista {
+            let surf = &surfaces[i];
 
             // Solo la lista de techos.
             if classify_surface(surf.normal.y) != SurfaceClass::Ceiling {
@@ -737,7 +919,11 @@ impl<'a> SpatialCollisionGrid<'a> {
                 height,
                 normal: surf.normal,
                 surface_type: surf.surface_type,
-                surface: SurfaceRef(i as u16),
+                surface: if dinamica {
+                    SurfaceRef::dinamica(i as u16)
+                } else {
+                    SurfaceRef::estatica(i as u16)
+                },
             });
         }
 
@@ -788,8 +974,56 @@ impl<'a> SpatialCollisionGrid<'a> {
             return out;
         }
 
-        for i in self.paredes_en(cx, cz) {
-            let surf = &self.surfaces[i];
+        // **Las paredes de los objetos primero, y no es indiferente.**
+        //
+        // La referencia recorre `gDynamicSurfacePartition` antes que la estática
+        // (`surface_collision.c:206-211`) y las dos vuelcan sobre el mismo `colData`, que solo
+        // guarda cuatro. O sea que si un objeto aporta cuatro paredes, **se lleva las cuatro
+        // plazas** y las del nivel empujan sin quedar registradas.
+        //
+        // Es el bug *Unreferenced Walls* del original mirado desde el otro lado, y decide contra
+        // qué pared cree Mario que ha chocado.
+        if let Some(d) = self.dinamica {
+            Self::paredes_de_lista(
+                d.superficies(),
+                d.paredes_en(cx, cz),
+                true,
+                (x, y, z),
+                radius,
+                &mut out,
+            );
+        }
+
+        Self::paredes_de_lista(
+            self.surfaces,
+            self.paredes_en(cx, cz),
+            false,
+            (x, y, z),
+            radius,
+            &mut out,
+        );
+
+        out
+    }
+
+    /// Acumula el empuje de las paredes de una lista. Equivalente a
+    /// `find_wall_collisions_from_list`.
+    ///
+    /// Las coordenadas de sondeo llegan por parámetro y **no se recalculan**: que el empuje no
+    /// las actualice es el bug *Wall Overlaps*, y compartirlas entre las dos listas es lo que
+    /// hace que el original acumule igual con paredes de objeto y de nivel mezcladas.
+    fn paredes_de_lista(
+        surfaces: &[Surface],
+        lista: impl Iterator<Item = usize>,
+        dinamica: bool,
+        sondeo: (f32, f32, f32),
+        radius: f32,
+        out: &mut WallCollisions,
+    ) {
+        let (x, y, z) = sondeo;
+
+        for i in lista {
+            let surf = &surfaces[i];
 
             // Solo la lista de paredes: un suelo inclinado no frena a Mario por muy vertical
             // que parezca desde su normal.
@@ -821,14 +1055,16 @@ impl<'a> SpatialCollisionGrid<'a> {
             out.pos.z += surf.normal.z * (radius - offset);
 
             if out.num_walls < MAX_WALLS_PER_QUERY {
-                out.walls[out.num_walls] = Some(SurfaceRef(i as u16));
+                out.walls[out.num_walls] = Some(if dinamica {
+                    SurfaceRef::dinamica(i as u16)
+                } else {
+                    SurfaceRef::estatica(i as u16)
+                });
                 out.num_walls += 1;
             }
 
             out.num_collisions += 1;
         }
-
-        out
     }
 }
 
@@ -916,25 +1152,33 @@ pub struct LevelSurfaces {
 
 impl Default for LevelSurfaces {
     fn default() -> Self {
-        const VACIA: Surface = Surface {
-            surface_type: SurfaceType::DEFAULT,
-            vertex1: [0; 3],
-            vertex2: [0; 3],
-            vertex3: [0; 3],
-            normal: Vec3f::ZERO,
-            origin_offset: 0.0,
-            lower_y: 0.0,
-            upper_y: 0.0,
-            x_projection: false,
-        };
-        Self {
-            surfaces: [VACIA; MAX_LEVEL_SURFACES],
-            count: 0,
-            floor_order: [0; MAX_LEVEL_SURFACES],
-            ceil_order: [0; MAX_LEVEL_SURFACES],
-            particion: SurfacePartition::new(),
-        }
+        Self::VACIAS
     }
+}
+
+impl LevelSurfaces {
+    /// Un contenedor vacío, **como constante**.
+    ///
+    /// # Tiene que ser `const`, y no es una comodidad
+    ///
+    /// Son 130 KiB. Una función que los devuelva por valor obliga a quien la llame a reservar
+    /// 130 KiB de pila para el temporal, **aunque el destino sea un `static`**: el compilador
+    /// reserva el hueco en el prólogo, antes de ejecutar nada.
+    ///
+    /// Eso pasó de verdad. Al meter la simulación en la placa, `main` reservaba 183 456 bytes de
+    /// pila para construir la `Simulacion` y sólo había 56 112: la placa entraba en bucle de
+    /// arranque **sin imprimir una sola línea**, porque el desbordamiento ocurría en el prólogo.
+    /// El desensamblado lo enseñaba en tres instrucciones: `l32r a8, 0x2cea0` / `sub` / `movsp`.
+    ///
+    /// Siendo constante, el valor vive en `.rodata` o se materializa a ceros en `.bss`, y no pasa
+    /// por la pila de nadie.
+    pub const VACIAS: Self = Self {
+        surfaces: [Surface::VACIA; MAX_LEVEL_SURFACES],
+        count: 0,
+        floor_order: [0; MAX_LEVEL_SURFACES],
+        ceil_order: [0; MAX_LEVEL_SURFACES],
+        particion: SurfacePartition::new(),
+    };
 }
 
 impl LevelSurfaces {
@@ -1111,6 +1355,135 @@ pub const fn surface_type_from_index(i: u8) -> SurfaceType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Una losa horizontal a `y = 0` en espacio de modelo, de 200×200.
+    const LOSA: rm64_assets::behaviors::ObjectCollisionMesh =
+        rm64_assets::behaviors::ObjectCollisionMesh {
+            verts: &[
+                [-100, 0, -100],
+                [-100, 0, 100],
+                [100, 0, -100],
+                [100, 0, 100],
+            ],
+            tris: &[(0, 1, 2, 0), (1, 3, 2, 0)],
+        };
+
+    /// El suelo grande del nivel, a `y = 0`.
+    fn suelo_del_nivel() -> [Surface; 2] {
+        [
+            Surface::new(
+                [-4000, 0, -4000],
+                [-4000, 0, 4000],
+                [4000, 0, -4000],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el suelo de prueba tiene plano"),
+            Surface::new(
+                [-4000, 0, 4000],
+                [4000, 0, 4000],
+                [4000, 0, -4000],
+                SurfaceType::DEFAULT,
+            )
+            .expect("el suelo de prueba tiene plano"),
+        ]
+    }
+
+    /// **Una plataforma por encima del suelo se pisa, y el suelo sigue estando debajo.**
+    ///
+    /// Es la prueba de que la colisión de objeto llega hasta la consulta. Sin ella, todo lo de
+    /// `dinamica.rs` podría estar cargando superficies que nadie mira — que es exactamente el
+    /// fallo que este proyecto ya ha tenido tres veces.
+    #[test]
+    fn una_plataforma_de_objeto_da_suelo() {
+        let nivel = suelo_del_nivel();
+        let mut d = DynamicSurfaces::new();
+
+        // La plataforma, a 300 de altura.
+        d.cargar_malla(
+            &LOSA,
+            &rm64_math::Mat4::from_translation(0.0, 300.0, 0.0),
+            4,
+        );
+
+        let sin = SpatialCollisionGrid::new(&nivel);
+        let con = SpatialCollisionGrid::new(&nivel).con_dinamica(&d);
+
+        // Mario justo encima de la plataforma.
+        let arriba = Vec3f::new(0.0, 400.0, 0.0);
+
+        let a = sin.find_floor(arriba).expect("el suelo del nivel");
+        assert_eq!(a.height, 0.0, "sin objetos, el suelo del nivel");
+        assert!(!a.surface.es_dinamica());
+
+        let b = con.find_floor(arriba).expect("la plataforma");
+        assert_eq!(b.height, 300.0, "con objetos, la plataforma");
+        assert!(b.surface.es_dinamica(), "y consta como de objeto");
+
+        // Y fuera de la plataforma sigue estando el suelo del nivel.
+        let al_lado = Vec3f::new(1000.0, 400.0, 0.0);
+        let c = con.find_floor(al_lado).expect("el suelo del nivel");
+        assert_eq!(c.height, 0.0);
+        assert!(!c.surface.es_dinamica());
+    }
+
+    /// **El empate se lo lleva el nivel, no el objeto.**
+    ///
+    /// `if (dynamicHeight > height)`: el suelo de objeto gana solo si es **estrictamente** más
+    /// alto (`surface_collision.c:571`). Una plataforma apoyada justo sobre el suelo devuelve el
+    /// suelo — y de eso depende sobre qué cree Mario que está.
+    #[test]
+    fn a_la_misma_altura_gana_el_nivel() {
+        let nivel = suelo_del_nivel();
+        let mut d = DynamicSurfaces::new();
+
+        // Exactamente a la altura del suelo del nivel.
+        d.cargar_malla(&LOSA, &rm64_math::Mat4::IDENTITY, 0);
+
+        let grid = SpatialCollisionGrid::new(&nivel).con_dinamica(&d);
+        let hit = grid.find_floor(Vec3f::new(0.0, 100.0, 0.0)).expect("suelo");
+
+        assert_eq!(hit.height, 0.0);
+        assert!(
+            !hit.surface.es_dinamica(),
+            "con la misma altura tiene que ganar el nivel"
+        );
+    }
+
+    /// **Una plataforma por debajo de los pies no tapa el suelo que sí está debajo.**
+    ///
+    /// El otro lado de la regla anterior: la lista dinámica se consulta siempre, pero solo gana
+    /// si aporta algo más alto.
+    #[test]
+    fn una_plataforma_mas_baja_no_gana() {
+        let nivel = suelo_del_nivel();
+        let mut d = DynamicSurfaces::new();
+
+        d.cargar_malla(
+            &LOSA,
+            &rm64_math::Mat4::from_translation(0.0, -500.0, 0.0),
+            0,
+        );
+
+        let grid = SpatialCollisionGrid::new(&nivel).con_dinamica(&d);
+        let hit = grid.find_floor(Vec3f::new(0.0, 100.0, 0.0)).expect("suelo");
+
+        assert_eq!(hit.height, 0.0, "el del nivel, que está más alto");
+        assert!(!hit.surface.es_dinamica());
+    }
+
+    /// **Una superficie de objeto y una del nivel con el mismo índice no son la misma.**
+    ///
+    /// `SurfaceRef` se usa para identidad —`last_wall`, el suelo que Mario recuerda—, así que dos
+    /// depósitos numerados desde cero harían que Mario no notara haberse bajado de una
+    /// plataforma. Ver [`SurfaceRef::DINAMICA`].
+    #[test]
+    fn las_referencias_de_los_dos_depositos_no_chocan() {
+        assert_ne!(SurfaceRef::estatica(7), SurfaceRef::dinamica(7));
+        assert_eq!(SurfaceRef::estatica(7).indice(), 7);
+        assert_eq!(SurfaceRef::dinamica(7).indice(), 7);
+        assert!(!SurfaceRef::estatica(7).es_dinamica());
+        assert!(SurfaceRef::dinamica(7).es_dinamica());
+    }
 
     /// **Una rampa es suelo y no pared.**
     ///

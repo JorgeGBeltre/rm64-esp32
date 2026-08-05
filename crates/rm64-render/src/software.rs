@@ -22,6 +22,83 @@ use crate::Renderer;
 use rm64_assets::{mesh_flags, AssetArchive, DrawList, Vertex};
 use rm64_math::{Mat4, Vec3f, Viewport};
 
+/// Lo que el rasterizado de un tile necesita del frame y no vive en los arrays.
+///
+/// Van juntos porque son cuatro banderas que viajan siempre a la vez; sueltos serían cuatro
+/// parámetros más en una firma que ya tiene seis, y dos de ellos `bool`, que es la clase de firma
+/// en la que un día se cruzan dos argumentos sin que el compilador diga nada.
+#[derive(Clone, Copy)]
+struct Ajustes {
+    clear_color: u16,
+    early_z: bool,
+    hay_uv: bool,
+    hay_translucido: bool,
+}
+
+/// Rasteriza un tile en el búfer que se le dé.
+///
+/// Libre y no método: quien la llama presta el búfer y los arrays **por separado**, que es lo que
+/// permite que salgan del mismo `self` sin que el comprobador se queje. Ver
+/// [`SoftwareRenderer::render_tile_contado`].
+fn rasteriza_tile(
+    tile: &mut TileBuffer,
+    tile_idx: usize,
+    binning: &TileBinning,
+    triangles: &[ScreenTriangle],
+    uvs: &[crate::binning::TriUv],
+    ajustes: Ajustes,
+) -> raster::RasterStats {
+    let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
+    let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
+    let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
+
+    let n = binning.tile_len(tile_idx);
+    tile.clear_color(ajustes.clear_color);
+
+    if n > 0 {
+        tile.clear_depth();
+        tile.enable_early_z = ajustes.early_z;
+    }
+
+    // **Dos pasadas: primero lo que escribe profundidad, después lo que mezcla.**
+    //
+    // La referencia dibuja las ocho capas en orden y las translúcidas son las tres últimas
+    // (`rendering_graph_node.c:139`). Aquí se reduce a dos grupos porque es lo que el
+    // rasterizador distingue hoy, y el orden relativo dentro de cada grupo se conserva —que
+    // es el de la lista de dibujo, igual que allí.
+    //
+    // Mezclar antes de tener el fondo detrás daría el color del `clear` a través del cristal.
+    // Y como las capas translúcidas **no** escriben profundidad, dibujarlas primero tampoco
+    // se arreglaría solo: no hay Z que las tape después.
+    // Si no hay nada translúcido, una sola pasada. Ver `hay_translucido`.
+    let pasadas: &[bool] = if ajustes.hay_translucido {
+        &[false, true]
+    } else {
+        &[false]
+    };
+
+    let mut cuentas = raster::RasterStats::default();
+    for &mezcla in pasadas {
+        for i in 0..n {
+            let Some(idx) = binning.tile_triangle(tile_idx, i) else {
+                break;
+            };
+            let tri = triangles[idx as usize];
+            if raster::capa_mezcla(tri.layer) != mezcla {
+                continue;
+            }
+            // **El array paralelo solo se toca si el frame trae texturas.** `hay_uv` se
+            // resuelve una vez por frame al meter los triángulos; sin él habría que leer
+            // doce bytes por triángulo y por tile para descubrir que están a cero, que es
+            // exactamente el coste que se quitó de `ScreenTriangle`.
+            let uv = ajustes.hay_uv.then(|| &uvs[idx as usize]);
+            cuentas.add(raster::rasterize_atlas(tile, &tri, tx, ty, None, uv));
+        }
+    }
+
+    cuentas
+}
+
 /// Renderizador por software para ESP32-S3 y PC.
 pub struct SoftwareRenderer {
     /// Buffer de trabajo del tile activo en SRAM interna.
@@ -30,6 +107,24 @@ pub struct SoftwareRenderer {
     binning: TileBinning,
     /// Pool estático de triángulos del frame actual.
     triangles: [ScreenTriangle; MAX_VISIBLE_TRIS],
+    /// Las UV de cada triángulo, en paralelo a `triangles`.
+    ///
+    /// # Por qué en paralelo y no dentro del triángulo
+    ///
+    /// Porque el bucle de rasterizado copia `triangles[idx]` **por triángulo y por tile**, y esos
+    /// doce bytes multiplicados por 1 200 son 14 KiB de conjunto de trabajo que se paga aunque no
+    /// haya ni una textura. Se midió en la placa: la escena del bench, que no tiene ninguna, se
+    /// puso un **9,6 % más lenta** solo por llevarlas dentro.
+    ///
+    /// Aquí no se tocan mientras `hay_uv` sea falso, que es el caso de todo lo que el proyecto
+    /// dibuja hoy. Cuando haya texturas se tocarán, y entonces el coste será por usarlas.
+    uvs: [crate::binning::TriUv; MAX_VISIBLE_TRIS],
+    /// Si algún triángulo del frame trae UV distintas de cero.
+    ///
+    /// Mismo patrón que `hay_translucido`: una comprobación por frame en vez de doce por
+    /// triángulo. Sin ella habría que mirar el array paralelo para descubrir que está vacío, que
+    /// es justamente lo que se quería evitar.
+    hay_uv: bool,
     /// Cantidad de triángulos del frame actual.
     triangle_count: usize,
     /// Color de fondo del frame.
@@ -94,6 +189,16 @@ pub struct FrameStats {
     pub culled_backface: usize,
     /// Triángulos descartados por quedar fuera de la pantalla (Frustum Culling 2D).
     pub culled_frustum: usize,
+    /// Triángulos que el rechazo temprano por Z se saltó enteros, sumando los doce tiles.
+    ///
+    /// # Es lo que hace visible de qué depende early-Z
+    ///
+    /// Un triángulo solo se puede saltar si el tile **ya** está cubierto del todo por geometría
+    /// más cercana, así que el número depende por completo del **orden de dibujo**: con la
+    /// geometría llegando de delante hacia atrás se salta mucho, y de atrás hacia adelante no se
+    /// salta nada. Sin este contador, «early-Z no sirve» y «early-Z no ha llegado a activarse»
+    /// se ven exactamente igual desde fuera.
+    pub culled_early_z: usize,
 
     /// Triángulos descartados por quedar detrás del plano cercano.
     pub clipped_near: usize,
@@ -131,6 +236,7 @@ impl FrameStats {
             triangles: 0,
             culled_backface: 0,
             culled_frustum: 0,
+            culled_early_z: 0,
             clipped_near: 0,
             dropped: 0,
 
@@ -185,9 +291,6 @@ impl SoftwareRenderer {
             v0: [0.0, 0.0, 0.0],
             v1: [0.0, 0.0, 0.0],
             v2: [0.0, 0.0, 0.0],
-            uv0: [0, 0],
-            uv1: [0, 0],
-            uv2: [0, 0],
             color: 0,
             alpha: 255,
             layer: rm64_assets::Layer::Opaque as u8,
@@ -197,6 +300,8 @@ impl SoftwareRenderer {
             tile_buffer: TileBuffer::const_new(),
             binning: TileBinning::const_new(),
             triangles: [DUMMY_TRI; MAX_VISIBLE_TRIS],
+            uvs: [crate::binning::SIN_UV; MAX_VISIBLE_TRIS],
+            hay_uv: false,
             triangle_count: 0,
             clear_color: 0x0000,
             // El viewport de rasterizado son 240×160, no los 320×240 de la consola: se
@@ -340,17 +445,17 @@ impl SoftwareRenderer {
                 }
             }
 
-            self.push_triangle(ScreenTriangle {
-                v0: [p0.x, p0.y, p0.z],
-                v1: [p1.x, p1.y, p1.z],
-                v2: [p2.x, p2.y, p2.z],
-                uv0: a.uv,
-                uv1: b.uv,
-                uv2: c.uv,
-                color,
-                alpha,
-                layer: layer as u8,
-            });
+            self.push_triangle_con_uv(
+                ScreenTriangle {
+                    v0: [p0.x, p0.y, p0.z],
+                    v1: [p1.x, p1.y, p1.z],
+                    v2: [p2.x, p2.y, p2.z],
+                    color,
+                    alpha,
+                    layer: layer as u8,
+                },
+                [a.uv, b.uv, c.uv],
+            );
         }
     }
 
@@ -464,10 +569,26 @@ impl SoftwareRenderer {
                 // Entre translúcidos se conserva el orden de llegada.
                 (false, false) => a.cmp(&b),
                 (true, true) => {
-                    // Menor Z de cámara es más cerca. `total_cmp` porque un `NaN` en la clave
-                    // —una transformada degenerada— dejaría el orden indefinido con `partial_cmp`.
-                    claves[a as usize]
-                        .total_cmp(&claves[b as usize])
+                    // **MAYOR Z de cámara es más cerca, y esto estuvo al revés.**
+                    //
+                    // `Mat4::look_at` normaliza la dirección de mirada con `-1/longitud`
+                    // (`mat.rs:253`), así que el eje Z de la cámara apunta **hacia atrás**: un
+                    // punto delante tiene Z negativa, y cuanto más cerca, menos negativa.
+                    //
+                    // Ordenando de menor a mayor se dibujaba de atrás hacia delante, que es
+                    // justo lo contrario de lo que esta función dice hacer — y lo peor posible,
+                    // porque maximiza el sobredibujado y deja al rechazo temprano por Z sin nada
+                    // que rechazar.
+                    //
+                    // No lo cazó ninguna medición porque el bench dibuja con `draw_mesh` y no
+                    // pasa por aquí. Lo cazó comprobar, sobre la escena del bench y con early-Z
+                    // activado, que ordenar «hacia delante» daba **exactamente** los mismos
+                    // píxeles cubiertos que no ordenar: 16 577 251, ni uno menos. Cero rechazos.
+                    //
+                    // `total_cmp` porque un `NaN` en la clave —una transformada degenerada—
+                    // dejaría el orden indefinido con `partial_cmp`.
+                    claves[b as usize]
+                        .total_cmp(&claves[a as usize])
                         .then(a.cmp(&b))
                 }
             }
@@ -531,6 +652,14 @@ impl SoftwareRenderer {
     /// pánico (ADR-012 y CODING_GUIDELINES §4). Un frame que descarta es un frame que hay que
     /// mirar, y por eso el número sale en [`FrameStats`] en lugar de perderse.
     pub fn push_triangle(&mut self, tri: ScreenTriangle) {
+        self.push_triangle_con_uv(tri, crate::binning::SIN_UV);
+    }
+
+    /// Igual que [`SoftwareRenderer::push_triangle`], con las UV del triángulo.
+    ///
+    /// Las UV van por separado porque viven en un array paralelo: ver `SoftwareRenderer::uvs`.
+    /// Quien no dibuje mallas texturadas usa la otra y no paga nada.
+    pub fn push_triangle_con_uv(&mut self, tri: ScreenTriangle, uv: crate::binning::TriUv) {
         if self.triangle_count >= MAX_VISIBLE_TRIS {
             self.stats.dropped += 1;
             return;
@@ -538,9 +667,12 @@ impl SoftwareRenderer {
 
         let idx = self.triangle_count as u16;
         self.triangles[self.triangle_count] = tri;
+        self.uvs[self.triangle_count] = uv;
         self.triangle_count += 1;
         self.stats.triangles += 1;
         self.hay_translucido |= raster::capa_mezcla(tri.layer);
+        // Una vez por triángulo al meterlo, no doce veces al rasterizarlo.
+        self.hay_uv |= uv != crate::binning::SIN_UV;
 
         if !self.binning.add_triangle(idx, &tri) {
             self.stats.culled_frustum += 1;
@@ -548,8 +680,30 @@ impl SoftwareRenderer {
     }
 
     /// Rasteriza un tile individual de 80×40 píxeles.
+    ///
+    /// **Rasteriza**, no devuelve lo ya rasterizado. Si además hacen falta las cuentas de ese
+    /// tile, la pareja correcta es [`SoftwareRenderer::render_tile_contado`] seguida de
+    /// [`SoftwareRenderer::tile_buffer`] — llamar a las dos funciones de rasterizado hace el
+    /// trabajo dos veces. Ver la nota de `tile_buffer`.
     pub fn render_tile(&mut self, tile_idx: usize) -> &TileBuffer {
         let _ = self.render_tile_contado(tile_idx);
+        &self.tile_buffer
+    }
+
+    /// El tile que se rasterizó por última vez, **sin volver a rasterizarlo**.
+    ///
+    /// # Por qué existe
+    ///
+    /// El binario de la placa necesita las dos cosas: las cuentas del tile, para la telemetría
+    /// del peor caso de §3.4, y sus píxeles, para volcarlos al panel. Sin este accesor la única
+    /// forma de tenerlas era llamar a `render_tile_contado` y a `render_tile`, y eso rasterizaba
+    /// **cada tile dos veces por frame** — que es exactamente lo que hacía, sobre el 98,9 % del
+    /// coste del frame, hasta que se midió.
+    ///
+    /// El fallo no se veía en las cuentas porque también se duplicaban: ciclos y píxeles subían
+    /// juntos y la razón entre ambos apenas se movía.
+    #[must_use]
+    pub const fn tile_buffer(&self) -> &TileBuffer {
         &self.tile_buffer
     }
 
@@ -565,55 +719,79 @@ impl SoftwareRenderer {
     /// Es un cambio de firma que no toca el bucle interior, así que no puede degradar lo que se
     /// está midiendo.
     pub fn render_tile_contado(&mut self, tile_idx: usize) -> raster::RasterStats {
-        let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
-        let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
-        let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
+        // **Préstamos disjuntos, y por eso la función es libre y no un método.**
+        //
+        // El búfer sale de `self` en préstamo mutable y todo lo demás en préstamo compartido. El
+        // comprobador acepta eso sobre **campos** distintos; sobre `self` entero, no. Escribirlo
+        // como `self.rasteriza_tile_en(idx, &mut self.tile_buffer)` no compila.
+        // Antes del préstamo mutable: `ajustes()` toma `&self` entero, así que dentro de la
+        // llamada chocaría con el búfer.
+        let ajustes = self.ajustes();
+        let cuentas = rasteriza_tile(
+            &mut self.tile_buffer,
+            tile_idx,
+            &self.binning,
+            &self.triangles,
+            &self.uvs,
+            ajustes,
+        );
 
-        let n = self.binning.tile_len(tile_idx);
-        self.tile_buffer.clear_color(self.clear_color);
-
-        if n > 0 {
-            self.tile_buffer.clear_depth();
-            self.tile_buffer.enable_early_z = self.enable_early_z;
+        if self.binning.tile_len(tile_idx) > 0 {
             self.stats.tiles_touched += 1;
         }
-
-        // **Dos pasadas: primero lo que escribe profundidad, después lo que mezcla.**
-        //
-        // La referencia dibuja las ocho capas en orden y las translúcidas son las tres últimas
-        // (`rendering_graph_node.c:139`). Aquí se reduce a dos grupos porque es lo que el
-        // rasterizador distingue hoy, y el orden relativo dentro de cada grupo se conserva —que
-        // es el de la lista de dibujo, igual que allí.
-        //
-        // Mezclar antes de tener el fondo detrás daría el color del `clear` a través del cristal.
-        // Y como las capas translúcidas **no** escriben profundidad, dibujarlas primero tampoco
-        // se arreglaría solo: no hay Z que las tape después.
-        // Si no hay nada translúcido, una sola pasada. Ver `hay_translucido`.
-        let pasadas: &[bool] = if self.hay_translucido {
-            &[false, true]
-        } else {
-            &[false]
-        };
-
-        let mut cuentas = raster::RasterStats::default();
-        for &mezcla in pasadas {
-            for i in 0..n {
-                let Some(idx) = self.binning.tile_triangle(tile_idx, i) else {
-                    break;
-                };
-                let tri = self.triangles[idx as usize];
-                if raster::capa_mezcla(tri.layer) != mezcla {
-                    continue;
-                }
-                cuentas.add(raster::rasterize(&mut self.tile_buffer, &tri, tx, ty));
-            }
-        }
-
         self.stats.pixels += cuentas.written;
         self.stats.pixels_covered += cuentas.covered;
+        // Del tile y no de `cuentas`: se lee una vez por tile en vez de sumarse por triángulo.
+        self.stats.culled_early_z += self.tile_buffer.culled_early_z as usize;
         self.stats.worst_tile_covered = self.stats.worst_tile_covered.max(cuentas.covered);
 
         cuentas
+    }
+
+    /// Rasteriza un tile en un búfer **prestado desde fuera**.
+    ///
+    /// # Es lo que hace posible el segundo núcleo
+    ///
+    /// Toma `&self` y no `&mut self`. Durante el rasterizado nada del frame cambia —los
+    /// triángulos, las UV y el binning ya están escritos y solo se leen—, así que **dos núcleos
+    /// pueden rasterizar tiles distintos a la vez** compartiendo esta referencia, cada uno con su
+    /// propio [`TileBuffer`].
+    ///
+    /// Antes no se podía: el renderizador tenía un único búfer de tile dentro, así que dos
+    /// núcleos rasterizando a la vez habrían escrito sobre el mismo. Los doce tiles siempre
+    /// fueron independientes; lo que no lo era es el sitio donde se pintaban.
+    ///
+    /// No toca [`FrameStats`]: las cuentas vuelven en el valor de retorno y las suma quien
+    /// coordina, que es el único que sabe qué tiles hizo cada núcleo.
+    pub fn rasteriza_tile_en(&self, tile_idx: usize, tile: &mut TileBuffer) -> raster::RasterStats {
+        rasteriza_tile(
+            tile,
+            tile_idx,
+            &self.binning,
+            &self.triangles,
+            &self.uvs,
+            self.ajustes(),
+        )
+    }
+
+    /// Lo que el rasterizado necesita saber del frame y no está en los arrays.
+    const fn ajustes(&self) -> Ajustes {
+        Ajustes {
+            clear_color: self.clear_color,
+            early_z: self.enable_early_z,
+            hay_uv: self.hay_uv,
+            hay_translucido: self.hay_translucido,
+        }
+    }
+
+    /// Si el frame trae alguna malla texturada.
+    ///
+    /// Existe para poder **fijar en una prueba** que la escena del bench no toca el array
+    /// paralelo de UV: si algún día lo tocara, el número que se compara con el histórico dejaría
+    /// de medir lo mismo sin que nadie lo notara.
+    #[must_use]
+    pub const fn hay_uv(&self) -> bool {
+        self.hay_uv
     }
 
     /// Suma XOR de los colores del tile activo.
@@ -643,6 +821,9 @@ impl Renderer for SoftwareRenderer {
         self.binning.clear();
         self.stats = FrameStats::new();
         self.hay_translucido = false;
+        // Igual que la de arriba: sin esto, el primer frame con una malla texturada dejaría la
+        // bandera encendida para siempre y todos los demás pagarían el array paralelo.
+        self.hay_uv = false;
     }
 
     fn draw(&mut self, list: &DrawList) {
@@ -935,6 +1116,107 @@ mod tests {
             tile.color.iter().all(|&c| c == 0xF800),
             "el cercano debería tapar el tile entero"
         );
+    }
+
+    /// **El renderizador no engorda sin que nadie se entere.**
+    ///
+    /// # Por qué esto es una prueba
+    ///
+    /// `bench_placa` imprime `sram_pico`, que es `size_of::<SoftwareRenderer>()`, y esa columna
+    /// pasó de 67 256 a 84 744 bytes entre dos mediciones **sin que nadie lo pidiera**. En el
+    /// mismo salto los ciclos por píxel subieron un 9,6 %, y no es casualidad: el bucle interior
+    /// lee `self.triangles[idx]` por triángulo y por tile, así que el tamaño del array de
+    /// triángulos es tamaño de conjunto de trabajo y el ESP32-S3 lo nota en la caché.
+    ///
+    /// Aquí queda fijado. Un campo nuevo en `SoftwareRenderer` —o un byte más en
+    /// `ScreenTriangle`, que se multiplica por 1 200— rompe esto antes de llegar a la placa.
+    ///
+    /// # Qué hacer si falla
+    ///
+    /// **No subir el número sin más.** Cada byte de `ScreenTriangle` son 1 200 en el
+    /// renderizador; cada byte de `TileBuffer` no, porque hay uno solo. Mirar cuál creció y si
+    /// hacía falta, y si hacía falta, medir en la placa antes de darlo por bueno.
+    #[test]
+    fn el_renderizador_no_engorda_a_escondidas() {
+        use core::mem::size_of;
+
+        // El desglose va en el mensaje del `assert` y no en un `println`: este crate es
+        // `no_std`, y de todas formas un número que solo se ve cuando la prueba falla es el
+        // número que hace falta.
+        let desglose = |total: usize| {
+            (
+                total,
+                size_of::<ScreenTriangle>(),
+                size_of::<TileBuffer>(),
+                size_of::<TileBinning>(),
+            )
+        };
+
+        // **El que de verdad importa.** Se multiplica por 1 200 y el bucle de rasterizado lo
+        // copia por triángulo y por tile: son 48 KiB de conjunto de trabajo caliente. A 52 bytes
+        // eran 62 KiB y la placa perdió un 9,6 %.
+        assert!(
+            size_of::<ScreenTriangle>() <= 40,
+            "ScreenTriangle son {} bytes × {MAX_VISIBLE_TRIS}. Desglose {:?}",
+            size_of::<ScreenTriangle>(),
+            desglose(size_of::<SoftwareRenderer>())
+        );
+
+        // El total incluye el array paralelo de UV, que ocupa lo mismo que ocupaban dentro del
+        // triángulo. **Esto no baja la SRAM**: la saca del camino caliente, que es otra cosa.
+        assert!(
+            size_of::<SoftwareRenderer>() <= 86_000,
+            "el renderizador ocupa {} bytes. (total, ScreenTriangle, TileBuffer, TileBinning) = {:?}",
+            size_of::<SoftwareRenderer>(),
+            desglose(size_of::<SoftwareRenderer>())
+        );
+    }
+
+    /// **Rasterizar un tile una vez cuesta la mitad que rasterizarlo dos.**
+    ///
+    /// # Qué caza
+    ///
+    /// El binario de la placa llamaba a `render_tile_contado` **y** a `render_tile`, sin saber
+    /// que la segunda delega en la primera. Cada tile se rasterizaba dos veces por frame, y el
+    /// rasterizado es el 98,9 % del coste del frame.
+    ///
+    /// No se veía en la telemetría porque las cuentas también se duplicaban: los ciclos y los
+    /// píxeles subían a la vez y los ciclos por píxel apenas se movían. La única forma de verlo
+    /// era mirar el código, o esto.
+    ///
+    /// La prueba fija que **`tile_buffer()` no rasteriza**, que es la propiedad que hace segura
+    /// la pareja correcta.
+    #[test]
+    fn leer_el_tile_no_lo_vuelve_a_rasterizar() {
+        let (verts, indices) = cuadrado(3000);
+
+        let mut r = SoftwareRenderer::new();
+        r.begin_frame();
+        r.draw_mesh(&mvp(), &verts, &indices, 0xF800);
+        // Sin `end_frame()` a propósito: ese rasteriza los doce tiles, y aquí se cuenta uno.
+
+        let cuentas = r.render_tile_contado(4);
+        let cubiertos_de_uno = r.stats().pixels_covered;
+        assert!(cuentas.covered > 0, "el tile central tenía que cubrirse");
+        assert_eq!(cubiertos_de_uno, cuentas.covered);
+
+        // Leer el búfer cuantas veces se quiera no añade trabajo…
+        let color = r.tile_buffer().color;
+        assert_eq!(color, r.tile_buffer().color);
+        assert_eq!(
+            r.stats().pixels_covered,
+            cubiertos_de_uno,
+            "tile_buffer() no debe rasterizar"
+        );
+
+        // …mientras que volver a llamar al rasterizador sí, y por eso no se hacen las dos cosas.
+        r.render_tile_contado(4);
+        assert_eq!(
+            r.stats().pixels_covered,
+            cubiertos_de_uno * 2,
+            "rasterizar dos veces cuesta el doble: es el fallo que había en la placa"
+        );
+        assert_eq!(color, r.tile_buffer().color, "y da exactamente lo mismo");
     }
 
     /// **La lista llena descarta y lo dice, en vez de crecer o reventar.**

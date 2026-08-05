@@ -14,6 +14,7 @@ pub mod door;
 pub mod door_interact;
 pub mod enemies;
 pub mod mechanisms;
+pub mod plataforma;
 pub mod random;
 pub mod step;
 
@@ -21,6 +22,23 @@ use rm64_math::Vec3f;
 
 /// Capacidad máxima del pool de objetos en el MVP.
 pub const MAX_OBJECTS: usize = 240;
+
+/// A qué distancia de Mario un objeto deja de tener colisión.
+///
+/// `oCollisionDistance` se inicializa a 1 000 unidades al crear el objeto
+/// (`game/spawn_object.c:272`), y `load_object_collision_model` compara contra ella antes de
+/// cargar nada.
+///
+/// # Es un valor por defecto que algunos objetos pisan, y esos todavía no
+///
+/// La referencia lo sube en el código nativo de inicialización de unos pocos: 4 000 en el anillo
+/// hexagonal de Lethal Lava Land, 2 000 en la plataforma balancín. Ese código no está
+/// transpilado, así que aquí todos usan el defecto — y los que deberían tener alcance mayor
+/// pierden la colisión antes de tiempo.
+///
+/// Está aquí y no en `GameObject` a propósito: un campo que vale lo mismo en los 240 objetos
+/// dice que se sabe cuál es el de cada uno, y no se sabe.
+pub const RADIO_COLISION: f32 = 1000.0;
 
 /// Identificador de un objeto en el pool por índice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -162,6 +180,31 @@ pub struct GameObject {
     pub forward_vel: f32,
     /// Rumbo de movimiento.
     pub move_yaw: i16,
+
+    /// Hacia dónde **mira** el objeto: `oFaceAnglePitch`, `Yaw`, `Roll`.
+    ///
+    /// # No es lo mismo que [`GameObject::move_yaw`], aunque casi siempre coincidan
+    ///
+    /// El rumbo de movimiento es hacia dónde va; el de cara, hacia dónde apunta. La referencia
+    /// los mantiene separados y los iguala explícitamente cuando toca
+    /// (`object_helpers.c:801-803`). Quien construye la matriz del objeto —y por tanto su
+    /// colisión y su desplazamiento— usa **el de cara**
+    /// (`obj_build_transform_from_pos_and_angle`, `O_FACE_ANGLE_INDEX`).
+    ///
+    /// Los tres componentes y no solo el yaw: una plataforma inclinada colisiona inclinada.
+    pub face_angle: rm64_math::Vec3s,
+
+    /// Cuánto gira por frame: `oAngleVelPitch`, `Yaw`, `Roll`.
+    ///
+    /// `cur_obj_rotate_face_angle_using_vel` la suma a [`GameObject::face_angle`]
+    /// (`object_helpers.c:1970`). Es cero para todo hoy —nada la escribe todavía, porque los
+    /// comportamientos que hacen girar una plataforma no tienen ejecutor— y por eso las
+    /// plataformas del juego se trasladan pero no rotan.
+    ///
+    /// Está aquí porque el desplazamiento por plataforma la necesita para deshacer y rehacer la
+    /// rotación, y con el campo puesto ese código se puede escribir y probar entero. Ver
+    /// [`plataforma::arrastre`].
+    pub angle_vel: rm64_math::Vec3s,
     /// Gravedad. **Su signo depende del motor** que use el comportamiento.
     pub gravity: f32,
     /// Rozamiento con el suelo.
@@ -188,6 +231,21 @@ pub struct GameObject {
     ///
     /// Cero es `MODEL_NONE`: un objeto que no se dibuja.
     pub model: u8,
+
+    /// Su comportamiento de la referencia, como índice de `behaviors::BEHAVIORS`.
+    ///
+    /// # Es un índice y no una copia de los campos
+    ///
+    /// El comportamiento compilado trae caja, física, escala, billboard y tipo de interacción.
+    /// Copiar esos cinco al objeto sería duplicar en 240 ranuras un dato que es el mismo para
+    /// los doscientos Goombas de una partida, y que además es `'static`.
+    ///
+    /// Guardando el índice, [`GameObject::comportamiento`] lo resuelve cuando hace falta y el
+    /// objeto crece dos bytes en vez de veinte. Lo que sí se copia al aparecer es la física,
+    /// porque el paso la **modifica** y no puede leerla de una tabla constante.
+    ///
+    /// [`rm64_assets::Spawn::SIN_COMPORTAMIENTO`] cuando no se sabe.
+    pub bhv: u16,
 }
 
 /// Estado que solo tiene sentido para un comportamiento concreto.
@@ -247,13 +305,57 @@ impl Default for GameObject {
             active: false,
             forward_vel: 0.0,
             move_yaw: 0,
+            face_angle: rm64_math::Vec3s { x: 0, y: 0, z: 0 },
+            angle_vel: rm64_math::Vec3s { x: 0, y: 0, z: 0 },
             gravity: 0.0,
             friction: 0.0,
             home: Vec3f::ZERO,
             state: ObjectState::None,
             behavior_param: 0,
             model: 0,
+            bhv: rm64_assets::Spawn::SIN_COMPORTAMIENTO,
         }
+    }
+}
+
+impl GameObject {
+    /// El comportamiento compilado de este objeto, si el nivel dijo cuál era.
+    #[must_use]
+    pub fn comportamiento(&self) -> Option<&'static rm64_assets::behaviors::CompiledBehavior> {
+        rm64_assets::behaviors::BEHAVIORS
+            .get(self.bhv as usize)
+            .map(|(_, b)| b)
+    }
+
+    /// La geometría que hace sólido a este objeto, si la tiene.
+    ///
+    /// Sale de `LOAD_COLLISION_DATA` en su script. 108 comportamientos la declaran; los objetos
+    /// que la resuelven en código nativo —19 comportamientos con tablas indexadas por su
+    /// parámetro— siguen devolviendo `None`.
+    #[must_use]
+    pub fn malla_de_colision(
+        &self,
+    ) -> Option<&'static rm64_assets::behaviors::ObjectCollisionMesh> {
+        let i = self.comportamiento()?.collision?;
+        rm64_assets::behaviors::OBJECT_COLLISION
+            .get(i)
+            .map(|(_, m)| m)
+    }
+
+    /// Si este objeto se dibuja siempre de cara a la cámara.
+    ///
+    /// # Por qué no basta con [`BehaviorType::es_billboard`]
+    ///
+    /// Esa responde para los siete comportamientos que el motor simula, y el mundo tiene 233.
+    /// La bandera de verdad la declara cada script y ya está compilada, así que cuando el objeto
+    /// sabe cuál es el suyo se le pregunta a él.
+    ///
+    /// El respaldo importa igual: los objetos que crea el motor —los que salen de la cola
+    /// diferida, por ejemplo— no vienen de la tabla de niveles y no tienen índice.
+    #[must_use]
+    pub fn es_billboard(&self) -> bool {
+        self.comportamiento()
+            .map_or_else(|| self.behavior.es_billboard(), |b| b.billboard)
     }
 }
 
@@ -273,6 +375,18 @@ pub struct ObjectPool {
 
 impl Default for ObjectPool {
     fn default() -> Self {
+        Self::VACIO
+    }
+}
+
+impl ObjectPool {
+    /// Un pool vacío, **como constante**.
+    ///
+    /// Son 20 KiB, y el motivo de que sea `const` es el mismo que el de
+    /// [`crate::collision::LevelSurfaces::VACIAS`]: en la placa esto vive en un `static`, y una
+    /// función que lo devuelva por valor obliga a reservar el temporal en la pila de quien la
+    /// llame.
+    pub const VACIO: Self = {
         const EMPTY_OBJ: GameObject = GameObject {
             pos: Vec3f::ZERO,
             vel: Vec3f::ZERO,
@@ -280,12 +394,15 @@ impl Default for ObjectPool {
             active: false,
             forward_vel: 0.0,
             move_yaw: 0,
+            face_angle: rm64_math::Vec3s { x: 0, y: 0, z: 0 },
+            angle_vel: rm64_math::Vec3s { x: 0, y: 0, z: 0 },
             gravity: 0.0,
             friction: 0.0,
             home: Vec3f::ZERO,
             state: ObjectState::None,
             behavior_param: 0,
             model: 0,
+            bhv: rm64_assets::Spawn::SIN_COMPORTAMIENTO,
         };
         Self {
             objects: [EMPTY_OBJ; MAX_OBJECTS],
@@ -293,7 +410,7 @@ impl Default for ObjectPool {
             active_count: 0,
             showing_door_text: false,
         }
-    }
+    };
 }
 
 impl ObjectPool {
@@ -465,19 +582,50 @@ impl ObjectPool {
     /// [`BehaviorType::modelo_por_defecto`] adivina a partir de siete comportamientos. El nivel
     /// **sabe** cuál es —el macro `OBJECT` lleva modelo y comportamiento emparejados— así que
     /// cuando esa información existe se usa, en vez de tirar el dato bueno y volver a adivinar.
+    /// # Y por qué el comportamiento compilado entra por índice
+    ///
+    /// [`BehaviorType`] tiene siete variantes y el mundo usa 233 comportamientos distintos:
+    /// 801 de los 873 objetos del juego caen en «estático» y ahí se quedan sin gravedad, sin
+    /// rozamiento y con el billboard adivinado. El script de cada uno **sí** está compilado —con
+    /// su física, su caja y su escala—, así que lo que faltaba era decir cuál es el suyo.
+    ///
+    /// `bhv` es esa respuesta: el índice de `behaviors::BEHAVIORS`, que el blob resuelve por
+    /// nombre contra esa misma tabla. [`rm64_assets::Spawn::SIN_COMPORTAMIENTO`] para los que no
+    /// lo tienen, y entonces esto se comporta como antes.
     pub fn spawn_del_nivel(
         &mut self,
         pos: Vec3f,
         behavior: BehaviorType,
         model: u8,
         yaw: i16,
+        bhv: u16,
     ) -> Option<ObjectId> {
         let id = self.spawn(pos, behavior)?;
-        if let Some(obj) = self.objects.get_mut(id.0 as usize) {
-            obj.model = model;
-            obj.move_yaw = yaw;
-            obj.home = pos;
+        let obj = self.objects.get_mut(id.0 as usize)?;
+
+        obj.model = model;
+        obj.move_yaw = yaw;
+        // El nivel declara un solo ángulo —el `ry` del macro `OBJECT`— y la referencia lo pone
+        // en los dos rumbos. Ver `GameObject::face_angle`.
+        obj.face_angle.y = yaw;
+        obj.home = pos;
+        obj.bhv = bhv;
+
+        // La física se COPIA, al revés que el resto del comportamiento: el paso la modifica
+        // —un objeto que toca el suelo pierde velocidad— y no se puede escribir en una tabla
+        // `'static`. Los cinco valores son `(gravedad, rebote, resistencia, rozamiento,
+        // flotabilidad)`; el paso de hoy usa los dos que sabe usar.
+        //
+        // El signo de la gravedad **no se toca**: viene como lo escribe la referencia, y allí
+        // depende del motor que use el comportamiento — el paso simple la suma y el completo la
+        // resta (ver `step.rs`). Normalizarlo aquí rompería la mitad de los objetos.
+        if let Some((gravedad, _rebote, _resistencia, rozamiento, _flotabilidad)) =
+            obj.comportamiento().and_then(|b| b.physics)
+        {
+            obj.gravity = gravedad;
+            obj.friction = rozamiento;
         }
+
         Some(id)
     }
 
@@ -513,6 +661,62 @@ impl ObjectPool {
             }
         }
         None
+    }
+
+    /// Mete en la partición dinámica la colisión de los objetos que estén en rango.
+    ///
+    /// Equivalente a `load_object_collision_model` (`engine/surface_load.c:754`) aplicado a todos
+    /// los objetos, que es lo que hace `update_terrain_objects` en la referencia.
+    ///
+    /// Devuelve cuántos triángulos entraron.
+    ///
+    /// # Va antes de `step`, no dentro
+    ///
+    /// La referencia limpia la partición dinámica al principio de `update_objects` y carga las
+    /// superficies **antes** de mover nada (`object_list_processor.c:635`). El orden importa: si
+    /// un objeto se moviera antes de que su plataforma haya registrado su colisión, caería a
+    /// través de ella un frame — y con treinta frames por segundo eso se ve.
+    ///
+    /// Además presta el pool inmutable y la partición mutable, que es lo que permite llamarla sin
+    /// pelearse con el comprobador: mientras se cargan superficies no se modifica ningún objeto.
+    ///
+    /// # La puerta de distancia no es una optimización
+    ///
+    /// La referencia comprueba `marioDist < oCollisionDistance` antes de cargar. Sin ella, Jolly
+    /// Roger Bay pediría 927 triángulos de golpe y con ella pide 152 en el peor punto — medido
+    /// con `medir-mundo`. Pero además es **comportamiento observable**: un objeto lejano no tiene
+    /// colisión en el original, y hacerlo sólido cambiaría por dónde se puede pasar.
+    pub fn cargar_colisiones(
+        &self,
+        dinamica: &mut crate::collision::DynamicSurfaces,
+        mario_pos: Vec3f,
+    ) -> usize {
+        dinamica.limpiar();
+
+        let mut tris = 0;
+        for (idx, obj) in self.objects.iter().enumerate() {
+            if !obj.active {
+                continue;
+            }
+            let Some(malla) = obj.malla_de_colision() else {
+                continue;
+            };
+
+            let d = obj.pos - mario_pos;
+            if d.x * d.x + d.y * d.y + d.z * d.z >= RADIO_COLISION * RADIO_COLISION {
+                continue;
+            }
+
+            // **El de cara y no el de movimiento.** `obj_build_transform_from_pos_and_angle` usa
+            // `O_FACE_ANGLE_INDEX`, y son campos distintos: uno es hacia dónde va el objeto y
+            // otro hacia dónde apunta. Coinciden en casi todo lo que hay hoy, y en una
+            // plataforma que se traslada mientras gira no coinciden en nada.
+            let m = crate::collision::DynamicSurfaces::transformacion(obj.pos, obj.face_angle);
+
+            tris += dinamica.cargar_malla(malla, &m, idx as u16);
+        }
+
+        tris
     }
 
     /// Despacha la lógica de actualización para todos los objetos activos.
@@ -603,7 +807,41 @@ impl ObjectPool {
         self.objects[index] = obj;
     }
 
-    /// Devuelve un slice de los objetos activos para renderizado.
+    /// Cuántos objetos hay vivos.
+    #[must_use]
+    pub const fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    /// El objeto de un identificador, si el índice existe.
+    ///
+    /// **No comprueba `active`**: quien pregunta por un id que guardó en un frame anterior tiene
+    /// que poder distinguir «la ranura ya no está activa» de «el id no era válido». Es la
+    /// diferencia entre saber que la plataforma se descargó y creer que nunca hubo ninguna.
+    #[must_use]
+    pub fn get(&self, id: ObjectId) -> Option<&GameObject> {
+        self.objects.get(id.0 as usize)
+    }
+
+    /// El objeto de un identificador, para modificarlo.
+    ///
+    /// Mismo criterio que [`ObjectPool::get`]: no filtra por `active`.
+    #[must_use]
+    pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut GameObject> {
+        self.objects.get_mut(id.0 as usize)
+    }
+
+    /// Desactiva un objeto y libera su ranura.
+    pub fn despawn(&mut self, id: ObjectId) {
+        if let Some(obj) = self.objects.get_mut(id.0 as usize) {
+            if obj.active {
+                obj.active = false;
+                self.active_count -= 1;
+            }
+        }
+    }
+
+    /// Los objetos activos, para dibujarlos o para recorrerlos.
     pub fn active_objects(&self) -> impl Iterator<Item = &GameObject> {
         self.objects.iter().filter(|o| o.active)
     }

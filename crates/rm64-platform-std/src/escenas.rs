@@ -134,14 +134,14 @@ pub fn montar(runner: &mut HostRunner, escena: &Escena) -> Result<(), String> {
     if escena.enemigos {
         // Relativos a donde aparece Mario: en el plano de pruebas estaban en coordenadas
         // absolutas alrededor del origen, que en un área de verdad cae en cualquier sitio.
-        let p = runner.mario.pos;
+        let p = runner.sim.mario.pos;
         let objetos = [
             GameObject::goomba(Vec3f::new(p.x, p.y, p.z + 700.0), GoombaSize::Regular),
             GameObject::goomba(Vec3f::new(p.x, p.y, p.z + 1400.0), GoombaSize::Tiny),
             GameObject::bobomb(Vec3f::new(p.x, p.y, p.z + 1900.0)),
         ];
         for (i, o) in objetos.into_iter().enumerate() {
-            runner.objects.replace(i, o);
+            runner.sim.objects.replace(i, o);
         }
     }
 

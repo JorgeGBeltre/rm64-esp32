@@ -50,18 +50,19 @@ impl Drop for Temporal {
 fn abrir_puerta_con_llave(r: &mut HostRunner) {
     r.save.apply_flags(save_flags::HAVE_KEY_2, 0);
 
-    r.mario.used_door = Some(rm64_core::mario::UsedDoor {
+    r.sim.mario.used_door = Some(rm64_core::mario::UsedDoor {
         x: 0.0,
         z: 0.0,
         yaw: 0,
         param: 1,
         action: 0,
     });
-    r.mario
+    r.sim
+        .mario
         .set_action(rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR);
 
     let mut frames = 0;
-    while r.mario.action == rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
+    while r.sim.mario.action == rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
         r.step_simulation(ControllerState::NEUTRAL);
         frames += 1;
         assert!(frames <= 400, "la escena de la puerta debería terminar");
@@ -73,11 +74,12 @@ fn abrir_puerta_con_llave(r: &mut HostRunner) {
 /// Devuelve cuántos frames hicieron falta. Falla si nunca llega a guardar: un lazo abierto no
 /// puede pasar por «todavía no».
 fn salir_del_curso_y_guardar(r: &mut HostRunner) -> u32 {
-    r.mario.floor_height = 0.0;
-    r.mario.num_coins = 3;
-    r.mario.num_stars = 40;
-    r.mario.prev_num_stars_for_dialog = 40;
-    r.mario
+    r.sim.mario.floor_height = 0.0;
+    r.sim.mario.num_coins = 3;
+    r.sim.mario.num_stars = 40;
+    r.sim.mario.prev_num_stars_for_dialog = 40;
+    r.sim
+        .mario
         .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
 
     let mut pulsando = ControllerState::NEUTRAL;

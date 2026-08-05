@@ -19,6 +19,10 @@ pub struct TileBuffer {
     pub opaque_pixels: u16,
     /// Si se activa el rechazo temprano por Z (Early-Z por Tile).
     pub enable_early_z: bool,
+    /// Triángulos que el rechazo temprano se ha saltado en este tile.
+    ///
+    /// Va en el tile y no en las cuentas que devuelve `rasterize`: ver la nota de `raster.rs`.
+    pub culled_early_z: u16,
 }
 
 impl Default for TileBuffer {
@@ -29,6 +33,7 @@ impl Default for TileBuffer {
             max_depth: 0,
             opaque_pixels: 0,
             enable_early_z: false,
+            culled_early_z: 0,
         }
     }
 }
@@ -49,6 +54,7 @@ impl TileBuffer {
             max_depth: 0,
             opaque_pixels: 0,
             enable_early_z: false,
+            culled_early_z: 0,
         }
     }
 
@@ -62,6 +68,7 @@ impl TileBuffer {
         self.depth.fill(u16::MAX);
         self.max_depth = 0;
         self.opaque_pixels = 0;
+        self.culled_early_z = 0;
     }
 
     /// Comprueba si un triángulo con profundidad mínima `z_min` queda totalmente ocluido (Early-Z).

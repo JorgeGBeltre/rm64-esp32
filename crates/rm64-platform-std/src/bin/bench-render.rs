@@ -57,7 +57,15 @@ fn main() -> ExitCode {
         eprintln!("       vale para mirar, no para el histórico.");
     }
 
-    let m = bench::medir(&escena, frames);
+    let early_z = args.iter().any(|a| a == "--early-z");
+    let m = bench::medir_con(&escena, frames, early_z);
+    if early_z {
+        println!("early-Z         ACTIVADO");
+        println!(
+            "tris saltados   mediana {} · en el frame que menos {}",
+            m.saltados_early_z_mediana, m.saltados_early_z_min
+        );
+    }
 
     println!(
         "escena          {escena_nombre} ({} objetos)",

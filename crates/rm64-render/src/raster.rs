@@ -120,16 +120,24 @@ pub fn rasterize(
     tile_x: usize,
     tile_y: usize,
 ) -> RasterStats {
-    rasterize_atlas(tile, tri, tile_x, tile_y, None)
+    rasterize_atlas(tile, tri, tile_x, tile_y, None, None)
 }
 
 /// Convierte un triángulo 2D recortado en píxeles con su profundidad y muestreo de atlas.
+///
+/// `uv` llega por separado y no dentro de `tri` porque las coordenadas de textura viven en un
+/// array paralelo del renderizador: meterlas en [`ScreenTriangle`] costaba un 9,6 % en la placa
+/// sobre una escena sin ninguna textura. Ver la nota de esa estructura.
+///
+/// `None` cuando el frame no trae ninguna malla texturada, que es el caso de todo lo que el
+/// proyecto dibuja hoy: así el array paralelo ni se toca.
 pub fn rasterize_atlas(
     tile: &mut TileBuffer,
     tri: &ScreenTriangle,
     tile_x: usize,
     tile_y: usize,
     atlas: Option<&rm64_assets::TextureAtlas>,
+    uv: Option<&crate::binning::TriUv>,
 ) -> RasterStats {
     // Si este triángulo se mezcla en vez de escribir. Ver `TileBuffer::blend_pixel_contado`.
     let mezcla = rm64_assets::Layer::COUNT > 0 && capa_mezcla(tri.layer);
@@ -142,7 +150,9 @@ pub fn rasterize_atlas(
     let (x0, y0, z0) = (tri.v0[0] - ox, tri.v0[1] - oy, tri.v0[2]);
     let (mut x1, mut y1, mut z1) = (tri.v1[0] - ox, tri.v1[1] - oy, tri.v1[2]);
     let (mut x2, mut y2, mut z2) = (tri.v2[0] - ox, tri.v2[1] - oy, tri.v2[2]);
-    let (mut _uv0, mut _uv1, mut _uv2) = (tri.uv0, tri.uv1, tri.uv2);
+
+    // Solo se copian si de verdad hay textura. Un frame sin ninguna ni las mira.
+    let mut uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
 
     let mut area = edge(x0, y0, x1, y1, x2, y2);
 
@@ -161,7 +171,15 @@ pub fn rasterize_atlas(
         core::mem::swap(&mut x1, &mut x2);
         core::mem::swap(&mut y1, &mut y2);
         core::mem::swap(&mut z1, &mut z2);
-        core::mem::swap(&mut _uv1, &mut _uv2);
+        // **Las UV se reordenan con sus vértices.**
+        //
+        // Antes esto intercambiaba dos variables `_uv1`/`_uv2` que no leía nadie: el bloque de
+        // interpolación de más abajo tiraba de `tri.uv0/1/2` directamente. O sea que un triángulo
+        // con el giro invertido habría muestreado la textura con las coordenadas cruzadas.
+        //
+        // No se veía porque no hay ni una textura en el árbol —falta la ROM base— así que el
+        // bloque nunca se ejecuta. Es un fallo dormido, y se arregla ahora que se toca.
+        uvs.swap(1, 2);
         area = -area;
     }
 
@@ -182,6 +200,14 @@ pub fn rasterize_atlas(
     let min_z_f = z0.min(z1).min(z2);
     let min_z_u16 = a_profundidad(min_z_f);
     if tile.should_cull_early_z(min_z_u16) {
+        // **El contador vive en el tile y no en el valor de vuelta.**
+        //
+        // Estuvo en `RasterStats` un rato, y en ese mismo build el bench subió un 4,6 % — no está
+        // demostrado que fuera esto, pero el `RasterStats` que sale de aquí se construye y se
+        // devuelve por cada triángulo y por cada tile, así que engordarlo es tocar el camino
+        // caliente para obtener un dato de diagnóstico. El tile ya está prestado como `&mut` y ya
+        // está en caché: sumarle un contador no cuesta nada que no se estuviera pagando.
+        tile.culled_early_z += 1;
         return RasterStats::default();
     }
 
@@ -224,19 +250,23 @@ pub fn rasterize_atlas(
     let inv20 = si_no_cero(a20);
     let inv01 = si_no_cero(a01);
 
-    let tiene_uv = tri.uv0 != [0, 0] || tri.uv1 != [0, 0] || tri.uv2 != [0, 0];
+    // `uv.is_some()` primero: cuando el frame no trae texturas —hoy, siempre— esto se resuelve
+    // sin mirar las coordenadas.
+    let tiene_uv = uv.is_some() && uvs != crate::binning::SIN_UV;
     let (uz0, uz1, uz2, vz0, vz1, vz2, iz0, iz1, iz2, d_uz, d_vz, d_iz) = if tiene_uv {
         let inv_z0 = if z0 != 0.0 { 1.0 / z0 } else { 1.0 };
         let inv_z1 = if z1 != 0.0 { 1.0 / z1 } else { 1.0 };
         let inv_z2 = if z2 != 0.0 { 1.0 / z2 } else { 1.0 };
 
-        let u0 = (tri.uv0[0] as f32) * inv_z0 * inv_area;
-        let u1 = (tri.uv1[0] as f32) * inv_z1 * inv_area;
-        let u2 = (tri.uv2[0] as f32) * inv_z2 * inv_area;
+        // Las UV ya reordenadas, no las de `tri`: si el triángulo se dio la vuelta arriba, sus
+        // coordenadas se dieron la vuelta con él.
+        let u0 = f32::from(uvs[0][0]) * inv_z0 * inv_area;
+        let u1 = f32::from(uvs[1][0]) * inv_z1 * inv_area;
+        let u2 = f32::from(uvs[2][0]) * inv_z2 * inv_area;
 
-        let v0 = (tri.uv0[1] as f32) * inv_z0 * inv_area;
-        let v1 = (tri.uv1[1] as f32) * inv_z1 * inv_area;
-        let v2 = (tri.uv2[1] as f32) * inv_z2 * inv_area;
+        let v0 = f32::from(uvs[0][1]) * inv_z0 * inv_area;
+        let v1 = f32::from(uvs[1][1]) * inv_z1 * inv_area;
+        let v2 = f32::from(uvs[2][1]) * inv_z2 * inv_area;
 
         let i0 = inv_z0 * inv_area;
         let i1 = inv_z1 * inv_area;
@@ -275,48 +305,92 @@ pub fn rasterize_atlas(
             let row_offset = y * TILE_WIDTH;
             covered += (hi - lo) as u32;
 
-            let (mut uz, mut vz, mut iz) = if tiene_uv {
-                (
-                    w12 * uz0 + w20 * uz1 + w01 * uz2,
-                    w12 * vz0 + w20 * vz1 + w01 * vz2,
-                    w12 * iz0 + w20 * iz1 + w01 * iz2,
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
+            // **Dos bucles y no un `if` dentro de uno.**
+            //
+            // `tiene_uv` no cambia dentro del span: es del triángulo. Preguntarlo por píxel puso
+            // una segunda rama en el bucle más caliente del proyecto —ya había una, la de
+            // `mezcla`— y la placa lo cobró: **111,51 → 122,22 ciclos por píxel**.
+            //
+            // Sacar las UV de `ScreenTriangle` recuperó un 1 %; el otro 8,5 % era esto. Es la
+            // misma lección que ya costó dos intentos con los spans, en la otra dirección: lo que
+            // se gana no es abaratar el test del bucle interior, es **quitarlo**.
+            //
+            // El precio es un bucle duplicado. Sale a cuenta: uno de los dos no se ejecuta nunca
+            // mientras no haya texturas, y cuando las haya el otro no pagará por ellas.
+            if tiene_uv {
+                let mut uz = w12 * uz0 + w20 * uz1 + w01 * uz2;
+                let mut vz = w12 * vz0 + w20 * vz1 + w01 * vz2;
+                let mut iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
 
-            for px in (min_x + lo)..(min_x + hi) {
-                let pixel_idx = row_offset + px;
-                let z = w12 * za + w20 * zb + w01 * zc;
-                let d = a_profundidad(z);
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let z = w12 * za + w20 * zb + w01 * zc;
+                    let d = a_profundidad(z);
 
-                let color_pixel = if tiene_uv {
                     let z_recip = if iz != 0.0 { 1.0 / iz } else { 1.0 };
-                    let u = uz * z_recip;
-                    let v = vz * z_recip;
                     let texel = match atlas {
-                        Some(a) => a.sample_rgb565(0, 32, 32, u, v),
-                        None => sample_checkerboard(u, v),
+                        Some(a) => a.sample_rgb565(0, 32, 32, uz * z_recip, vz * z_recip),
+                        None => sample_checkerboard(uz * z_recip, vz * z_recip),
                     };
                     uz += d_uz;
                     vz += d_vz;
                     iz += d_iz;
-                    modulate_color(tri.color, texel)
-                } else {
-                    tri.color
-                };
+                    let color_pixel = modulate_color(tri.color, texel);
 
-                // La capa decide el modo, y se decide **fuera** de la comparación por píxel:
-                let escrito = if mezcla {
-                    tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
-                } else {
-                    tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
-                };
-                written += u32::from(escrito);
+                    // **Aquí sí se deja el `if mezcla` dentro.** No por descuido: este bucle no
+                    // lo ejecuta nadie mientras no haya texturas —falta la ROM base—, así que
+                    // partirlo en dos añadiría veinte líneas duplicadas que ninguna prueba
+                    // recorre y ninguna medición respalda. Cuando las texturas lleguen se mide
+                    // y se decide, como se ha hecho con el otro.
+                    let escrito = if mezcla {
+                        tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
+                    } else {
+                        tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
+                    };
+                    written += u32::from(escrito);
 
-                w12 += a12;
-                w20 += a20;
-                w01 += a01;
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
+            } else if mezcla {
+                // La otra rama invariante. `mezcla` es de la **capa** del triángulo: no cambia
+                // dentro del span ni dentro del triángulo. Estaba dentro del bucle desde el
+                // principio —incluso en la medición de 111,51— y sale por el mismo motivo que
+                // salió `tiene_uv`.
+                //
+                // No es que el salto se prediga mal: se predice perfectamente, porque en una
+                // escena opaca siempre va por el mismo lado. Lo que cuesta es tener las dos
+                // funciones dentro del cuerpo del bucle: `blend_pixel_idx_contado` lee el píxel
+                // de destino y mezcla, así que su presencia infla el cuerpo y aprieta los
+                // registros aunque no se ejecute nunca.
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let z = w12 * za + w20 * zb + w01 * zc;
+                    let d = a_profundidad(z);
+
+                    written +=
+                        u32::from(tile.blend_pixel_idx_contado(pixel_idx, d, tri.color, tri.alpha));
+
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
+            } else {
+                // **El bucle que corre de verdad.** Sin textura y sin mezcla: es por donde pasa
+                // todo lo que el proyecto dibuja hoy, y por donde pasará la mayor parte del
+                // juego cuando esté entero. Aquí no queda ninguna rama que no dependa del píxel.
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let z = w12 * za + w20 * zb + w01 * zc;
+                    let d = a_profundidad(z);
+
+                    written += u32::from(tile.draw_pixel_idx_contado(pixel_idx, d, tri.color));
+
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
             }
         }
 
@@ -525,7 +599,7 @@ mod tests {
         let mut tile = TileBuffer::new();
         tile.clear(0x0000);
 
-        let mut tri = ScreenTriangle::nuevo(
+        let tri = ScreenTriangle::nuevo(
             [0.0, 0.0, 100.0],
             [32.0, 0.0, 100.0],
             [0.0, 32.0, 100.0],
@@ -533,15 +607,45 @@ mod tests {
             255,
             rm64_assets::Layer::Opaque as u8,
         );
-        tri.uv0 = [0, 0];
-        tri.uv1 = [32, 0];
-        tri.uv2 = [0, 32];
+        // Las UV van aparte desde que salieron de `ScreenTriangle`. Ver su nota.
+        let uv: crate::binning::TriUv = [[0, 0], [32, 0], [0, 32]];
 
         let tex_bytes = [0x1F, 0x00];
         let atlas = rm64_assets::TextureAtlas::new(&tex_bytes);
 
-        let stats = rasterize_atlas(&mut tile, &tri, 0, 0, Some(&atlas));
+        let stats = rasterize_atlas(&mut tile, &tri, 0, 0, Some(&atlas), Some(&uv));
         assert!(stats.written > 0);
+    }
+
+    /// **Sin UV, el camino de textura no se ejecuta aunque haya atlas.**
+    ///
+    /// Es la propiedad que hace que sacarlas del triángulo sirva de algo: si el rasterizador
+    /// mirase el array paralelo de todas formas, se habría movido el coste en vez de quitarlo.
+    #[test]
+    fn sin_uv_no_se_muestrea_la_textura() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+
+        let t = ScreenTriangle::nuevo(
+            [0.0, 0.0, 100.0],
+            [32.0, 0.0, 100.0],
+            [0.0, 32.0, 100.0],
+            0xF800,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+
+        let tex_bytes = [0x1F, 0x00];
+        let atlas = rm64_assets::TextureAtlas::new(&tex_bytes);
+
+        // Con atlas pero sin UV: tiene que salir el color plano del triángulo y no el de la
+        // textura.
+        let stats = rasterize_atlas(&mut tile, &t, 0, 0, Some(&atlas), None);
+        assert!(stats.written > 0);
+        assert!(
+            tile.color.contains(&0xF800),
+            "sin UV se pinta el color del triángulo, no el de la textura"
+        );
     }
 
     /// **Un triángulo rectángulo pinta la mitad de su caja, no la caja entera.**

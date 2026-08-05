@@ -171,8 +171,8 @@ fn la_fisica_responde_a_la_entrada() {
     let mut andando = HostRunner::new();
     andando.run_replay(&mut walk_input, 300);
 
-    let d_quieto = quieto.mario.pos.length_squared();
-    let d_andando = andando.mario.pos.length_squared();
+    let d_quieto = quieto.sim.mario.pos.length_squared();
+    let d_andando = andando.sim.mario.pos.length_squared();
 
     assert!(
         d_quieto < 1.0,
