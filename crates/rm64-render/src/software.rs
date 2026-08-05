@@ -22,6 +22,83 @@ use crate::Renderer;
 use rm64_assets::{mesh_flags, AssetArchive, DrawList, Vertex};
 use rm64_math::{Mat4, Vec3f, Viewport};
 
+/// Lo que el rasterizado de un tile necesita del frame y no vive en los arrays.
+///
+/// Van juntos porque son cuatro banderas que viajan siempre a la vez; sueltos serían cuatro
+/// parámetros más en una firma que ya tiene seis, y dos de ellos `bool`, que es la clase de firma
+/// en la que un día se cruzan dos argumentos sin que el compilador diga nada.
+#[derive(Clone, Copy)]
+struct Ajustes {
+    clear_color: u16,
+    early_z: bool,
+    hay_uv: bool,
+    hay_translucido: bool,
+}
+
+/// Rasteriza un tile en el búfer que se le dé.
+///
+/// Libre y no método: quien la llama presta el búfer y los arrays **por separado**, que es lo que
+/// permite que salgan del mismo `self` sin que el comprobador se queje. Ver
+/// [`SoftwareRenderer::render_tile_contado`].
+fn rasteriza_tile(
+    tile: &mut TileBuffer,
+    tile_idx: usize,
+    binning: &TileBinning,
+    triangles: &[ScreenTriangle],
+    uvs: &[crate::binning::TriUv],
+    ajustes: Ajustes,
+) -> raster::RasterStats {
+    let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
+    let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
+    let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
+
+    let n = binning.tile_len(tile_idx);
+    tile.clear_color(ajustes.clear_color);
+
+    if n > 0 {
+        tile.clear_depth();
+        tile.enable_early_z = ajustes.early_z;
+    }
+
+    // **Dos pasadas: primero lo que escribe profundidad, después lo que mezcla.**
+    //
+    // La referencia dibuja las ocho capas en orden y las translúcidas son las tres últimas
+    // (`rendering_graph_node.c:139`). Aquí se reduce a dos grupos porque es lo que el
+    // rasterizador distingue hoy, y el orden relativo dentro de cada grupo se conserva —que
+    // es el de la lista de dibujo, igual que allí.
+    //
+    // Mezclar antes de tener el fondo detrás daría el color del `clear` a través del cristal.
+    // Y como las capas translúcidas **no** escriben profundidad, dibujarlas primero tampoco
+    // se arreglaría solo: no hay Z que las tape después.
+    // Si no hay nada translúcido, una sola pasada. Ver `hay_translucido`.
+    let pasadas: &[bool] = if ajustes.hay_translucido {
+        &[false, true]
+    } else {
+        &[false]
+    };
+
+    let mut cuentas = raster::RasterStats::default();
+    for &mezcla in pasadas {
+        for i in 0..n {
+            let Some(idx) = binning.tile_triangle(tile_idx, i) else {
+                break;
+            };
+            let tri = triangles[idx as usize];
+            if raster::capa_mezcla(tri.layer) != mezcla {
+                continue;
+            }
+            // **El array paralelo solo se toca si el frame trae texturas.** `hay_uv` se
+            // resuelve una vez por frame al meter los triángulos; sin él habría que leer
+            // doce bytes por triángulo y por tile para descubrir que están a cero, que es
+            // exactamente el coste que se quitó de `ScreenTriangle`.
+            let uv = ajustes.hay_uv.then(|| &uvs[idx as usize]);
+            cuentas.add(raster::rasterize_atlas(tile, &tri, tx, ty, None, uv));
+        }
+    }
+
+    cuentas
+}
+
 /// Renderizador por software para ESP32-S3 y PC.
 pub struct SoftwareRenderer {
     /// Buffer de trabajo del tile activo en SRAM interna.
@@ -642,62 +719,26 @@ impl SoftwareRenderer {
     /// Es un cambio de firma que no toca el bucle interior, así que no puede degradar lo que se
     /// está midiendo.
     pub fn render_tile_contado(&mut self, tile_idx: usize) -> raster::RasterStats {
-        let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
-        let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
-        let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
+        // **Préstamos disjuntos, y por eso la función es libre y no un método.**
+        //
+        // El búfer sale de `self` en préstamo mutable y todo lo demás en préstamo compartido. El
+        // comprobador acepta eso sobre **campos** distintos; sobre `self` entero, no. Escribirlo
+        // como `self.rasteriza_tile_en(idx, &mut self.tile_buffer)` no compila.
+        // Antes del préstamo mutable: `ajustes()` toma `&self` entero, así que dentro de la
+        // llamada chocaría con el búfer.
+        let ajustes = self.ajustes();
+        let cuentas = rasteriza_tile(
+            &mut self.tile_buffer,
+            tile_idx,
+            &self.binning,
+            &self.triangles,
+            &self.uvs,
+            ajustes,
+        );
 
-        let n = self.binning.tile_len(tile_idx);
-        self.tile_buffer.clear_color(self.clear_color);
-
-        if n > 0 {
-            self.tile_buffer.clear_depth();
-            self.tile_buffer.enable_early_z = self.enable_early_z;
+        if self.binning.tile_len(tile_idx) > 0 {
             self.stats.tiles_touched += 1;
         }
-
-        // **Dos pasadas: primero lo que escribe profundidad, después lo que mezcla.**
-        //
-        // La referencia dibuja las ocho capas en orden y las translúcidas son las tres últimas
-        // (`rendering_graph_node.c:139`). Aquí se reduce a dos grupos porque es lo que el
-        // rasterizador distingue hoy, y el orden relativo dentro de cada grupo se conserva —que
-        // es el de la lista de dibujo, igual que allí.
-        //
-        // Mezclar antes de tener el fondo detrás daría el color del `clear` a través del cristal.
-        // Y como las capas translúcidas **no** escriben profundidad, dibujarlas primero tampoco
-        // se arreglaría solo: no hay Z que las tape después.
-        // Si no hay nada translúcido, una sola pasada. Ver `hay_translucido`.
-        let pasadas: &[bool] = if self.hay_translucido {
-            &[false, true]
-        } else {
-            &[false]
-        };
-
-        let mut cuentas = raster::RasterStats::default();
-        for &mezcla in pasadas {
-            for i in 0..n {
-                let Some(idx) = self.binning.tile_triangle(tile_idx, i) else {
-                    break;
-                };
-                let tri = self.triangles[idx as usize];
-                if raster::capa_mezcla(tri.layer) != mezcla {
-                    continue;
-                }
-                // **El array paralelo solo se toca si el frame trae texturas.** `hay_uv` se
-                // resuelve una vez por frame al meter los triángulos; sin él habría que leer
-                // doce bytes por triángulo y por tile para descubrir que están a cero, que es
-                // exactamente el coste que se quitó de `ScreenTriangle`.
-                let uv = self.hay_uv.then(|| &self.uvs[idx as usize]);
-                cuentas.add(raster::rasterize_atlas(
-                    &mut self.tile_buffer,
-                    &tri,
-                    tx,
-                    ty,
-                    None,
-                    uv,
-                ));
-            }
-        }
-
         self.stats.pixels += cuentas.written;
         self.stats.pixels_covered += cuentas.covered;
         // Del tile y no de `cuentas`: se lee una vez por tile en vez de sumarse por triángulo.
@@ -705,6 +746,42 @@ impl SoftwareRenderer {
         self.stats.worst_tile_covered = self.stats.worst_tile_covered.max(cuentas.covered);
 
         cuentas
+    }
+
+    /// Rasteriza un tile en un búfer **prestado desde fuera**.
+    ///
+    /// # Es lo que hace posible el segundo núcleo
+    ///
+    /// Toma `&self` y no `&mut self`. Durante el rasterizado nada del frame cambia —los
+    /// triángulos, las UV y el binning ya están escritos y solo se leen—, así que **dos núcleos
+    /// pueden rasterizar tiles distintos a la vez** compartiendo esta referencia, cada uno con su
+    /// propio [`TileBuffer`].
+    ///
+    /// Antes no se podía: el renderizador tenía un único búfer de tile dentro, así que dos
+    /// núcleos rasterizando a la vez habrían escrito sobre el mismo. Los doce tiles siempre
+    /// fueron independientes; lo que no lo era es el sitio donde se pintaban.
+    ///
+    /// No toca [`FrameStats`]: las cuentas vuelven en el valor de retorno y las suma quien
+    /// coordina, que es el único que sabe qué tiles hizo cada núcleo.
+    pub fn rasteriza_tile_en(&self, tile_idx: usize, tile: &mut TileBuffer) -> raster::RasterStats {
+        rasteriza_tile(
+            tile,
+            tile_idx,
+            &self.binning,
+            &self.triangles,
+            &self.uvs,
+            self.ajustes(),
+        )
+    }
+
+    /// Lo que el rasterizado necesita saber del frame y no está en los arrays.
+    const fn ajustes(&self) -> Ajustes {
+        Ajustes {
+            clear_color: self.clear_color,
+            early_z: self.enable_early_z,
+            hay_uv: self.hay_uv,
+            hay_translucido: self.hay_translucido,
+        }
     }
 
     /// Si el frame trae alguna malla texturada.

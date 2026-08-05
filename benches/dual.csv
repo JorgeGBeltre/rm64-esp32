@@ -1,0 +1,9 @@
+# Rasterizado repartido entre los dos núcleos. Tabla APARTE de history.csv a propósito:
+# aquel mide ciclos por píxel del PEOR TILE y esto mide el frame completo, y mezclar dos
+# definiciones en la misma columna es como se acaba comparando lo que no se puede comparar.
+#
+# Las dos filas de cada medición salen de la MISMA ejecución y el mismo binario: lo único que
+# cambia entre ellas es si el segundo núcleo trabaja.
+commit,fecha,escena,nucleos,frame_ms_mediana,frame_ms_p99,px_cubiertos,px_escritos,aceleracion
+9a7b2c1,2026-08-05,muro_denso,1,24.551,35.689,32053,18501,1.00
+9a7b2c1,2026-08-05,muro_denso,2,14.481,21.143,32053,18501,1.69

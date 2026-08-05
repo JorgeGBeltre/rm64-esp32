@@ -396,6 +396,60 @@ mod tests {
         );
     }
 
+    /// **Repartir los doce tiles entre dos búferes da exactamente la misma imagen.**
+    ///
+    /// # Es la prueba de que el segundo núcleo es seguro
+    ///
+    /// El plan de ADR-017 es que los dos núcleos rasterizen tiles distintos a la vez. Eso solo
+    /// vale si un tile no depende de en qué búfer se pintó ni de cuáles se pintaron antes.
+    ///
+    /// Aquí se simula el reparto en un solo hilo —los pares en un búfer, los impares en otro,
+    /// alternando— y se compara con la imagen de siempre, tile a tile y píxel a píxel, durante la
+    /// vuelta entera. Si algún tile arrastrara estado del anterior, esto lo caza.
+    ///
+    /// **No prueba que no haya carreras**: eso lo dan los tipos —`rasteriza_tile_en` toma `&self`
+    /// y el búfer por separado— y no una prueba de un solo hilo. Prueba lo otro, que es lo que
+    /// una firma no puede decir: que el resultado no depende del reparto.
+    #[test]
+    fn repartir_los_tiles_en_dos_buferes_da_la_misma_imagen() {
+        use crate::tile::TileBuffer;
+
+        const DESCARTADOS: usize = 30;
+
+        let e = Escena::muro("muro_denso", 4, 3, 3);
+        let mut r = SoftwareRenderer::new();
+        r.set_early_z(true);
+
+        // Dos búferes, como tendrían los dos núcleos. En la pila de la prueba y no en el
+        // renderizador: en la placa cada núcleo tiene el suyo.
+        let mut par = TileBuffer::new();
+        let mut impar = TileBuffer::new();
+
+        for i in 0..FRAMES_POR_VUELTA {
+            let n = DESCARTADOS + i;
+            e.geometria(&mut r, n);
+
+            for tile in 0..crate::geometry::TILE_COUNT {
+                // La vía de siempre, con el búfer interno.
+                let esperado = r.render_tile_contado(tile);
+                let color = r.tile_buffer().color;
+
+                // La vía nueva, con el búfer prestado y alternando cuál.
+                let ajeno = if tile % 2 == 0 { &mut par } else { &mut impar };
+                let obtenido = r.rasteriza_tile_en(tile, ajeno);
+
+                assert_eq!(
+                    esperado, obtenido,
+                    "frame {n}, tile {tile}: las cuentas no coinciden"
+                );
+                assert!(
+                    color == ajeno.color,
+                    "frame {n}, tile {tile}: la imagen del búfer prestado no es la misma"
+                );
+            }
+        }
+    }
+
     /// **El rechazo temprano por Z no cambia ni un píxel.**
     ///
     /// # Es la única forma de saber que es correcto
