@@ -236,6 +236,67 @@ mod tests {
         );
     }
 
+    /// **El rechazo temprano por Z no cambia ni un píxel.**
+    ///
+    /// # Es la única forma de saber que es correcto
+    ///
+    /// Early-Z se salta triángulos enteros: si la condición estuviera mal, la imagen perdería
+    /// geometría **y seguiría pareciendo razonable**, porque lo que desaparecería es justo lo que
+    /// está detrás de algo. Un fallo así no se ve mirando una captura; se ve comparando dos.
+    ///
+    /// La condición que se comprueba es la del rasterizador: el tile entero cubierto por opacos y
+    /// el punto más cercano del triángulo más lejos que el píxel más lejano del tile. Si se
+    /// relajara —por ejemplo comparando con `>=` en vez de `>`, o dando por cubierto un tile a
+    /// medias— este checksum se movería.
+    ///
+    /// Corre la vuelta entera, los doce tiles y los trescientos frames, igual que la puerta ancha
+    /// de abajo, y **tiene que dar exactamente el mismo número**.
+    #[test]
+    fn el_rechazo_temprano_no_cambia_la_imagen() {
+        const DESCARTADOS: usize = 30;
+
+        let e = Escena::muro("muro_denso", 4, 3, 3);
+        let mut sin = SoftwareRenderer::new();
+        let mut con = SoftwareRenderer::new();
+        con.set_early_z(true);
+
+        let (mut cs_sin, mut cs_con) = (0_u32, 0_u32);
+        let (mut cub_sin, mut cub_con) = (0_usize, 0_usize);
+        let (mut esc_sin, mut esc_con) = (0_usize, 0_usize);
+
+        for i in 0..FRAMES_POR_VUELTA {
+            let n = DESCARTADOS + i;
+
+            for (r, cs, cub, esc) in [
+                (&mut sin, &mut cs_sin, &mut cub_sin, &mut esc_sin),
+                (&mut con, &mut cs_con, &mut cub_con, &mut esc_con),
+            ] {
+                e.geometria(r, n);
+                for tile in 0..crate::geometry::TILE_COUNT {
+                    r.render_tile(tile);
+                }
+                *cs ^= r.checksum_tile();
+                let s = r.stats();
+                *cub += s.pixels_covered;
+                *esc += s.pixels;
+            }
+        }
+
+        assert_eq!(
+            cs_sin, cs_con,
+            "early-Z ha cambiado la imagen: está descartando geometría visible"
+        );
+        assert_eq!(
+            esc_sin, esc_con,
+            "los píxeles ESCRITOS tienen que ser los mismos: early-Z solo puede saltarse \
+             triángulos que habrían fallado el test de profundidad de todas formas"
+        );
+        assert!(
+            cub_con < cub_sin,
+            "y los CUBIERTOS tienen que bajar, o no está sirviendo de nada: {cub_con} vs {cub_sin}"
+        );
+    }
+
     /// **La imagen del bench, los doce tiles y los trescientos frames, en un número.**
     ///
     /// # Por qué la puerta anterior no bastaba

@@ -66,6 +66,16 @@ pub struct Medicion {
     pub ms_mediana: f32,
     /// Milisegundos por frame, percentil 99. **No es criterio de aceptación.**
     pub ms_p99: f32,
+    /// Triángulos que el rechazo temprano por Z se saltó, mediana.
+    pub saltados_early_z_mediana: usize,
+    /// Los mismos, en el frame del percentil 99 de píxeles cubiertos.
+    ///
+    /// # Va aparte de la mediana porque la respuesta es distinta
+    ///
+    /// El peor frame es el que decide si se llega a tiempo, y ahí early-Z puede no saltarse
+    /// nada: solo se puede saltar un triángulo si el tile **ya** está cubierto por geometría más
+    /// cercana, así que depende por completo del orden en que llega la geometría.
+    pub saltados_early_z_min: usize,
 }
 
 /// Percentil de una muestra ya ordenada, con el índice redondeado hacia arriba.
@@ -85,9 +95,29 @@ fn percentil<T: Copy>(ordenada: &[T], p: f32) -> T {
 /// silencioso sería peor que fallar.
 #[must_use]
 pub fn medir(escena: &Escena, frames: usize) -> Medicion {
+    medir_con(escena, frames, false)
+}
+
+/// La misma medición, eligiendo si se activa el rechazo temprano por Z.
+///
+/// # Por qué el trabajo se mide aquí y los ciclos en la placa
+///
+/// Early-Z **no acelera el bucle de píxel: le quita píxeles**. Un triángulo tapado del todo deja
+/// de rasterizarse entero, así que lo que cambia es la cuenta de píxeles cubiertos — y esa cuenta
+/// es idéntica en el anfitrión y en el ESP32, porque es trabajo y no tiempo.
+///
+/// Eso permite saber **antes de flashear** si la optimización tiene algo que morder en esta
+/// escena. Si los cubiertos no bajan, no hay nada que medir en silicio.
+///
+/// Y ojo con el número que se mira después: los ciclos por píxel se dividen entre los cubiertos,
+/// así que si early-Z quita píxeles y ciclos en la misma proporción, **la razón no se mueve y el
+/// frame sí**. Aquí el criterio es el frame.
+#[must_use]
+pub fn medir_con(escena: &Escena, frames: usize, early_z: bool) -> Medicion {
     assert!(frames > 0, "hacen falta frames que medir");
 
     let mut r = SoftwareRenderer::new();
+    r.set_early_z(early_z);
 
     // Calentamiento: los primeros frames pagan fallos de caché y ramas sin predecir que no
     // representan el estado estacionario. §7.2 manda descartarlos.
@@ -101,6 +131,7 @@ pub fn medir(escena: &Escena, frames: usize) -> Medicion {
     let mut overdraw = Vec::with_capacity(frames);
     let mut peor = Vec::with_capacity(frames);
     let mut micros = Vec::with_capacity(frames);
+    let mut saltados = Vec::with_capacity(frames);
 
     for n in 0..frames {
         let t0 = Instant::now();
@@ -113,6 +144,7 @@ pub fn medir(escena: &Escena, frames: usize) -> Medicion {
         overdraw.push(s.overdraw());
         peor.push(s.worst_tile_covered);
         micros.push(dt.as_secs_f32() * 1000.0);
+        saltados.push(s.culled_early_z);
     }
 
     tris.sort_unstable();
@@ -121,6 +153,9 @@ pub fn medir(escena: &Escena, frames: usize) -> Medicion {
     peor.sort_unstable();
     overdraw.sort_unstable_by(|a, b| a.partial_cmp(b).expect("sin NaN"));
     micros.sort_unstable_by(|a, b| a.partial_cmp(b).expect("sin NaN"));
+    // El mínimo es el frame donde early-Z menos ayudó, que es el caso que decide el presupuesto.
+    let saltados_min = saltados.iter().copied().min().unwrap_or(0);
+    saltados.sort_unstable();
 
     Medicion {
         frames,
@@ -134,6 +169,8 @@ pub fn medir(escena: &Escena, frames: usize) -> Medicion {
         peor_tile_p99: percentil(&peor, 0.99),
         ms_mediana: percentil(&micros, 0.5),
         ms_p99: percentil(&micros, 0.99),
+        saltados_early_z_mediana: percentil(&saltados, 0.5),
+        saltados_early_z_min: saltados_min,
     }
 }
 

@@ -112,6 +112,16 @@ pub struct FrameStats {
     pub culled_backface: usize,
     /// Triángulos descartados por quedar fuera de la pantalla (Frustum Culling 2D).
     pub culled_frustum: usize,
+    /// Triángulos que el rechazo temprano por Z se saltó enteros, sumando los doce tiles.
+    ///
+    /// # Es lo que hace visible de qué depende early-Z
+    ///
+    /// Un triángulo solo se puede saltar si el tile **ya** está cubierto del todo por geometría
+    /// más cercana, así que el número depende por completo del **orden de dibujo**: con la
+    /// geometría llegando de delante hacia atrás se salta mucho, y de atrás hacia adelante no se
+    /// salta nada. Sin este contador, «early-Z no sirve» y «early-Z no ha llegado a activarse»
+    /// se ven exactamente igual desde fuera.
+    pub culled_early_z: usize,
 
     /// Triángulos descartados por quedar detrás del plano cercano.
     pub clipped_near: usize,
@@ -149,6 +159,7 @@ impl FrameStats {
             triangles: 0,
             culled_backface: 0,
             culled_frustum: 0,
+            culled_early_z: 0,
             clipped_near: 0,
             dropped: 0,
 
@@ -673,6 +684,7 @@ impl SoftwareRenderer {
 
         self.stats.pixels += cuentas.written;
         self.stats.pixels_covered += cuentas.covered;
+        self.stats.culled_early_z += cuentas.culled_early_z;
         self.stats.worst_tile_covered = self.stats.worst_tile_covered.max(cuentas.covered);
 
         cuentas

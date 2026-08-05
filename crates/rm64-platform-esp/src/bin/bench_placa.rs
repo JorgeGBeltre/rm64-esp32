@@ -147,12 +147,120 @@ fn main() -> ! {
         size_of::<SoftwareRenderer>() as u32,
     );
 
-    // Calentamiento.
+    con.linea("midiendo...");
+
+    // **Las dos variantes en la misma ejecución, y no en dos flasheos.**
+    //
+    // Comparar dos arranques distintos mete por medio el estado térmico, el estado de la caché de
+    // flash y cualquier diferencia de enlazado. Midiendo las dos aquí, con el mismo binario y
+    // seguidas, lo único que cambia entre las dos filas es la bandera.
+    //
+    // El orden es el bueno primero: si el segundo se beneficiara de que el primero ha calentado
+    // algo, sería early-Z el que saliera favorecido, y es el que se está intentando justificar.
+    let sin = mide(
+        render,
+        &escena,
+        false,
+        (ciclos_frame, ciclos_geom, ciclos_raster, cpp_peor, cpp_frame),
+    );
+    let con_ez = mide(
+        render,
+        &escena,
+        true,
+        (ciclos_frame, ciclos_geom, ciclos_raster, cpp_peor, cpp_frame),
+    );
+
+    con.linea("");
+    con.linea("-- trabajo (tiene que coincidir con el del anfitrión) --");
+    con.kv("triangulos", sin.trabajo.tris);
+    con.kv("px cubiertos", sin.trabajo.cubiertos);
+    con.kv("px escritos", sin.trabajo.escritos);
+    con.linea("");
+    con.linea("-- con early-Z: los ESCRITOS tienen que ser los mismos --");
+    con.kv("px cubiertos", con_ez.trabajo.cubiertos);
+    con.kv("px escritos", con_ez.trabajo.escritos);
+
+    informe(&mut con, "SIN early-Z", &sin, escena.nombre);
+    informe(&mut con, "CON early-Z", &con_ez, escena.nombre);
+
+    con.linea("");
+    con.linea("-- comparacion --");
+    con.dos(
+        "checksum sin / con (tienen que ser IGUALES)",
+        sin.checksum,
+        con_ez.checksum,
+    );
+    if sin.checksum != con_ez.checksum {
+        con.linea("FALLO: early-Z ha cambiado la imagen. El numero de arriba no vale.");
+    }
+
+    con.linea("");
+    con.linea("AVISOS — leer antes de creerse el numero:");
+    con.linea(
+        " - El segundo nucleo esta PARADO. Con los dos, la contencion de cache empeora esto.",
+    );
+    con.linea("   Es un piso sin contencion, no una prediccion de ADR-017.");
+    con.linea(" - La escena NO tiene texturas. El presupuesto de 10-25 ciclos/px de 2.1 esta");
+    con.linea("   escrito para Z-test MAS textura perspectiva-correcta: falta el coste dominante.");
+    con.linea(" - sram_pico es solo el tamano estatico del renderizador. Falta la marca de agua");
+    con.linea("   de la pila, que nadie ha medido todavia.");
+    con.linea(" - Umbral: 2.2 y 7.4 implican 40 ciclos/px. 2.1 dice 100. El estricto es 40.");
+    con.linea(" - early-Z quita PIXELES, no abarata el bucle. Los ciclos por pixel se dividen");
+    con.linea("   entre los cubiertos, asi que pueden no moverse mientras el FRAME si baja.");
+    con.linea("   Aqui el criterio es el frame.");
+    con.linea("=== fin ===");
+
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Lo que sale de una tanda de medición.
+#[derive(Clone, Copy, Default)]
+struct Resumen {
+    cpp_frame_med: u32,
+    cpp_frame_p99: u32,
+    cpp_peor_med: u32,
+    cpp_peor_p99: u32,
+    frame_med: u32,
+    frame_p99: u32,
+    geom_med: u32,
+    geom_p99: u32,
+    raster_med: u32,
+    raster_p99: u32,
+    trabajo: TrabajoDelFrame,
+    checksum: u32,
+}
+
+/// Las muestras, prestadas entre las dos tandas.
+///
+/// Van juntas en una tupla para que la firma de [`mide`] no sean siete parámetros del mismo tipo,
+/// que es la clase de firma en la que un día se cruzan dos.
+type Muestras<'a> = (
+    &'a mut [u32; FRAMES],
+    &'a mut [u32; FRAMES],
+    &'a mut [u32; FRAMES],
+    &'a mut [u32; FRAMES],
+    &'a mut [u32; FRAMES],
+);
+
+/// Una tanda completa: calentamiento, medición y percentiles.
+fn mide(
+    render: &mut SoftwareRenderer,
+    escena: &Escena,
+    early_z: bool,
+    muestras: Muestras<'_>,
+) -> Resumen {
+    let (ciclos_frame, ciclos_geom, ciclos_raster, cpp_peor, cpp_frame) = muestras;
+
+    render.set_early_z(early_z);
+
+    // Calentamiento **por tanda**, no una vez al principio: la segunda tanda entra por un camino
+    // de código distinto —el del rechazo temprano— y sus primeras pasadas pagan sus propios
+    // fallos de caché de instrucciones.
     for n in 0..DESCARTADOS {
         let _ = escena.frame(render, n);
     }
-
-    con.linea("midiendo...");
 
     let mut trabajo = TrabajoDelFrame::default();
     // Se lee al final. Su único cometido es impedir que el compilador borre el rasterizado
@@ -233,65 +341,44 @@ fn main() -> ! {
     cpp_peor.sort_unstable();
     cpp_frame.sort_unstable();
 
-    con.linea("");
-    con.linea("-- trabajo (tiene que coincidir con el del anfitrión) --");
-    con.kv("triangulos", trabajo.tris);
-    con.kv("px cubiertos", trabajo.cubiertos);
-    con.kv("px escritos", trabajo.escritos);
+    Resumen {
+        cpp_frame_med: mediana(cpp_frame),
+        cpp_frame_p99: p99(cpp_frame),
+        cpp_peor_med: mediana(cpp_peor),
+        cpp_peor_p99: p99(cpp_peor),
+        frame_med: mediana(ciclos_frame),
+        frame_p99: p99(ciclos_frame),
+        geom_med: mediana(ciclos_geom),
+        geom_p99: p99(ciclos_geom),
+        raster_med: mediana(ciclos_raster),
+        raster_p99: p99(ciclos_raster),
+        trabajo,
+        checksum,
+    }
+}
 
+/// Imprime una tanda con su fila de histórico.
+fn informe(con: &mut Consola, titulo: &str, r: &Resumen, escena: &str) {
     con.linea("");
+    con.linea(titulo);
     con.linea("-- ciclos --");
-    con.dos(
-        "frame completo   mediana / p99",
-        mediana(ciclos_frame),
-        p99(ciclos_frame),
-    );
-    con.dos(
-        "geometria        mediana / p99",
-        mediana(ciclos_geom),
-        p99(ciclos_geom),
-    );
-    con.dos(
-        "rasterizado      mediana / p99",
-        mediana(ciclos_raster),
-        p99(ciclos_raster),
-    );
+    con.dos("frame completo   mediana / p99", r.frame_med, r.frame_p99);
+    con.dos("geometria        mediana / p99", r.geom_med, r.geom_p99);
+    con.dos("rasterizado      mediana / p99", r.raster_med, r.raster_p99);
 
-    con.linea("");
     con.linea("-- ciclos por pixel (centesimas) --");
-    con.dos("frame  mediana / p99", mediana(cpp_frame), p99(cpp_frame));
-    con.dos("PEOR TILE  mediana / p99", mediana(cpp_peor), p99(cpp_peor));
+    con.dos("frame  mediana / p99", r.cpp_frame_med, r.cpp_frame_p99);
+    con.dos("PEOR TILE  mediana / p99", r.cpp_peor_med, r.cpp_peor_p99);
 
-    con.linea("");
     con.linea("fila para benches/history.csv (pon tu commit y la fecha delante):");
-    con.linea("commit,fecha,escena,ciclos_px_mediana,ciclos_px_p99,frame_ms_mediana,frame_ms_p99,sram_pico");
     con.fila(
-        escena.nombre,
-        mediana(cpp_peor),
-        p99(cpp_peor),
-        mediana(ciclos_frame),
-        p99(ciclos_frame),
+        escena,
+        r.cpp_peor_med,
+        r.cpp_peor_p99,
+        r.frame_med,
+        r.frame_p99,
         size_of::<SoftwareRenderer>() as u32,
     );
-
-    con.linea("");
-    con.kv("checksum de color (no debe ser 0)", checksum);
-    con.linea("");
-    con.linea("AVISOS — leer antes de creerse el numero:");
-    con.linea(
-        " - El segundo nucleo esta PARADO. Con los dos, la contencion de cache empeora esto.",
-    );
-    con.linea("   Es un piso sin contencion, no una prediccion de ADR-017.");
-    con.linea(" - La escena NO tiene texturas. El presupuesto de 10-25 ciclos/px de 2.1 esta");
-    con.linea("   escrito para Z-test MAS textura perspectiva-correcta: falta el coste dominante.");
-    con.linea(" - sram_pico es solo el tamano estatico del renderizador. Falta la marca de agua");
-    con.linea("   de la pila, que nadie ha medido todavia.");
-    con.linea(" - Umbral: 2.2 y 7.4 implican 40 ciclos/px. 2.1 dice 100. El estricto es 40.");
-    con.linea("=== fin ===");
-
-    loop {
-        core::hint::spin_loop();
-    }
 }
 
 /// Mide la frecuencia real de la CPU contrastando CCOUNT con el temporizador del sistema.
