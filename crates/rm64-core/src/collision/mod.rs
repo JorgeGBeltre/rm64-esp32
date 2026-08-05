@@ -1145,25 +1145,33 @@ pub struct LevelSurfaces {
 
 impl Default for LevelSurfaces {
     fn default() -> Self {
-        const VACIA: Surface = Surface {
-            surface_type: SurfaceType::DEFAULT,
-            vertex1: [0; 3],
-            vertex2: [0; 3],
-            vertex3: [0; 3],
-            normal: Vec3f::ZERO,
-            origin_offset: 0.0,
-            lower_y: 0.0,
-            upper_y: 0.0,
-            x_projection: false,
-        };
-        Self {
-            surfaces: [VACIA; MAX_LEVEL_SURFACES],
-            count: 0,
-            floor_order: [0; MAX_LEVEL_SURFACES],
-            ceil_order: [0; MAX_LEVEL_SURFACES],
-            particion: SurfacePartition::new(),
-        }
+        Self::VACIAS
     }
+}
+
+impl LevelSurfaces {
+    /// Un contenedor vacío, **como constante**.
+    ///
+    /// # Tiene que ser `const`, y no es una comodidad
+    ///
+    /// Son 130 KiB. Una función que los devuelva por valor obliga a quien la llame a reservar
+    /// 130 KiB de pila para el temporal, **aunque el destino sea un `static`**: el compilador
+    /// reserva el hueco en el prólogo, antes de ejecutar nada.
+    ///
+    /// Eso pasó de verdad. Al meter la simulación en la placa, `main` reservaba 183 456 bytes de
+    /// pila para construir la `Simulacion` y sólo había 56 112: la placa entraba en bucle de
+    /// arranque **sin imprimir una sola línea**, porque el desbordamiento ocurría en el prólogo.
+    /// El desensamblado lo enseñaba en tres instrucciones: `l32r a8, 0x2cea0` / `sub` / `movsp`.
+    ///
+    /// Siendo constante, el valor vive en `.rodata` o se materializa a ceros en `.bss`, y no pasa
+    /// por la pila de nadie.
+    pub const VACIAS: Self = Self {
+        surfaces: [Surface::VACIA; MAX_LEVEL_SURFACES],
+        count: 0,
+        floor_order: [0; MAX_LEVEL_SURFACES],
+        ceil_order: [0; MAX_LEVEL_SURFACES],
+        particion: SurfacePartition::new(),
+    };
 }
 
 impl LevelSurfaces {

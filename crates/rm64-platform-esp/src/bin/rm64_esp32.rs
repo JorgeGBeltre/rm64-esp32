@@ -59,10 +59,69 @@ static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
 /// el compilador materializase una copia temporal del mismo tamaño antes de moverlo, y la pila
 /// del núcleo 0 no tiene 360 KiB.
 ///
-/// Se inicializa con `MaybeUninit`… no: `Simulacion::new()` no es `const` porque `MarioState`
-/// tampoco lo es, así que se construye en `main` y se escribe aquí una vez. Es la primera cosa
-/// que pasa, antes de arrancar el segundo núcleo.
-static mut JUEGO: Option<rm64_core::simulacion::Simulacion> = None;
+/// # Y por qué se rellena campo a campo en vez de asignarlo entero
+///
+/// `Simulacion::new()` devuelve los 183 KiB **por valor**, y el compilador reserva ese hueco en
+/// la pila de quien llama **en el prólogo**, antes de ejecutar una sola línea del cuerpo.
+///
+/// Eso pasó, y el síntoma fue engañoso: la placa entraba en bucle de arranque **sin imprimir
+/// nada**, aunque el primer `writeln!` estuviera veinte líneas antes de construir el juego. El
+/// desensamblado lo enseñaba en tres instrucciones —`l32r a8, 0x2cea0` (183 456), `sub`,
+/// `movsp`— contra una pila de 56 112 bytes. Reinicio por perro guardián, porque el manejador de
+/// pánico se queda girando.
+///
+/// Aquí se rellena sobre el `static` ya reservado: los tres campos grandes desde constantes
+/// —`.rodata`, no pila— y los pequeños por asignación, que entre todos son medio kilobyte.
+///
+/// El `unsafe` vive aquí y no en `rm64-core`, que es `forbid(unsafe_code)` y va a seguir
+/// siéndolo.
+static mut JUEGO: core::mem::MaybeUninit<rm64_core::simulacion::Simulacion> =
+    core::mem::MaybeUninit::uninit();
+
+/// Si [`JUEGO`] ya está inicializado. Leerlo antes sería leer basura.
+static JUEGO_LISTO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Rellena [`JUEGO`] sin pasar por la pila.
+///
+/// # Safety
+///
+/// Solo se puede llamar **una vez** y antes de arrancar el segundo núcleo: escribe cada campo sin
+/// leer lo que hubiera, así que llamarla dos veces filtraría lo anterior (aquí nada tiene
+/// destructor, pero el razonamiento es el que vale) y llamarla con el otro núcleo en marcha sería
+/// una carrera.
+unsafe fn inicializa_el_juego() -> &'static mut rm64_core::simulacion::Simulacion {
+    use core::ptr::addr_of_mut;
+    use rm64_core::collision::{DynamicSurfaces, LevelSurfaces};
+    use rm64_core::objects::ObjectPool;
+
+    let p = (*addr_of_mut!(JUEGO)).as_mut_ptr();
+
+    // Los grandes, desde constantes: `write` sobre el puntero del campo no reserva temporal.
+    addr_of_mut!((*p).level_surfaces).write(LevelSurfaces::VACIAS);
+    addr_of_mut!((*p).objects).write(ObjectPool::VACIO);
+    addr_of_mut!((*p).colision_dinamica).write(DynamicSurfaces::new());
+
+    // Los pequeños: 296 + 48 + 192 bytes de temporal entre todos.
+    addr_of_mut!((*p).mario).write(rm64_core::mario::MarioState::new(rm64_math::Vec3f::ZERO));
+    addr_of_mut!((*p).camera).write(rm64_core::camera::Camera::new());
+    addr_of_mut!((*p).level).write(rm64_core::level::ActiveLevel::new(NIVEL));
+    addr_of_mut!((*p).rng).write(rm64_core::objects::random::Rng::new(0));
+    addr_of_mut!((*p).plataforma_de_mario).write(None);
+    addr_of_mut!((*p).frame).write(0);
+
+    JUEGO_LISTO.store(true, core::sync::atomic::Ordering::Release);
+    &mut *p
+}
+
+/// El juego, si ya está inicializado.
+fn juego() -> Option<&'static rm64_core::simulacion::Simulacion> {
+    if !JUEGO_LISTO.load(core::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: `JUEGO_LISTO` solo se pone a cierto después de escribir todos los campos, y el
+    // `Acquire` de arriba ordena aquellas escrituras contra esta lectura.
+    Some(unsafe { (*core::ptr::addr_of!(JUEGO)).assume_init_ref() })
+}
 
 /// El área que se carga al arrancar.
 ///
@@ -205,7 +264,7 @@ fn app_core_main() {
                 //
                 // SAFETY: préstamo compartido. El núcleo 0 solo escribe `JUEGO` antes de publicar
                 // `FRAME_LISTO`, y esta lectura va después del `Acquire` sobre ese mismo dato.
-                if let Some(juego) = unsafe { &*core::ptr::addr_of!(JUEGO) } {
+                if let Some(juego) = juego() {
                     dibuja_el_mundo(render_ref, juego);
                 }
 
@@ -348,9 +407,11 @@ fn main() -> ! {
     }
 
     // 3 bis. **El mundo.** Antes de arrancar el segundo núcleo, que solo lo lee.
-    let mut juego = rm64_core::simulacion::Simulacion::new();
-    let (superficies, objetos) = juego.entrar_en_area(NIVEL, AREA, None);
-    let colocado = juego.colocar_a_mario(NIVEL, AREA, NODO);
+    //
+    // SAFETY: una sola vez, y el segundo núcleo todavía no existe.
+    let mundo = unsafe { inicializa_el_juego() };
+    let (superficies, objetos) = mundo.entrar_en_area(NIVEL, AREA, None);
+    let colocado = mundo.colocar_a_mario(NIVEL, AREA, NODO);
 
     let _ = writeln!(
         uart0,
@@ -366,10 +427,6 @@ fn main() -> ! {
             uart0,
             "AVISO: Mario no tiene punto de aparicion; arranca en el origen y puede estar cayendo."
         );
-    }
-
-    unsafe {
-        JUEGO = Some(juego);
     }
 
     let _ = writeln!(uart0, "Poniendo en marcha tubería Dual-Core (Fase 2A)...");
@@ -427,9 +484,10 @@ fn main() -> ! {
             // SAFETY: el segundo núcleo solo lee `JUEGO` para dibujar, y lo hace desde su propio
             // bucle después de que este publique el frame. La ventana en la que este núcleo
             // escribe está antes de `publish_frame`.
-            if let Some(juego) = unsafe { &mut *core::ptr::addr_of_mut!(JUEGO) } {
-                juego.paso(&input, &partida);
-            }
+            // SAFETY: el segundo núcleo solo LEE `JUEGO`, y esta escritura ocurre antes de
+            // publicar `FRAME_LISTO`; el `Release` de esa publicación la ordena.
+            let j = unsafe { (*core::ptr::addr_of_mut!(JUEGO)).assume_init_mut() };
+            j.paso(&input, &partida);
         }
 
         // **Publicar, y esperar a que el otro termine antes de volver a simular.**
@@ -509,7 +567,7 @@ fn main() -> ! {
             };
             PILA_APP_USADA.store((APP_CORE_STACK_SIZE - libre) as u32, Ordering::Relaxed);
 
-            if let Some(juego) = unsafe { &*core::ptr::addr_of!(JUEGO) } {
+            if let Some(juego) = juego() {
                 let p = juego.mario.pos;
                 let _ = writeln!(
                     uart0,

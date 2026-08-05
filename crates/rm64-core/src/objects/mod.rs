@@ -371,6 +371,18 @@ pub struct ObjectPool {
 
 impl Default for ObjectPool {
     fn default() -> Self {
+        Self::VACIO
+    }
+}
+
+impl ObjectPool {
+    /// Un pool vacío, **como constante**.
+    ///
+    /// Son 20 KiB, y el motivo de que sea `const` es el mismo que el de
+    /// [`crate::collision::LevelSurfaces::VACIAS`]: en la placa esto vive en un `static`, y una
+    /// función que lo devuelva por valor obliga a reservar el temporal en la pila de quien la
+    /// llame.
+    pub const VACIO: Self = {
         const EMPTY_OBJ: GameObject = GameObject {
             pos: Vec3f::ZERO,
             vel: Vec3f::ZERO,
@@ -394,7 +406,7 @@ impl Default for ObjectPool {
             active_count: 0,
             showing_door_text: false,
         }
-    }
+    };
 }
 
 impl ObjectPool {

@@ -110,13 +110,21 @@ impl Simulacion {
     /// **Sin suelo.** Quien la use tiene que cargar un área o meter superficies a mano; si no,
     /// Mario cae para siempre. Se deja así a propósito: un suelo de mentira por defecto es cómodo
     /// y hace que «el área no cargó» y «el área cargó» se vean igual.
+    ///
+    /// # En la placa NO se usa esto
+    ///
+    /// Devuelve 183 KiB por valor, y el compilador reserva ese hueco en la pila de quien llama
+    /// **en el prólogo**, antes de ejecutar nada. En el PC no importa; en la placa la pila del
+    /// núcleo 0 son 56 KiB y el resultado fue un bucle de arranque sin una sola línea de salida.
+    ///
+    /// Allí se rellena un `static` ya reservado, campo a campo. Ver `rm64_esp32.rs`.
     #[must_use]
     pub fn new() -> Self {
         Self {
             mario: MarioState::new(Vec3f::ZERO),
             camera: Camera::new(),
-            objects: ObjectPool::new(),
-            level_surfaces: LevelSurfaces::new(),
+            objects: ObjectPool::VACIO,
+            level_surfaces: LevelSurfaces::VACIAS,
             colision_dinamica: DynamicSurfaces::new(),
             plataforma_de_mario: None,
             level: ActiveLevel::new(crate::level::LevelId::CastleGrounds),
@@ -124,6 +132,7 @@ impl Simulacion {
             frame: 0,
         }
     }
+
 
     /// Un frame de simulación.
     ///
