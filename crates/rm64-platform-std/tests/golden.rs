@@ -173,9 +173,9 @@ fn todas_las_escenas_se_montan() {
 
         if e.lugar.is_some() {
             // Y Mario acaba sobre suelo, no cayendo por el vacío.
-            let grid = runner.level_surfaces.grid();
+            let grid = runner.sim.level_surfaces.grid();
             assert!(
-                grid.find_floor(runner.mario.pos).is_some(),
+                grid.find_floor(runner.sim.mario.pos).is_some(),
                 "en «{}» Mario aparece sin suelo debajo",
                 e.nombre
             );

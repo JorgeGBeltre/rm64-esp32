@@ -3,13 +3,11 @@
 //! Conduce el bucle de juego conectando `rm64-core`, `rm64-assets` y `rm64-render`.
 
 use rm64_assets::DrawList;
-use rm64_core::camera::Camera;
-use rm64_core::collision::{LevelSurfaces, Surface, SurfaceType};
+use rm64_core::collision::{Surface, SurfaceType};
 use rm64_core::draw::FrameDrawListBuilder;
 use rm64_core::level::{ActiveLevel, LevelId};
-use rm64_core::mario::MarioState;
-use rm64_core::objects::ObjectPool;
 use rm64_core::save::{SaveReport, SaveSession};
+use rm64_core::simulacion::Simulacion;
 use rm64_core::{ControllerState, InputSource, TraceFrame};
 
 use crate::save_disk::DiskFlash;
@@ -33,29 +31,19 @@ pub const FRAME_TIME_US: u64 = 1_000_000 / FRAME_RATE_HZ as u64;
 
 /// Conductor del bucle de juego en la plataforma Host (ADR-021).
 pub struct HostRunner {
-    /// Estado de Mario.
-    pub mario: MarioState,
-    /// Sistema de cámara.
-    pub camera: Camera,
-    /// Pool de objetos.
-    pub objects: ObjectPool,
-    /// Superficies del nivel activo.
+    /// El juego: Mario, objetos, colisión, cámara, nivel y azar.
     ///
-    /// Es la geometría **de un área cada vez**: cargar otra descarta esta. Arranca con un
-    /// suelo de prueba porque todavía no hay nada que decida por qué nivel se empieza.
-    pub level_surfaces: LevelSurfaces,
-    /// La colisión que aportan los objetos, rehecha cada frame.
+    /// # Va entero y no en campos sueltos
     ///
-    /// Va **aparte** de `level_surfaces` porque tiene otro ciclo de vida —la del nivel se carga
-    /// al entrar en el área y esta cambia treinta veces por segundo— y porque las consultas las
-    /// combinan con reglas que no son la unión de las dos listas. Ver
-    /// `rm64_core::collision::dinamica`.
-    pub colision_dinamica: rm64_core::collision::DynamicSurfaces,
-    /// Sobre qué plataforma está Mario, decidido **al final del frame anterior**.
+    /// El orden de las cosas dentro de un frame **es** la física, y estaba escrito solo aquí, en
+    /// un crate `std` que la placa no puede usar. Meter el juego en la placa habría pedido
+    /// escribirlo otra vez, y dos copias del orden del frame se separan en cuanto alguien toca
+    /// una — el mismo argumento que hace `escenas.rs` para las escenas del bench.
     ///
-    /// Es `gMarioPlatform`. El desfase de un frame es del original; ver
-    /// `rm64_core::objects::plataforma`.
-    pub plataforma_de_mario: Option<rm64_core::objects::ObjectId>,
+    /// Ahora vive en [`rm64_core::simulacion::Simulacion`] y las dos plataformas la llaman. Aquí
+    /// queda lo que de verdad es del anfitrión: guardar en disco, la pantalla de curso completado
+    /// y el renderizador.
+    pub sim: Simulacion,
     /// La pantalla de curso completado, cuando está en pantalla.
     ///
     /// La abre la escena de salida de Mario y la cierra el jugador al elegir. Mientras no
@@ -99,17 +87,6 @@ pub struct HostRunner {
     /// Se anota y no se sirve: **no hay pantalla de inicio todavía**. Fingir que se vuelve
     /// dejaría al juego en un sitio inventado; anotarlo deja el dato donde se ve.
     pub quit_requested: bool,
-    /// Nivel y área activos, con los nodos de destino que declaran.
-    ///
-    /// Va aquí y no dentro de Mario porque **los nodos son del área, no suyos**: cambiar de
-    /// área los cambia todos de golpe y Mario no se entera.
-    pub level: ActiveLevel,
-    /// Generador aleatorio del juego.
-    ///
-    /// Va en el estado del runner y no escondido en un global: es lo que decide hacia dónde
-    /// gira un Goomba, así que sin él en el estado ninguna secuencia con enemigos sería
-    /// reproducible.
-    pub rng: rm64_core::objects::random::Rng,
     /// Lista de comandos de dibujo.
     pub draw_list: DrawList,
     /// El blob de geometría, si se ha cargado.
@@ -120,8 +97,6 @@ pub struct HostRunner {
     pub assets: Option<rm64_assets::AssetArchive<'static>>,
     /// Renderizador por software.
     pub renderer: SoftwareRenderer,
-    /// Frames de simulación transcurridos. Es el eje de los golden traces.
-    pub frame: u32,
 }
 
 impl Default for HostRunner {
@@ -138,28 +113,20 @@ impl Default for HostRunner {
         )
         .expect("el triangulo de prueba tiene plano");
 
-        let mut level_surfaces = LevelSurfaces::new();
-        level_surfaces.push(floor);
+        let mut sim = Simulacion::new();
+        sim.level_surfaces.push(floor);
 
         Self {
-            mario: MarioState::new(Vec3f::new(0.0, 0.0, 0.0)),
-            camera: Camera::new(),
-            objects: ObjectPool::new(),
-            level_surfaces,
-            colision_dinamica: rm64_core::collision::DynamicSurfaces::new(),
-            plataforma_de_mario: None,
+            sim,
             course_complete: None,
             save: SaveSession::new(),
             almacen: None,
             ultimo_guardado: None,
             error_de_guardado: None,
             quit_requested: false,
-            level: ActiveLevel::new(LevelId::CastleGrounds),
-            rng: rm64_core::objects::random::Rng::new(0),
             draw_list: DrawList::new(),
             assets: None,
             renderer: SoftwareRenderer::new(),
-            frame: 0,
         }
     }
 }
@@ -223,19 +190,19 @@ impl HostRunner {
     /// Son tres llamadas en el orden correcto, y por eso están en un sitio: para no volver a
     /// escribirlas mal por separado en el siguiente binario.
     pub fn entrar_en_area(&mut self, nivel: LevelId, area: u8) -> (usize, usize) {
-        self.level = ActiveLevel::new(nivel);
+        self.sim.level = ActiveLevel::new(nivel);
         // Los nodos de aviso del área, y de paso el tipo de terreno.
-        self.level.enter_area(nivel, area);
+        self.sim.level.enter_area(nivel, area);
 
         // La geometría de colisión. Sin carpeta no hay área en la referencia: los niveles de
         // prueba no tienen.
         let superficies = match nivel.folder() {
-            Some(carpeta) => self.level_surfaces.load_area(carpeta, area),
+            Some(carpeta) => self.sim.level_surfaces.load_area(carpeta, area),
             None => 0,
         };
 
         // Y lo que el área sabe y Mario no: si resbala y si es el castillo.
-        self.level.inform_mario(&mut self.mario);
+        self.sim.level.inform_mario(&mut self.sim.mario);
 
         (superficies, self.poblar_area())
     }
@@ -262,8 +229,8 @@ impl HostRunner {
         };
 
         let carpeta = nivel.folder().unwrap_or("");
-        let grid = self.level_surfaces.grid();
-        let colocado = self.mario.place_at_spawn(&punto, 0, &grid, |x, z| {
+        let grid = self.sim.level_surfaces.grid();
+        let colocado = self.sim.mario.place_at_spawn(&punto, 0, &grid, |x, z| {
             rm64_assets::collision::find_water_level(carpeta, area, x, z)
         });
 
@@ -284,8 +251,8 @@ impl HostRunner {
             return 0;
         };
 
-        let nivel = self.level.level as u8;
-        let area = self.level.area_index;
+        let nivel = self.sim.level.level as u8;
+        let area = self.sim.level.area_index;
 
         let mut n = 0;
         for s in archive.spawns_de(nivel, area) {
@@ -295,6 +262,7 @@ impl HostRunner {
                 f32::from(s.pos[2]),
             );
             if self
+                .sim
                 .objects
                 .spawn_del_nivel(
                     pos,
@@ -320,7 +288,7 @@ impl HostRunner {
     #[must_use]
     pub fn spawns_declarados(&self) -> usize {
         self.assets.as_ref().map_or(0, |a| {
-            a.spawns_de(self.level.level as u8, self.level.area_index)
+            a.spawns_de(self.sim.level.level as u8, self.sim.level.area_index)
                 .count()
         })
     }
@@ -366,78 +334,19 @@ impl HostRunner {
     /// simulación, no render. Un replay que compare traces debe poder correr miles de
     /// frames sin rasterizar un solo píxel.
     pub fn step_simulation(&mut self, input: ControllerState) {
-        // Servir el aviso es **lo primero** del frame, y armarlo y contarlo es lo último.
-        // Ese orden es el de la referencia y tiene una consecuencia visible: un aviso que
-        // llega a cero en un frame no se sirve hasta el siguiente.
+        // **El frame vive en `rm64_core::simulacion`, no aquí.**
         //
-        // Va antes de construir la rejilla porque puede cambiar la geometría entera bajo los
-        // pies de Mario.
-        self.level
-            .serve_warp(&mut self.mario, &mut self.level_surfaces);
-
-        // **La colisión de los objetos, antes de mover a nadie.**
+        // El orden de las cosas dentro de un frame es la física, y la placa necesita el mismo.
+        // Estaba escrito solo en este fichero, que es `std`: meter el juego en la placa habría
+        // pedido una segunda copia, y dos copias del orden del frame se separan.
         //
-        // La referencia limpia la partición dinámica y la vuelve a llenar al principio de
-        // `update_objects`, antes de que ningún comportamiento corra
-        // (`object_list_processor.c:635`). Cargarla después dejaría a Mario y a los objetos
-        // consultando las plataformas donde estaban el frame anterior.
-        //
-        // Se usa la posición de Mario del frame anterior, que es la que tiene la referencia en
-        // ese punto: `oDistanceToMario` se calculó con ella.
-        self.objects
-            .cargar_colisiones(&mut self.colision_dinamica, self.mario.pos);
-
-        let grid = self
-            .level_surfaces
-            .grid()
-            .con_dinamica(&self.colision_dinamica);
-
-        // **Montarse en la plataforma: se arrastra con la de ANTES, se detecta la de DESPUÉS.**
-        //
-        // La referencia pone las dos mitades en los dos extremos de `update_objects`
-        // (`object_list_processor.c:654` y `:670`), con todo lo demás en medio. Ese desfase de
-        // un frame es del original: juntarlas «arreglaría» el retraso y cambiaría cómo se
-        // comporta cada plataforma del juego.
-        //
-        // Va después de cargar la colisión dinámica —la plataforma ya ha registrado su
-        // geometría— y antes de que Mario dé su paso.
-        rm64_core::objects::plataforma::arrastra_a_mario(
-            &self.objects,
-            self.plataforma_de_mario,
-            &mut self.mario.pos,
-            &mut self.mario.face_angle.0 .0,
-        );
-
-        self.mario.update_inputs(&input, self.camera.yaw);
-        self.mario.step(&grid);
-        self.camera.update(self.mario.pos, self.mario.face_angle.0);
-        self.objects.step(&grid, self.mario.pos, &mut self.rng);
-        // El contacto va DESPUÉS de mover a los dos: si fuera antes, se resolvería contra
-        // posiciones del frame anterior y un enemigo podría atravesar a Mario sin tocarlo.
-        self.objects
-            .process_mario_interactions(&mut self.mario, &mut self.rng);
-        // Las puertas van aparte: no hacen daño ni se atacan, solo cambian a Mario de acción.
-        self.objects
-            .process_door_interactions(&mut self.mario, self.save.file());
-
-        // La plataforma del frame SIGUIENTE, con todo ya movido. Ver el comentario de arriba:
-        // la referencia lo hace aquí, al final, y no junto al arrastre.
-        self.plataforma_de_mario = rm64_core::objects::plataforma::plataforma_de_mario(
-            &self
-                .level_surfaces
-                .grid()
-                .con_dinamica(&self.colision_dinamica),
-            &self.colision_dinamica,
-            self.mario.pos,
-        );
+        // Lo que queda aquí es lo del anfitrión: la pantalla de curso completado y el guardado
+        // en disco, que la placa resuelve de otra forma.
+        self.sim.paso(&input, self.save.file());
 
         self.paso_pantalla_de_curso(&input);
-
         self.atender_peticiones();
-
-        self.frame += 1;
     }
-
     /// Un frame de la pantalla de curso completado.
     ///
     /// # La opción elegida es pegajosa
@@ -448,13 +357,13 @@ impl HostRunner {
     /// entre el frame en que se pulsa y el frame en que se mira.
     fn paso_pantalla_de_curso(&mut self, input: &ControllerState) {
         // La escena de salida es la que la abre.
-        if self.mario.action == rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG
+        if self.sim.mario.action == rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG
             && self.course_complete.is_none()
         {
             self.course_complete =
                 Some(rm64_core::level::course_complete::CourseCompleteScreen::new());
             // Y al abrirla se limpia la elección anterior, que si no seguiría pegada.
-            self.mario.save_option = rm64_core::level::menu::MenuOption::None;
+            self.sim.mario.save_option = rm64_core::level::menu::MenuOption::None;
         }
 
         let Some(pantalla) = self.course_complete.as_mut() else {
@@ -463,15 +372,15 @@ impl HostRunner {
 
         let confirmar = input.buttons & (rm64_core::buttons::A | rm64_core::buttons::START) != 0;
         let salida = pantalla.step(
-            i32::from(self.mario.num_coins),
+            i32::from(self.sim.mario.num_coins),
             i16::from(input.stick_y),
             confirmar,
         );
 
-        self.mario.num_lives += salida.lives_gained as i8;
+        self.sim.mario.num_lives += salida.lives_gained as i8;
 
         if salida.chosen != rm64_core::level::menu::MenuOption::None {
-            self.mario.save_option = salida.chosen;
+            self.sim.mario.save_option = salida.chosen;
             self.course_complete = None;
         }
     }
@@ -486,10 +395,10 @@ impl HostRunner {
     /// la excepción: se aparta para servirlo **al principio del siguiente**, que es el orden de
     /// la referencia.
     fn atender_peticiones(&mut self) {
-        let pedidos = self.mario.requests.take();
+        let pedidos = self.sim.mario.requests.take();
 
         if let Some(bandera) = pedidos.door_open {
-            self.objects.request_door_open(bandera);
+            self.sim.objects.request_door_open(bandera);
         }
 
         // Marcar una puerta y gastar una llave son cosas distintas, y abrir una puerta con
@@ -506,10 +415,10 @@ impl HostRunner {
         }
 
         // Y el aviso espera al frame siguiente, en la capa que lo sirve.
-        self.level.pending_warp = pedidos.warp;
+        self.sim.level.pending_warp = pedidos.warp;
 
         // El espejo que Mario lee para saber si la puerta ya se cerró.
-        self.objects.refresh_used_door(&mut self.mario);
+        self.sim.objects.refresh_used_door(&mut self.sim.mario);
     }
 
     /// Escribe la partida al disco, si hay dónde y si hay algo que escribir.
@@ -549,7 +458,7 @@ impl HostRunner {
         // `frame - 1` porque `step_simulation` ya lo incrementó: el frame que se acaba de
         // simular es el anterior al contador actual. Un off-by-one aquí desplazaría el
         // trace entero y `trace-diff` señalaría divergencia en el frame 0.
-        TraceFrame::capture(self.frame.saturating_sub(1), input, &self.mario)
+        TraceFrame::capture(self.sim.frame.saturating_sub(1), input, &self.sim.mario)
     }
 
     /// Reproduce una secuencia completa y devuelve su trace.
@@ -588,10 +497,10 @@ impl HostRunner {
         // las dos metiéndola se aplicaría dos veces, y eso no da error: da una imagen imposible.
         FrameDrawListBuilder::build(
             self.assets.as_ref(),
-            self.level.level as u8,
-            self.level.area_index,
-            &self.mario,
-            &self.objects,
+            self.sim.level.level as u8,
+            self.sim.level.area_index,
+            &self.sim.mario,
+            &self.sim.objects,
             &mut self.draw_list,
         );
 
@@ -609,7 +518,7 @@ impl HostRunner {
         // Las dos por separado: el billboard se construye desde la de cámara y del producto ya
         // hecho no se puede sacar. Ver `SoftwareRenderer::set_view_and_projection`.
         self.renderer
-            .set_view_and_projection(self.camera.view_matrix(), proyeccion);
+            .set_view_and_projection(self.sim.camera.view_matrix(), proyeccion);
 
         // 5. Renderizar Frame (Software Tile Renderer M5)
         self.renderer.begin_frame();
@@ -648,7 +557,7 @@ mod tests {
         }
 
         // Verificar que Mario se ha movido hacia adelante
-        assert!(runner.mario.pos.z > 0.0 || runner.mario.pos.x != 0.0);
+        assert!(runner.sim.mario.pos.z > 0.0 || runner.sim.mario.pos.x != 0.0);
     }
 }
 
@@ -660,8 +569,8 @@ mod tests_cableado {
     /// Nivel de prueba con suelo y una pared frontal en Z = 500.
     fn con_pared() -> HostRunner {
         let mut r = HostRunner::new();
-        r.level_surfaces = LevelSurfaces::new();
-        r.level_surfaces.push(
+        r.sim.level_surfaces = rm64_core::collision::LevelSurfaces::new();
+        r.sim.level_surfaces.push(
             Surface::from_f32(
                 Vec3f::new(-2000.0, 0.0, -2000.0),
                 Vec3f::new(0.0, 0.0, 2000.0),
@@ -685,7 +594,7 @@ mod tests_cableado {
     #[test]
     fn el_bucle_pega_a_mario_al_suelo_mediante_el_paso_de_tierra() {
         let mut r = con_pared();
-        r.mario.pos = Vec3f::new(0.0, 40.0, 0.0);
+        r.sim.mario.pos = Vec3f::new(0.0, 40.0, 0.0);
 
         r.step_simulation(ControllerState {
             stick_y: 40,
@@ -693,7 +602,7 @@ mod tests_cableado {
         });
 
         assert_eq!(
-            r.mario.pos.y, 0.0,
+            r.sim.mario.pos.y, 0.0,
             "el paso de tierra debería pegar la Y al suelo"
         );
     }
@@ -708,9 +617,9 @@ mod tests_cableado {
 
         r.step_simulation(ControllerState::NEUTRAL);
 
-        assert!(r.mario.floor.is_some(), "debería haber suelo identificado");
+        assert!(r.sim.mario.floor.is_some(), "debería haber suelo identificado");
         assert_eq!(
-            r.mario.floor_info.normal_y, 1.0,
+            r.sim.mario.floor_info.normal_y, 1.0,
             "el suelo de prueba es plano"
         );
     }
@@ -729,8 +638,8 @@ mod tests_cableado {
     #[test]
     fn sin_suelo_mario_se_queda_quieto_por_estar_fuera_de_limites() {
         let mut r = HostRunner::new();
-        r.level_surfaces = LevelSurfaces::new();
-        r.level_surfaces.push(
+        r.sim.level_surfaces = rm64_core::collision::LevelSurfaces::new();
+        r.sim.level_surfaces.push(
             Surface::from_f32(
                 // Suelo lejano: Mario arranca fuera de él.
                 Vec3f::new(9000.0, 0.0, 9000.0),
@@ -741,16 +650,16 @@ mod tests_cableado {
             .expect("el triangulo de prueba tiene plano"),
         );
 
-        let antes = r.mario.pos;
+        let antes = r.sim.mario.pos;
         r.step_simulation(ControllerState::NEUTRAL);
 
         assert_eq!(
-            r.mario.action,
+            r.sim.mario.action,
             rm64_core::mario::actions::ACT_IDLE,
             "fuera de límites no se despacha ninguna acción, así que sigue en reposo"
         );
         assert_eq!(
-            r.mario.pos, antes,
+            r.sim.mario.pos, antes,
             "y como no se despacha nada, tampoco se mueve"
         );
     }
@@ -763,27 +672,27 @@ mod tests_cableado {
     #[test]
     fn la_gravedad_real_actua_en_el_aire() {
         let mut r = con_pared();
-        r.mario.pos = Vec3f::new(0.0, 1000.0, 0.0);
-        r.mario.set_action(rm64_core::mario::actions::ACT_FREEFALL);
-        r.mario.vel.y = 0.0;
+        r.sim.mario.pos = Vec3f::new(0.0, 1000.0, 0.0);
+        r.sim.mario.set_action(rm64_core::mario::actions::ACT_FREEFALL);
+        r.sim.mario.vel.y = 0.0;
 
         r.step_simulation(ControllerState::NEUTRAL);
 
-        assert_eq!(r.mario.vel.y, -4.0, "la rama por defecto resta 4");
+        assert_eq!(r.sim.mario.vel.y, -4.0, "la rama por defecto resta 4");
     }
 
     /// Varios frames en el aire caen de forma acumulativa y acaban aterrizando.
     #[test]
     fn cayendo_desde_alto_acaba_aterrizando() {
         let mut r = con_pared();
-        r.mario.pos = Vec3f::new(0.0, 800.0, 0.0);
-        r.mario.set_action(rm64_core::mario::actions::ACT_FREEFALL);
+        r.sim.mario.pos = Vec3f::new(0.0, 800.0, 0.0);
+        r.sim.mario.set_action(rm64_core::mario::actions::ACT_FREEFALL);
 
         for _ in 0..120 {
             r.step_simulation(ControllerState::NEUTRAL);
         }
 
-        assert_eq!(r.mario.pos.y, 0.0, "debería haber aterrizado en el suelo");
+        assert_eq!(r.sim.mario.pos.y, 0.0, "debería haber aterrizado en el suelo");
     }
 
     /// La simulación sigue siendo determinista tras el cableado.
@@ -805,9 +714,9 @@ mod tests_cableado {
             b.step_simulation(entrada);
         }
 
-        assert_eq!(a.mario.pos, b.mario.pos);
-        assert_eq!(a.mario.vel, b.mario.vel);
-        assert_eq!(a.mario.action, b.mario.action);
+        assert_eq!(a.sim.mario.pos, b.sim.mario.pos);
+        assert_eq!(a.sim.mario.vel, b.sim.mario.vel);
+        assert_eq!(a.sim.mario.action, b.sim.mario.action);
     }
 }
 
@@ -826,13 +735,13 @@ mod tests_ciclo_de_aviso {
     fn en_bob() -> HostRunner {
         let mut r = HostRunner::new();
 
-        r.level_surfaces = LevelSurfaces::new();
-        let cargadas = r.level_surfaces.load_area("bob", 1);
+        r.sim.level_surfaces = rm64_core::collision::LevelSurfaces::new();
+        let cargadas = r.sim.level_surfaces.load_area("bob", 1);
         assert!(cargadas > 0, "Bob-omb Battlefield debería traer geometría");
-        r.level.enter_area(LevelId::Bob, 1);
+        r.sim.level.enter_area(LevelId::Bob, 1);
 
         // Sobre el suelo del origen, que en BoB existe.
-        r.mario.pos = Vec3f::new(0.0, 1000.0, 0.0);
+        r.sim.mario.pos = Vec3f::new(0.0, 1000.0, 0.0);
         r
     }
 
@@ -843,9 +752,9 @@ mod tests_ciclo_de_aviso {
     #[test]
     fn morir_en_bob_acaba_en_el_castillo() {
         let mut r = en_bob();
-        let superficies_bob = r.level_surfaces.len();
+        let superficies_bob = r.sim.level_surfaces.len();
 
-        assert!(r.mario.warp.trigger(WarpOp::Death, 3), "se arma el aviso");
+        assert!(r.sim.mario.warp.trigger(WarpOp::Death, 3), "se arma el aviso");
 
         // Cuarenta y ocho para disparar, y uno más para servirlo: servir es lo primero del
         // frame siguiente, no lo último del que dispara.
@@ -854,24 +763,24 @@ mod tests_ciclo_de_aviso {
         }
 
         assert_eq!(
-            r.level.level,
+            r.sim.level.level,
             LevelId::CastleInside,
             "debería estar en el castillo"
         );
-        assert_eq!(r.level.area_index, 1);
+        assert_eq!(r.sim.level.area_index, 1);
         assert_ne!(
-            r.level_surfaces.len(),
+            r.sim.level_surfaces.len(),
             superficies_bob,
             "y con otra geometría cargada"
         );
 
         // En el sitio que dice el objeto del castillo, no en el origen.
         assert!(
-            (r.mario.pos.x - (-5422.0)).abs() < 1.0,
+            (r.sim.mario.pos.x - (-5422.0)).abs() < 1.0,
             "X debería ser la del objeto, es {}",
-            r.mario.pos.x
+            r.sim.mario.pos.x
         );
-        assert!((r.mario.pos.z - (-461.0)).abs() < 1.0);
+        assert!((r.sim.mario.pos.z - (-461.0)).abs() < 1.0);
     }
 
     /// **La colocación deja a Mario en la acción del tipo de aparición.**
@@ -884,12 +793,12 @@ mod tests_ciclo_de_aviso {
 
         let mut w = rm64_core::level::warp::DelayedWarp::default();
         w.trigger(WarpOp::Death, 3);
-        r.level.pending_warp = Some(w);
+        r.sim.level.pending_warp = Some(w);
 
-        r.level.serve_warp(&mut r.mario, &mut r.level_surfaces);
+        r.sim.level.serve_warp(&mut r.sim.mario, &mut r.sim.level_surfaces);
 
         assert_eq!(
-            r.mario.action,
+            r.sim.mario.action,
             rm64_core::level::spawn::ids::ACT_DEATH_EXIT,
             "morir en un curso saca a Mario del cuadro"
         );
@@ -903,15 +812,15 @@ mod tests_ciclo_de_aviso {
     #[test]
     fn morir_lleva_a_mario_del_cuadro_al_suelo() {
         let mut r = en_bob();
-        r.mario.warp.trigger(WarpOp::Death, 3);
-        let vidas = r.mario.num_lives;
+        r.sim.mario.warp.trigger(WarpOp::Death, 3);
+        let vidas = r.sim.mario.num_lives;
 
         // Hasta el frame de la colocación.
         for _ in 0..49 {
             r.step_simulation(ControllerState::NEUTRAL);
         }
         assert_eq!(
-            r.mario.action,
+            r.sim.mario.action,
             rm64_core::level::spawn::ids::ACT_DEATH_EXIT,
             "cae del cuadro"
         );
@@ -920,13 +829,13 @@ mod tests_ciclo_de_aviso {
         for _ in 0..15 {
             r.step_simulation(ControllerState::NEUTRAL);
         }
-        assert_eq!(r.mario.vel.y, 0.0, "durante la espera no hay ni gravedad");
+        assert_eq!(r.sim.mario.vel.y, 0.0, "durante la espera no hay ni gravedad");
 
         // Y luego cae hasta tocar suelo.
         let mut aterrizo = false;
         for _ in 0..240 {
             r.step_simulation(ControllerState::NEUTRAL);
-            if r.mario.action == rm64_core::mario::cutscene::exits::ACT_DEATH_EXIT_LAND {
+            if r.sim.mario.action == rm64_core::mario::cutscene::exits::ACT_DEATH_EXIT_LAND {
                 aterrizo = true;
                 break;
             }
@@ -934,14 +843,14 @@ mod tests_ciclo_de_aviso {
         assert!(
             aterrizo,
             "debería aterrizar, quedó en {:#010x}",
-            r.mario.action
+            r.sim.mario.action
         );
 
-        assert_eq!(r.mario.num_lives, vidas - 1, "morir cuesta una vida");
+        assert_eq!(r.sim.mario.num_lives, vidas - 1, "morir cuesta una vida");
         // Treinta, no treinta y uno: la acción lo pone a treinta y uno y la actualización
         // de salud, que corre al final del MISMO frame, ya gasta el primero.
         assert_eq!(
-            r.mario.heal_counter,
+            r.sim.mario.heal_counter,
             rm64_core::mario::cutscene::EXIT_HEAL_COUNTER - 1,
             "y deja curación pendiente"
         );
@@ -950,7 +859,7 @@ mod tests_ciclo_de_aviso {
         let mut de_pie = false;
         for _ in 0..240 {
             r.step_simulation(ControllerState::NEUTRAL);
-            if r.mario.action == rm64_core::mario::actions::ACT_IDLE {
+            if r.sim.mario.action == rm64_core::mario::actions::ACT_IDLE {
                 de_pie = true;
                 break;
             }
@@ -958,7 +867,7 @@ mod tests_ciclo_de_aviso {
         assert!(
             de_pie,
             "debería levantarse, quedó en {:#010x}",
-            r.mario.action
+            r.sim.mario.action
         );
     }
 
@@ -969,22 +878,22 @@ mod tests_ciclo_de_aviso {
     #[test]
     fn el_aviso_se_sirve_el_frame_siguiente() {
         let mut r = en_bob();
-        r.mario.warp.trigger(WarpOp::Death, 3);
+        r.sim.mario.warp.trigger(WarpOp::Death, 3);
 
         for _ in 0..48 {
             r.step_simulation(ControllerState::NEUTRAL);
         }
 
         assert!(
-            r.level.pending_warp.is_some(),
+            r.sim.level.pending_warp.is_some(),
             "en el 48 ya disparó, pero todavía no se ha servido"
         );
-        assert_eq!(r.level.level, LevelId::Bob, "y sigue en BoB");
+        assert_eq!(r.sim.level.level, LevelId::Bob, "y sigue en BoB");
 
         r.step_simulation(ControllerState::NEUTRAL);
 
-        assert!(r.level.pending_warp.is_none(), "y en el 49 se consume");
-        assert_eq!(r.level.level, LevelId::CastleInside);
+        assert!(r.sim.level.pending_warp.is_none(), "y en el 49 se consume");
+        assert_eq!(r.sim.level.level, LevelId::CastleInside);
     }
 
     /// **Un aviso dentro de la misma área no recarga geometría.**
@@ -999,27 +908,27 @@ mod tests_ciclo_de_aviso {
         let mut w = rm64_core::level::warp::DelayedWarp::default();
         w.trigger(WarpOp::WarpObject, 3);
         w.node = rm64_core::level::warp::WarpNode::Id(0x0A);
-        r.level.pending_warp = Some(w);
+        r.sim.level.pending_warp = Some(w);
 
-        let antes = r.level_surfaces.len();
+        let antes = r.sim.level_surfaces.len();
         let destino = r
-            .level
-            .serve_warp(&mut r.mario, &mut r.level_surfaces)
+            .sim.level
+            .serve_warp(&mut r.sim.mario, &mut r.sim.level_surfaces)
             .expect("resuelve");
 
         assert_eq!(destino.kind, rm64_core::level::area::WarpType::SameArea);
         assert!(!destino.kind.needs_area_load());
         assert_eq!(
-            r.level_surfaces.len(),
+            r.sim.level_surfaces.len(),
             antes,
             "no debería tocar la geometría"
         );
 
         // Pero a Mario sí lo mueve, al objeto de ese nodo.
         assert!(
-            (r.mario.pos.x - (-6558.0)).abs() < 1.0,
+            (r.sim.mario.pos.x - (-6558.0)).abs() < 1.0,
             "x = {}",
-            r.mario.pos.x
+            r.sim.mario.pos.x
         );
     }
 
@@ -1035,19 +944,19 @@ mod tests_ciclo_de_aviso {
         w.trigger(WarpOp::WarpObject, 3);
         // Un nodo que BoB no declara.
         w.node = rm64_core::level::warp::WarpNode::Id(0x7E);
-        r.level.pending_warp = Some(w);
+        r.sim.level.pending_warp = Some(w);
 
-        let sitio = r.mario.pos;
+        let sitio = r.sim.mario.pos;
         assert!(r
-            .level
-            .serve_warp(&mut r.mario, &mut r.level_surfaces)
+            .sim.level
+            .serve_warp(&mut r.sim.mario, &mut r.sim.level_surfaces)
             .is_none());
 
         assert!(
-            r.level.pending_warp.is_none(),
+            r.sim.level.pending_warp.is_none(),
             "el aviso debería consumirse aunque no resuelva"
         );
-        assert_eq!(r.mario.pos, sitio, "y Mario quedarse donde estaba");
+        assert_eq!(r.sim.mario.pos, sitio, "y Mario quedarse donde estaba");
     }
 
     /// **Aparecer en un sitio con agua deja a Mario nadando.**
@@ -1064,9 +973,9 @@ mod tests_ciclo_de_aviso {
         );
 
         let mut r = HostRunner::new();
-        r.level_surfaces = LevelSurfaces::new();
-        r.level_surfaces.load_area("jrb", 1);
-        r.level.enter_area(LevelId::Jrb, 1);
+        r.sim.level_surfaces = rm64_core::collision::LevelSurfaces::new();
+        r.sim.level_surfaces.load_area("jrb", 1);
+        r.sim.level.enter_area(LevelId::Jrb, 1);
 
         // Un punto de aparición fabricado, muy por debajo de la superficie del agua real.
         let punto = rm64_assets::warps::SpawnPointData {
@@ -1074,11 +983,11 @@ mod tests_ciclo_de_aviso {
             yaw: 0,
             spawn_type: rm64_core::level::spawn::types::NONE,
         };
-        let grid = r.level_surfaces.grid();
-        r.mario.place_at_spawn(&punto, 0, &grid, |_, _| agua);
+        let grid = r.sim.level_surfaces.grid();
+        r.sim.mario.place_at_spawn(&punto, 0, &grid, |_, _| agua);
 
         assert_eq!(
-            r.mario.action,
+            r.sim.mario.action,
             rm64_core::mario::actions::ACT_WATER_IDLE,
             "debería aparecer nadando"
         );
@@ -1088,7 +997,7 @@ mod tests_ciclo_de_aviso {
     #[test]
     fn tras_recargar_manda_la_geometria_nueva() {
         let mut r = en_bob();
-        r.mario.warp.trigger(WarpOp::Death, 3);
+        r.sim.mario.warp.trigger(WarpOp::Death, 3);
 
         for _ in 0..49 {
             r.step_simulation(ControllerState::NEUTRAL);
@@ -1096,7 +1005,7 @@ mod tests_ciclo_de_aviso {
 
         // Mario tiene suelo bajo los pies en el castillo, no está cayendo al vacío.
         assert!(
-            r.mario.floor.is_some(),
+            r.sim.mario.floor.is_some(),
             "debería haber encontrado suelo en el área nueva"
         );
     }
@@ -1112,18 +1021,18 @@ mod tests_ciclo_de_aviso {
         r.save
             .apply_flags(rm64_core::objects::door_interact::save_flags::HAVE_KEY_2, 0);
 
-        r.mario.used_door = Some(rm64_core::mario::UsedDoor {
+        r.sim.mario.used_door = Some(rm64_core::mario::UsedDoor {
             x: 0.0,
             z: 0.0,
             yaw: 0,
             param: 1,
             action: 0,
         });
-        r.mario
+        r.sim.mario
             .set_action(rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR);
 
         let mut frames = 0;
-        while r.mario.action == rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
+        while r.sim.mario.action == rm64_core::mario::cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR {
             r.step_simulation(ControllerState::NEUTRAL);
             frames += 1;
             assert!(frames <= 400, "debería terminar");
@@ -1145,14 +1054,14 @@ mod tests_ciclo_de_aviso {
     #[test]
     fn el_relevo_se_vacia_entero_cada_frame() {
         let mut r = en_bob();
-        r.mario.warp.trigger(WarpOp::Death, 3);
+        r.sim.mario.warp.trigger(WarpOp::Death, 3);
 
         for _ in 0..60 {
             r.step_simulation(ControllerState::NEUTRAL);
             assert!(
-                r.mario.requests.is_empty(),
+                r.sim.mario.requests.is_empty(),
                 "quedó algo sin atender en el frame {}",
-                r.frame
+                r.sim.frame
             );
         }
     }
@@ -1164,24 +1073,24 @@ mod tests_ciclo_de_aviso {
     #[test]
     fn el_aviso_espera_en_la_capa_de_nivel() {
         let mut r = en_bob();
-        r.mario.warp.trigger(WarpOp::Death, 3);
+        r.sim.mario.warp.trigger(WarpOp::Death, 3);
 
         for _ in 0..48 {
             r.step_simulation(ControllerState::NEUTRAL);
         }
 
         assert!(
-            r.level.pending_warp.is_some(),
+            r.sim.level.pending_warp.is_some(),
             "disparado y aparcado en el nivel"
         );
         assert!(
-            r.mario.requests.is_empty(),
+            r.sim.mario.requests.is_empty(),
             "y ya no está en la nota de Mario"
         );
 
         r.step_simulation(ControllerState::NEUTRAL);
         assert!(
-            r.level.pending_warp.is_none(),
+            r.sim.level.pending_warp.is_none(),
             "y al frame siguiente se sirve"
         );
     }
@@ -1207,7 +1116,7 @@ mod tests_ciclo_de_aviso {
             },
             ..GameObject::default()
         };
-        r.objects.replace(0, puerta);
+        r.sim.objects.replace(0, puerta);
         r
     }
 
@@ -1220,18 +1129,18 @@ mod tests_ciclo_de_aviso {
         use rm64_core::objects::door::DoorKind;
 
         let mut r = con_puerta(DoorKind::Normal, 0, 0.0, 0.0);
-        r.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
-        r.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
+        r.sim.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
 
         r.step_simulation(ControllerState::NEUTRAL);
 
         assert_eq!(
-            r.mario.action,
+            r.sim.mario.action,
             rm64_core::mario::cutscene::door_ids::ACT_PULLING_DOOR,
             "debería empezar a cruzarla"
         );
         assert!(
-            r.mario.used_door.is_some(),
+            r.sim.mario.used_door.is_some(),
             "y la puerta que usa se la da el contacto"
         );
     }
@@ -1242,18 +1151,18 @@ mod tests_ciclo_de_aviso {
         use rm64_core::objects::door::DoorKind;
 
         let mut r = con_puerta(DoorKind::Normal, 8, 0.0, 0.0);
-        r.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
-        r.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
+        r.sim.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
 
         r.step_simulation(ControllerState::NEUTRAL);
 
         assert_eq!(
-            r.mario.action,
+            r.sim.mario.action,
             rm64_core::mario::cutscene::exits::ACT_READING_AUTOMATIC_DIALOG
         );
-        assert_eq!(r.mario.action_arg >> 16, 26, "el diálogo de las ocho");
-        assert_eq!(r.mario.action_arg & 0xFFFF, 8, "y faltan las ocho");
-        assert!(r.objects.showing_door_text, "y el texto queda marcado");
+        assert_eq!(r.sim.mario.action_arg >> 16, 26, "el diálogo de las ocho");
+        assert_eq!(r.sim.mario.action_arg & 0xFFFF, 8, "y faltan las ocho");
+        assert!(r.sim.objects.showing_door_text, "y el texto queda marcado");
     }
 
     /// **El antirrebote se limpia solo cuando Mario no toca ninguna puerta.**
@@ -1264,15 +1173,15 @@ mod tests_ciclo_de_aviso {
         use rm64_core::objects::door::DoorKind;
 
         let mut r = con_puerta(DoorKind::Normal, 8, 0.0, 0.0);
-        r.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
-        r.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
+        r.sim.mario.set_action(rm64_core::mario::actions::ACT_WALKING);
         r.step_simulation(ControllerState::NEUTRAL);
-        assert!(r.objects.showing_door_text);
+        assert!(r.sim.objects.showing_door_text);
 
         // Lejos de la puerta.
-        r.mario.pos = Vec3f::new(0.0, 0.0, -3000.0);
+        r.sim.mario.pos = Vec3f::new(0.0, 0.0, -3000.0);
         r.step_simulation(ControllerState::NEUTRAL);
-        assert!(!r.objects.showing_door_text, "al soltarla se limpia");
+        assert!(!r.sim.objects.showing_door_text, "al soltarla se limpia");
     }
 
     /// **Parado no se abre nada.**
@@ -1281,13 +1190,13 @@ mod tests_ciclo_de_aviso {
         use rm64_core::objects::door::DoorKind;
 
         let mut r = con_puerta(DoorKind::Normal, 0, 0.0, 0.0);
-        r.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
-        r.mario.set_action(rm64_core::mario::actions::ACT_IDLE);
+        r.sim.mario.pos = Vec3f::new(0.0, 0.0, -40.0);
+        r.sim.mario.set_action(rm64_core::mario::actions::ACT_IDLE);
 
         r.step_simulation(ControllerState::NEUTRAL);
 
-        assert_eq!(r.mario.action, rm64_core::mario::actions::ACT_IDLE);
-        assert!(r.mario.used_door.is_none());
+        assert_eq!(r.sim.mario.action, rm64_core::mario::actions::ACT_IDLE);
+        assert!(r.sim.mario.used_door.is_none());
     }
 
     /// **Entrar en un área le cuenta a Mario lo que el nivel sabe.**
@@ -1298,15 +1207,15 @@ mod tests_ciclo_de_aviso {
     fn entrar_en_un_area_informa_a_mario() {
         let mut r = HostRunner::new();
 
-        r.level.enter_area(LevelId::Pss, 1);
-        r.level.inform_mario(&mut r.mario);
-        assert!(r.mario.terrain_is_slide, "la Rampa Secreta resbala");
-        assert!(!r.mario.in_castle);
+        r.sim.level.enter_area(LevelId::Pss, 1);
+        r.sim.level.inform_mario(&mut r.sim.mario);
+        assert!(r.sim.mario.terrain_is_slide, "la Rampa Secreta resbala");
+        assert!(!r.sim.mario.in_castle);
 
-        r.level.enter_area(LevelId::CastleInside, 1);
-        r.level.inform_mario(&mut r.mario);
-        assert!(!r.mario.terrain_is_slide, "y el castillo no");
-        assert!(r.mario.in_castle, "pero sí es el castillo");
+        r.sim.level.enter_area(LevelId::CastleInside, 1);
+        r.sim.level.inform_mario(&mut r.sim.mario);
+        assert!(!r.sim.mario.terrain_is_slide, "y el castillo no");
+        assert!(r.sim.mario.in_castle, "pero sí es el castillo");
     }
 
     /// **La cadena completa: salir de un curso, contar monedas, elegir, y seguir jugando.**
@@ -1319,11 +1228,11 @@ mod tests_ciclo_de_aviso {
         use rm64_core::level::menu::MenuOption;
 
         let mut r = HostRunner::new();
-        r.mario.floor_height = 0.0;
-        r.mario.num_coins = 12;
-        r.mario.num_stars = 40;
-        r.mario.prev_num_stars_for_dialog = 40;
-        r.mario
+        r.sim.mario.floor_height = 0.0;
+        r.sim.mario.num_coins = 12;
+        r.sim.mario.num_stars = 40;
+        r.sim.mario.prev_num_stars_for_dialog = 40;
+        r.sim.mario
             .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
 
         // La escena abre la pantalla en su primer frame.
@@ -1340,10 +1249,10 @@ mod tests_ciclo_de_aviso {
 
         // Nadie ha elegido, así que Mario sigue celebrando.
         assert_eq!(
-            r.mario.action,
+            r.sim.mario.action,
             rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG
         );
-        assert_eq!(r.mario.save_option, MenuOption::None);
+        assert_eq!(r.sim.mario.save_option, MenuOption::None);
 
         // Hasta que se puede confirmar.
         let mut pulsando = ControllerState::NEUTRAL;
@@ -1352,14 +1261,14 @@ mod tests_ciclo_de_aviso {
         let mut eligio = false;
         for _ in 0..200 {
             r.step_simulation(pulsando);
-            if r.mario.save_option != MenuOption::None {
+            if r.sim.mario.save_option != MenuOption::None {
                 eligio = true;
                 break;
             }
         }
         assert!(eligio, "debería poder elegirse");
         assert_eq!(
-            r.mario.save_option,
+            r.sim.mario.save_option,
             MenuOption::SaveAndContinue,
             "la primera opción, que es donde arranca el cursor"
         );
@@ -1369,7 +1278,7 @@ mod tests_ciclo_de_aviso {
         let mut de_pie = false;
         for _ in 0..400 {
             r.step_simulation(ControllerState::NEUTRAL);
-            if r.mario.action == rm64_core::mario::actions::ACT_IDLE {
+            if r.sim.mario.action == rm64_core::mario::actions::ACT_IDLE {
                 de_pie = true;
                 break;
             }
@@ -1377,7 +1286,7 @@ mod tests_ciclo_de_aviso {
         assert!(
             de_pie,
             "debería volver al juego, quedó en {:#010x}",
-            r.mario.action
+            r.sim.mario.action
         );
     }
 
@@ -1387,10 +1296,10 @@ mod tests_ciclo_de_aviso {
     #[test]
     fn con_muchas_monedas_la_pantalla_espera() {
         let mut r = HostRunner::new();
-        r.mario.floor_height = 0.0;
-        r.mario.num_coins = 100;
-        let vidas = r.mario.num_lives;
-        r.mario
+        r.sim.mario.floor_height = 0.0;
+        r.sim.mario.num_coins = 100;
+        let vidas = r.sim.mario.num_lives;
+        r.sim.mario
             .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
 
         for _ in 0..102 {
@@ -1403,7 +1312,7 @@ mod tests_ciclo_de_aviso {
             rm64_core::level::course_complete::ScreenState::Open,
             "cien monedas van a una por frame, así que ya acabaron"
         );
-        assert_eq!(r.mario.num_lives, vidas + 2, "y regalan dos vidas");
+        assert_eq!(r.sim.mario.num_lives, vidas + 2, "y regalan dos vidas");
     }
 
     /// **La opción elegida sobrevive a que la pantalla se cierre.**
@@ -1415,20 +1324,20 @@ mod tests_ciclo_de_aviso {
         use rm64_core::level::menu::MenuOption;
 
         let mut r = HostRunner::new();
-        r.mario.floor_height = 0.0;
-        r.mario
+        r.sim.mario.floor_height = 0.0;
+        r.sim.mario
             .set_action(rm64_core::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG);
 
         let mut pulsando = ControllerState::NEUTRAL;
         pulsando.buttons = rm64_core::buttons::A;
         for _ in 0..120 {
             r.step_simulation(pulsando);
-            if r.mario.save_option != MenuOption::None {
+            if r.sim.mario.save_option != MenuOption::None {
                 break;
             }
         }
 
         assert!(r.course_complete.is_none(), "la pantalla se cerró");
-        assert_ne!(r.mario.save_option, MenuOption::None, "y la elección sigue");
+        assert_ne!(r.sim.mario.save_option, MenuOption::None, "y la elección sigue");
     }
 }

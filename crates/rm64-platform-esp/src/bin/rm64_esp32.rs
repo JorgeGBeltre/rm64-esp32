@@ -9,7 +9,7 @@
 
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
 
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
@@ -18,7 +18,6 @@ use esp_hal::uart::{Config as UartConfig, Uart};
 
 use rm64_platform_esp::input::poll_esp_input;
 use rm64_platform_esp::profiler;
-use rm64_platform_esp::DualCoreFrameQueue;
 use rm64_render::{Renderer, SoftwareRenderer, RENDERIZADOR_INICIAL};
 
 // Descriptor de aplicación de ESP-IDF.
@@ -30,14 +29,73 @@ const APP_CORE_STACK_SIZE: usize = 8192;
 /// Pila estática para el Core 1 (AppCpu).
 static mut APP_CORE_STACK: Stack<APP_CORE_STACK_SIZE> = Stack::new();
 
+/// Patrón con el que se rellena la pila del Core 1 antes de arrancarlo.
+///
+/// # Para qué: la marca de agua de pila, que lleva todo el proyecto sin medirse
+///
+/// `bench_placa` avisa desde el primer día de que `sram_pico` es solo el tamaño estático del
+/// renderizador y que **falta la marca de agua de la pila**. Con el juego dentro deja de ser un
+/// detalle: el núcleo 1 tiene 8 KiB fijos y ahora corre ahí la geometría de mil sesenta
+/// triángulos además del rasterizado.
+///
+/// Desbordar una pila en un `no_std` sin MPU no da un error: **pisa lo que haya al lado**. El
+/// síntoma sería una imagen corrupta o un reinicio, y el diagnóstico no apuntaría aquí.
+///
+/// La técnica es la de siempre: rellenar, dejar correr, y contar cuántas palabras siguen con el
+/// patrón. El valor está elegido para no parecerse a un puntero de la placa (`0x3fc…`) ni a cero.
+const PATRON_PILA: u32 = 0xC0DE_BEEF;
+
+/// Cuántos bytes de la pila del Core 1 se han llegado a tocar.
+static PILA_APP_USADA: AtomicU32 = AtomicU32::new(0);
+
 /// Renderizador global en BSS.
 static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
+
+/// **El juego.** Mario, objetos, colisión, cámara y nivel.
+///
+/// # En `.bss` y no en la pila, y no es opcional
+///
+/// Ronda los 180 KiB, casi todos de `LevelSurfaces`. Construirlo en la pila de `main` dejaría que
+/// el compilador materializase una copia temporal del mismo tamaño antes de moverlo, y la pila
+/// del núcleo 0 no tiene 360 KiB.
+///
+/// Se inicializa con `MaybeUninit`… no: `Simulacion::new()` no es `const` porque `MarioState`
+/// tampoco lo es, así que se construye en `main` y se escribe aquí una vez. Es la primera cosa
+/// que pasa, antes de arrancar el segundo núcleo.
+static mut JUEGO: Option<rm64_core::simulacion::Simulacion> = None;
+
+/// El área que se carga al arrancar.
+///
+/// Bob-omb Battlefield, área 1: 1 060 triángulos de colisión, que caben en los 1 200 de
+/// `MAX_VISIBLE_TRIS`. **Está elegida por eso.** Big Boo's Haunt tiene 2 150 y no cabría: se
+/// verían dos tercios del nivel y el resto sería agujeros.
+const NIVEL: rm64_core::level::LevelId = rm64_core::level::LevelId::Bob;
+/// El área dentro del nivel.
+const AREA: u8 = 1;
+/// El nodo de aparición: el que el propio juego usa para entrar.
+const NODO: u8 = 0x0A;
 
 /// Driver de pantalla ST7796S global.
 static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDriver<'static>> = None;
 
-/// Cola SPSC lock-free para intercambio de DrawList entre cores (ADR-017).
-static FRAME_QUEUE: DualCoreFrameQueue = DualCoreFrameQueue::new();
+/// El número de frame que el núcleo 0 ha dejado listo para dibujar.
+///
+/// # Sustituye a la cola SPSC de `DrawList`, y el motivo es de memoria
+///
+/// `DualCoreFrameQueue` guarda **dos** `DrawList` de 37 KiB: 74 KiB de SRAM para pasar entre
+/// núcleos una lista que, desde que el mundo se dibuja desde la colisión compilada, no lleva
+/// nada. Con el juego dentro, el enlazador lo dijo sin rodeos: *cannot move location counter
+/// backwards*, 17 356 bytes de más en DRAM.
+///
+/// Lo que de verdad hay que pasar entre núcleos es **cuándo** el frame está listo, y eso son
+/// cuatro bytes. El estado del juego se comparte por referencia: `JUEGO` lo escribe el núcleo 0 y
+/// lo lee el 1, ordenados por el `Release`/`Acquire` de este contador.
+///
+/// La cola sigue existiendo en `rm64_platform_esp::spsc` para cuando haya mallas de verdad que
+/// pasar; lo que no tiene sentido es pagarla mientras van vacías.
+static FRAME_LISTO: AtomicU32 = AtomicU32::new(0);
+/// El número de frame que el núcleo 1 ha terminado de dibujar.
+static FRAME_HECHO: AtomicU32 = AtomicU32::new(0);
 
 /// Registro atómico de ciclos consumidos por el Core 1 (Raster/DMA).
 static CORE1_RASTER_CYCLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -56,34 +114,99 @@ static CORE1_WORST_TILE_CYCLES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 static CORE1_WORST_TILE_IDX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// Cuántos triángulos del área no cupieron en la lista del renderizador.
+///
+/// Distinto de cero significa **agujeros en el mundo**: geometría que existe y no se dibuja. Es
+/// un dato de presupuesto y sale por la UART, no un error del que recuperarse.
+static TRIS_PERDIDOS: AtomicU32 = AtomicU32::new(0);
+
+/// Mete en el renderizador la geometría de colisión del área y a Mario.
+///
+/// # Se dibuja la colisión porque las mallas no están en la placa
+///
+/// `assets.bin` son 2,1 MB de mallas de render que **no** están en la flash: no hay código que
+/// las cargue. La colisión sí, compilada dentro del binario. Es lo único con lo que hoy se puede
+/// enseñar el mundo de verdad, y no es lo mismo que el juego — ver
+/// `rm64_core::simulacion::color_de_superficie`.
+fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simulacion) {
+    use rm64_math::Mat4;
+
+    // La cámara del juego, no una órbita de bench.
+    let ojo = juego.camera.pos;
+    let vista = Mat4::look_at(ojo, juego.camera.focus, 0);
+    let proy = Mat4::perspective(
+        45.0,
+        rm64_render::geometry::WIDTH as f32 / rm64_render::geometry::HEIGHT as f32,
+        100.0,
+        20_000.0,
+        1.0,
+    );
+    let vp = vista.mul(&proy);
+
+    r.begin_frame();
+
+    let antes = r.triangle_count();
+    let enviados = juego.dibuja_colision(NIVEL, AREA, |v, color| {
+        r.draw_mesh(&vp, v, &[0, 1, 2], color);
+    });
+    let entraron = r.triangle_count() - antes;
+    TRIS_PERDIDOS.store((enviados - entraron.min(enviados)) as u32, Ordering::Relaxed);
+
+    // Mario, como un cubo. No hay malla suya en la placa y un cubo dice la verdad: que está ahí
+    // y dónde. Dibujar un muñeco inventado sería peor.
+    dibuja_cubo(r, &vp, juego.mario.pos, 80.0, 0xFFE0);
+}
+
+/// Un cubo sólido, para marcar dónde está algo que no tiene malla.
+fn dibuja_cubo(r: &mut SoftwareRenderer, vp: &rm64_math::Mat4, centro: rm64_math::Vec3f, lado: f32, color: u16) {
+    let h = (lado / 2.0) as i16;
+    let v = |x: i16, y: i16, z: i16| rm64_assets::Vertex {
+        pos: [x, y, z],
+        ..rm64_assets::Vertex::default()
+    };
+    let verts = [
+        v(-h, -h, -h), v(h, -h, -h), v(h, h, -h), v(-h, h, -h),
+        v(-h, -h, h), v(h, -h, h), v(h, h, h), v(-h, h, h),
+    ];
+    // Las seis caras, dos triángulos cada una.
+    const IDX: [u16; 36] = [
+        0, 1, 2, 0, 2, 3, 5, 4, 7, 5, 7, 6, 4, 0, 3, 4, 3, 7,
+        1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6, 7, 4, 5, 1, 4, 1, 0,
+    ];
+    let modelo = rm64_math::Mat4::from_translation(centro.x, centro.y, centro.z);
+    r.draw_mesh(&modelo.mul(vp), &verts, &IDX, color);
+}
+
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
 fn app_core_main() {
+    let mut ultimo = 0_u32;
+
     loop {
-        if FRAME_QUEUE.has_new_frame() {
+        let marca = FRAME_LISTO.load(Ordering::Acquire);
+        if marca != ultimo {
             let t0 = profiler::ccount();
-            let cmd_list = FRAME_QUEUE.consume_frame();
 
             let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
             let lcd_ref = unsafe { &mut *core::ptr::addr_of_mut!(LCD_DRIVER) };
 
             if let Some(lcd) = lcd_ref.as_mut() {
-                render_ref.begin_frame();
                 render_ref.set_clear_color(rm64_platform_esp::display::color565::BLACK);
                 render_ref.set_backface_culling(true);
                 render_ref.set_early_z(true);
 
-                if let Some(list) = cmd_list {
-                    if !list.cmds().is_empty() {
-                        render_ref.draw(list);
-                    } else {
-                        let frame_num = FRAME_QUEUE.read_index();
-                        let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
-                        escena.geometria(render_ref, frame_num as usize);
-                    }
-                } else {
-                    let frame_num = FRAME_QUEUE.read_index();
-                    let escena = rm64_render::escena::Escena::muro("muro_denso", 4, 3, 3);
-                    escena.geometria(render_ref, frame_num as usize);
+                // **La geometría del mundo, no el muro del bench.**
+                //
+                // Antes, cuando la lista de dibujo llegaba vacía —que era siempre, porque nadie
+                // simulaba nada— se caía a un respaldo que pintaba la escena de medición. Eso
+                // hacía que la placa pareciera funcionar mientras no corría ni un frame de juego.
+                //
+                // Ese respaldo ya no existe. Si el mundo no está cargado no se dibuja nada, y una
+                // pantalla negra es información: dice que el área no cargó.
+                //
+                // SAFETY: préstamo compartido. El núcleo 0 solo escribe `JUEGO` antes de publicar
+                // `FRAME_LISTO`, y esta lectura va después del `Acquire` sobre ese mismo dato.
+                if let Some(juego) = unsafe { &*core::ptr::addr_of!(JUEGO) } {
+                    dibuja_el_mundo(render_ref, juego);
                 }
 
                 let mut worst_c = 0u32;
@@ -116,6 +239,9 @@ fn app_core_main() {
                 CORE1_WORST_TILE_CYCLES.store(worst_c, Ordering::Relaxed);
                 CORE1_WORST_TILE_IDX.store(worst_idx, Ordering::Relaxed);
             }
+
+            ultimo = marca;
+            FRAME_HECHO.store(marca, Ordering::Release);
         } else {
             core::hint::spin_loop();
         }
@@ -221,9 +347,45 @@ fn main() -> ! {
         LCD_DRIVER = Some(lcd_driver);
     }
 
+    // 3 bis. **El mundo.** Antes de arrancar el segundo núcleo, que solo lo lee.
+    let mut juego = rm64_core::simulacion::Simulacion::new();
+    let (superficies, objetos) = juego.entrar_en_area(NIVEL, AREA, None);
+    let colocado = juego.colocar_a_mario(NIVEL, AREA, NODO);
+
+    let _ = writeln!(
+        uart0,
+        "Area cargada: {superficies} superficies, {objetos} objetos, Mario colocado: {colocado}"
+    );
+    // **Cero superficies no es un mundo vacío: es un mundo que no está.** Se dice en voz alta
+    // porque el síntoma —Mario cayendo para siempre sobre una pantalla negra— no lo explica.
+    if superficies == 0 {
+        let _ = writeln!(uart0, "FALLO: el area no cargo. Falta el blob de colision?");
+    }
+    if !colocado {
+        let _ = writeln!(
+            uart0,
+            "AVISO: Mario no tiene punto de aparicion; arranca en el origen y puede estar cayendo."
+        );
+    }
+
+    unsafe {
+        JUEGO = Some(juego);
+    }
+
     let _ = writeln!(uart0, "Poniendo en marcha tubería Dual-Core (Fase 2A)...");
 
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
+    // **Teñir la pila antes de que nadie la use.** Ver `PATRON_PILA`.
+    //
+    // SAFETY: el segundo núcleo todavía no existe, así que esta memoria no la nombra nadie más.
+    // Se escribe como palabras porque es como se va a leer después.
+    unsafe {
+        let base = core::ptr::addr_of_mut!(APP_CORE_STACK).cast::<u32>();
+        for i in 0..(APP_CORE_STACK_SIZE / 4) {
+            base.add(i).write_volatile(PATRON_PILA);
+        }
+    }
+
     let app_stack: &'static mut Stack<APP_CORE_STACK_SIZE> =
         unsafe { &mut *core::ptr::addr_of_mut!(APP_CORE_STACK) };
 
@@ -241,24 +403,47 @@ fn main() -> ! {
     let mut frame_count: u32 = 0;
     let mut last_ccount = profiler::ccount();
 
+    // La partida guardada. Las puertas la leen para saber cuántas estrellas hay; en la placa
+    // todavía no se persiste, así que es una partida nueva cada arranque y eso se sabe.
+    let partida = rm64_core::save::SaveFile::new();
+
     loop {
         profiler::reset_subsystem_cycles();
         let t0 = profiler::ccount();
 
-        {
+        let input = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
-            // Muestrear entradas (Mando + Joystick)
-            let _input = poll_esp_input(0, 2048, 2048);
-        }
+            poll_esp_input(0, 2048, 2048)
+        };
 
         {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Mario);
-            // Simulación física y lógica de Mario / Objetos
+            // **Un frame de juego de verdad.**
+            //
+            // Es la misma función que corre en el PC: `rm64_core::simulacion::Simulacion::paso`.
+            // No hay una segunda copia del orden del frame, que es lo que garantiza que la física
+            // de la placa sea la que los ocho golden traces verifican.
+            //
+            // SAFETY: el segundo núcleo solo lee `JUEGO` para dibujar, y lo hace desde su propio
+            // bucle después de que este publique el frame. La ventana en la que este núcleo
+            // escribe está antes de `publish_frame`.
+            if let Some(juego) = unsafe { &mut *core::ptr::addr_of_mut!(JUEGO) } {
+                juego.paso(&input, &partida);
+            }
         }
 
-        // Publicar nuevo frame a la cola SPSC para Core 1
-        let _draw_list = FRAME_QUEUE.prepare_write_buffer();
-        FRAME_QUEUE.publish_frame();
+        // **Publicar, y esperar a que el otro termine antes de volver a simular.**
+        //
+        // Sin la espera, el núcleo 0 seguiría moviendo a Mario mientras el núcleo 1 dibuja el
+        // frame anterior: la imagen saldría de un estado a medio actualizar, distinto en cada
+        // tile. El precio es que los dos núcleos no se solapan, que es el reparto de ADR-017 y
+        // vale un 2 % — el 1,65 % de verdad sale de repartir los tiles, y eso es el paso
+        // siguiente (ver `bench_dual`).
+        let marca = frame_count.wrapping_add(1);
+        FRAME_LISTO.store(marca, Ordering::Release);
+        while FRAME_HECHO.load(Ordering::Acquire) != marca {
+            core::hint::spin_loop();
+        }
 
         // Medición de rendimiento CCOUNT
         let t1 = profiler::ccount();
@@ -297,6 +482,59 @@ fn main() -> ! {
                 written_px,
                 profiler::cycles_since(last_ccount)
             );
+
+            // **Dónde está Mario y qué está haciendo.**
+            //
+            // Sin esto, «el juego corre» y «el juego está congelado en el frame cero» se ven
+            // exactamente igual desde la UART: los ciclos y los píxeles salen iguales en los dos
+            // casos, porque la cámara no se mueve si Mario no se mueve.
+            //
+            // La acción y la altura son lo que distingue las dos situaciones, y además dicen la
+            // avería más probable: si `y` baja sin parar y la acción es de caída libre, Mario
+            // está cayendo por un mundo sin suelo.
+            //
+            // SAFETY: el núcleo 1 está parado en su espera; acaba de publicar `FRAME_HECHO`.
+            // La marca de agua de la pila del núcleo 1: cuántas palabras del principio siguen
+            // teñidas. La pila crece hacia abajo, así que lo que sigue con el patrón desde la
+            // base es lo que nunca se tocó.
+            //
+            // SAFETY: solo se lee, y el núcleo 1 está parado en su espera.
+            let libre = unsafe {
+                let base = core::ptr::addr_of!(APP_CORE_STACK).cast::<u32>();
+                let mut n = 0;
+                while n < APP_CORE_STACK_SIZE / 4 && base.add(n).read_volatile() == PATRON_PILA {
+                    n += 1;
+                }
+                n * 4
+            };
+            PILA_APP_USADA.store((APP_CORE_STACK_SIZE - libre) as u32, Ordering::Relaxed);
+
+            if let Some(juego) = unsafe { &*core::ptr::addr_of!(JUEGO) } {
+                let p = juego.mario.pos;
+                let _ = writeln!(
+                    uart0,
+                    "  Mario: accion {:#06x} en ({}, {}, {}) | suelo {} | objetos {} | tris perdidos {}",
+                    juego.mario.action,
+                    p.x as i32,
+                    p.y as i32,
+                    p.z as i32,
+                    if juego.mario.floor.is_some() { "SI" } else { "NO" },
+                    juego.objects.active_count(),
+                    TRIS_PERDIDOS.load(Ordering::Relaxed),
+                );
+                let usada = PILA_APP_USADA.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    uart0,
+                    "  Pila Core 1: {usada} B de {APP_CORE_STACK_SIZE} usados ({}%)",
+                    usada * 100 / APP_CORE_STACK_SIZE as u32
+                );
+                if usada * 10 > APP_CORE_STACK_SIZE as u32 * 8 {
+                    let _ = writeln!(
+                        uart0,
+                        "  AVISO: la pila del Core 1 pasa del 80%. Desbordarla no da error, pisa lo de al lado."
+                    );
+                }
+            }
 
             last_ccount = t1;
         }

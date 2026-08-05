@@ -78,13 +78,13 @@ fn main() {
                 continue;
             }
 
-            let antes: Vec<Info> = runner.objects.active_objects().map(Info::de).collect();
+            let antes: Vec<Info> = runner.sim.objects.active_objects().map(Info::de).collect();
 
             for _ in 0..FRAMES {
                 runner.step_simulation(rm64_core::ControllerState::default());
             }
 
-            let despues: Vec<Info> = runner.objects.active_objects().map(Info::de).collect();
+            let despues: Vec<Info> = runner.sim.objects.active_objects().map(Info::de).collect();
 
             let movidos = antes
                 .iter()
@@ -106,6 +106,7 @@ fn main() {
             t.movidos += movidos;
             t.con_fisica += con_fisica;
             t.con_gravedad += runner
+                .sim
                 .objects
                 .active_objects()
                 .filter(|o| o.gravity != 0.0)
@@ -117,7 +118,7 @@ fn main() {
             t.dinamica
                 .push((carpeta.to_string(), area, colision_del_area(&runner)));
 
-            for obj in runner.objects.active_objects() {
+            for obj in runner.sim.objects.active_objects() {
                 let Some(b) = obj.comportamiento() else {
                     continue;
                 };
@@ -271,6 +272,7 @@ struct ColisionDelArea {
 fn colision_del_area(runner: &HostRunner) -> ColisionDelArea {
     // Los objetos con malla, con su posición: hace falta las dos cosas para la cota en rango.
     let solidos: Vec<(rm64_math::Vec3f, usize)> = runner
+        .sim
         .objects
         .active_objects()
         .filter_map(|o| {
@@ -288,10 +290,11 @@ fn colision_del_area(runner: &HostRunner) -> ColisionDelArea {
 
     // Lo que la simulación tiene cargado ahora mismo: la partición dinámica de verdad, no una
     // cuenta paralela que podría estar de acuerdo consigo misma y no con el motor.
-    c.cargados = runner.colision_dinamica.len();
-    c.entradas = runner.colision_dinamica.entradas();
+    c.cargados = runner.sim.colision_dinamica.len();
+    c.entradas = runner.sim.colision_dinamica.entradas();
 
     c.verts = runner
+        .sim
         .objects
         .active_objects()
         .filter_map(|o| {

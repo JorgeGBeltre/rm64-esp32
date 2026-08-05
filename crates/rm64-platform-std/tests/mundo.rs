@@ -106,7 +106,7 @@ fn todos_los_objetos_llegan_a_su_comportamiento() {
     let mut resueltos = 0;
 
     por_cada_area(|r, _, _| {
-        for obj in r.objects.active_objects() {
+        for obj in r.sim.objects.active_objects() {
             total += 1;
             if obj.comportamiento().is_some() {
                 resueltos += 1;
@@ -151,7 +151,7 @@ fn la_fisica_de_los_objetos_es_la_de_la_referencia() {
     let mut con_gravedad_aplicada = 0;
 
     por_cada_area(|r, _, _| {
-        for obj in r.objects.active_objects() {
+        for obj in r.sim.objects.active_objects() {
             let Some(b) = obj.comportamiento() else {
                 continue;
             };
@@ -210,7 +210,7 @@ fn la_deuda_de_comportamientos_no_crece() {
     let mut sin_ejecutor = 0;
 
     por_cada_area(|r, _, _| {
-        for obj in r.objects.active_objects() {
+        for obj in r.sim.objects.active_objects() {
             if obj
                 .comportamiento()
                 .is_some_and(|b| !b.loop_fn.is_empty())
@@ -259,19 +259,19 @@ fn la_colision_de_objeto_se_carga_en_partida() {
         r.step_simulation(rm64_core::ControllerState::default());
     }
 
-    let cargadas = r.colision_dinamica.len();
+    let cargadas = r.sim.colision_dinamica.len();
     assert!(
         cargadas > 0,
         "en DDD área 2 hay 306 triángulos de colisión de objeto al alcance y se cargaron {cargadas}"
     );
     assert_eq!(
-        r.colision_dinamica.perdidas(),
+        r.sim.colision_dinamica.perdidas(),
         0,
         "el depósito de {} se quedó corto",
         rm64_core::collision::dinamica::MAX_DYNAMIC_SURFACES
     );
     assert_eq!(
-        r.colision_dinamica.entradas_perdidas(),
+        r.sim.colision_dinamica.entradas_perdidas(),
         0,
         "las entradas de celda se quedaron cortas"
     );
@@ -298,13 +298,13 @@ fn ningun_area_desborda_la_particion_dinamica() {
     // así se lee como «no hay colisión de objeto» en vez de como «todavía no se ha corrido».
     por_cada_area_simulada(|r| {
         assert_eq!(
-            r.colision_dinamica.perdidas(),
+            r.sim.colision_dinamica.perdidas(),
             0,
             "superficies dinámicas perdidas: el depósito de {} se quedó corto",
             rm64_core::collision::dinamica::MAX_DYNAMIC_SURFACES
         );
-        assert_eq!(r.colision_dinamica.entradas_perdidas(), 0);
-        peor = peor.max(r.colision_dinamica.len());
+        assert_eq!(r.sim.colision_dinamica.entradas_perdidas(), 0);
+        peor = peor.max(r.sim.colision_dinamica.len());
     });
 
     assert!(
@@ -353,12 +353,12 @@ fn mario_viaja_con_la_plataforma() {
         .expect("la referencia trae esta plataforma");
 
     let id = r
-        .objects
+        .sim.objects
         .spawn_del_nivel(Vec3f::new(0.0, 0.0, 0.0), BehaviorType::MovingPlatform, 0, 0, bhv as u16)
         .expect("cabe en el pool");
 
     assert!(
-        r.objects
+        r.sim.objects
             .get(id)
             .and_then(rm64_core::objects::GameObject::malla_de_colision)
             .is_some(),
@@ -366,33 +366,33 @@ fn mario_viaja_con_la_plataforma() {
     );
 
     // Mario justo encima de ella. La losa está a y=26 en su cara superior.
-    r.mario.pos = Vec3f::new(0.0, 26.0, 0.0);
+    r.sim.mario.pos = Vec3f::new(0.0, 26.0, 0.0);
 
     // Frame uno: se posa y se anota la plataforma.
     r.step_simulation(rm64_core::ControllerState::default());
     assert!(
-        !r.colision_dinamica.is_empty(),
+        !r.sim.colision_dinamica.is_empty(),
         "la colisión de la plataforma tenía que cargarse"
     );
     assert_eq!(
-        r.plataforma_de_mario,
+        r.sim.plataforma_de_mario,
         Some(id),
         "Mario tenía que quedar registrado sobre la plataforma"
     );
 
     // Ahora la plataforma se mueve. Nada la mueve sola: no hay ejecutor de comportamientos.
-    if let Some(obj) = r.objects.get_mut(id) {
+    if let Some(obj) = r.sim.objects.get_mut(id) {
         obj.vel = Vec3f::new(20.0, 0.0, 0.0);
         obj.pos.x += 20.0;
     }
 
-    let antes = r.mario.pos.x;
+    let antes = r.sim.mario.pos.x;
     r.step_simulation(rm64_core::ControllerState::default());
 
     assert!(
-        (r.mario.pos.x - antes - 20.0).abs() < 0.01,
+        (r.sim.mario.pos.x - antes - 20.0).abs() < 0.01,
         "Mario tenía que viajar las 20 unidades de la plataforma: {antes} → {}",
-        r.mario.pos.x
+        r.sim.mario.pos.x
     );
 }
 

@@ -791,6 +791,12 @@ impl ObjectPool {
         self.objects[index] = obj;
     }
 
+    /// Cuántos objetos hay vivos.
+    #[must_use]
+    pub const fn active_count(&self) -> usize {
+        self.active_count
+    }
+
     /// El objeto de un identificador, si el índice existe.
     ///
     /// **No comprueba `active`**: quien pregunta por un id que guardó en un frame anterior tiene

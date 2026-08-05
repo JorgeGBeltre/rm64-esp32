@@ -67,7 +67,7 @@ fn un_goomba_produce_ordenes_de_dibujo() {
         return;
     };
 
-    r.objects
+    r.sim.objects
         .spawn(Vec3f::new(0.0, 0.0, -800.0), BehaviorType::Goomba)
         .expect("cabe en el pool");
 
@@ -101,7 +101,7 @@ fn un_goomba_acaba_pintando_pixeles() {
     };
 
     // Delante de la cámara, que arranca mirando desde atrás hacia el origen.
-    r.objects
+    r.sim.objects
         .spawn(Vec3f::new(0.0, 0.0, 0.0), BehaviorType::Goomba)
         .expect("cabe");
 
@@ -131,7 +131,7 @@ fn el_terreno_del_area_se_dibuja() {
     };
 
     // Los jardines del castillo, área 1. Sin un solo objeto en el mundo.
-    r.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::CastleGrounds);
+    r.sim.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::CastleGrounds);
 
     let lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
 
@@ -163,7 +163,7 @@ fn la_imagen_compuesta_tiene_geometria() {
     // Un fondo que no aparece en la geometría, para poder contar contra él.
     const FONDO: u16 = 0x001F;
     r.renderer.set_clear_color(FONDO);
-    r.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::CastleGrounds);
+    r.sim.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::CastleGrounds);
 
     let lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
 
@@ -194,21 +194,21 @@ fn el_area_se_puebla_con_sus_objetos() {
         return;
     };
 
-    r.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::Bob);
+    r.sim.level = rm64_core::level::ActiveLevel::new(rm64_core::level::LevelId::Bob);
 
-    let antes = r.objects.active_objects().count();
+    let antes = r.sim.objects.active_objects().count();
     let puestos = r.poblar_area();
 
     assert!(puestos > 0, "Bob-omb Battlefield declara objetos");
     assert_eq!(
-        r.objects.active_objects().count(),
+        r.sim.objects.active_objects().count(),
         antes + puestos,
         "los que dice haber puesto son los que hay"
     );
 
     // Y al menos uno tiene modelo, que es lo que lo hace visible.
     assert!(
-        r.objects.active_objects().any(|o| o.model != 0),
+        r.sim.objects.active_objects().any(|o| o.model != 0),
         "ningún objeto trajo modelo: no se vería ninguno"
     );
 
@@ -221,7 +221,7 @@ fn el_area_se_puebla_con_sus_objetos() {
 #[test]
 fn sin_blob_el_juego_simula_igual() {
     let mut r = HostRunner::new();
-    r.objects
+    r.sim.objects
         .spawn(Vec3f::new(0.0, 0.0, -500.0), BehaviorType::Goomba)
         .expect("cabe");
 
@@ -230,7 +230,7 @@ fn sin_blob_el_juego_simula_igual() {
         assert!(lista.cmds().is_empty(), "sin blob no hay nada que dibujar");
     }
 
-    assert!(r.frame >= 10, "pero los frames sí corrieron");
+    assert!(r.sim.frame >= 10, "pero los frames sí corrieron");
 }
 
 /// **Entrar en un área carga su colisión, no solo lo que se ve.**
@@ -249,7 +249,7 @@ fn entrar_en_un_area_carga_su_colision() {
     };
 
     let bob = rm64_core::level::LevelId::from_u8(9).expect("Bob-omb Battlefield es el nivel 9");
-    let antes = r.level_surfaces.len();
+    let antes = r.sim.level_surfaces.len();
 
     let (superficies, objetos) = r.entrar_en_area(bob, 1);
 
@@ -259,7 +259,7 @@ fn entrar_en_un_area_carga_su_colision() {
     );
     assert!(objetos > 0, "y sus objetos");
     assert_eq!(
-        r.level_surfaces.len(),
+        r.sim.level_surfaces.len(),
         superficies,
         "las que dice cargadas son las que hay"
     );
@@ -271,7 +271,7 @@ fn entrar_en_un_area_carga_su_colision() {
     // Y el suelo está donde el nivel lo pone, no en y=0. El punto de aparición de Bob está en la
     // ladera; se pregunta por una columna concreta y se exige una respuesta distinta del plano
     // de prueba.
-    let grid = r.level_surfaces.grid();
+    let grid = r.sim.level_surfaces.grid();
     let suelo = grid
         .find_floor(Vec3f::new(0.0, 5000.0, 0.0))
         .expect("el centro de Bob tiene suelo");
@@ -295,10 +295,10 @@ fn la_rejilla_reparte_el_area_en_celdas() {
     let mut r = HostRunner::new();
 
     let bob = rm64_core::level::LevelId::from_u8(9).expect("existe");
-    let superficies = r.level_surfaces.load_area(bob.folder().expect("bob"), 1);
+    let superficies = r.sim.level_surfaces.load_area(bob.folder().expect("bob"), 1);
     assert!(superficies > 0);
 
-    let entradas = r.level_surfaces.entradas_de_celda();
+    let entradas = r.sim.level_surfaces.entradas_de_celda();
     assert!(
         entradas >= superficies,
         "cada superficie entra al menos en una celda: {entradas} < {superficies}"
@@ -306,7 +306,7 @@ fn la_rejilla_reparte_el_area_en_celdas() {
 
     // Fuera del mundo no hay suelo, y se responde sin mirar ninguna superficie: la referencia
     // comprueba el ±8.192 antes de buscar la celda. El borde exacto ya cuenta como fuera.
-    let grid = r.level_surfaces.grid();
+    let grid = r.sim.level_surfaces.grid();
     assert!(
         grid.find_floor(Vec3f::new(8192.0, 1000.0, 0.0)).is_none(),
         "el borde del mundo ya está fuera"

@@ -46,6 +46,7 @@ pub mod mario;
 pub mod menu;
 pub mod objects;
 pub mod save;
+pub mod simulacion;
 pub mod star;
 pub mod state_machine;
 pub mod trace;
