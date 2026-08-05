@@ -4,3 +4,4 @@ commit,fecha,escena,ciclos_px_mediana,ciclos_px_p99,frame_ms_mediana,frame_ms_p9
 2613f4c+sin-cortocircuito-REVERTIDO,2026-08-03,muro_denso,169.41,258.23,41.389,69.456,67256
 2613f4c+spans-multiplicacion-IMAGEN-DISTINTA,2026-08-03,muro_denso,87.59,95.74,21.457,28.057,67256
 2613f4c+spans-acumulacion-exacta,2026-08-03,muro_denso,111.51,121.73,27.016,35.732,67256
+2716b03+front-to-back+tile-buffer,2026-08-05,muro_denso,122.22,138.27,30.696,41.208,84744

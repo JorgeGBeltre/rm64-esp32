@@ -318,6 +318,84 @@ fn ningun_area_desborda_la_particion_dinamica() {
     );
 }
 
+/// **Mario viaja con una plataforma que se mueve.**
+///
+/// # Es la prueba de la tubería entera, no de la aritmética
+///
+/// La aritmética del desplazamiento la cubren los tests de `objects::plataforma`. Lo que esto
+/// comprueba es que las cinco piezas se encuentran: el objeto tiene malla, la malla entra en la
+/// partición dinámica, `find_floor` la devuelve, el suelo devuelto sabe de quién es, y el
+/// arrastre corre en el sitio del frame donde tiene que correr.
+///
+/// Cualquiera de las cinco puede fallar sin romper nada más, y entonces Mario se queda quieto
+/// mientras la plataforma se va — que es lo que hacía antes de todo esto.
+///
+/// # El primer frame no arrastra, y es correcto
+///
+/// La referencia detecta la plataforma **al final** del frame y la aplica al principio del
+/// siguiente (`object_list_processor.c:654` y `:670`). Así que hacen falta dos pasos: en el
+/// primero Mario se posa y se anota la plataforma; en el segundo se mueve con ella.
+#[test]
+fn mario_viaja_con_la_plataforma() {
+    use rm64_core::objects::BehaviorType;
+    use rm64_math::Vec3f;
+
+    if !hay_geometria() || runner().is_none() {
+        eprintln!("sin blob de assets: se salta");
+        return;
+    }
+    let Some(mut r) = runner() else { return };
+
+    // Una plataforma de verdad de la referencia: la sub-plataforma de tablero de ajedrez, que
+    // trae 12 triángulos de colisión y mide 512×512.
+    let bhv = rm64_assets::behaviors::BEHAVIORS
+        .binary_search_by_key(&"bhvCheckerboardPlatformSub", |(n, _)| n)
+        .expect("la referencia trae esta plataforma");
+
+    let id = r
+        .objects
+        .spawn_del_nivel(Vec3f::new(0.0, 0.0, 0.0), BehaviorType::MovingPlatform, 0, 0, bhv as u16)
+        .expect("cabe en el pool");
+
+    assert!(
+        r.objects
+            .get(id)
+            .and_then(rm64_core::objects::GameObject::malla_de_colision)
+            .is_some(),
+        "la plataforma tiene que traer malla de colisión"
+    );
+
+    // Mario justo encima de ella. La losa está a y=26 en su cara superior.
+    r.mario.pos = Vec3f::new(0.0, 26.0, 0.0);
+
+    // Frame uno: se posa y se anota la plataforma.
+    r.step_simulation(rm64_core::ControllerState::default());
+    assert!(
+        !r.colision_dinamica.is_empty(),
+        "la colisión de la plataforma tenía que cargarse"
+    );
+    assert_eq!(
+        r.plataforma_de_mario,
+        Some(id),
+        "Mario tenía que quedar registrado sobre la plataforma"
+    );
+
+    // Ahora la plataforma se mueve. Nada la mueve sola: no hay ejecutor de comportamientos.
+    if let Some(obj) = r.objects.get_mut(id) {
+        obj.vel = Vec3f::new(20.0, 0.0, 0.0);
+        obj.pos.x += 20.0;
+    }
+
+    let antes = r.mario.pos.x;
+    r.step_simulation(rm64_core::ControllerState::default());
+
+    assert!(
+        (r.mario.pos.x - antes - 20.0).abs() < 0.01,
+        "Mario tenía que viajar las 20 unidades de la plataforma: {antes} → {}",
+        r.mario.pos.x
+    );
+}
+
 /// **El pool aguanta el área más poblada del juego.**
 ///
 /// Jolly Roger Bay declara 74 objetos en un área. Con `MAX_OBJECTS = 240` sobra, pero el margen

@@ -51,6 +51,11 @@ pub struct HostRunner {
     /// combinan con reglas que no son la unión de las dos listas. Ver
     /// `rm64_core::collision::dinamica`.
     pub colision_dinamica: rm64_core::collision::DynamicSurfaces,
+    /// Sobre qué plataforma está Mario, decidido **al final del frame anterior**.
+    ///
+    /// Es `gMarioPlatform`. El desfase de un frame es del original; ver
+    /// `rm64_core::objects::plataforma`.
+    pub plataforma_de_mario: Option<rm64_core::objects::ObjectId>,
     /// La pantalla de curso completado, cuando está en pantalla.
     ///
     /// La abre la escena de salida de Mario y la cierra el jugador al elegir. Mientras no
@@ -142,6 +147,7 @@ impl Default for HostRunner {
             objects: ObjectPool::new(),
             level_surfaces,
             colision_dinamica: rm64_core::collision::DynamicSurfaces::new(),
+            plataforma_de_mario: None,
             course_complete: None,
             save: SaveSession::new(),
             almacen: None,
@@ -386,6 +392,22 @@ impl HostRunner {
             .grid()
             .con_dinamica(&self.colision_dinamica);
 
+        // **Montarse en la plataforma: se arrastra con la de ANTES, se detecta la de DESPUÉS.**
+        //
+        // La referencia pone las dos mitades en los dos extremos de `update_objects`
+        // (`object_list_processor.c:654` y `:670`), con todo lo demás en medio. Ese desfase de
+        // un frame es del original: juntarlas «arreglaría» el retraso y cambiaría cómo se
+        // comporta cada plataforma del juego.
+        //
+        // Va después de cargar la colisión dinámica —la plataforma ya ha registrado su
+        // geometría— y antes de que Mario dé su paso.
+        rm64_core::objects::plataforma::arrastra_a_mario(
+            &self.objects,
+            self.plataforma_de_mario,
+            &mut self.mario.pos,
+            &mut self.mario.face_angle.0 .0,
+        );
+
         self.mario.update_inputs(&input, self.camera.yaw);
         self.mario.step(&grid);
         self.camera.update(self.mario.pos, self.mario.face_angle.0);
@@ -397,6 +419,17 @@ impl HostRunner {
         // Las puertas van aparte: no hacen daño ni se atacan, solo cambian a Mario de acción.
         self.objects
             .process_door_interactions(&mut self.mario, self.save.file());
+
+        // La plataforma del frame SIGUIENTE, con todo ya movido. Ver el comentario de arriba:
+        // la referencia lo hace aquí, al final, y no junto al arrastre.
+        self.plataforma_de_mario = rm64_core::objects::plataforma::plataforma_de_mario(
+            &self
+                .level_surfaces
+                .grid()
+                .con_dinamica(&self.colision_dinamica),
+            &self.colision_dinamica,
+            self.mario.pos,
+        );
 
         self.paso_pantalla_de_curso(&input);
 

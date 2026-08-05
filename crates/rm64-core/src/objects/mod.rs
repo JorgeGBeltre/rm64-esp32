@@ -14,6 +14,7 @@ pub mod door;
 pub mod door_interact;
 pub mod enemies;
 pub mod mechanisms;
+pub mod plataforma;
 pub mod random;
 pub mod step;
 
@@ -179,6 +180,31 @@ pub struct GameObject {
     pub forward_vel: f32,
     /// Rumbo de movimiento.
     pub move_yaw: i16,
+
+    /// Hacia dónde **mira** el objeto: `oFaceAnglePitch`, `Yaw`, `Roll`.
+    ///
+    /// # No es lo mismo que [`GameObject::move_yaw`], aunque casi siempre coincidan
+    ///
+    /// El rumbo de movimiento es hacia dónde va; el de cara, hacia dónde apunta. La referencia
+    /// los mantiene separados y los iguala explícitamente cuando toca
+    /// (`object_helpers.c:801-803`). Quien construye la matriz del objeto —y por tanto su
+    /// colisión y su desplazamiento— usa **el de cara**
+    /// (`obj_build_transform_from_pos_and_angle`, `O_FACE_ANGLE_INDEX`).
+    ///
+    /// Los tres componentes y no solo el yaw: una plataforma inclinada colisiona inclinada.
+    pub face_angle: rm64_math::Vec3s,
+
+    /// Cuánto gira por frame: `oAngleVelPitch`, `Yaw`, `Roll`.
+    ///
+    /// `cur_obj_rotate_face_angle_using_vel` la suma a [`GameObject::face_angle`]
+    /// (`object_helpers.c:1970`). Es cero para todo hoy —nada la escribe todavía, porque los
+    /// comportamientos que hacen girar una plataforma no tienen ejecutor— y por eso las
+    /// plataformas del juego se trasladan pero no rotan.
+    ///
+    /// Está aquí porque el desplazamiento por plataforma la necesita para deshacer y rehacer la
+    /// rotación, y con el campo puesto ese código se puede escribir y probar entero. Ver
+    /// [`plataforma::arrastre`].
+    pub angle_vel: rm64_math::Vec3s,
     /// Gravedad. **Su signo depende del motor** que use el comportamiento.
     pub gravity: f32,
     /// Rozamiento con el suelo.
@@ -279,6 +305,8 @@ impl Default for GameObject {
             active: false,
             forward_vel: 0.0,
             move_yaw: 0,
+            face_angle: rm64_math::Vec3s { x: 0, y: 0, z: 0 },
+            angle_vel: rm64_math::Vec3s { x: 0, y: 0, z: 0 },
             gravity: 0.0,
             friction: 0.0,
             home: Vec3f::ZERO,
@@ -350,6 +378,8 @@ impl Default for ObjectPool {
             active: false,
             forward_vel: 0.0,
             move_yaw: 0,
+            face_angle: rm64_math::Vec3s { x: 0, y: 0, z: 0 },
+            angle_vel: rm64_math::Vec3s { x: 0, y: 0, z: 0 },
             gravity: 0.0,
             friction: 0.0,
             home: Vec3f::ZERO,
@@ -559,6 +589,9 @@ impl ObjectPool {
 
         obj.model = model;
         obj.move_yaw = yaw;
+        // El nivel declara un solo ángulo —el `ry` del macro `OBJECT`— y la referencia lo pone
+        // en los dos rumbos. Ver `GameObject::face_angle`.
+        obj.face_angle.y = yaw;
         obj.home = pos;
         obj.bhv = bhv;
 
@@ -658,18 +691,11 @@ impl ObjectPool {
                 continue;
             }
 
-            // Los tres ángulos, no solo el rumbo: `obj_build_transform_from_pos_and_angle` toma
-            // pitch, yaw y roll. Aquí el pitch y el roll son cero porque `GameObject` todavía no
-            // los tiene —el nivel solo declara `ry`—, y la matriz se construye igual para que el
-            // día que existan no haya que tocar esto.
-            let m = crate::collision::DynamicSurfaces::transformacion(
-                obj.pos,
-                rm64_math::Vec3s {
-                    x: 0,
-                    y: obj.move_yaw,
-                    z: 0,
-                },
-            );
+            // **El de cara y no el de movimiento.** `obj_build_transform_from_pos_and_angle` usa
+            // `O_FACE_ANGLE_INDEX`, y son campos distintos: uno es hacia dónde va el objeto y
+            // otro hacia dónde apunta. Coinciden en casi todo lo que hay hoy, y en una
+            // plataforma que se traslada mientras gira no coinciden en nada.
+            let m = crate::collision::DynamicSurfaces::transformacion(obj.pos, obj.face_angle);
 
             tris += dinamica.cargar_malla(malla, &m, idx as u16);
         }
@@ -765,7 +791,35 @@ impl ObjectPool {
         self.objects[index] = obj;
     }
 
-    /// Devuelve un slice de los objetos activos para renderizado.
+    /// El objeto de un identificador, si el índice existe.
+    ///
+    /// **No comprueba `active`**: quien pregunta por un id que guardó en un frame anterior tiene
+    /// que poder distinguir «la ranura ya no está activa» de «el id no era válido». Es la
+    /// diferencia entre saber que la plataforma se descargó y creer que nunca hubo ninguna.
+    #[must_use]
+    pub fn get(&self, id: ObjectId) -> Option<&GameObject> {
+        self.objects.get(id.0 as usize)
+    }
+
+    /// El objeto de un identificador, para modificarlo.
+    ///
+    /// Mismo criterio que [`ObjectPool::get`]: no filtra por `active`.
+    #[must_use]
+    pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut GameObject> {
+        self.objects.get_mut(id.0 as usize)
+    }
+
+    /// Desactiva un objeto y libera su ranura.
+    pub fn despawn(&mut self, id: ObjectId) {
+        if let Some(obj) = self.objects.get_mut(id.0 as usize) {
+            if obj.active {
+                obj.active = false;
+                self.active_count -= 1;
+            }
+        }
+    }
+
+    /// Los objetos activos, para dibujarlos o para recorrerlos.
     pub fn active_objects(&self) -> impl Iterator<Item = &GameObject> {
         self.objects.iter().filter(|o| o.active)
     }

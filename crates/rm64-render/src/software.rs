@@ -959,6 +959,56 @@ mod tests {
         );
     }
 
+    /// **El renderizador no engorda sin que nadie se entere.**
+    ///
+    /// # Por qué esto es una prueba
+    ///
+    /// `bench_placa` imprime `sram_pico`, que es `size_of::<SoftwareRenderer>()`, y esa columna
+    /// pasó de 67 256 a 84 744 bytes entre dos mediciones **sin que nadie lo pidiera**. En el
+    /// mismo salto los ciclos por píxel subieron un 9,6 %, y no es casualidad: el bucle interior
+    /// lee `self.triangles[idx]` por triángulo y por tile, así que el tamaño del array de
+    /// triángulos es tamaño de conjunto de trabajo y el ESP32-S3 lo nota en la caché.
+    ///
+    /// Aquí queda fijado. Un campo nuevo en `SoftwareRenderer` —o un byte más en
+    /// `ScreenTriangle`, que se multiplica por 1 200— rompe esto antes de llegar a la placa.
+    ///
+    /// # Qué hacer si falla
+    ///
+    /// **No subir el número sin más.** Cada byte de `ScreenTriangle` son 1 200 en el
+    /// renderizador; cada byte de `TileBuffer` no, porque hay uno solo. Mirar cuál creció y si
+    /// hacía falta, y si hacía falta, medir en la placa antes de darlo por bueno.
+    #[test]
+    fn el_renderizador_no_engorda_a_escondidas() {
+        use core::mem::size_of;
+
+        // El desglose va en el mensaje del `assert` y no en un `println`: este crate es
+        // `no_std`, y de todas formas un número que solo se ve cuando la prueba falla es el
+        // número que hace falta.
+        let desglose = |total: usize| {
+            (
+                total,
+                size_of::<ScreenTriangle>(),
+                size_of::<TileBuffer>(),
+                size_of::<TileBinning>(),
+            )
+        };
+
+        // El que de verdad importa: se multiplica por 1 200 y lo lee el bucle interior.
+        assert!(
+            size_of::<ScreenTriangle>() <= 52,
+            "ScreenTriangle son {} bytes × {MAX_VISIBLE_TRIS}. Desglose {:?}",
+            size_of::<ScreenTriangle>(),
+            desglose(size_of::<SoftwareRenderer>())
+        );
+
+        assert!(
+            size_of::<SoftwareRenderer>() <= 88_000,
+            "el renderizador ocupa {} bytes. (total, ScreenTriangle, TileBuffer, TileBinning) = {:?}",
+            size_of::<SoftwareRenderer>(),
+            desglose(size_of::<SoftwareRenderer>())
+        );
+    }
+
     /// **Rasterizar un tile una vez cuesta la mitad que rasterizarlo dos.**
     ///
     /// # Qué caza
