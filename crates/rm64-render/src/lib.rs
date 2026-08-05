@@ -110,11 +110,29 @@ pub mod geometry {
 pub mod budget {
     /// Triángulos visibles tras culling.
     ///
-    /// Deriva del presupuesto de SRAM interna: 1200 × 40 B = 48 000 B (46,9 KiB).
+    /// Cuesta **52 bytes cada uno**: 40 de `ScreenTriangle` más 12 del `TriUv` paralelo. Cuarenta
+    /// y no cuarenta y ocho porque `ScreenTriangle` son tres `[f32; 3]` (36 B) más un `u16` y dos
+    /// de relleno; medido en el target con un `const assert`, no estimado.
     ///
-    /// Cuarenta y no cuarenta y ocho: `ScreenTriangle` son tres `[f32; 3]` (36 B) más un `u16`
-    /// y dos de relleno. El número está medido en el target, no estimado.
-    pub const MAX_VISIBLE_TRIS: usize = 1200;
+    /// # Por qué 1400 y no lo que la escena pide
+    ///
+    /// Lo que la escena pide no cabe, y no por poco. Medido con `medir-dibujo` sobre las 45 áreas
+    /// con la configuración de la placa: la peor —Hmc área 1— pide **9 651 triángulos**, que
+    /// serían 490 KiB. El ESP32-S3 tiene 512 KiB de SRAM interna en total y la `dram_seg` que
+    /// alimenta a `.data`/`.bss`/`.stack` son 341 760 bytes.
+    ///
+    /// El techo real lo pone el enlazador: `.stack` es lo que sobra de `dram_seg`
+    /// (`ld/sections/stack.x` hace `. = ORIGIN(RWDATA) + LENGTH(RWDATA)`), así que cada triángulo
+    /// que se añade se lo quita a la pila del núcleo 0. Con 1600 el enlace todavía pasa y deja la
+    /// pila en 9 324 bytes; con 1800 ya no enlaza. 1400 la deja en 19 724, que es margen de
+    /// verdad: el marco de pila más grande de todo el binario son 240 bytes.
+    ///
+    /// # Lo que de verdad sobra no es memoria, es geometría
+    ///
+    /// De los 5 831 triángulos que pide Bob área 1, **4 375 son Mario él solo** — el de la
+    /// referencia son unos 750. Hasta que eso se aclare, subir este número compra agujeros más
+    /// pequeños, no una imagen. El binario `medir-dibujo` mantiene el reparto a la vista.
+    pub const MAX_VISIBLE_TRIS: usize = 1400;
 
     /// Vértices transformados por frame: 4k × 16 B = 64 KB.
     pub const MAX_TRANSFORMED_VERTS: usize = 4096;

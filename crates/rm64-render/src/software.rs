@@ -1152,9 +1152,9 @@ mod tests {
             )
         };
 
-        // **El que de verdad importa.** Se multiplica por 1 200 y el bucle de rasterizado lo
-        // copia por triángulo y por tile: son 48 KiB de conjunto de trabajo caliente. A 52 bytes
-        // eran 62 KiB y la placa perdió un 9,6 %.
+        // **El que de verdad importa.** Se multiplica por `MAX_VISIBLE_TRIS` y el bucle de
+        // rasterizado lo copia por triángulo y por tile: es el conjunto de trabajo caliente. A 52
+        // bytes por triángulo la placa perdió un 9,6 %.
         assert!(
             size_of::<ScreenTriangle>() <= 40,
             "ScreenTriangle son {} bytes × {MAX_VISIBLE_TRIS}. Desglose {:?}",
@@ -1164,8 +1164,14 @@ mod tests {
 
         // El total incluye el array paralelo de UV, que ocupa lo mismo que ocupaban dentro del
         // triángulo. **Esto no baja la SRAM**: la saca del camino caliente, que es otra cosa.
+        //
+        // **El tope no es un número redondo: es lo que queda de `dram_seg`.** El renderizador vive
+        // en `.data`, y `.stack` es lo que sobra después de `.data` y `.bss`
+        // (`ld/sections/stack.x`). Con 1 400 triángulos son 95 152 bytes y la pila del núcleo 0
+        // queda en 19 724; con 1 800 el enlace ya falla. Si este límite sube, la pila baja — y
+        // desbordarla no da error, pisa lo de al lado.
         assert!(
-            size_of::<SoftwareRenderer>() <= 86_000,
+            size_of::<SoftwareRenderer>() <= 96_000,
             "el renderizador ocupa {} bytes. (total, ScreenTriangle, TileBuffer, TileBinning) = {:?}",
             size_of::<SoftwareRenderer>(),
             desglose(size_of::<SoftwareRenderer>())

@@ -67,6 +67,21 @@ static mut APP_CORE_STACK: Stack<APP_CORE_STACK_SIZE> = Stack::new();
 /// ella el número real salió a la primera: 1 152 bytes.
 const PATRON_PILA: u32 = 0xC0DE_BEEF;
 
+/// Cuánta pila del núcleo 0 se deja sin teñir por debajo del puntero actual.
+///
+/// El teñido corre desde la base de `.stack` hacia arriba y tiene que parar antes de llegar a lo
+/// que se está usando. Un kilobyte cubre de sobra el marco de `main` y el camino hasta él —el
+/// marco más grande de todo el binario son 240 bytes—, y lo que se pierde es solo precisión en la
+/// medida, no seguridad.
+const MARGEN_PILA_CORE0: usize = 1024;
+
+// Los extremos de `.stack`, que pone el script de enlazado de esp-hal. Son símbolos absolutos: lo
+// que vale es su DIRECCIÓN, nunca su contenido.
+unsafe extern "C" {
+    static _stack_end_cpu0: u8;
+    static _stack_start_cpu0: u8;
+}
+
 /// Transferencias de DMA al panel que fallaron, desde el arranque.
 ///
 /// Cualquier valor distinto de cero significa tiles que no llegaron a la pantalla.
@@ -85,6 +100,25 @@ static PILA_APP_USADA: AtomicU32 = AtomicU32::new(0);
 
 /// Renderizador global en BSS.
 static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
+
+/// La lista de órdenes de dibujo del frame, que el núcleo 0 escribe y el 1 consume.
+///
+/// # Por qué vive en `dram2_seg` y no en `.bss` como todo lo demás
+///
+/// No cabe. `dram_seg` son 341 760 bytes y ya está llena por construcción: `.rwdata_dummy` 5 728
+/// + `.data` 88 344 + `.bss` 217 552 dejan 30 128, y esos 30 128 **son la pila del núcleo 0** —
+/// `ld/sections/stack.x` hace `. = ORIGIN(RWDATA) + LENGTH(RWDATA)`, o sea que `.stack` es
+/// literalmente lo que sobra. Meter aquí 37 KB dejaría la pila en negativo y el enlace fallaría
+/// con «cannot move location counter backwards».
+///
+/// `dram2_seg` son otros 73 744 bytes que esp-hal expone y que este proyecto no usaba.
+///
+/// # La sección es NOLOAD: llega sin inicializar
+///
+/// Nadie pone esta memoria a cero al arrancar, así que hay que escribirla entera antes de leerla.
+/// De ahí el `MaybeUninit` y la escritura única en `main`, antes de que exista el segundo núcleo.
+#[unsafe(link_section = ".dram2_uninit")]
+static mut LISTA: core::mem::MaybeUninit<rm64_assets::DrawList> = core::mem::MaybeUninit::uninit();
 
 /// **El juego.** Mario, objetos, colisión, cámara y nivel.
 ///
@@ -232,6 +266,13 @@ static CORE1_PANEL: AtomicU32 = AtomicU32::new(0);
 /// un dato de presupuesto y sale por la UART, no un error del que recuperarse.
 static TRIS_PERDIDOS: AtomicU32 = AtomicU32::new(0);
 
+/// Cuántas órdenes de dibujo llevaba la lista del frame.
+///
+/// Se publica aparte de los triángulos porque los dos topes son distintos y fallan distinto:
+/// `DrawList::CAPACITY` corta piezas enteras —un objeto que desaparece— y `MAX_VISIBLE_TRIS`
+/// corta triángulos sueltos, que salen como agujeros.
+static ORDENES: AtomicU32 = AtomicU32::new(0);
+
 /// Mete en el renderizador la geometría de colisión del área y a Mario.
 ///
 /// # Se sigue dibujando la colisión aunque las mallas ya estén en la placa
@@ -244,12 +285,15 @@ static TRIS_PERDIDOS: AtomicU32 = AtomicU32::new(0);
 ///
 /// Lo que se dibuja mientras tanto es la colisión, que va compilada dentro del binario y no es lo
 /// mismo que el juego — ver `rm64_core::simulacion::color_de_superficie`.
-fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simulacion) {
+fn dibuja_el_mundo(
+    r: &mut SoftwareRenderer,
+    juego: &rm64_core::simulacion::Simulacion,
+    lista: &rm64_assets::DrawList,
+) {
     use rm64_math::Mat4;
 
     // La cámara del juego, no una órbita de bench.
-    let ojo = juego.camera.pos;
-    let vista = Mat4::look_at(ojo, juego.camera.focus, 0);
+    let vista = Mat4::look_at(juego.camera.pos, juego.camera.focus, 0);
     let proy = Mat4::perspective(
         45.0,
         rm64_render::geometry::WIDTH as f32 / rm64_render::geometry::HEIGHT as f32,
@@ -257,29 +301,20 @@ fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simu
         20_000.0,
         1.0,
     );
-    let vp = vista.mul(&proy);
 
+    // **`set_view_and_projection`, no `set_view_projection`.**
+    //
+    // El renderizador necesita la vista SUELTA para dos cosas que el producto ya hecho no permite
+    // deshacer: ordenar de delante hacia atrás —la clave del ordenado es la profundidad en
+    // cámara— y construir la matriz de billboard, que se hace *desde* la de cámara descartando su
+    // orientación. Pasando solo el producto, el orden de dibujo sale arbitrario y las monedas,
+    // que son cuadrados planos, aparecen de canto.
+    r.set_view_and_projection(vista, proy);
+
+    let t_dibujo = profiler::ccount();
     r.begin_frame();
-
-    // **Cuánto de la geometría es leer el blob y cuánto es transformar.**
-    //
-    // La fase cuesta 8 ms para 1 072 triángulos: **1 790 ciclos cada uno**, y transformar tres
-    // vértices por una matriz de 4×4 son unos pocos cientos. El resto está en otro sitio, y
-    // hasta saber en cuál cualquier optimización sería a ciegas.
-    //
-    // Los dos sospechosos son leer el blob —vive en flash, mapeada y con caché pequeña— y el
-    // coste por llamada de `draw_mesh`, que aquí se invoca **una vez por triángulo** en vez de
-    // una por malla. El cronómetro solo mide dentro del cierre, así que la diferencia con el
-    // total es lo que cuesta sacar los vértices de la flash.
-    let mut ciclos_dibujo = 0_u32;
-
-    juego.dibuja_colision(NIVEL, AREA, |v, color| {
-        let t = profiler::ccount();
-        r.draw_mesh(&vp, v, &[0, 1, 2], color);
-        ciclos_dibujo += profiler::cycles_since(t);
-    });
-
-    GEOM_DIBUJO.store(ciclos_dibujo, Ordering::Relaxed);
+    r.draw(lista);
+    GEOM_DIBUJO.store(profiler::cycles_since(t_dibujo), Ordering::Relaxed);
 
     // **Perdidos son los que la lista no admitió, no los que se descartaron.**
     //
@@ -288,44 +323,10 @@ fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simu
     // había tirado a propósito, que es trabajo ahorrado y no geometría perdida.
     //
     // Lo que de verdad es una pérdida lo cuenta el renderizador en `dropped`: triángulos que
-    // llegaron a `push_triangle` con la lista llena. Eso sí son agujeros.
+    // llegaron a `push_triangle` con la lista llena. Eso sí son agujeros, y **hoy son muchos**:
+    // medido en PC, Bob área 1 pide 5 831 triángulos contra los que caben. Ver `medir-dibujo`.
     TRIS_PERDIDOS.store(r.stats().dropped as u32, Ordering::Relaxed);
-
-    // Mario, como un cubo. No hay malla suya en la placa y un cubo dice la verdad: que está ahí
-    // y dónde. Dibujar un muñeco inventado sería peor.
-    dibuja_cubo(r, &vp, juego.mario.pos, 80.0, 0xFFE0);
-}
-
-/// Un cubo sólido, para marcar dónde está algo que no tiene malla.
-fn dibuja_cubo(
-    r: &mut SoftwareRenderer,
-    vp: &rm64_math::Mat4,
-    centro: rm64_math::Vec3f,
-    lado: f32,
-    color: u16,
-) {
-    let h = (lado / 2.0) as i16;
-    let v = |x: i16, y: i16, z: i16| rm64_assets::Vertex {
-        pos: [x, y, z],
-        ..rm64_assets::Vertex::default()
-    };
-    let verts = [
-        v(-h, -h, -h),
-        v(h, -h, -h),
-        v(h, h, -h),
-        v(-h, h, -h),
-        v(-h, -h, h),
-        v(h, -h, h),
-        v(h, h, h),
-        v(-h, h, h),
-    ];
-    // Las seis caras, dos triángulos cada una.
-    const IDX: [u16; 36] = [
-        0, 1, 2, 0, 2, 3, 5, 4, 7, 5, 7, 6, 4, 0, 3, 4, 3, 7, 1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6, 7,
-        4, 5, 1, 4, 1, 0,
-    ];
-    let modelo = rm64_math::Mat4::from_translation(centro.x, centro.y, centro.z);
-    r.draw_mesh(&modelo.mul(vp), &verts, &IDX, color);
+    ORDENES.store(lista.cmds().len() as u32, Ordering::Relaxed);
 }
 
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
@@ -358,7 +359,11 @@ fn app_core_main() {
                 // `FRAME_LISTO`, y esta lectura va después del `Acquire` sobre ese mismo dato.
                 if let Some(juego) = juego() {
                     let t_geom = profiler::ccount();
-                    dibuja_el_mundo(render_ref, juego);
+                    // SAFETY: préstamo compartido de la lista. El núcleo 0 la escribe entera
+                    // antes de publicar `FRAME_LISTO` con `Release`, y esta lectura va después
+                    // del `Acquire` sobre esa misma marca. Está inicializada desde `main`.
+                    let lista = unsafe { (*core::ptr::addr_of!(LISTA)).assume_init_ref() };
+                    dibuja_el_mundo(render_ref, juego, lista);
                     GEOM_TOTAL.store(profiler::cycles_since(t_geom), Ordering::Relaxed);
                 }
 
@@ -570,6 +575,24 @@ fn main() -> ! {
         }
     }
 
+    // La lista de dibujo vive en `.dram2_uninit`, que es NOLOAD: nadie la ha puesto a cero. Esta
+    // escritura es la que hace válido cualquier préstamo posterior, y por eso va antes de que
+    // exista el segundo núcleo.
+    //
+    // SAFETY: una sola vez, y el segundo núcleo todavía no existe.
+    unsafe {
+        (*core::ptr::addr_of_mut!(LISTA)).write(rm64_assets::DrawList::new());
+    }
+
+    // Y los recursos al renderizador, que es de donde `draw` saca las mallas.
+    //
+    // SAFETY: el segundo núcleo todavía no existe.
+    if let Some(a) = archivo {
+        unsafe {
+            (*core::ptr::addr_of_mut!(RENDER)).set_assets(a);
+        }
+    }
+
     // 3 ter. **El mundo.** Antes de arrancar el segundo núcleo, que solo lo lee.
     //
     // SAFETY: una sola vez, y el segundo núcleo todavía no existe.
@@ -596,6 +619,28 @@ fn main() -> ! {
     let _ = writeln!(uart0, "Poniendo en marcha tubería Dual-Core (Fase 2A)...");
 
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
+    // **Teñir también la pila del núcleo 0**, que es de donde hay que sacar la memoria si
+    // `MAX_VISIBLE_TRIS` tiene que subir: subirlo encoge `.stack`, porque el enlazador le da lo
+    // que sobra de `dram_seg` y nada más. Sin este número, subirlo es apostar el arranque.
+    //
+    // Se tiñe desde la base hacia arriba y se para **muy por debajo del puntero de pila actual**,
+    // porque lo que hay entre el SP y la cima es el marco de esta misma función y el camino que
+    // llevó hasta aquí: pisarlo sería volver de `main` a una dirección inventada.
+    //
+    // SAFETY: se escribe solo la parte de `.stack` que queda por debajo del SP menos un margen,
+    // que por construcción nadie está usando en este instante.
+    unsafe {
+        let sp: usize;
+        core::arch::asm!("mov {}, a1", out(reg) sp, options(nomem, nostack, preserves_flags));
+        let base = core::ptr::addr_of!(_stack_end_cpu0).cast::<u32>().cast_mut();
+        let tope = (sp - MARGEN_PILA_CORE0) & !3;
+        let mut p = base;
+        while (p as usize) < tope {
+            p.write_volatile(PATRON_PILA);
+            p = p.add(1);
+        }
+    }
+
     // **Teñir la pila antes de que nadie la use.** Ver `PATRON_PILA`.
     //
     // SAFETY: el segundo núcleo todavía no existe, así que esta memoria no la nombra nadie más.
@@ -652,6 +697,26 @@ fn main() -> ! {
             // publicar `FRAME_LISTO`; el `Release` de esa publicación la ordena.
             let j = unsafe { (*core::ptr::addr_of_mut!(JUEGO)).assume_init_mut() };
             j.paso(&input, &partida);
+
+            // **La lista de dibujo se construye aquí, en el núcleo 0, y no es por repartir carga.**
+            //
+            // Ya está medido que mover trabajo entre núcleos no acorta la pared: las dos fases son
+            // seriales a través de la barrera. El motivo es de memoria: construirla en el núcleo 1
+            // exigiría o una segunda lista —otros 37 KB que no existen— o leer `JUEGO` mientras el
+            // núcleo 0 lo escribe. Construyéndola aquí, dentro de la misma ventana en la que ya se
+            // toca `JUEGO`, el `Release` de `FRAME_LISTO` publica las dos cosas a la vez.
+            //
+            // SAFETY: misma ventana y mismo argumento que `JUEGO`. El núcleo 1 solo lee, y solo
+            // después del `Acquire`.
+            let lista = unsafe { (*core::ptr::addr_of_mut!(LISTA)).assume_init_mut() };
+            rm64_core::draw::FrameDrawListBuilder::build(
+                archivo.as_ref(),
+                NIVEL as u8,
+                AREA,
+                &j.mario,
+                &j.objects,
+                lista,
+            );
         }
 
         // **Publicar, y esperar a que el otro termine antes de volver a simular.**
@@ -767,13 +832,15 @@ fn main() -> ! {
                 let p = juego.mario.pos;
                 let _ = writeln!(
                     uart0,
-                    "  Mario: accion {:#06x} en ({}, {}, {}) | suelo {} | objetos {} | tris perdidos {}",
+                    "  Mario: accion {:#06x} en ({}, {}, {}) | suelo {} | objetos {} | ordenes {}/{} | tris perdidos {}",
                     juego.mario.action,
                     p.x as i32,
                     p.y as i32,
                     p.z as i32,
                     if juego.mario.floor.is_some() { "SI" } else { "NO" },
                     juego.objects.active_count(),
+                    ORDENES.load(Ordering::Relaxed),
+                    rm64_assets::DrawList::CAPACITY,
                     TRIS_PERDIDOS.load(Ordering::Relaxed),
                 );
                 // **El reparto que faltaba.** Con los dos costes en un solo número, el frame
@@ -798,18 +865,37 @@ fn main() -> ! {
                 let g_dibujo = GEOM_DIBUJO.load(Ordering::Relaxed);
                 let _ = writeln!(
                     uart0,
-                    "  Geometria: {} c ({} ms) = draw_mesh {} c ({}%) + leer blob {} c | {} c por triangulo ENVIADO",
+                    "  Geometria: {} c ({} ms), de los que draw() {} c | {} c por triangulo ENVIADO",
                     g_total,
                     g_total / 240_000,
                     g_dibujo,
-                    g_dibujo.saturating_mul(100).checked_div(g_total.max(1)).unwrap_or(0),
-                    g_total.saturating_sub(g_dibujo),
                     // **Enviados, no rasterizados.** Dividir por `raster_tris` —que ya ha pasado
                     // el descarte— reparte el coste entre menos triángulos de los que se
                     // trabajaron y da un número inflado: 3 273 en vez de 1 706.
                     g_total
                         .checked_div((raster_tris + culled_tris).max(1))
                         .unwrap_or(0),
+                );
+
+                // La pila del núcleo 0, medida igual que la del 1: cuántas palabras siguen
+                // teñidas, estén donde estén. Es el número que decide cuánto puede subir
+                // `MAX_VISIBLE_TRIS`, porque lo que ese array crece sale justamente de aquí.
+                //
+                // SAFETY: solo se lee, y solo la parte que se tiñó al arrancar.
+                let (usada0, total0) = unsafe {
+                    let base = core::ptr::addr_of!(_stack_end_cpu0).cast::<u32>();
+                    let cima = core::ptr::addr_of!(_stack_start_cpu0) as usize;
+                    let total = cima - base as usize;
+                    let tenidas = (0..total / 4)
+                        .filter(|&i| base.add(i).read_volatile() == PATRON_PILA)
+                        .count();
+                    (total - tenidas * 4, total)
+                };
+                let _ = writeln!(
+                    uart0,
+                    "  Pila Core 0: {usada0} B de {total0} usados ({}%) | libres {}",
+                    usada0 * 100 / total0.max(1),
+                    total0.saturating_sub(usada0)
                 );
 
                 let usada = PILA_APP_USADA.load(Ordering::Relaxed);
