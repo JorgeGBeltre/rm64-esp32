@@ -335,10 +335,23 @@ fn parsear_script(cuerpo: &str, flags: &BTreeMap<String, u32>) -> Script {
 
         let Some(par) = t.find('(') else { continue };
         let cmd = &t[..par];
+        // **`limpiar_campo` y no `trim`.**
+        //
+        // Los scripts anotan cada argumento con su nombre entre comentarios:
+        // `SET_OBJ_PHYSICS(/*Wall hitbox radius*/ 30, /*Gravity*/ -400, ...)`. Partiendo por
+        // comas y recortando espacios, el primer argumento es `/*Wall hitbox radius*/ 30` y
+        // `parse_num` no lo entiende: devuelve cero.
+        //
+        // El efecto era una tabla entera de ceros que **parecía llena** —`physics: Some((0.0,
+        // 0.0, 0.0, 0.0, 0.0))` no es `None`, así que quien preguntara «¿trae física?» recibía
+        // que sí— y que no rompía nada porque hasta ahora no la leía nadie.
+        //
+        // La función ya estaba en este fichero, escrita para los scripts de nivel. Solo faltaba
+        // usarla aquí.
         let args: Vec<&str> = t[par + 1..]
             .trim_end_matches([',', ')', ' '])
             .split(',')
-            .map(str::trim)
+            .map(limpiar_campo)
             .collect();
 
         match cmd {
@@ -391,13 +404,26 @@ fn parsear_script(cuerpo: &str, flags: &BTreeMap<String, u32>) -> Script {
                 s.downwards_offset = parse_num(args.get(2).copied().unwrap_or(""));
             }
             "SET_OBJ_PHYSICS" => {
+                // **Los cinco van en centésimas y el radio de pared no.**
+                //
+                // `bhv_cmd_set_obj_physics` (`engine/behavior_script.c:788`) asigna el radio
+                // tal cual y divide los otros cinco entre 100. El script escribe
+                // `/*Gravity*/ -400` y el objeto recibe −4,0.
+                //
+                // Guardarlos crudos daba una tabla que parecía bien —los números están, son los
+                // de la referencia— y una gravedad cien veces mayor en cuanto alguien la usara.
+                // Es la misma conversión que ya hace `SCALE` unas líneas más abajo.
+                const CENTESIMAS: f32 = 100.0;
+                let centesimas =
+                    |i: usize| parse_num(args.get(i).copied().unwrap_or("")) / CENTESIMAS;
+
                 s.wall_radius = parse_num(args.first().copied().unwrap_or(""));
                 s.physics = Some((
-                    parse_num(args.get(1).copied().unwrap_or("")),
-                    parse_num(args.get(2).copied().unwrap_or("")),
-                    parse_num(args.get(3).copied().unwrap_or("")),
-                    parse_num(args.get(4).copied().unwrap_or("")),
-                    parse_num(args.get(5).copied().unwrap_or("")),
+                    centesimas(1),
+                    centesimas(2),
+                    centesimas(3),
+                    centesimas(4),
+                    centesimas(5),
                 ));
             }
             "SCALE" => {

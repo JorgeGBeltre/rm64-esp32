@@ -188,6 +188,21 @@ pub struct GameObject {
     ///
     /// Cero es `MODEL_NONE`: un objeto que no se dibuja.
     pub model: u8,
+
+    /// Su comportamiento de la referencia, como índice de `behaviors::BEHAVIORS`.
+    ///
+    /// # Es un índice y no una copia de los campos
+    ///
+    /// El comportamiento compilado trae caja, física, escala, billboard y tipo de interacción.
+    /// Copiar esos cinco al objeto sería duplicar en 240 ranuras un dato que es el mismo para
+    /// los doscientos Goombas de una partida, y que además es `'static`.
+    ///
+    /// Guardando el índice, [`GameObject::comportamiento`] lo resuelve cuando hace falta y el
+    /// objeto crece dos bytes en vez de veinte. Lo que sí se copia al aparecer es la física,
+    /// porque el paso la **modifica** y no puede leerla de una tabla constante.
+    ///
+    /// [`rm64_assets::Spawn::SIN_COMPORTAMIENTO`] cuando no se sabe.
+    pub bhv: u16,
 }
 
 /// Estado que solo tiene sentido para un comportamiento concreto.
@@ -253,7 +268,34 @@ impl Default for GameObject {
             state: ObjectState::None,
             behavior_param: 0,
             model: 0,
+            bhv: rm64_assets::Spawn::SIN_COMPORTAMIENTO,
         }
+    }
+}
+
+impl GameObject {
+    /// El comportamiento compilado de este objeto, si el nivel dijo cuál era.
+    #[must_use]
+    pub fn comportamiento(&self) -> Option<&'static rm64_assets::behaviors::CompiledBehavior> {
+        rm64_assets::behaviors::BEHAVIORS
+            .get(self.bhv as usize)
+            .map(|(_, b)| b)
+    }
+
+    /// Si este objeto se dibuja siempre de cara a la cámara.
+    ///
+    /// # Por qué no basta con [`BehaviorType::es_billboard`]
+    ///
+    /// Esa responde para los siete comportamientos que el motor simula, y el mundo tiene 233.
+    /// La bandera de verdad la declara cada script y ya está compilada, así que cuando el objeto
+    /// sabe cuál es el suyo se le pregunta a él.
+    ///
+    /// El respaldo importa igual: los objetos que crea el motor —los que salen de la cola
+    /// diferida, por ejemplo— no vienen de la tabla de niveles y no tienen índice.
+    #[must_use]
+    pub fn es_billboard(&self) -> bool {
+        self.comportamiento()
+            .map_or_else(|| self.behavior.es_billboard(), |b| b.billboard)
     }
 }
 
@@ -286,6 +328,7 @@ impl Default for ObjectPool {
             state: ObjectState::None,
             behavior_param: 0,
             model: 0,
+            bhv: rm64_assets::Spawn::SIN_COMPORTAMIENTO,
         };
         Self {
             objects: [EMPTY_OBJ; MAX_OBJECTS],
@@ -465,19 +508,47 @@ impl ObjectPool {
     /// [`BehaviorType::modelo_por_defecto`] adivina a partir de siete comportamientos. El nivel
     /// **sabe** cuál es —el macro `OBJECT` lleva modelo y comportamiento emparejados— así que
     /// cuando esa información existe se usa, en vez de tirar el dato bueno y volver a adivinar.
+    /// # Y por qué el comportamiento compilado entra por índice
+    ///
+    /// [`BehaviorType`] tiene siete variantes y el mundo usa 233 comportamientos distintos:
+    /// 801 de los 873 objetos del juego caen en «estático» y ahí se quedan sin gravedad, sin
+    /// rozamiento y con el billboard adivinado. El script de cada uno **sí** está compilado —con
+    /// su física, su caja y su escala—, así que lo que faltaba era decir cuál es el suyo.
+    ///
+    /// `bhv` es esa respuesta: el índice de `behaviors::BEHAVIORS`, que el blob resuelve por
+    /// nombre contra esa misma tabla. [`rm64_assets::Spawn::SIN_COMPORTAMIENTO`] para los que no
+    /// lo tienen, y entonces esto se comporta como antes.
     pub fn spawn_del_nivel(
         &mut self,
         pos: Vec3f,
         behavior: BehaviorType,
         model: u8,
         yaw: i16,
+        bhv: u16,
     ) -> Option<ObjectId> {
         let id = self.spawn(pos, behavior)?;
-        if let Some(obj) = self.objects.get_mut(id.0 as usize) {
-            obj.model = model;
-            obj.move_yaw = yaw;
-            obj.home = pos;
+        let obj = self.objects.get_mut(id.0 as usize)?;
+
+        obj.model = model;
+        obj.move_yaw = yaw;
+        obj.home = pos;
+        obj.bhv = bhv;
+
+        // La física se COPIA, al revés que el resto del comportamiento: el paso la modifica
+        // —un objeto que toca el suelo pierde velocidad— y no se puede escribir en una tabla
+        // `'static`. Los cinco valores son `(gravedad, rebote, resistencia, rozamiento,
+        // flotabilidad)`; el paso de hoy usa los dos que sabe usar.
+        //
+        // El signo de la gravedad **no se toca**: viene como lo escribe la referencia, y allí
+        // depende del motor que use el comportamiento — el paso simple la suma y el completo la
+        // resta (ver `step.rs`). Normalizarlo aquí rompería la mitad de los objetos.
+        if let Some((gravedad, _rebote, _resistencia, rozamiento, _flotabilidad)) =
+            obj.comportamiento().and_then(|b| b.physics)
+        {
+            obj.gravity = gravedad;
+            obj.friction = rozamiento;
         }
+
         Some(id)
     }
 

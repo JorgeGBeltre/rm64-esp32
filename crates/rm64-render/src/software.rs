@@ -548,8 +548,30 @@ impl SoftwareRenderer {
     }
 
     /// Rasteriza un tile individual de 80×40 píxeles.
+    ///
+    /// **Rasteriza**, no devuelve lo ya rasterizado. Si además hacen falta las cuentas de ese
+    /// tile, la pareja correcta es [`SoftwareRenderer::render_tile_contado`] seguida de
+    /// [`SoftwareRenderer::tile_buffer`] — llamar a las dos funciones de rasterizado hace el
+    /// trabajo dos veces. Ver la nota de `tile_buffer`.
     pub fn render_tile(&mut self, tile_idx: usize) -> &TileBuffer {
         let _ = self.render_tile_contado(tile_idx);
+        &self.tile_buffer
+    }
+
+    /// El tile que se rasterizó por última vez, **sin volver a rasterizarlo**.
+    ///
+    /// # Por qué existe
+    ///
+    /// El binario de la placa necesita las dos cosas: las cuentas del tile, para la telemetría
+    /// del peor caso de §3.4, y sus píxeles, para volcarlos al panel. Sin este accesor la única
+    /// forma de tenerlas era llamar a `render_tile_contado` y a `render_tile`, y eso rasterizaba
+    /// **cada tile dos veces por frame** — que es exactamente lo que hacía, sobre el 98,9 % del
+    /// coste del frame, hasta que se midió.
+    ///
+    /// El fallo no se veía en las cuentas porque también se duplicaban: ciclos y píxeles subían
+    /// juntos y la razón entre ambos apenas se movía.
+    #[must_use]
+    pub const fn tile_buffer(&self) -> &TileBuffer {
         &self.tile_buffer
     }
 
@@ -935,6 +957,53 @@ mod tests {
             tile.color.iter().all(|&c| c == 0xF800),
             "el cercano debería tapar el tile entero"
         );
+    }
+
+    /// **Rasterizar un tile una vez cuesta la mitad que rasterizarlo dos.**
+    ///
+    /// # Qué caza
+    ///
+    /// El binario de la placa llamaba a `render_tile_contado` **y** a `render_tile`, sin saber
+    /// que la segunda delega en la primera. Cada tile se rasterizaba dos veces por frame, y el
+    /// rasterizado es el 98,9 % del coste del frame.
+    ///
+    /// No se veía en la telemetría porque las cuentas también se duplicaban: los ciclos y los
+    /// píxeles subían a la vez y los ciclos por píxel apenas se movían. La única forma de verlo
+    /// era mirar el código, o esto.
+    ///
+    /// La prueba fija que **`tile_buffer()` no rasteriza**, que es la propiedad que hace segura
+    /// la pareja correcta.
+    #[test]
+    fn leer_el_tile_no_lo_vuelve_a_rasterizar() {
+        let (verts, indices) = cuadrado(3000);
+
+        let mut r = SoftwareRenderer::new();
+        r.begin_frame();
+        r.draw_mesh(&mvp(), &verts, &indices, 0xF800);
+        // Sin `end_frame()` a propósito: ese rasteriza los doce tiles, y aquí se cuenta uno.
+
+        let cuentas = r.render_tile_contado(4);
+        let cubiertos_de_uno = r.stats().pixels_covered;
+        assert!(cuentas.covered > 0, "el tile central tenía que cubrirse");
+        assert_eq!(cubiertos_de_uno, cuentas.covered);
+
+        // Leer el búfer cuantas veces se quiera no añade trabajo…
+        let color = r.tile_buffer().color;
+        assert_eq!(color, r.tile_buffer().color);
+        assert_eq!(
+            r.stats().pixels_covered,
+            cubiertos_de_uno,
+            "tile_buffer() no debe rasterizar"
+        );
+
+        // …mientras que volver a llamar al rasterizador sí, y por eso no se hacen las dos cosas.
+        r.render_tile_contado(4);
+        assert_eq!(
+            r.stats().pixels_covered,
+            cubiertos_de_uno * 2,
+            "rasterizar dos veces cuesta el doble: es el fallo que había en la placa"
+        );
+        assert_eq!(color, r.tile_buffer().color, "y da exactamente lo mismo");
     }
 
     /// **La lista llena descarta y lo dice, en vez de crecer o reventar.**

@@ -91,9 +91,12 @@ fn app_core_main() {
 
                 for tile_idx in 0..12 {
                     let tile_t0 = profiler::ccount();
+                    // UNA sola rasterización. `render_tile` también rasteriza —delega en
+                    // `render_tile_contado`—, así que llamar a las dos hacía el trabajo dos
+                    // veces sobre el 98,9 % del coste del frame. `tile_buffer()` devuelve lo ya
+                    // pintado sin repetirlo.
                     render_ref.render_tile_contado(tile_idx);
-                    let tile_buf = render_ref.render_tile(tile_idx);
-                    lcd.draw_tile_2x(tile_idx, &tile_buf.color);
+                    lcd.draw_tile_2x(tile_idx, &render_ref.tile_buffer().color);
                     let tile_c = profiler::cycles_since(tile_t0);
                     if tile_c > worst_c {
                         worst_c = tile_c;

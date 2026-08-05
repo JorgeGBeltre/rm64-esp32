@@ -287,6 +287,7 @@ impl HostRunner {
                     rm64_core::objects::BehaviorType::from_u8(s.behavior),
                     s.model,
                     s.yaw,
+                    s.bhv,
                 )
                 .is_some()
             {
@@ -295,6 +296,19 @@ impl HostRunner {
         }
 
         n
+    }
+
+    /// Cuántos objetos **declara** el nivel para el área activa, hayan entrado o no.
+    ///
+    /// Comparado con lo que devuelve [`HostRunner::poblar_area`], la diferencia es lo que el
+    /// pool no pudo aceptar. Sin este número, un área que se pasa de `MAX_OBJECTS` se ve igual
+    /// que una que cabe: los dos casos dan un mundo poblado y solo uno está completo.
+    #[must_use]
+    pub fn spawns_declarados(&self) -> usize {
+        self.assets.as_ref().map_or(0, |a| {
+            a.spawns_de(self.level.level as u8, self.level.area_index)
+                .count()
+        })
     }
 
     /// Cuántas mallas trae el blob cargado, si hay alguno.

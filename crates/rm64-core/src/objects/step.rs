@@ -297,8 +297,10 @@ pub fn step_transpiled_behavior(
         }
     }
 
-    // Orientar hacia Mario si es una moneda o estrella billboard
-    if obj.behavior.es_billboard() {
+    // Orientar hacia la cámara si el script del objeto lo declara billboard. Se pregunta al
+    // objeto y no a su `BehaviorType`: la bandera está compilada para los 233 comportamientos
+    // del mundo, no solo para los siete que el motor simula.
+    if obj.es_billboard() {
         let dx = mario_pos.x - obj.pos.x;
         let dz = mario_pos.z - obj.pos.z;
         obj.move_yaw = atan2s(dz, dx);

@@ -323,8 +323,48 @@ pub struct Spawn {
     pub param: u8,
     /// En qué actos aparece. Cero es «en todos».
     pub acts: u8,
-    /// Relleno explícito.
-    pub _pad: u16,
+    /// Índice en [`behaviors::BEHAVIORS`], o [`Spawn::SIN_COMPORTAMIENTO`].
+    ///
+    /// # Es la única vía entre los 873 objetos y los 533 comportamientos
+    ///
+    /// [`Spawn::behavior`] son siete valores: casi todo cae en «estático». Los scripts de
+    /// comportamiento, en cambio, están compilados enteros —caja, física, escala, billboard,
+    /// tipo de interacción— y **no había forma de llegar de un objeto al suyo**, porque el
+    /// extractor resolvía `bhvSeesawPlatform` a un número de siete valores y tiraba el nombre.
+    ///
+    /// Este índice lo conserva. Y se resuelve **contra la misma tabla estática que lee el
+    /// motor**, no contra una copia: `asset-extract` depende de este crate, así que busca en
+    /// `BEHAVIORS` el nombre que acaba de leer y guarda la posición que encontró. Dos
+    /// generadores distintos sobre la misma referencia habrían podido ordenar distinto y dar
+    /// índices que apuntan a otro comportamiento — sin fallar, que es lo peor.
+    ///
+    /// Aun así se comprueba al leerlo: ver [`Spawn::comportamiento`].
+    pub bhv: u16,
+}
+
+impl Spawn {
+    /// Valor de [`Spawn::bhv`] cuando el nombre no estaba en la tabla.
+    ///
+    /// No es un error: los scripts que el compilador salta —y los objetos cuyo comportamiento
+    /// vive fuera de `behavior_data.c`— llegan así y entran como estáticos.
+    pub const SIN_COMPORTAMIENTO: u16 = u16::MAX;
+
+    /// El comportamiento compilado de este objeto, si lo tiene.
+    ///
+    /// Devuelve `None` también cuando el índice se sale de la tabla, que es lo que pasaría si el
+    /// blob se generó contra una referencia distinta de la que compiló el motor. Un índice fuera
+    /// de rango es un blob viejo, no un objeto sin comportamiento; pero tratarlo como estático
+    /// degrada en vez de reventar, y el recuento sale en `asset-extract`.
+    #[must_use]
+    pub fn comportamiento(&self) -> Option<&'static behaviors::CompiledBehavior> {
+        behaviors::BEHAVIORS.get(self.bhv as usize).map(|(_, b)| b)
+    }
+
+    /// El nombre del comportamiento en la referencia, si el índice resuelve.
+    #[must_use]
+    pub fn nombre_comportamiento(&self) -> Option<&'static str> {
+        behaviors::BEHAVIORS.get(self.bhv as usize).map(|(n, _)| *n)
+    }
 }
 
 impl MeshHeader {
