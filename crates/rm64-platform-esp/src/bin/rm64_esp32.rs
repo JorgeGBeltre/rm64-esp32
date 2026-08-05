@@ -23,8 +23,21 @@ use rm64_render::{Renderer, SoftwareRenderer, RENDERIZADOR_INICIAL};
 // Descriptor de aplicación de ESP-IDF.
 esp_bootloader_esp_idf::esp_app_desc!();
 
-/// Tamaño del stack estático para el Core 1 (8 KB).
-const APP_CORE_STACK_SIZE: usize = 8192;
+/// Tamaño de la pila del Core 1.
+///
+/// # Estaba al 99 %, y lo dijo la marca de agua el primer día que existió
+///
+/// Eran 8 KiB, elegidos cuando el núcleo 1 solo rasterizaba. Con la geometría del mundo dentro
+/// —mil sesenta triángulos por `draw_mesh`, más el rasterizado— la primera medición dio **8 132
+/// de 8 192 usados**. Sesenta bytes de margen.
+///
+/// Desbordarla no habría dado ningún error: habría pisado lo que hubiera al lado, y el síntoma
+/// —imagen corrupta, reinicio raro— no apunta aquí. Se subió a 32 KiB para tener sitio y **volver
+/// a medir**: el número que importa no es este, es el que reporte la marca de agua con holgura de
+/// sobra.
+///
+/// Lo que se le quita a la pila del núcleo 0, que tenía 56 100 y usa mucho menos.
+const APP_CORE_STACK_SIZE: usize = 32768;
 
 /// Pila estática para el Core 1 (AppCpu).
 static mut APP_CORE_STACK: Stack<APP_CORE_STACK_SIZE> = Stack::new();
@@ -172,6 +185,10 @@ static CORE1_FRUSTUM_TRIS: core::sync::atomic::AtomicU32 = core::sync::atomic::A
 static CORE1_WORST_TILE_CYCLES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 static CORE1_WORST_TILE_IDX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Ciclos de rasterizado puro del ultimo frame, SIN el volcado al panel.
+static CORE1_SOLO_RASTER: AtomicU32 = AtomicU32::new(0);
+/// Ciclos que cuesta volcar los doce tiles al panel.
+static CORE1_PANEL: AtomicU32 = AtomicU32::new(0);
 
 /// Cuántos triángulos del área no cupieron en la lista del renderizador.
 ///
@@ -204,12 +221,19 @@ fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simu
 
     r.begin_frame();
 
-    let antes = r.triangle_count();
-    let enviados = juego.dibuja_colision(NIVEL, AREA, |v, color| {
+    juego.dibuja_colision(NIVEL, AREA, |v, color| {
         r.draw_mesh(&vp, v, &[0, 1, 2], color);
     });
-    let entraron = r.triangle_count() - antes;
-    TRIS_PERDIDOS.store((enviados - entraron.min(enviados)) as u32, Ordering::Relaxed);
+
+    // **Perdidos son los que la lista no admitió, no los que se descartaron.**
+    //
+    // Esto contaba `enviados − entraron`, y dio 507 sobre 1 060: parecía que la mitad del mundo
+    // no cabía. No era eso. La resta incluía los 503 triángulos que el descarte de caras traseras
+    // había tirado a propósito, que es trabajo ahorrado y no geometría perdida.
+    //
+    // Lo que de verdad es una pérdida lo cuenta el renderizador en `dropped`: triángulos que
+    // llegaron a `push_triangle` con la lista llena. Eso sí son agujeros.
+    TRIS_PERDIDOS.store(r.stats().dropped as u32, Ordering::Relaxed);
 
     // Mario, como un cubo. No hay malla suya en la placa y un cubo dice la verdad: que está ahí
     // y dónde. Dibujar un muñeco inventado sería peor.
@@ -271,6 +295,19 @@ fn app_core_main() {
                 let mut worst_c = 0u32;
                 let mut worst_idx = 0u8;
 
+                // **El rasterizado y el volcado al panel se miden POR SEPARADO.**
+                //
+                // Iban juntos dentro del mismo cronómetro, y eso escondió lo importante: el
+                // frame salía a 50 M ciclos y parecía que rasterizar costaba 8 528 ciclos por
+                // píxel, ochenta veces peor que los 102 que mide `bench_placa` sobre la misma
+                // máquina. No era el rasterizador.
+                //
+                // `draw_tile_2x` mueve 12 800 píxeles por tile a GPIO golpeado a mano. Doce
+                // tiles son 153 600 píxeles, y cada uno son varias escrituras de registro. Con
+                // los dos costes sumados en un solo número no había forma de verlo.
+                let mut ciclos_raster = 0u32;
+                let mut ciclos_panel = 0u32;
+
                 for tile_idx in 0..12 {
                     let tile_t0 = profiler::ccount();
                     // UNA sola rasterización. `render_tile` también rasteriza —delega en
@@ -278,7 +315,12 @@ fn app_core_main() {
                     // veces sobre el 98,9 % del coste del frame. `tile_buffer()` devuelve lo ya
                     // pintado sin repetirlo.
                     render_ref.render_tile_contado(tile_idx);
+                    let t_panel = profiler::ccount();
+                    ciclos_raster += profiler::cycles_since(tile_t0);
+
                     lcd.draw_tile_2x(tile_idx, &render_ref.tile_buffer().color);
+                    ciclos_panel += profiler::cycles_since(t_panel);
+
                     let tile_c = profiler::cycles_since(tile_t0);
                     if tile_c > worst_c {
                         worst_c = tile_c;
@@ -296,6 +338,8 @@ fn app_core_main() {
                 CORE1_CULLED_TRIS.store(stats.culled_backface as u32, Ordering::Relaxed);
                 CORE1_FRUSTUM_TRIS.store(stats.culled_frustum as u32, Ordering::Relaxed);
                 CORE1_WORST_TILE_CYCLES.store(worst_c, Ordering::Relaxed);
+                CORE1_SOLO_RASTER.store(ciclos_raster, Ordering::Relaxed);
+                CORE1_PANEL.store(ciclos_panel, Ordering::Relaxed);
                 CORE1_WORST_TILE_IDX.store(worst_idx, Ordering::Relaxed);
             }
 
@@ -509,7 +553,15 @@ fn main() -> ! {
 
         frame_count = frame_count.wrapping_add(1);
         #[allow(clippy::manual_is_multiple_of)]
-        if frame_count % 300 == 0 {
+        // **Cada 30 frames, y el primero enseguida.**
+        //
+        // Eran 300, un número elegido cuando un frame costaba milisegundos. Con el juego dentro
+        // el frame va a unos 200 ms, así que la primera línea tardaba **más de un minuto** en
+        // salir — y un minuto de silencio en una UART es indistinguible de un cuelgue. Se
+        // reflashea, se vuelve a esperar, y se acaba depurando un problema que no existe.
+        //
+        // El primer frame sale solo para decir «estoy vivo»; después, cada treinta.
+        if frame_count == 1 || frame_count % 30 == 0 {
             let _mario_c = profiler::get_subsystem_cycles(profiler::Subsystem::Mario);
             let _objects_c = profiler::get_subsystem_cycles(profiler::Subsystem::Objects);
 
@@ -526,7 +578,7 @@ fn main() -> ! {
 
             let _ = writeln!(
                 uart0,
-                "[FRAME {}] Core 0: {} c | Core 1: {} c | Worst Tile #{}: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta: {} c",
+                "[FRAME {}] Core 0: {} c | Core 1: {} c | Worst Tile #{}: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta: {} c\r\n  FRAME: {} ms ({} FPS)",
                 frame_count,
                 elapsed,
                 raster_c,
@@ -538,7 +590,15 @@ fn main() -> ! {
                 frustum_tris,
                 covered_px,
                 written_px,
-                profiler::cycles_since(last_ccount)
+                profiler::cycles_since(last_ccount),
+                // **Los milisegundos, calculados aquí y no a mano.**
+                //
+                // `elapsed` es un frame entero del núcleo 0 —incluye la espera en la barrera—,
+                // así que es el tiempo de pared de verdad. Dividirlo a ojo por 240 000 es como
+                // se llega a confundir un `Delta` que ha dado tres vueltas al contador de 32
+                // bits con un frame rápido, que es justo lo que pasó.
+                elapsed / 240_000,
+                240_000_000_u32.checked_div(elapsed.max(1)).unwrap_or(0),
             );
 
             // **Dónde está Mario y qué está haciendo.**
@@ -580,6 +640,23 @@ fn main() -> ! {
                     juego.objects.active_count(),
                     TRIS_PERDIDOS.load(Ordering::Relaxed),
                 );
+                // **El reparto que faltaba.** Con los dos costes en un solo número, el frame
+                // parecía un problema de rasterizado y no lo es.
+                let solo_raster = CORE1_SOLO_RASTER.load(Ordering::Relaxed);
+                let panel = CORE1_PANEL.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    uart0,
+                    "  Reparto: raster {} c ({} ms) | panel {} c ({} ms) | panel = {}% del frame",
+                    solo_raster,
+                    solo_raster / 240_000,
+                    panel,
+                    panel / 240_000,
+                    panel
+                        .saturating_mul(100)
+                        .checked_div(solo_raster.saturating_add(panel))
+                        .unwrap_or(0),
+                );
+
                 let usada = PILA_APP_USADA.load(Ordering::Relaxed);
                 let _ = writeln!(
                     uart0,
