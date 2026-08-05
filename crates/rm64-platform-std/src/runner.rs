@@ -44,6 +44,13 @@ pub struct HostRunner {
     /// Es la geometría **de un área cada vez**: cargar otra descarta esta. Arranca con un
     /// suelo de prueba porque todavía no hay nada que decida por qué nivel se empieza.
     pub level_surfaces: LevelSurfaces,
+    /// La colisión que aportan los objetos, rehecha cada frame.
+    ///
+    /// Va **aparte** de `level_surfaces` porque tiene otro ciclo de vida —la del nivel se carga
+    /// al entrar en el área y esta cambia treinta veces por segundo— y porque las consultas las
+    /// combinan con reglas que no son la unión de las dos listas. Ver
+    /// `rm64_core::collision::dinamica`.
+    pub colision_dinamica: rm64_core::collision::DynamicSurfaces,
     /// La pantalla de curso completado, cuando está en pantalla.
     ///
     /// La abre la escena de salida de Mario y la cierra el jugador al elegir. Mientras no
@@ -134,6 +141,7 @@ impl Default for HostRunner {
             camera: Camera::new(),
             objects: ObjectPool::new(),
             level_surfaces,
+            colision_dinamica: rm64_core::collision::DynamicSurfaces::new(),
             course_complete: None,
             save: SaveSession::new(),
             almacen: None,
@@ -361,7 +369,22 @@ impl HostRunner {
         self.level
             .serve_warp(&mut self.mario, &mut self.level_surfaces);
 
-        let grid = self.level_surfaces.grid();
+        // **La colisión de los objetos, antes de mover a nadie.**
+        //
+        // La referencia limpia la partición dinámica y la vuelve a llenar al principio de
+        // `update_objects`, antes de que ningún comportamiento corra
+        // (`object_list_processor.c:635`). Cargarla después dejaría a Mario y a los objetos
+        // consultando las plataformas donde estaban el frame anterior.
+        //
+        // Se usa la posición de Mario del frame anterior, que es la que tiene la referencia en
+        // ese punto: `oDistanceToMario` se calculó con ella.
+        self.objects
+            .cargar_colisiones(&mut self.colision_dinamica, self.mario.pos);
+
+        let grid = self
+            .level_surfaces
+            .grid()
+            .con_dinamica(&self.colision_dinamica);
 
         self.mario.update_inputs(&input, self.camera.yaw);
         self.mario.step(&grid);

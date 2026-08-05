@@ -27,7 +27,7 @@
 //! alternativa —extraerlo de la ROM del usuario— sirve para los dos casos. Se sigue el
 //! precedente existente para no abrir un segundo criterio, y queda anotado.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -45,7 +45,7 @@ fn main() {
         // devuelva `None`, y quien la consulte lo notará por ahí y no por un valor
         // inventado.
         emitir(&BTreeMap::new());
-        emitir_comportamientos(&BTreeMap::new(), 0);
+        emitir_comportamientos(&BTreeMap::new(), 0, &[]);
         emitir_colisiones(&[]);
         emitir_avisos(&[], &[], &[]);
         return;
@@ -61,7 +61,29 @@ fn main() {
     let ruta_bhv = PathBuf::from(&decomp).join("data/behavior_data.c");
     println!("cargo:rerun-if-changed={}", ruta_bhv.display());
     let (scripts, saltados) = compilar_comportamientos(Path::new(&decomp));
-    emitir_comportamientos(&scripts, saltados);
+
+    // Las mallas de colisión de objeto salen DE los scripts: el filtro son los símbolos que
+    // `LOAD_COLLISION_DATA` nombra, no una lista escrita a mano. El árbol tiene 226 arrays
+    // `const Collision` y los comportamientos usan 99; extraer los 226 metería en el binario la
+    // colisión de objetos que no aparecen en ningún nivel.
+    let usados: BTreeSet<String> = scripts
+        .values()
+        .filter_map(|s| s.collision.clone())
+        .collect();
+    let tipos = leer_tipos_superficie(Path::new(&decomp));
+    let col_objeto = extraer_colisiones_de_objeto(Path::new(&decomp), &usados, &tipos);
+
+    // Un símbolo nombrado y no encontrado es un objeto que atravesará el suelo. Se dice en voz
+    // alta durante el build en vez de descubrirse jugando.
+    let perdidos = usados.len() - col_objeto.len();
+    if perdidos > 0 {
+        println!(
+            "cargo:warning=colisión de objeto: {perdidos} de {} símbolos nombrados no se encontraron",
+            usados.len()
+        );
+    }
+
+    emitir_comportamientos(&scripts, saltados, &col_objeto);
 
     let dir_niveles = PathBuf::from(&decomp).join("levels");
     println!("cargo:rerun-if-changed={}", dir_niveles.display());
@@ -270,6 +292,14 @@ struct Script {
     init_calls: Vec<String>,
     loop_calls: Vec<String>,
     skip: Option<&'static str>,
+    /// El símbolo de `LOAD_COLLISION_DATA`, si el script declara uno.
+    ///
+    /// Es el nombre de un array `const Collision` del árbol —`wf_seg7_collision_tower`,
+    /// `metal_box_seg8_collision_08024C28`—, y es lo que hace **sólido** al objeto.
+    ///
+    /// 109 scripts lo declaran, sobre 99 símbolos distintos: varios comportamientos comparten
+    /// malla, que es por lo que se guarda el nombre y no una copia de la geometría.
+    collision: Option<String>,
 }
 
 /// Compila los scripts `bhv_*` de la referencia a descriptores estáticos.
@@ -386,6 +416,10 @@ fn parsear_script(cuerpo: &str, flags: &BTreeMap<String, u32>) -> Script {
             // nativo, que no sale de aquí.
             "OR_INT" | "SET_INT" if args.first() == Some(&"oFlags") => {
                 s.flags |= resolver_flags(args.get(1).copied().unwrap_or(""), flags);
+            }
+            // Lo que hace sólido a un objeto. Ver `Script::collision`.
+            "LOAD_COLLISION_DATA" => {
+                s.collision = args.first().map(|a| (*a).to_string());
             }
             "SET_INTERACT_TYPE" => {
                 s.interact_type = parse_num(args.first().copied().unwrap_or("")) as u32;
@@ -534,7 +568,20 @@ fn parse_num(t: &str) -> f32 {
 /// Los que no se pudieron compilar se emiten igual, marcados con su motivo. Descartarlos en
 /// silencio haría que un enemigo quieto pareciera un fallo de física en vez de un
 /// comportamiento que falta.
-fn emitir_comportamientos(scripts: &BTreeMap<String, Script>, saltados: usize) {
+fn emitir_comportamientos(
+    scripts: &BTreeMap<String, Script>,
+    saltados: usize,
+    colisiones: &[ObjetoCollision],
+) {
+    // El índice de cada malla por nombre. Los comportamientos guardan la POSICIÓN, no el
+    // nombre: buscar por cadena en el motor costaría una comparación por objeto y por frame,
+    // y el orden de `colisiones` ya es estable (`BTreeMap` por nombre).
+    let indice: BTreeMap<&str, usize> = colisiones
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.nombre.as_str(), i))
+        .collect();
+
     let mut src = String::new();
     src.push_str(
         "// Generado por build.rs. NO editar ni commitear.
@@ -594,9 +641,18 @@ fn emitir_comportamientos(scripts: &BTreeMap<String, Script>, saltados: usize) {
         let init = lista(&s2.init_calls);
         let bucle = lista(&s2.loop_calls);
 
+        // Un símbolo que el script nombra pero que no se pudo extraer sale como `None` y no
+        // como un índice cualquiera: un objeto sin colisión atraviesa suelos, y un objeto con
+        // la colisión de otro los pone donde no están.
+        let colision = s2
+            .collision
+            .as_deref()
+            .and_then(|n| indice.get(n))
+            .map_or_else(|| "None".to_string(), |i| format!("Some({i})"));
+
         let _ = writeln!(
             src,
-            "    (\"{nombre}\", CompiledBehavior {{ list: {}, flags: {}, hitbox: {hitbox}, physics: {physics}, interact_type: {}, scale: {:?}, billboard: {}, drop_to_floor: {}, init: {init}, loop_fn: {bucle}, skip: {skip} }}),",
+            "    (\"{nombre}\", CompiledBehavior {{ list: {}, flags: {}, hitbox: {hitbox}, physics: {physics}, interact_type: {}, scale: {:?}, billboard: {}, drop_to_floor: {}, init: {init}, loop_fn: {bucle}, collision: {colision}, skip: {skip} }}),",
             s2.list, s2.flags, s2.interact_type, s2.scale, s2.billboard, s2.drop_to_floor
         );
     }
@@ -605,8 +661,84 @@ fn emitir_comportamientos(scripts: &BTreeMap<String, Script>, saltados: usize) {
 ",
     );
 
+    emitir_tabla_de_colisiones(&mut src, colisiones);
+
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("behaviors.rs");
     fs::write(&out, src).expect("no se pudo escribir la tabla de comportamientos");
+}
+
+/// Emite la tabla de mallas de colisión de objeto.
+///
+/// # Va en Rust generado y no en un blob binario
+///
+/// Son 1 474 vértices y 2 227 triángulos para el juego entero: unos 25 KiB, frente a los 2,1 MiB
+/// del blob de render. A ese tamaño, una tabla `static` cuesta menos que una sección más en el
+/// formato y se puede indexar sin resolver desplazamientos.
+///
+/// Y sobre todo: en el ESP32 vive en flash y no en SRAM, que es el recurso escaso. Lo que sí
+/// ocupa SRAM son las superficies **transformadas** de los objetos que estén cerca, y eso es
+/// otra cuenta.
+fn emitir_tabla_de_colisiones(src: &mut String, colisiones: &[ObjetoCollision]) {
+    let total_v: usize = colisiones.iter().map(|c| c.verts.len()).sum();
+    let total_t: usize = colisiones.iter().map(|c| c.tris.len()).sum();
+    let peor_t = colisiones.iter().map(|c| c.tris.len()).max().unwrap_or(0);
+    let peor_v = colisiones.iter().map(|c| c.verts.len()).max().unwrap_or(0);
+
+    let _ = writeln!(src, "\n/// Mallas de colisión de objeto extraídas.");
+    let _ = writeln!(
+        src,
+        "pub const OBJECT_COLLISION_COUNT: usize = {};",
+        colisiones.len()
+    );
+    let _ = writeln!(src, "/// Vértices sumando todas las mallas.");
+    let _ = writeln!(src, "pub const OBJECT_COLLISION_VERTS: usize = {total_v};");
+    let _ = writeln!(src, "/// Triángulos sumando todas las mallas.");
+    let _ = writeln!(src, "pub const OBJECT_COLLISION_TRIS: usize = {total_t};");
+    let _ = writeln!(
+        src,
+        "/// Triángulos de la malla más grande. **Es la cota del búfer de transformación.**"
+    );
+    let _ = writeln!(src, "pub const OBJECT_COLLISION_MAX_TRIS: usize = {peor_t};");
+    let _ = writeln!(
+        src,
+        "/// Vértices de la malla más grande. La referencia reserva 600 en la pila; aquí se sabe."
+    );
+    let _ = writeln!(src, "pub const OBJECT_COLLISION_MAX_VERTS: usize = {peor_v};\n");
+
+    let _ = writeln!(
+        src,
+        "/// Nombre y geometría de cada malla, ordenadas por nombre.\n\
+         ///\n\
+         /// El índice es el que guarda [`CompiledBehavior::collision`]."
+    );
+    let _ = writeln!(
+        src,
+        "pub static OBJECT_COLLISION: [(&str, ObjectCollisionMesh); {}] = [",
+        colisiones.len()
+    );
+
+    for c in colisiones {
+        let verts: Vec<String> = c
+            .verts
+            .iter()
+            .map(|v| format!("[{},{},{}]", v[0], v[1], v[2]))
+            .collect();
+        let tris: Vec<String> = c
+            .tris
+            .iter()
+            .map(|(a, b, d, t)| format!("({a},{b},{d},{t})"))
+            .collect();
+
+        let _ = writeln!(
+            src,
+            "    (\"{}\", ObjectCollisionMesh {{ verts: &[{}], tris: &[{}] }}),",
+            c.nombre,
+            verts.join(","),
+            tris.join(",")
+        );
+    }
+
+    src.push_str("];\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -690,6 +822,175 @@ fn extraer_colisiones(decomp: &Path) -> Vec<AreaCollision> {
     }
 
     out
+}
+
+/// Una malla de colisión de objeto: la geometría que lo hace sólido.
+struct ObjetoCollision {
+    /// El símbolo de la referencia, tal cual. Es la clave con la que el comportamiento la busca.
+    nombre: String,
+    verts: Vec<[i16; 3]>,
+    tris: Vec<(u16, u16, u16, u8)>,
+}
+
+/// Las mallas de colisión que los comportamientos declaran con `LOAD_COLLISION_DATA`.
+///
+/// # Por qué esto no se puede hacer con `extraer_colisiones`
+///
+/// La colisión de nivel es **un fichero, un área**: `levels/bob/areas/1/collision.inc.c` trae
+/// exactamente una malla y se lee entero. La de objeto no: un fichero puede traer varias
+/// —`levels/wf/areas/1/...` no, pero `actors/capswitch/collision.inc.c` declara dos y
+/// `levels/bitfs/` cuatro—, y hay que recortar por **símbolo** y no por fichero. Leerlo entero
+/// juntaría las listas de vértices de todas, y los triángulos referencian vértices por índice
+/// desde cero: apuntarían a la malla de al lado.
+///
+/// Es exactamente el fallo de `rama_de_version`, con otra causa.
+///
+/// # Solo se extrae lo que alguien usa
+///
+/// El árbol tiene 226 símbolos `const Collision` y los comportamientos nombran 99. Extraer los
+/// 226 metería en el binario la colisión de objetos que no aparecen en ningún nivel; el filtro
+/// es la lista de `usados`, que sale de `behavior_data.c` y no de una lista escrita a mano.
+fn extraer_colisiones_de_objeto(
+    decomp: &Path,
+    usados: &BTreeSet<String>,
+    tipos: &BTreeMap<String, u8>,
+) -> Vec<ObjetoCollision> {
+    let mut fuera: BTreeMap<String, ObjetoCollision> = BTreeMap::new();
+
+    // `actors/` y `levels/`: 20 de los símbolos son de actor y 79 de nivel. Buscar solo en
+    // `actors/` —que es lo que sugiere el nombre «colisión de objeto»— se dejaría fuera cuatro
+    // quintas partes.
+    for raiz in ["actors", "levels"] {
+        recorre_colisiones_de_objeto(&decomp.join(raiz), usados, tipos, &mut fuera);
+    }
+
+    // Orden estable por nombre: el índice que se emite tiene que ser el mismo en cada build,
+    // porque los comportamientos guardan la posición y no el nombre.
+    fuera.into_values().collect()
+}
+
+/// La parte recursiva de [`extraer_colisiones_de_objeto`].
+fn recorre_colisiones_de_objeto(
+    dir: &Path,
+    usados: &BTreeSet<String>,
+    tipos: &BTreeMap<String, u8>,
+    fuera: &mut BTreeMap<String, ObjetoCollision>,
+) {
+    let Ok(entradas) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut rutas: Vec<PathBuf> = entradas.flatten().map(|e| e.path()).collect();
+    rutas.sort();
+
+    for ruta in rutas {
+        if ruta.is_dir() {
+            recorre_colisiones_de_objeto(&ruta, usados, tipos, fuera);
+            continue;
+        }
+        let Some(ext) = ruta.to_str() else { continue };
+        if !ext.ends_with(".c") {
+            continue;
+        }
+        let Ok(texto) = fs::read_to_string(&ruta) else {
+            continue;
+        };
+        if !texto.contains("const Collision ") {
+            continue;
+        }
+
+        // La misma poda de versión que la colisión de nivel: hay ficheros con las dos.
+        let texto = rama_de_version(&texto);
+
+        for (nombre, cuerpo) in arrays_de_colision(&texto) {
+            if !usados.contains(&nombre) || fuera.contains_key(&nombre) {
+                continue;
+            }
+            if let Some(m) = parsear_colision_de_objeto(&nombre, cuerpo, tipos) {
+                fuera.insert(nombre, m);
+            }
+        }
+    }
+}
+
+/// Los `const Collision <nombre>[] = { ... }` de un fichero, con su cuerpo.
+fn arrays_de_colision(texto: &str) -> Vec<(String, &str)> {
+    let mut fuera = Vec::new();
+    let mut resto = texto;
+
+    while let Some(i) = resto.find("const Collision ") {
+        let tras = &resto[i + "const Collision ".len()..];
+        let Some(corchete) = tras.find('[') else { break };
+        let nombre = tras[..corchete].trim().to_string();
+
+        let Some(llave) = tras.find('{') else { break };
+        let cuerpo = &tras[llave + 1..];
+
+        // `COL_END()` cierra la malla. Cortar por el `};` del final del array funcionaría igual
+        // hoy, pero `COL_END` es lo que la referencia usa como terminador y no depende de cómo
+        // esté formateado el fichero.
+        let fin = cuerpo
+            .find("COL_END")
+            .or_else(|| cuerpo.find("\n};"))
+            .unwrap_or(cuerpo.len());
+
+        fuera.push((nombre, &cuerpo[..fin]));
+        resto = &tras[llave + 1..];
+    }
+
+    fuera
+}
+
+/// Lee el cuerpo de una malla de colisión de objeto.
+///
+/// Las mismas reglas de línea que [`parsear_colision`]. No lee cajas de agua: una malla de objeto
+/// no las declara, y las que aparecen en un fichero de nivel pertenecen al área y ya las extrae
+/// el otro camino.
+fn parsear_colision_de_objeto(
+    nombre: &str,
+    cuerpo: &str,
+    tipos: &BTreeMap<String, u8>,
+) -> Option<ObjetoCollision> {
+    let mut verts: Vec<[i16; 3]> = Vec::new();
+    let mut tris: Vec<(u16, u16, u16, u8)> = Vec::new();
+    let mut tipo_actual: u8 = 0;
+
+    for linea in cuerpo.lines() {
+        let t = linea.trim();
+
+        if let Some(resto) = t.strip_prefix("COL_VERTEX(") {
+            let n = leer_enteros(resto);
+            if n.len() >= 3 {
+                verts.push([n[0] as i16, n[1] as i16, n[2] as i16]);
+            }
+        } else if let Some(resto) = t.strip_prefix("COL_TRI_INIT(") {
+            tipo_actual = tipo_superficie(resto.split(',').next().unwrap_or("").trim(), tipos);
+        } else if let Some(resto) = t
+            .strip_prefix("COL_TRI(")
+            .or_else(|| t.strip_prefix("COL_TRI_SPECIAL("))
+        {
+            let n = leer_enteros(resto);
+            if n.len() >= 3 {
+                tris.push((n[0] as u16, n[1] as u16, n[2] as u16, tipo_actual));
+            }
+        }
+    }
+
+    if verts.is_empty() || tris.is_empty() {
+        return None;
+    }
+
+    // Un índice fuera de la lista de vértices sería un triángulo que lee basura. Aquí se puede
+    // comprobar y es gratis; en el motor costaría una rama por triángulo y por frame.
+    let n = verts.len() as u16;
+    if let Some(mal) = tris.iter().find(|(a, b, c, _)| *a >= n || *b >= n || *c >= n) {
+        panic!("«{nombre}»: el triángulo {mal:?} referencia un vértice fuera de sus {n}");
+    }
+
+    Some(ObjetoCollision {
+        nombre: nombre.to_string(),
+        verts,
+        tris,
+    })
 }
 
 /// La versión del juego que se reimplementa.

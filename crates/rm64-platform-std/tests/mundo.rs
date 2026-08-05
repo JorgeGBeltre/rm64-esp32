@@ -59,6 +59,31 @@ fn por_cada_area(mut f: impl FnMut(&HostRunner, usize, usize)) {
     }
 }
 
+/// Igual que [`por_cada_area`], pero habiendo simulado un frame.
+///
+/// Existe porque parte del estado del motor no se escribe al entrar en el área sino al correr:
+/// la partición dinámica es el caso, y sin el frame se mide siempre cero.
+fn por_cada_area_simulada(mut f: impl FnMut(&HostRunner)) {
+    for v in 0..=u8::MAX {
+        let Some(nivel) = LevelId::from_u8(v) else {
+            continue;
+        };
+        if nivel.folder().is_none() {
+            continue;
+        }
+
+        for area in 0..=8_u8 {
+            let Some(mut r) = runner() else { return };
+            let (superficies, objetos, _) = r.entrar_y_colocar(nivel, area, 0x0A);
+            if superficies == 0 && objetos == 0 {
+                continue;
+            }
+            r.step_simulation(rm64_core::ControllerState::default());
+            f(&r);
+        }
+    }
+}
+
 /// **Todos los objetos del mundo llegan a su comportamiento de la referencia.**
 ///
 /// # Qué caza
@@ -198,6 +223,98 @@ fn la_deuda_de_comportamientos_no_crece() {
     assert!(
         sin_ejecutor <= 652,
         "la deuda era de 652 objetos sin ejecutor y ahora es de {sin_ejecutor}"
+    );
+}
+
+/// **La colisión de objeto se carga durante una partida de verdad, y se sabe cuánta.**
+///
+/// # Por qué esta prueba existe
+///
+/// Los ocho golden traces siguieron dando el mismo byte después de conectar la colisión
+/// dinámica. Eso admite dos lecturas —«no cambia nada porque no hace falta» y «no cambia nada
+/// porque no funciona»— y hay que distinguirlas, porque este proyecto ya ha tenido tres cosas
+/// construidas que no leía nadie.
+///
+/// Aquí se corre la secuencia entera y se mira el pico de superficies cargadas. Medido:
+///
+/// - En Jolly Roger Bay, donde corre `water`, hay 45 objetos con colisión y 927 triángulos. En
+///   el punto de aparición se cargan **cero**: el barco hundido y los postes están a más de las
+///   1 000 unidades de `RADIO_COLISION`.
+/// - En Distant Dundee Dock área 2 se cargan **306** nada más aparecer, casi todos del submarino.
+///
+/// O sea que los traces no cambiaron por la primera razón. Si algún día esta prueba diera cero
+/// en un área que sí tiene objetos cerca, el problema sería otro.
+#[test]
+fn la_colision_de_objeto_se_carga_en_partida() {
+    if !hay_geometria() || runner().is_none() {
+        eprintln!("sin blob de assets: se salta");
+        return;
+    }
+
+    // El área con más colisión de objeto cargable de golpe. Ver la nota.
+    let Some(mut r) = runner() else { return };
+    r.entrar_y_colocar(LevelId::Ddd, 2, 0x0A);
+
+    for _ in 0..30 {
+        r.step_simulation(rm64_core::ControllerState::default());
+    }
+
+    let cargadas = r.colision_dinamica.len();
+    assert!(
+        cargadas > 0,
+        "en DDD área 2 hay 306 triángulos de colisión de objeto al alcance y se cargaron {cargadas}"
+    );
+    assert_eq!(
+        r.colision_dinamica.perdidas(),
+        0,
+        "el depósito de {} se quedó corto",
+        rm64_core::collision::dinamica::MAX_DYNAMIC_SURFACES
+    );
+    assert_eq!(
+        r.colision_dinamica.entradas_perdidas(),
+        0,
+        "las entradas de celda se quedaron cortas"
+    );
+}
+
+/// **Ninguna área desborda el depósito dinámico.**
+///
+/// El tope es 512 y el peor caso medido 306. Esta prueba es la que avisa si entra geometría
+/// nueva —o si alguien sube `RADIO_COLISION`— y el margen se come.
+///
+/// Que se pierdan superficies no revienta nada: se cuentan. Pero son plataformas por las que se
+/// cae, y eso no se puede quedar sin decir.
+#[test]
+fn ningun_area_desborda_la_particion_dinamica() {
+    if !hay_geometria() || runner().is_none() {
+        eprintln!("sin blob de assets: se salta");
+        return;
+    }
+
+    let mut peor = 0;
+
+    // **Hay que simular un frame, no basta con entrar.** La partición dinámica se llena en
+    // `step_simulation`; mirarla justo después de `entrar_y_colocar` da cero siempre, y un cero
+    // así se lee como «no hay colisión de objeto» en vez de como «todavía no se ha corrido».
+    por_cada_area_simulada(|r| {
+        assert_eq!(
+            r.colision_dinamica.perdidas(),
+            0,
+            "superficies dinámicas perdidas: el depósito de {} se quedó corto",
+            rm64_core::collision::dinamica::MAX_DYNAMIC_SURFACES
+        );
+        assert_eq!(r.colision_dinamica.entradas_perdidas(), 0);
+        peor = peor.max(r.colision_dinamica.len());
+    });
+
+    assert!(
+        peor <= rm64_core::collision::dinamica::MAX_DYNAMIC_SURFACES,
+        "el peor caso ({peor}) no cabe"
+    );
+    assert!(
+        peor >= 306,
+        "el peor caso medido eran 306 superficies y ahora son {peor}: \
+         si ha bajado, la carga ha dejado de funcionar"
     );
 }
 

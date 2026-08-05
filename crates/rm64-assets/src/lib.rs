@@ -1220,8 +1220,36 @@ pub mod behaviors {
         /// **98 scripts tienen más de una.** Quedarse con la primera daría objetos que casi
         /// funcionan, que es peor de diagnosticar que uno que declaradamente no lo hace.
         pub loop_fn: &'static [&'static str],
+        /// Índice en [`OBJECT_COLLISION`] de la malla que hace sólido a este objeto.
+        ///
+        /// Es lo que declara `LOAD_COLLISION_DATA` en el script. 109 comportamientos lo traen,
+        /// sobre 99 mallas distintas — varios comparten, que es por lo que aquí hay un índice y
+        /// no una copia.
+        ///
+        /// `None` no significa «atraviesa todo»: significa que su solidez no viene de una malla
+        /// declarada en el script. 19 comportamientos la resuelven en ejecución desde tablas de
+        /// C indexadas por su parámetro, y esos siguen sin cubrir.
+        pub collision: Option<usize>,
         /// Por qué no se compiló, si es el caso.
         pub skip: Option<&'static str>,
+    }
+
+    /// La geometría que hace sólido a un objeto.
+    ///
+    /// # Los triángulos son índices, y por eso esto es pequeño
+    ///
+    /// Igual que la colisión de nivel: un vértice compartido por seis triángulos se guarda una
+    /// vez. La malla entera del juego son 1 474 vértices para 2 227 triángulos.
+    ///
+    /// Las coordenadas están **en espacio de modelo**. Hacerlas mundiales es lo que hace el
+    /// motor cada frame con la matriz del objeto, y es justo lo que distingue una superficie
+    /// dinámica de una estática.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ObjectCollisionMesh {
+        /// Los vértices, en espacio de modelo.
+        pub verts: &'static [[i16; 3]],
+        /// `(v1, v2, v3, tipo de superficie)`, con el tipo **crudo** de la referencia.
+        pub tris: &'static [(u16, u16, u16, u8)],
     }
 
     include!(concat!(env!("OUT_DIR"), "/behaviors.rs"));

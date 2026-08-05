@@ -114,6 +114,9 @@ fn main() {
             t.con_bucle += con_bucle;
             t.declarados += runner.spawns_declarados();
 
+            t.dinamica
+                .push((carpeta.to_string(), area, colision_del_area(&runner)));
+
             for obj in runner.objects.active_objects() {
                 let Some(b) = obj.comportamiento() else {
                     continue;
@@ -162,6 +165,158 @@ fn main() {
     );
 
     reparto_de_bucles(&t.bucles);
+    presupuesto_de_colision_dinamica(&t.dinamica);
+}
+
+/// Cuánta superficie dinámica necesita el área que más necesita.
+///
+/// # El número que dimensiona el depósito
+///
+/// La colisión de objeto no cabe en la rejilla del nivel: la referencia la guarda en una
+/// partición aparte que se rebobina cada frame. Ese depósito hay que dimensionarlo, y la
+/// diferencia entre acertar y no es que un área concreta pierda suelos.
+///
+/// Se dan **dos** cotas y no una:
+///
+/// - **Todos**: si estuvieran cargados a la vez todos los objetos del área con colisión. Es el
+///   peor caso absoluto y no ocurre nunca.
+/// - **En rango**: los que caben dentro del radio de `oCollisionDistance`, que por defecto son
+///   1 000 unidades (`spawn_object.c:272`). Es la puerta que la referencia comprueba antes de
+///   cargar nada, y la que decide el tamaño de verdad.
+///
+/// Aquí se mide el peor caso de «en rango» tomando **cada objeto con colisión como si Mario
+/// estuviera encima**, y contando cuántos otros le caen dentro del radio. Es una cota superior
+/// del régimen real —Mario no siempre está en el punto más concurrido— pero no depende de por
+/// dónde haya paseado la simulación, que sí sería una medida engañosa.
+fn presupuesto_de_colision_dinamica(areas: &[(String, u8, ColisionDelArea)]) {
+    if areas.is_empty() {
+        return;
+    }
+
+    println!("\n\nPresupuesto de colisión dinámica");
+    println!("{}", "-".repeat(62));
+    println!(
+        "{:<16} {:>3} {:>5} {:>7} {:>7} {:>7} {:>8}",
+        "nivel", "ár", "obj", "tris", "en rango", "vért", "cargados"
+    );
+
+    let mut peor_total = 0;
+    let mut peor_rango = 0;
+    let mut peor_nombre = String::new();
+
+    // Solo las cinco áreas que más gastan: la tabla entera son 45 filas y la decisión la toman
+    // las de arriba.
+    let mut orden: Vec<&(String, u8, ColisionDelArea)> = areas.iter().collect();
+    orden.sort_unstable_by_key(|a| std::cmp::Reverse(a.2.tris));
+
+    for (nivel, area, c) in orden.iter().take(5) {
+        println!(
+            "{nivel:<16} {area:>3} {:>5} {:>7} {:>7} {:>7} {:>8}",
+            c.objetos, c.tris, c.tris_en_rango, c.verts, c.cargados
+        );
+    }
+
+    for (nivel, area, c) in areas {
+        if c.tris > peor_total {
+            peor_total = c.tris;
+            peor_nombre = format!("{nivel} área {area}");
+        }
+        peor_rango = peor_rango.max(c.tris_en_rango);
+    }
+
+    let total: usize = areas.iter().map(|(_, _, c)| c.tris).sum();
+    println!("{}", "-".repeat(62));
+    println!("  {total} triángulos de colisión de objeto en las 45 áreas");
+    println!("  peor área: {peor_nombre} con {peor_total} si estuvieran todos cargados");
+    println!("  peor caso EN RANGO ({RADIO_COLISION:.0} u): {peor_rango} triángulos");
+    let peor_cargado = areas.iter().map(|(_, _, c)| c.cargados).max().unwrap_or(0);
+    let peor_entradas = areas.iter().map(|(_, _, c)| c.entradas).max().unwrap_or(0);
+    println!("  cargados de verdad, con Mario en su punto de aparición: {peor_cargado}");
+    println!(
+        "  entradas de celda: {peor_entradas} de {} ({}% del depósito)",
+        rm64_core::collision::dinamica::MAX_DYNAMIC_ENTRIES,
+        peor_entradas * 100 / rm64_core::collision::dinamica::MAX_DYNAMIC_ENTRIES
+    );
+    println!(
+        "\n  A {} B por superficie son {} KiB en el peor caso en rango.",
+        BYTES_POR_SUPERFICIE,
+        peor_rango * BYTES_POR_SUPERFICIE / 1024
+    );
+}
+
+/// Radio por defecto de `oCollisionDistance`, de `spawn_object.c:272`.
+const RADIO_COLISION: f32 = 1000.0;
+
+/// Lo que ocupa una `Surface` en rm64. Medido, no supuesto.
+const BYTES_POR_SUPERFICIE: usize = core::mem::size_of::<rm64_core::collision::Surface>();
+
+/// Lo que un área le pediría a la partición dinámica.
+#[derive(Default)]
+struct ColisionDelArea {
+    objetos: usize,
+    verts: usize,
+    tris: usize,
+    tris_en_rango: usize,
+    /// Entradas de celda que gastan.
+    entradas: usize,
+    /// Los que la simulación cargó de verdad, con Mario donde el juego lo pone.
+    ///
+    /// Es la diferencia entre «la tubería existe» y «por la tubería pasa algo». Un cero aquí
+    /// con `tris` distinto de cero significa que la carga no funciona, o que Mario aparece lejos
+    /// de todo lo sólido.
+    cargados: usize,
+}
+
+/// Mide la colisión de objeto de un área ya poblada.
+fn colision_del_area(runner: &HostRunner) -> ColisionDelArea {
+    // Los objetos con malla, con su posición: hace falta las dos cosas para la cota en rango.
+    let solidos: Vec<(rm64_math::Vec3f, usize)> = runner
+        .objects
+        .active_objects()
+        .filter_map(|o| {
+            let i = o.comportamiento()?.collision?;
+            let (_, malla) = rm64_assets::behaviors::OBJECT_COLLISION.get(i)?;
+            Some((o.pos, malla.tris.len()))
+        })
+        .collect();
+
+    let mut c = ColisionDelArea {
+        objetos: solidos.len(),
+        tris: solidos.iter().map(|(_, n)| n).sum(),
+        ..ColisionDelArea::default()
+    };
+
+    // Lo que la simulación tiene cargado ahora mismo: la partición dinámica de verdad, no una
+    // cuenta paralela que podría estar de acuerdo consigo misma y no con el motor.
+    c.cargados = runner.colision_dinamica.len();
+    c.entradas = runner.colision_dinamica.entradas();
+
+    c.verts = runner
+        .objects
+        .active_objects()
+        .filter_map(|o| {
+            let i = o.comportamiento()?.collision?;
+            rm64_assets::behaviors::OBJECT_COLLISION
+                .get(i)
+                .map(|(_, m)| m.verts.len())
+        })
+        .sum();
+
+    // El peor punto: cada objeto sólido como si Mario estuviera encima. Ver la nota de
+    // `presupuesto_de_colision_dinamica`.
+    for (centro, _) in &solidos {
+        let en_rango: usize = solidos
+            .iter()
+            .filter(|(p, _)| {
+                let d = *p - *centro;
+                d.x * d.x + d.y * d.y + d.z * d.z <= RADIO_COLISION * RADIO_COLISION
+            })
+            .map(|(_, n)| n)
+            .sum();
+        c.tris_en_rango = c.tris_en_rango.max(en_rango);
+    }
+
+    c
 }
 
 /// Las funciones de bucle que más objetos del mundo desbloquearían, por orden.
@@ -256,4 +411,6 @@ struct Totales {
     declarados: usize,
     /// Cuántos objetos del mundo esperan cada función de bucle.
     bucles: std::collections::HashMap<&'static str, usize>,
+    /// Lo que cada área le pediría a la partición dinámica.
+    dinamica: Vec<(String, u8, ColisionDelArea)>,
 }

@@ -22,6 +22,23 @@ use rm64_math::Vec3f;
 /// Capacidad máxima del pool de objetos en el MVP.
 pub const MAX_OBJECTS: usize = 240;
 
+/// A qué distancia de Mario un objeto deja de tener colisión.
+///
+/// `oCollisionDistance` se inicializa a 1 000 unidades al crear el objeto
+/// (`game/spawn_object.c:272`), y `load_object_collision_model` compara contra ella antes de
+/// cargar nada.
+///
+/// # Es un valor por defecto que algunos objetos pisan, y esos todavía no
+///
+/// La referencia lo sube en el código nativo de inicialización de unos pocos: 4 000 en el anillo
+/// hexagonal de Lethal Lava Land, 2 000 en la plataforma balancín. Ese código no está
+/// transpilado, así que aquí todos usan el defecto — y los que deberían tener alcance mayor
+/// pierden la colisión antes de tiempo.
+///
+/// Está aquí y no en `GameObject` a propósito: un campo que vale lo mismo en los 240 objetos
+/// dice que se sabe cuál es el de cada uno, y no se sabe.
+pub const RADIO_COLISION: f32 = 1000.0;
+
 /// Identificador de un objeto en el pool por índice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectId(pub u16);
@@ -280,6 +297,17 @@ impl GameObject {
         rm64_assets::behaviors::BEHAVIORS
             .get(self.bhv as usize)
             .map(|(_, b)| b)
+    }
+
+    /// La geometría que hace sólido a este objeto, si la tiene.
+    ///
+    /// Sale de `LOAD_COLLISION_DATA` en su script. 108 comportamientos la declaran; los objetos
+    /// que la resuelven en código nativo —19 comportamientos con tablas indexadas por su
+    /// parámetro— siguen devolviendo `None`.
+    #[must_use]
+    pub fn malla_de_colision(&self) -> Option<&'static rm64_assets::behaviors::ObjectCollisionMesh> {
+        let i = self.comportamiento()?.collision?;
+        rm64_assets::behaviors::OBJECT_COLLISION.get(i).map(|(_, m)| m)
     }
 
     /// Si este objeto se dibuja siempre de cara a la cámara.
@@ -584,6 +612,69 @@ impl ObjectPool {
             }
         }
         None
+    }
+
+    /// Mete en la partición dinámica la colisión de los objetos que estén en rango.
+    ///
+    /// Equivalente a `load_object_collision_model` (`engine/surface_load.c:754`) aplicado a todos
+    /// los objetos, que es lo que hace `update_terrain_objects` en la referencia.
+    ///
+    /// Devuelve cuántos triángulos entraron.
+    ///
+    /// # Va antes de `step`, no dentro
+    ///
+    /// La referencia limpia la partición dinámica al principio de `update_objects` y carga las
+    /// superficies **antes** de mover nada (`object_list_processor.c:635`). El orden importa: si
+    /// un objeto se moviera antes de que su plataforma haya registrado su colisión, caería a
+    /// través de ella un frame — y con treinta frames por segundo eso se ve.
+    ///
+    /// Además presta el pool inmutable y la partición mutable, que es lo que permite llamarla sin
+    /// pelearse con el comprobador: mientras se cargan superficies no se modifica ningún objeto.
+    ///
+    /// # La puerta de distancia no es una optimización
+    ///
+    /// La referencia comprueba `marioDist < oCollisionDistance` antes de cargar. Sin ella, Jolly
+    /// Roger Bay pediría 927 triángulos de golpe y con ella pide 152 en el peor punto — medido
+    /// con `medir-mundo`. Pero además es **comportamiento observable**: un objeto lejano no tiene
+    /// colisión en el original, y hacerlo sólido cambiaría por dónde se puede pasar.
+    pub fn cargar_colisiones(
+        &self,
+        dinamica: &mut crate::collision::DynamicSurfaces,
+        mario_pos: Vec3f,
+    ) -> usize {
+        dinamica.limpiar();
+
+        let mut tris = 0;
+        for (idx, obj) in self.objects.iter().enumerate() {
+            if !obj.active {
+                continue;
+            }
+            let Some(malla) = obj.malla_de_colision() else {
+                continue;
+            };
+
+            let d = obj.pos - mario_pos;
+            if d.x * d.x + d.y * d.y + d.z * d.z >= RADIO_COLISION * RADIO_COLISION {
+                continue;
+            }
+
+            // Los tres ángulos, no solo el rumbo: `obj_build_transform_from_pos_and_angle` toma
+            // pitch, yaw y roll. Aquí el pitch y el roll son cero porque `GameObject` todavía no
+            // los tiene —el nivel solo declara `ry`—, y la matriz se construye igual para que el
+            // día que existan no haya que tocar esto.
+            let m = crate::collision::DynamicSurfaces::transformacion(
+                obj.pos,
+                rm64_math::Vec3s {
+                    x: 0,
+                    y: obj.move_yaw,
+                    z: 0,
+                },
+            );
+
+            tris += dinamica.cargar_malla(malla, &m, idx as u16);
+        }
+
+        tris
     }
 
     /// Despacha la lógica de actualización para todos los objetos activos.
