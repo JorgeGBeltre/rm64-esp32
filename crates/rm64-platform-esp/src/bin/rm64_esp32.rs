@@ -763,12 +763,18 @@ fn main() -> ! {
                 let g_dibujo = GEOM_DIBUJO.load(Ordering::Relaxed);
                 let _ = writeln!(
                     uart0,
-                    "  Geometria: {} c ({} ms) = draw_mesh {} c + leer blob {} c | {} c por triangulo",
+                    "  Geometria: {} c ({} ms) = draw_mesh {} c ({}%) + leer blob {} c | {} c por triangulo ENVIADO",
                     g_total,
                     g_total / 240_000,
                     g_dibujo,
+                    g_dibujo.saturating_mul(100).checked_div(g_total.max(1)).unwrap_or(0),
                     g_total.saturating_sub(g_dibujo),
-                    g_total.checked_div(raster_tris.max(1)).unwrap_or(0),
+                    // **Enviados, no rasterizados.** Dividir por `raster_tris` —que ya ha pasado
+                    // el descarte— reparte el coste entre menos triángulos de los que se
+                    // trabajaron y da un número inflado: 3 273 en vez de 1 706.
+                    g_total
+                        .checked_div((raster_tris + culled_tris).max(1))
+                        .unwrap_or(0),
                 );
 
                 let usada = PILA_APP_USADA.load(Ordering::Relaxed);
