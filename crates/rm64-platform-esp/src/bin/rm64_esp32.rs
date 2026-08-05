@@ -624,16 +624,32 @@ fn main() -> ! {
             // está cayendo por un mundo sin suelo.
             //
             // SAFETY: el núcleo 1 está parado en su espera; acaba de publicar `FRAME_HECHO`.
-            // La marca de agua de la pila del núcleo 1: cuántas palabras del principio siguen
-            // teñidas. La pila crece hacia abajo, así que lo que sigue con el patrón desde la
-            // base es lo que nunca se tocó.
+            // La marca de agua de la pila del núcleo 1: **cuántas palabras siguen teñidas, en
+            // toda la pila**, no cuántas seguidas desde la base.
+            //
+            // # Contarlas seguidas desde la base estaba mal, y dio un número creíble
+            //
+            // La pila crece hacia abajo, así que lo intacto queda en las direcciones bajas y
+            // parecía natural contar desde ahí hasta el primer valor pisado. Pero `esp-hal`
+            // escribe el cierre de entrada del segundo núcleo **en la base de la pila**
+            // (`multi_core.rs:292`), justo donde empezaba la cuenta: el barrido chocaba con él y
+            // paraba a los pocos bytes.
+            //
+            // El resultado era «99 % usado» siempre. Y el aviso estaba en los propios números:
+            // con 8 192 bytes daba 8 132 usados y con 32 768 daba 32 708 — **los mismos 60 bytes
+            // libres con dos tamaños distintos**, que no es una medición sino una constante.
+            //
+            // Contando todas las palabras teñidas da igual dónde escriba nadie: los bytes que
+            // esp-hal usa cuentan como usados, que es lo que son.
             //
             // SAFETY: solo se lee, y el núcleo 1 está parado en su espera.
             let libre = unsafe {
                 let base = core::ptr::addr_of!(APP_CORE_STACK).cast::<u32>();
                 let mut n = 0;
-                while n < APP_CORE_STACK_SIZE / 4 && base.add(n).read_volatile() == PATRON_PILA {
-                    n += 1;
+                for i in 0..APP_CORE_STACK_SIZE / 4 {
+                    if base.add(i).read_volatile() == PATRON_PILA {
+                        n += 1;
+                    }
                 }
                 n * 4
             };
