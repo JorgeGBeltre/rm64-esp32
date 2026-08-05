@@ -6,3 +6,4 @@
 commit,fecha,panel,frame_ms,fps,geometria_ms,raster_ms,panel_ms,panel_pct,dma_fallidos,pila_core1
 b8c4e21,2026-08-05,gpio-bitbang,207,4,9,7,192,89,0,1152
 b8c4e21,2026-08-05,lcd_cam-dma,35,28,9,8,18,69,0,1004
+d1a9f77,2026-08-05,lcd_cam-dma-solapado,29,34,8,8,13,45,0,936
