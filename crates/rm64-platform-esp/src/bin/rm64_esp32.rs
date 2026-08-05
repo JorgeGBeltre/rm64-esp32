@@ -182,8 +182,7 @@ static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDma<'static>> =
 /// expansión 2×, que LCD_CAM no sabe hacer.
 static mut DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
     rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2] =
-    [esp_hal::dma::DmaDescriptor::EMPTY;
-        rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2];
+    [esp_hal::dma::DmaDescriptor::EMPTY; rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2];
 static mut DMA_BUFFER: [u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES] =
     [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES];
 

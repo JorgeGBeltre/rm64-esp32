@@ -5,10 +5,10 @@ pub mod st7796s;
 pub mod st7796s_dma;
 
 pub use lcd_cam::LcdController;
-pub use st7796s_dma::St7796sDma;
 pub use st7796s::{
     color565, St7796sDriver, PANEL_HEIGHT, PANEL_WIDTH, RENDER_HEIGHT, RENDER_WIDTH,
 };
+pub use st7796s_dma::St7796sDma;
 
 /// Modo de escena de diagnóstico para pruebas incrementales en hardware (Fase 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

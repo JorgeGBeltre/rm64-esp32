@@ -328,12 +328,7 @@ impl<'d> St7796sDma<'d> {
             bien &= self.cierra_envio();
 
             if mitad == 0 {
-                self.ventana(
-                    x0,
-                    y0,
-                    x0 + TILE_W_2X as u16 - 1,
-                    y0 + TILE_H_2X as u16 - 1,
-                );
+                self.ventana(x0, y0, x0 + TILE_W_2X as u16 - 1, y0 + TILE_H_2X as u16 - 1);
             }
 
             let Some(i8080) = self.i8080.take() else {
