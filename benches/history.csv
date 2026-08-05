@@ -5,3 +5,6 @@ commit,fecha,escena,ciclos_px_mediana,ciclos_px_p99,frame_ms_mediana,frame_ms_p9
 2613f4c+spans-multiplicacion-IMAGEN-DISTINTA,2026-08-03,muro_denso,87.59,95.74,21.457,28.057,67256
 2613f4c+spans-acumulacion-exacta,2026-08-03,muro_denso,111.51,121.73,27.016,35.732,67256
 2716b03+front-to-back+tile-buffer,2026-08-05,muro_denso,122.22,138.27,30.696,41.208,84744
+66c54f6+uv-fuera-del-triangulo,2026-08-05,muro_denso,121.02,137.02,30.513,40.904,84744
+a1f2c3d+sin-rama-tiene-uv,2026-08-05,muro_denso,110.43,125.39,27.892,37.217,84744
+bc68ed1+sin-rama-mezcla,2026-08-05,muro_denso,102.53,121.41,26.048,34.400,84744

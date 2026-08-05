@@ -297,48 +297,93 @@ pub fn rasterize_atlas(
             let row_offset = y * TILE_WIDTH;
             covered += (hi - lo) as u32;
 
-            let (mut uz, mut vz, mut iz) = if tiene_uv {
-                (
-                    w12 * uz0 + w20 * uz1 + w01 * uz2,
-                    w12 * vz0 + w20 * vz1 + w01 * vz2,
-                    w12 * iz0 + w20 * iz1 + w01 * iz2,
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
+            // **Dos bucles y no un `if` dentro de uno.**
+            //
+            // `tiene_uv` no cambia dentro del span: es del triángulo. Preguntarlo por píxel puso
+            // una segunda rama en el bucle más caliente del proyecto —ya había una, la de
+            // `mezcla`— y la placa lo cobró: **111,51 → 122,22 ciclos por píxel**.
+            //
+            // Sacar las UV de `ScreenTriangle` recuperó un 1 %; el otro 8,5 % era esto. Es la
+            // misma lección que ya costó dos intentos con los spans, en la otra dirección: lo que
+            // se gana no es abaratar el test del bucle interior, es **quitarlo**.
+            //
+            // El precio es un bucle duplicado. Sale a cuenta: uno de los dos no se ejecuta nunca
+            // mientras no haya texturas, y cuando las haya el otro no pagará por ellas.
+            if tiene_uv {
+                let mut uz = w12 * uz0 + w20 * uz1 + w01 * uz2;
+                let mut vz = w12 * vz0 + w20 * vz1 + w01 * vz2;
+                let mut iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
 
-            for px in (min_x + lo)..(min_x + hi) {
-                let pixel_idx = row_offset + px;
-                let z = w12 * za + w20 * zb + w01 * zc;
-                let d = a_profundidad(z);
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let z = w12 * za + w20 * zb + w01 * zc;
+                    let d = a_profundidad(z);
 
-                let color_pixel = if tiene_uv {
                     let z_recip = if iz != 0.0 { 1.0 / iz } else { 1.0 };
-                    let u = uz * z_recip;
-                    let v = vz * z_recip;
                     let texel = match atlas {
-                        Some(a) => a.sample_rgb565(0, 32, 32, u, v),
-                        None => sample_checkerboard(u, v),
+                        Some(a) => a.sample_rgb565(0, 32, 32, uz * z_recip, vz * z_recip),
+                        None => sample_checkerboard(uz * z_recip, vz * z_recip),
                     };
                     uz += d_uz;
                     vz += d_vz;
                     iz += d_iz;
-                    modulate_color(tri.color, texel)
-                } else {
-                    tri.color
-                };
+                    let color_pixel = modulate_color(tri.color, texel);
 
-                // La capa decide el modo, y se decide **fuera** de la comparación por píxel:
-                let escrito = if mezcla {
-                    tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
-                } else {
-                    tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
-                };
-                written += u32::from(escrito);
+                    // **Aquí sí se deja el `if mezcla` dentro.** No por descuido: este bucle no
+                    // lo ejecuta nadie mientras no haya texturas —falta la ROM base—, así que
+                    // partirlo en dos añadiría veinte líneas duplicadas que ninguna prueba
+                    // recorre y ninguna medición respalda. Cuando las texturas lleguen se mide
+                    // y se decide, como se ha hecho con el otro.
+                    let escrito = if mezcla {
+                        tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
+                    } else {
+                        tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
+                    };
+                    written += u32::from(escrito);
 
-                w12 += a12;
-                w20 += a20;
-                w01 += a01;
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
+            } else if mezcla {
+                // La otra rama invariante. `mezcla` es de la **capa** del triángulo: no cambia
+                // dentro del span ni dentro del triángulo. Estaba dentro del bucle desde el
+                // principio —incluso en la medición de 111,51— y sale por el mismo motivo que
+                // salió `tiene_uv`.
+                //
+                // No es que el salto se prediga mal: se predice perfectamente, porque en una
+                // escena opaca siempre va por el mismo lado. Lo que cuesta es tener las dos
+                // funciones dentro del cuerpo del bucle: `blend_pixel_idx_contado` lee el píxel
+                // de destino y mezcla, así que su presencia infla el cuerpo y aprieta los
+                // registros aunque no se ejecute nunca.
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let z = w12 * za + w20 * zb + w01 * zc;
+                    let d = a_profundidad(z);
+
+                    written += u32::from(tile.blend_pixel_idx_contado(
+                        pixel_idx, d, tri.color, tri.alpha,
+                    ));
+
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
+            } else {
+                // **El bucle que corre de verdad.** Sin textura y sin mezcla: es por donde pasa
+                // todo lo que el proyecto dibuja hoy, y por donde pasará la mayor parte del
+                // juego cuando esté entero. Aquí no queda ninguna rama que no dependa del píxel.
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let z = w12 * za + w20 * zb + w01 * zc;
+                    let d = a_profundidad(z);
+
+                    written += u32::from(tile.draw_pixel_idx_contado(pixel_idx, d, tri.color));
+
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
             }
         }
 
