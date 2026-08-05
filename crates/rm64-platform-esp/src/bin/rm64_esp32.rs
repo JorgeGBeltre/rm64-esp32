@@ -72,6 +72,14 @@ const PATRON_PILA: u32 = 0xC0DE_BEEF;
 /// Cualquier valor distinto de cero significa tiles que no llegaron a la pantalla.
 static DMA_FALLIDOS: AtomicU32 = AtomicU32::new(0);
 
+/// Ciclos que la geometría pasa DENTRO de `draw_mesh`, sin contar leer el blob.
+///
+/// La diferencia con el total de la fase es lo que cuesta sacar los vértices de la flash. Sin
+/// separarlos, «la geometría cuesta 8 ms» no dice qué hay que arreglar.
+static GEOM_DIBUJO: AtomicU32 = AtomicU32::new(0);
+/// Ciclos totales de la fase de geometría.
+static GEOM_TOTAL: AtomicU32 = AtomicU32::new(0);
+
 /// Cuántos bytes de la pila del Core 1 se han llegado a tocar.
 static PILA_APP_USADA: AtomicU32 = AtomicU32::new(0);
 
@@ -250,9 +258,25 @@ fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simu
 
     r.begin_frame();
 
+    // **Cuánto de la geometría es leer el blob y cuánto es transformar.**
+    //
+    // La fase cuesta 8 ms para 1 072 triángulos: **1 790 ciclos cada uno**, y transformar tres
+    // vértices por una matriz de 4×4 son unos pocos cientos. El resto está en otro sitio, y
+    // hasta saber en cuál cualquier optimización sería a ciegas.
+    //
+    // Los dos sospechosos son leer el blob —vive en flash, mapeada y con caché pequeña— y el
+    // coste por llamada de `draw_mesh`, que aquí se invoca **una vez por triángulo** en vez de
+    // una por malla. El cronómetro solo mide dentro del cierre, así que la diferencia con el
+    // total es lo que cuesta sacar los vértices de la flash.
+    let mut ciclos_dibujo = 0_u32;
+
     juego.dibuja_colision(NIVEL, AREA, |v, color| {
+        let t = profiler::ccount();
         r.draw_mesh(&vp, v, &[0, 1, 2], color);
+        ciclos_dibujo += profiler::cycles_since(t);
     });
+
+    GEOM_DIBUJO.store(ciclos_dibujo, Ordering::Relaxed);
 
     // **Perdidos son los que la lista no admitió, no los que se descartaron.**
     //
@@ -330,7 +354,9 @@ fn app_core_main() {
                 // SAFETY: préstamo compartido. El núcleo 0 solo escribe `JUEGO` antes de publicar
                 // `FRAME_LISTO`, y esta lectura va después del `Acquire` sobre ese mismo dato.
                 if let Some(juego) = juego() {
+                    let t_geom = profiler::ccount();
                     dibuja_el_mundo(render_ref, juego);
+                    GEOM_TOTAL.store(profiler::cycles_since(t_geom), Ordering::Relaxed);
                 }
 
                 let mut worst_c = 0u32;
@@ -731,6 +757,18 @@ fn main() -> ! {
                         .checked_div(solo_raster.saturating_add(panel))
                         .unwrap_or(0),
                     DMA_FALLIDOS.load(Ordering::Relaxed),
+                );
+
+                let g_total = GEOM_TOTAL.load(Ordering::Relaxed);
+                let g_dibujo = GEOM_DIBUJO.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    uart0,
+                    "  Geometria: {} c ({} ms) = draw_mesh {} c + leer blob {} c | {} c por triangulo",
+                    g_total,
+                    g_total / 240_000,
+                    g_dibujo,
+                    g_total.saturating_sub(g_dibujo),
+                    g_total.checked_div(raster_tris.max(1)).unwrap_or(0),
                 );
 
                 let usada = PILA_APP_USADA.load(Ordering::Relaxed);
