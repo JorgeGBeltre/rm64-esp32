@@ -62,10 +62,15 @@ const DESCARTES: usize = 5;
 
 /// Las rejillas del barrido.
 ///
-/// De 4 a 32 divisiones: de 32 a 2 048 triángulos sobre la misma superficie. El extremo alto está
-/// por encima de los 1 722 del juego a propósito, para que la escena real quede **dentro** del
-/// rango medido y no haya que extrapolar.
-const DIVISIONES: [usize; 5] = [4, 8, 16, 24, 32];
+/// De 4 a 28 divisiones: de 32 a 1 568 triángulos sobre la misma superficie, con los 1 722 del
+/// juego justo al lado para no tener que extrapolar lejos.
+///
+/// # El tope de arriba lo pone `MAX_VISIBLE_TRIS`, no el gusto
+///
+/// La primera versión llegaba a 32 divisiones, que son 2 048 triángulos contra los 1 800 que
+/// caben: la fila salía con el array lleno, 248 triángulos descartados y la cobertura caída, y el
+/// bench la imprimía como si fuera buena. Con 28 el máximo son 1 568 y sobra sitio.
+const DIVISIONES: [usize; 5] = [4, 8, 16, 22, 28];
 
 /// El tile que se usa para el checksum: el del centro de la rejilla en 3x4.
 const TILE_CENTRAL: usize = 4;
@@ -156,6 +161,19 @@ fn main() -> ! {
             r.checked_div(pares.max(1)).unwrap_or(0),
             r.checked_div(s.pixels_covered.max(1) as u32).unwrap_or(0),
         );
+
+        // **Una fila con el array lleno no mide lo que dice medir, y hay que decirlo en la fila.**
+        //
+        // Con el tope alcanzado se pierden triángulos, la cobertura baja y la pendiente sale
+        // hundida — que es exactamente lo que pasó con 32 divisiones sin que nada avisara. El
+        // barrido ya no llega ahí, pero el aviso se queda: el tope puede bajar mañana.
+        if s.dropped > 0 || s.bins_desbordados > 0 {
+            let _ = writeln!(
+                uart,
+                "     AVISO: fila invalida — {} triangulos y {} parejas descartados por tope",
+                s.dropped, s.bins_desbordados
+            );
+        }
     }
 
     // **La pendiente, que es la respuesta.**
