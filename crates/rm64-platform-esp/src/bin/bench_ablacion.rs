@@ -140,6 +140,7 @@ fn main() -> ! {
     let caja = mide::<{ corte::CAJA }>(render);
     let early = mide::<{ corte::EARLY_Z }>(render);
     let setup = mide::<{ corte::SETUP }>(render);
+    let lineas = mide::<{ corte::LINEAS }>(render);
     let todo = mide::<{ corte::TODO }>(render);
 
     // Sin nadie que lea el búfer, LLVM puede borrar las escrituras del bucle de píxel y la
@@ -158,7 +159,8 @@ fn main() -> ! {
         ("+ caja envolvente", caja, caja.saturating_sub(area)),
         ("+ early-Z", early, early.saturating_sub(caja)),
         ("+ aristas y 1/area", setup, setup.saturating_sub(early)),
-        ("+ bucle de pixel (TODO)", todo, todo.saturating_sub(setup)),
+        ("+ recorte y avance a span", lineas, lineas.saturating_sub(setup)),
+        ("+ pintar pixeles (TODO)", todo, todo.saturating_sub(lineas)),
     ];
 
     for (nombre, ciclos, delta) in filas {

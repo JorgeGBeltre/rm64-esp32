@@ -65,8 +65,15 @@ pub mod corte {
     pub const EARLY_Z: u8 = 3;
     /// Y la preparación de las aristas, incluida la división `1/area`.
     pub const SETUP: u8 = 4;
+    /// Y el recorrido de líneas: los tres `recorta` y el avance hasta el inicio del span.
+    ///
+    /// Separa **el trabajo por línea del trabajo por píxel**, que la primera ablación metía en el
+    /// mismo saco. Importa porque ahí dentro hay un bucle que avanza de uno en uno hasta el
+    /// principio del span, y su coste no depende de cuántos píxeles se pinten sino de dónde
+    /// empiecen.
+    pub const LINEAS: u8 = 5;
     /// El rasterizado entero. **Es el que se embarca.**
-    pub const TODO: u8 = 5;
+    pub const TODO: u8 = 6;
 }
 
 /// Devuelve sin dibujar, pero **obligando a que lo calculado exista**.
@@ -362,6 +369,9 @@ pub fn rasterize_atlas<const CORTE: u8>(
 
     let ancho = max_x - min_x;
 
+    // Solo lo toca el corte de líneas; en el resto es código muerto que el monomorfizado borra.
+    let mut resumen = 0.0_f32;
+
     for y in min_y..max_y {
         // **El span se resuelve, no se busca píxel a píxel.**
         let (mut lo, mut hi) = (0usize, ancho);
@@ -383,6 +393,17 @@ pub fn rasterize_atlas<const CORTE: u8>(
 
             let row_offset = y * TILE_WIDTH;
             covered += (hi - lo) as u32;
+
+            // El corte que separa **lo que cuesta por línea** de lo que cuesta por píxel. Hasta
+            // aquí van los tres `recorta` y el avance hasta el inicio del span; lo que queda es
+            // pintar. Ver `corte::LINEAS`.
+            if CORTE == corte::LINEAS {
+                resumen += w12 + w20 + w01;
+                w12_fila += b12;
+                w20_fila += b20;
+                w01_fila += b01;
+                continue;
+            }
 
             // **Dos bucles y no un `if` dentro de uno.**
             //
@@ -476,6 +497,10 @@ pub fn rasterize_atlas<const CORTE: u8>(
         w12_fila += b12;
         w20_fila += b20;
         w01_fila += b01;
+    }
+
+    if CORTE == corte::LINEAS {
+        return corta(resumen);
     }
 
     RasterStats {
