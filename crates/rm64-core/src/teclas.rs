@@ -144,7 +144,10 @@ impl Teclado {
         // **Los dos sentidos a la vez se anulan**, en vez de ganar uno. Que gane uno haría que
         // soltar una diagonal dejara a Mario andando solo hacia el lado que quedó.
         let eje = |mas: usize, menos: usize| -> i8 {
-            match (encendida(self.restante[mas]), encendida(self.restante[menos])) {
+            match (
+                encendida(self.restante[mas]),
+                encendida(self.restante[menos]),
+            ) {
                 (true, false) => ControllerState::STICK_MAX,
                 (false, true) => -ControllerState::STICK_MAX,
                 _ => 0,
