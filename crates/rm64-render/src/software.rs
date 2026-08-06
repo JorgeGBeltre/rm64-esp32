@@ -40,7 +40,7 @@ struct Ajustes {
 /// Libre y no método: quien la llama presta el búfer y los arrays **por separado**, que es lo que
 /// permite que salgan del mismo `self` sin que el comprobador se queje. Ver
 /// [`SoftwareRenderer::render_tile_contado`].
-fn rasteriza_tile(
+fn rasteriza_tile<const CORTE: u8>(
     tile: &mut TileBuffer,
     tile_idx: usize,
     binning: &TileBinning,
@@ -92,7 +92,7 @@ fn rasteriza_tile(
             // doce bytes por triángulo y por tile para descubrir que están a cero, que es
             // exactamente el coste que se quitó de `ScreenTriangle`.
             let uv = ajustes.hay_uv.then(|| &uvs[idx as usize]);
-            cuentas.add(raster::rasterize_atlas(tile, &tri, tx, ty, None, uv));
+            cuentas.add(raster::rasterize_atlas::<CORTE>(tile, &tri, tx, ty, None, uv));
         }
     }
 
@@ -748,6 +748,15 @@ impl SoftwareRenderer {
     /// Es un cambio de firma que no toca el bucle interior, así que no puede degradar lo que se
     /// está midiendo.
     pub fn render_tile_contado(&mut self, tile_idx: usize) -> raster::RasterStats {
+        self.render_tile_corte::<{ raster::corte::TODO }>(tile_idx)
+    }
+
+    /// Igual, pero cortando el rasterizado en el punto que se le pida. Ver `raster::corte`.
+    ///
+    /// Existe para la ablación y no la usa nadie más. Con `TODO` es literalmente
+    /// [`SoftwareRenderer::render_tile_contado`]: el genérico constante se resuelve al compilar y
+    /// no deja ni una comparación en el binario que se embarca.
+    pub fn render_tile_corte<const CORTE: u8>(&mut self, tile_idx: usize) -> raster::RasterStats {
         // **Préstamos disjuntos, y por eso la función es libre y no un método.**
         //
         // El búfer sale de `self` en préstamo mutable y todo lo demás en préstamo compartido. El
@@ -756,7 +765,7 @@ impl SoftwareRenderer {
         // Antes del préstamo mutable: `ajustes()` toma `&self` entero, así que dentro de la
         // llamada chocaría con el búfer.
         let ajustes = self.ajustes();
-        let cuentas = rasteriza_tile(
+        let cuentas = rasteriza_tile::<CORTE>(
             &mut self.tile_buffer,
             tile_idx,
             &self.binning,
@@ -793,7 +802,7 @@ impl SoftwareRenderer {
     /// No toca [`FrameStats`]: las cuentas vuelven en el valor de retorno y las suma quien
     /// coordina, que es el único que sabe qué tiles hizo cada núcleo.
     pub fn rasteriza_tile_en(&self, tile_idx: usize, tile: &mut TileBuffer) -> raster::RasterStats {
-        rasteriza_tile(
+        rasteriza_tile::<{ raster::corte::TODO }>(
             tile,
             tile_idx,
             &self.binning,

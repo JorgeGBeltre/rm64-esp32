@@ -247,6 +247,10 @@ pub fn rasterize_atlas<const CORTE: u8>(
         return RasterStats::default();
     }
 
+    if CORTE == corte::CAJA {
+        return corta((min_x, min_y, max_x, max_y));
+    }
+
     // **Rechazo temprano por Z (Early-Z por Tile)**:
     // Si el tile ya está 100% cubierto por geometría opaca y el punto más cercano de este
     // triángulo es más lejano que el píxel más lejano del tile, la superficie está 100% ocluida.
@@ -262,6 +266,10 @@ pub fn rasterize_atlas<const CORTE: u8>(
         // está en caché: sumarle un contador no cuesta nada que no se estuviera pagando.
         tile.culled_early_z += 1;
         return RasterStats::default();
+    }
+
+    if CORTE == corte::EARLY_Z {
+        return corta((min_z_f, min_z_u16));
     }
 
     // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
@@ -286,6 +294,12 @@ pub fn rasterize_atlas<const CORTE: u8>(
     // Dividir una vez aquí deja tres multiplicaciones por píxel en vez de tres divisiones.
     let inv_area = 1.0 / area;
     let (za, zb, zc) = (z0 * inv_area, z1 * inv_area, z2 * inv_area);
+
+    if CORTE == corte::SETUP {
+        return corta((
+            a12, b12, a20, b20, a01, b01, s12, s20, s01, w12_fila, w20_fila, w01_fila, za, zb, zc,
+        ));
+    }
 
     // **Contadores en variables locales, no en la estructura.**
     //
