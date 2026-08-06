@@ -65,15 +65,21 @@ pub mod corte {
     pub const EARLY_Z: u8 = 3;
     /// Y la preparación de las aristas, incluida la división `1/area`.
     pub const SETUP: u8 = 4;
-    /// Y el recorrido de líneas: los tres `recorta` y el avance hasta el inicio del span.
+    /// Y el recorrido de líneas, pero con el suelo BARATO —truncar hacia cero— dentro de `recorta`.
     ///
     /// Separa **el trabajo por línea del trabajo por píxel**, que la primera ablación metía en el
     /// mismo saco. Importa porque ahí dentro hay un bucle que avanza de uno en uno hasta el
     /// principio del span, y su coste no depende de cuántos píxeles se pinten sino de dónde
     /// empiecen.
-    pub const LINEAS: u8 = 5;
+    pub const LINEAS_SIN_SUELO: u8 = 5;
+    /// Lo mismo, pero con el suelo exacto de `recorta`.
+    ///
+    /// La diferencia con [`LINEAS_SIN_SUELO`] es **el coste de redondear hacia abajo bien**: el
+    /// `clamp`, la reconversión a `f32` y el ajuste de menos uno, que existen porque en `no_std` no
+    /// hay `f32::floor` y truncar hacia cero no es lo mismo que truncar hacia abajo.
+    pub const LINEAS: u8 = 6;
     /// El rasterizado entero. **Es el que se embarca.**
-    pub const TODO: u8 = 6;
+    pub const TODO: u8 = 7;
 }
 
 /// Devuelve sin dibujar, pero **obligando a que lo calculado exista**.
@@ -376,9 +382,10 @@ pub fn rasterize_atlas<const CORTE: u8>(
         // **El span se resuelve, no se busca píxel a píxel.**
         let (mut lo, mut hi) = (0usize, ancho);
 
-        recorta(&mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho);
-        recorta(&mut lo, &mut hi, w20_fila, a20, inv20, s20, ancho);
-        recorta(&mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho);
+        let con_suelo = CORTE != corte::LINEAS_SIN_SUELO;
+        recorta(&mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho, con_suelo);
+        recorta(&mut lo, &mut hi, w20_fila, a20, inv20, s20, ancho, con_suelo);
+        recorta(&mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho, con_suelo);
 
         if lo < hi {
             // **Al primer píxel del span se llega SUMANDO, no multiplicando.**
@@ -409,7 +416,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
             // El corte que separa **lo que cuesta por línea** de lo que cuesta por píxel. Hasta
             // aquí van los tres `recorta` y el avance hasta el inicio del span; lo que queda es
             // pintar. Ver `corte::LINEAS`.
-            if CORTE == corte::LINEAS {
+            if CORTE == corte::LINEAS || CORTE == corte::LINEAS_SIN_SUELO {
                 resumen += w12 + w20 + w01;
                 w12_fila += b12;
                 w20_fila += b20;
@@ -511,7 +518,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
         w01_fila += b01;
     }
 
-    if CORTE == corte::LINEAS {
+    if CORTE == corte::LINEAS || CORTE == corte::LINEAS_SIN_SUELO {
         return corta(resumen);
     }
 
@@ -581,7 +588,16 @@ fn suelo(t: f32) -> i32 {
 /// `+1` en el índice y no un salto en el bucle.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn recorta(lo: &mut usize, hi: &mut usize, w0: f32, a: f32, inv_a: f32, s: bool, ancho: usize) {
+fn recorta(
+    lo: &mut usize,
+    hi: &mut usize,
+    w0: f32,
+    a: f32,
+    inv_a: f32,
+    s: bool,
+    ancho: usize,
+    con_suelo: bool,
+) {
     if a == 0.0 {
         // Arista paralela a la línea: no acota nada, pero puede vaciarla entera.
         if !dentro(w0, s) {
@@ -593,7 +609,9 @@ fn recorta(lo: &mut usize, hi: &mut usize, w0: f32, a: f32, inv_a: f32, s: bool,
     // `k` donde la arista cambia de signo. Con `a` negativo la desigualdad se da la vuelta al
     // dividir, y por eso los dos casos no son simétricos.
     let t = -w0 * inv_a;
-    let piso = suelo(t);
+    // `con_suelo` llega SIEMPRE como constante desde el corte, así que esta rama no existe en el
+    // binario: se pliega al monomorfizar. Es la perilla que aísla lo que cuesta redondear bien.
+    let piso = if con_suelo { suelo(t) } else { t as i32 };
     let exacto = (piso as f32) == t;
 
     if a > 0.0 {

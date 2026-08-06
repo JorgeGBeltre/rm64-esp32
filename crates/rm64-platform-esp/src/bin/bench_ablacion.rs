@@ -140,6 +140,7 @@ fn main() -> ! {
     let caja = mide::<{ corte::CAJA }>(render);
     let early = mide::<{ corte::EARLY_Z }>(render);
     let setup = mide::<{ corte::SETUP }>(render);
+    let sin_suelo = mide::<{ corte::LINEAS_SIN_SUELO }>(render);
     let lineas = mide::<{ corte::LINEAS }>(render);
     let todo = mide::<{ corte::TODO }>(render);
 
@@ -159,7 +160,8 @@ fn main() -> ! {
         ("+ caja envolvente", caja, caja.saturating_sub(area)),
         ("+ early-Z", early, early.saturating_sub(caja)),
         ("+ aristas y 1/area", setup, setup.saturating_sub(early)),
-        ("+ recorte y avance a span", lineas, lineas.saturating_sub(setup)),
+        ("+ recorte, suelo BARATO", sin_suelo, sin_suelo.saturating_sub(setup)),
+        ("+ suelo exacto", lineas, lineas.saturating_sub(sin_suelo)),
         ("+ pintar pixeles (TODO)", todo, todo.saturating_sub(lineas)),
     ];
 
