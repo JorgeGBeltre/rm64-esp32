@@ -160,7 +160,11 @@ fn main() -> ! {
         ("+ caja envolvente", caja, caja.saturating_sub(area)),
         ("+ early-Z", early, early.saturating_sub(caja)),
         ("+ aristas y 1/area", setup, setup.saturating_sub(early)),
-        ("+ recorte, suelo BARATO", sin_suelo, sin_suelo.saturating_sub(setup)),
+        (
+            "+ recorte, suelo BARATO",
+            sin_suelo,
+            sin_suelo.saturating_sub(setup),
+        ),
         ("+ suelo exacto", lineas, lineas.saturating_sub(sin_suelo)),
         ("+ pintar pixeles (TODO)", todo, todo.saturating_sub(lineas)),
     ];

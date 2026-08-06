@@ -223,7 +223,9 @@ pub fn rasterize_atlas<const CORTE: u8>(
     let mut uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
 
     if CORTE == corte::ENTRADA {
-        return corta(x0 + y0 + z0 + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(mezcla) + f32::from(uvs[0][0]));
+        return corta(
+            x0 + y0 + z0 + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(mezcla) + f32::from(uvs[0][0]),
+        );
     }
 
     let mut area = edge(x0, y0, x1, y1, x2, y2);
@@ -320,9 +322,20 @@ pub fn rasterize_atlas<const CORTE: u8>(
 
     if CORTE == corte::SETUP {
         return corta(
-            a12 + b12 + a20 + b20 + a01 + b01
-                + f32::from(s12) + f32::from(s20) + f32::from(s01)
-                + w12_fila + w20_fila + w01_fila + za + zb + zc,
+            a12 + b12
+                + a20
+                + b20
+                + a01
+                + b01
+                + f32::from(s12)
+                + f32::from(s20)
+                + f32::from(s01)
+                + w12_fila
+                + w20_fila
+                + w01_fila
+                + za
+                + zb
+                + zc,
         );
     }
 
@@ -383,9 +396,15 @@ pub fn rasterize_atlas<const CORTE: u8>(
         let (mut lo, mut hi) = (0usize, ancho);
 
         let con_suelo = CORTE != corte::LINEAS_SIN_SUELO;
-        recorta(&mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho, con_suelo);
-        recorta(&mut lo, &mut hi, w20_fila, a20, inv20, s20, ancho, con_suelo);
-        recorta(&mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho, con_suelo);
+        recorta(
+            &mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho, con_suelo,
+        );
+        recorta(
+            &mut lo, &mut hi, w20_fila, a20, inv20, s20, ancho, con_suelo,
+        );
+        recorta(
+            &mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho, con_suelo,
+        );
 
         if lo < hi {
             // **Al primer píxel del span se llega SUMANDO, no multiplicando.**
