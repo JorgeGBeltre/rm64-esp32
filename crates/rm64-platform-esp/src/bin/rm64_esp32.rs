@@ -314,6 +314,39 @@ static ORDENES: AtomicU32 = AtomicU32::new(0);
 /// Deja un agujero en un rectángulo de 80×40 concreto, no repartido por la imagen.
 static BINS_DESBORDADOS: AtomicU32 = AtomicU32::new(0);
 
+/// Hasta dónde ha llegado el núcleo 1 en el frame que está haciendo.
+///
+/// # Para qué: la barrera no dice nada cuando falla
+///
+/// El núcleo 0 espera `FRAME_HECHO` girando, y si el otro no la publica se queda ahí para
+/// siempre **sin imprimir**: la telemetría va después de la barrera. El síntoma es la placa muda,
+/// y es el mismo tanto si el núcleo 1 se colgó como si entró en pánico como si nunca arrancó.
+///
+/// Con esto, el núcleo 0 puede decir en qué punto exacto se quedó el otro. Ver [`etapa`].
+static CORE1_ETAPA: AtomicU32 = AtomicU32::new(ETAPA_SIN_ARRANCAR);
+
+/// El núcleo 1 no ha ejecutado ni una instrucción de `app_core_main`.
+const ETAPA_SIN_ARRANCAR: u32 = 0;
+
+/// Qué significa cada valor de [`CORE1_ETAPA`], para el volcado.
+const fn etapa(n: u32) -> &'static str {
+    match n {
+        ETAPA_SIN_ARRANCAR => "no arranco",
+        1 => "en el bucle, esperando frame",
+        2 => "tomando renderizador y panel",
+        3 => "dentro de dibuja_el_mundo",
+        4 => "rasterizando tiles",
+        5 => "cerrando el DMA del panel",
+        _ => "publicando el frame",
+    }
+}
+
+/// Cuántos ciclos espera el núcleo 0 en la barrera antes de dar el frame por perdido.
+///
+/// A 240 MHz son dos segundos. El frame más lento medido son 29 ms, así que el margen es de casi
+/// setenta veces: si se agota, no es lentitud.
+const CICLOS_ESPERA_BARRERA: u32 = 480_000_000;
+
 /// Mete en el renderizador la geometría de colisión del área y a Mario.
 ///
 /// # Se sigue dibujando la colisión aunque las mallas ya estén en la placa
@@ -371,13 +404,38 @@ fn dibuja_el_mundo(
     BINS_DESBORDADOS.store(r.stats().bins_desbordados, Ordering::Relaxed);
 }
 
+/// Cuántos bytes de la pila del núcleo 1 se han llegado a tocar.
+///
+/// Cuenta **todas** las palabras que siguen teñidas, no las seguidas desde la base: esp-hal
+/// escribe el cierre de entrada del segundo núcleo justo en la base, y contar desde ahí daba
+/// «99 %» con cualquier tamaño de pila. Ver [`PATRON_PILA`].
+///
+/// Se llama desde dos sitios —la telemetría periódica y el aviso de barrera agotada—, y por eso
+/// vive aquí en vez de estar escrito en línea.
+fn pila_app_usada() -> u32 {
+    // SAFETY: solo se lee memoria propia del programa, palabra a palabra y dentro del array.
+    let libre = unsafe {
+        let base = core::ptr::addr_of!(APP_CORE_STACK).cast::<u32>();
+        let mut n = 0;
+        for i in 0..APP_CORE_STACK_SIZE / 4 {
+            if base.add(i).read_volatile() == PATRON_PILA {
+                n += 1;
+            }
+        }
+        n * 4
+    };
+    (APP_CORE_STACK_SIZE - libre) as u32
+}
+
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
 fn app_core_main() {
     let mut ultimo = 0_u32;
+    CORE1_ETAPA.store(1, Ordering::Relaxed);
 
     loop {
         let marca = FRAME_LISTO.load(Ordering::Acquire);
         if marca != ultimo {
+            CORE1_ETAPA.store(2, Ordering::Relaxed);
             let t0 = profiler::ccount();
 
             let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
@@ -404,8 +462,10 @@ fn app_core_main() {
                     // SAFETY: préstamo compartido de la lista. El núcleo 0 la escribe entera
                     // antes de publicar `FRAME_LISTO` con `Release`, y esta lectura va después
                     // del `Acquire` sobre esa misma marca. Está inicializada desde `main`.
+                    CORE1_ETAPA.store(3, Ordering::Relaxed);
                     let lista = unsafe { (*core::ptr::addr_of!(LISTA)).assume_init_ref() };
                     dibuja_el_mundo(render_ref, juego, lista);
+                    CORE1_ETAPA.store(4, Ordering::Relaxed);
                     GEOM_TOTAL.store(profiler::cycles_since(t_geom), Ordering::Relaxed);
                 }
 
@@ -482,6 +542,7 @@ fn app_core_main() {
                 CORE1_WORST_TILE_IDX.store(worst_idx, Ordering::Relaxed);
             }
 
+            CORE1_ETAPA.store(6, Ordering::Relaxed);
             ultimo = marca;
             FRAME_HECHO.store(marca, Ordering::Release);
         } else {
@@ -786,7 +847,33 @@ fn main() -> ! {
         // siguiente (ver `bench_dual`).
         let marca = frame_count.wrapping_add(1);
         FRAME_LISTO.store(marca, Ordering::Release);
+        // **La espera tiene tope, y el tope es lo que convierte un cuelgue en un informe.**
+        //
+        // Sin él, si el núcleo 1 no publica el frame este bucle gira para siempre y la placa se
+        // queda muda: la telemetría va después. Y muda es exactamente lo que se ve cuando el otro
+        // núcleo entra en pánico, cuando se cuelga y cuando nunca llegó a arrancar — tres causas
+        // distintas con el mismo síntoma.
+        //
+        // Al agotarse no se aborta: se dice qué pasó y se sigue. Un frame perdido es un parpadeo;
+        // callarse es una tarde de depuración.
+        let t_espera = profiler::ccount();
         while FRAME_HECHO.load(Ordering::Acquire) != marca {
+            if profiler::cycles_since(t_espera) > CICLOS_ESPERA_BARRERA {
+                let e = CORE1_ETAPA.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    uart0,
+                    "\r\nBARRERA AGOTADA en el frame {marca}: el nucleo 1 esta en la etapa {e} ({})",
+                    etapa(e)
+                );
+                let _ = writeln!(
+                    uart0,
+                    "  FRAME_LISTO={} FRAME_HECHO={} | pila del nucleo 1: {} B de {APP_CORE_STACK_SIZE}",
+                    FRAME_LISTO.load(Ordering::Relaxed),
+                    FRAME_HECHO.load(Ordering::Relaxed),
+                    pila_app_usada()
+                );
+                break;
+            }
             core::hint::spin_loop();
         }
 
@@ -873,18 +960,7 @@ fn main() -> ! {
             // Contando todas las palabras teñidas da igual dónde escriba nadie: los bytes que
             // esp-hal usa cuentan como usados, que es lo que son.
             //
-            // SAFETY: solo se lee, y el núcleo 1 está parado en su espera.
-            let libre = unsafe {
-                let base = core::ptr::addr_of!(APP_CORE_STACK).cast::<u32>();
-                let mut n = 0;
-                for i in 0..APP_CORE_STACK_SIZE / 4 {
-                    if base.add(i).read_volatile() == PATRON_PILA {
-                        n += 1;
-                    }
-                }
-                n * 4
-            };
-            PILA_APP_USADA.store((APP_CORE_STACK_SIZE - libre) as u32, Ordering::Relaxed);
+            PILA_APP_USADA.store(pila_app_usada(), Ordering::Relaxed);
 
             if let Some(juego) = juego() {
                 let p = juego.mario.pos;
@@ -976,9 +1052,89 @@ fn main() -> ! {
     }
 }
 
+/// Escribe un byte en la FIFO de transmisión de UART0 tocando el registro a pelo.
+///
+/// # Por qué a pelo y no con el driver
+///
+/// Porque quien llama a esto es el manejador de pánico, y allí no hay forma de llegar al `Uart`
+/// que vive en `main`: no es `Sync`, no es estático, y pedirlo prestado desde otro núcleo sería
+/// justamente la clase de cosa que provoca el pánico que se está intentando contar.
+///
+/// La FIFO son 128 bytes. Se espera a que baje de 126 mirando `UART_STATUS_REG`, con un tope de
+/// vueltas para que un periférico apagado no convierta el aviso en un segundo cuelgue.
+fn uart0_byte(b: u8) {
+    const UART0_FIFO: *mut u32 = 0x6000_0000 as *mut u32;
+    const UART0_STATUS: *const u32 = 0x6000_001C as *const u32;
+
+    // SAFETY: dos registros de un periférico que ya está inicializado, escritos como palabras
+    // alineadas. Es la única vía que no depende de estado que el pánico pueda haber roto.
+    unsafe {
+        let mut vueltas = 0_u32;
+        while (core::ptr::read_volatile(UART0_STATUS) >> 16) & 0x3FF >= 126 && vueltas < 100_000 {
+            vueltas += 1;
+            core::hint::spin_loop();
+        }
+        core::ptr::write_volatile(UART0_FIFO, u32::from(b));
+    }
+}
+
+/// Saca una cadena por UART0 sin depender de nada.
+fn uart0_str(s: &str) {
+    for b in s.as_bytes() {
+        uart0_byte(*b);
+    }
+}
+
+/// El identificador del núcleo que está ejecutando esto, leído del registro PRID.
+///
+/// En el Xtensa del ESP32-S3 el bit 13 de PRID distingue los dos núcleos.
+fn nucleo_actual() -> u32 {
+    let prid: u32;
+    // SAFETY: lectura de un registro especial, sin efectos.
+    unsafe {
+        core::arch::asm!("rsr.prid {}", out(reg) prid, options(nomem, nostack, preserves_flags));
+    }
+    u32::from(prid & 0x2000 != 0)
+}
+
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    // Si la placa entra en pánico, se aborta sin unwind (ADR-003, ADR-012)
+fn panic(info: &PanicInfo) -> ! {
+    // **Un pánico mudo es indistinguible de un cuelgue, y eso costó dos ejecuciones.**
+    //
+    // Esto giraba en silencio. Con el perro guardián ya desactivado el síntoma es que la placa
+    // deja de imprimir y no reinicia — exactamente igual que si un núcleo se hubiera quedado
+    // esperando en la barrera. Sin saber cuál de las dos cosas pasó, cualquier diagnóstico es
+    // adivinar.
+    //
+    // Se aborta sin desenrollar igual (ADR-003, ADR-012); lo único que se añade es decirlo.
+    uart0_str("\r\n*** PANICO en el nucleo ");
+    uart0_byte(b'0' + (nucleo_actual() as u8 & 1));
+    uart0_str(" ***\r\n");
+
+    if let Some(l) = info.location() {
+        uart0_str(l.file());
+        uart0_str(":");
+        // Sin `write!`: el formateador de `core` puede entrar en pánico, y un pánico dentro del
+        // manejador de pánico es un cuelgue sin salida. Tres dígitos a mano bastan para localizar
+        // la línea dentro de un fichero.
+        let mut n = l.line();
+        let mut d = [0_u8; 10];
+        let mut i = 0;
+        while i < d.len() {
+            d[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            i += 1;
+            if n == 0 {
+                break;
+            }
+        }
+        while i > 0 {
+            i -= 1;
+            uart0_byte(d[i]);
+        }
+        uart0_str("\r\n");
+    }
+
     loop {
         core::hint::spin_loop();
     }
