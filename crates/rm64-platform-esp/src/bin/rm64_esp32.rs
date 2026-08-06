@@ -132,10 +132,11 @@ static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
 ///
 /// # Por qué vive en `dram2_seg` y no en `.bss` como todo lo demás
 ///
-/// No cabe. `dram_seg` son 341 760 bytes y ya está llena por construcción: `.rwdata_dummy` 5 728
-/// + `.data` 88 344 + `.bss` 217 552 dejan 30 128, y esos 30 128 **son la pila del núcleo 0** —
-/// `ld/sections/stack.x` hace `. = ORIGIN(RWDATA) + LENGTH(RWDATA)`, o sea que `.stack` es
-/// literalmente lo que sobra. Meter aquí 37 KB dejaría la pila en negativo y el enlace fallaría
+/// No cabe. `dram_seg` son 341 760 bytes y ya está llena por construcción:
+/// `.rwdata_dummy` 5 728 + `.data` 88 344 + `.bss` 217 552 dejan 30 128,
+/// y esos 30 128 **son la pila del núcleo 0** — `ld/sections/stack.x` hace
+/// `. = ORIGIN(RWDATA) + LENGTH(RWDATA)`, o sea que `.stack` es literalmente lo
+/// que sobra. Meter aquí 37 KB dejaría la pila en negativo y el enlace fallaría
 /// con «cannot move location counter backwards».
 ///
 /// `dram2_seg` son otros 73 744 bytes que esp-hal expone y que este proyecto no usaba.
