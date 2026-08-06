@@ -35,11 +35,6 @@ use crate::binning::ScreenTriangle;
 use crate::geometry::{TILE_HEIGHT, TILE_WIDTH};
 use crate::tile::TileBuffer;
 
-/// El doble del área con signo del triángulo `(ax,ay) (bx,by) (px,py)`.
-///
-/// Positiva si `p` queda a un lado de la recta `a→b` y negativa al otro. Cuál es cuál depende
-/// del sentido de giro, y por eso [`rasterize`] normaliza antes de usarla.
-#[inline]
 /// Hasta dónde llega [`rasterize_atlas`]. Es la perilla de la ablación.
 ///
 /// # Para qué
@@ -85,6 +80,11 @@ fn corta<T>(calculado: T) -> RasterStats {
     RasterStats::default()
 }
 
+/// El doble del área con signo del triángulo `(ax,ay) (bx,by) (px,py)`.
+///
+/// Positiva si `p` queda a un lado de la recta `a→b` y negativa al otro. Cuál es cuál depende
+/// del sentido de giro, y por eso [`rasterize`] normaliza antes de usarla.
+#[inline]
 fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (bx - ax) * (py - ay) - (by - ay) * (px - ax)
 }
@@ -165,7 +165,7 @@ pub fn rasterize(
     tile_x: usize,
     tile_y: usize,
 ) -> RasterStats {
-    rasterize_atlas(tile, tri, tile_x, tile_y, None, None)
+    rasterize_atlas::<{ corte::TODO }>(tile, tri, tile_x, tile_y, None, None)
 }
 
 /// Convierte un triángulo 2D recortado en píxeles con su profundidad y muestreo de atlas.
@@ -680,7 +680,7 @@ mod tests {
         let tex_bytes = [0x1F, 0x00];
         let atlas = rm64_assets::TextureAtlas::new(&tex_bytes);
 
-        let stats = rasterize_atlas(&mut tile, &tri, 0, 0, Some(&atlas), Some(&uv));
+        let stats = rasterize_atlas::<{ corte::TODO }>(&mut tile, &tri, 0, 0, Some(&atlas), Some(&uv));
         assert!(stats.written > 0);
     }
 
@@ -707,7 +707,7 @@ mod tests {
 
         // Con atlas pero sin UV: tiene que salir el color plano del triángulo y no el de la
         // textura.
-        let stats = rasterize_atlas(&mut tile, &t, 0, 0, Some(&atlas), None);
+        let stats = rasterize_atlas::<{ corte::TODO }>(&mut tile, &t, 0, 0, Some(&atlas), None);
         assert!(stats.written > 0);
         assert!(
             tile.color.contains(&0xF800),
