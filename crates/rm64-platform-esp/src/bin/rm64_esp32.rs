@@ -275,9 +275,8 @@ struct BufferDma([u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES]);
 /// Llega con basura, y para un `[u8; N]` cualquier patrón de bits es un valor válido. El driver
 /// escribe el tile entero antes de mandarlo, así que nadie lee nada que no haya escrito.
 #[unsafe(link_section = ".dram2_uninit")]
-static mut DMA_BUFFER_ALINEADO: BufferDma = BufferDma(
-    [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES],
-);
+static mut DMA_BUFFER_ALINEADO: BufferDma =
+    BufferDma([0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES]);
 
 /// El número de frame que el núcleo 0 ha dejado listo para dibujar.
 ///

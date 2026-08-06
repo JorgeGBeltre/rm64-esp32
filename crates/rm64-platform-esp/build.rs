@@ -25,7 +25,13 @@ fn main() {
 
     let manifiesto = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ruta = env::var("RM64_ASSETS_BIN").map_or_else(
-        |_| manifiesto.join("..").join("..").join("target").join("assets.bin"),
+        |_| {
+            manifiesto
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("assets.bin")
+        },
         PathBuf::from,
     );
     println!("cargo:rerun-if-changed={}", ruta.display());
