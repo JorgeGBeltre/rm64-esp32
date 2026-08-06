@@ -40,7 +40,7 @@ struct Ajustes {
 /// Libre y no método: quien la llama presta el búfer y los arrays **por separado**, que es lo que
 /// permite que salgan del mismo `self` sin que el comprobador se queje. Ver
 /// [`SoftwareRenderer::render_tile_contado`].
-fn rasteriza_tile(
+fn rasteriza_tile<const CORTE: u8>(
     tile: &mut TileBuffer,
     tile_idx: usize,
     binning: &TileBinning,
@@ -92,7 +92,9 @@ fn rasteriza_tile(
             // doce bytes por triángulo y por tile para descubrir que están a cero, que es
             // exactamente el coste que se quitó de `ScreenTriangle`.
             let uv = ajustes.hay_uv.then(|| &uvs[idx as usize]);
-            cuentas.add(raster::rasterize_atlas(tile, &tri, tx, ty, None, uv));
+            cuentas.add(raster::rasterize_atlas::<CORTE>(
+                tile, &tri, tx, ty, None, uv,
+            ));
         }
     }
 
@@ -204,6 +206,12 @@ pub struct FrameStats {
     pub clipped_near: usize,
     /// Triángulos descartados porque la lista estaba llena.
     pub dropped: usize,
+    /// Parejas triángulo-tile que no cupieron en el bin de su tile.
+    ///
+    /// Es un tope **distinto** de `dropped` y falla distinto: `dropped` es quedarse sin sitio en
+    /// la lista global —agujeros repartidos por toda la imagen— y esto es quedarse sin sitio en un
+    /// tile concreto, o sea un agujero en un rectángulo de 80×40 y no en el de al lado.
+    pub bins_desbordados: u32,
     /// Órdenes de dibujo que no se pudieron resolver por falta del blob de assets.
     pub unresolved_cmds: usize,
     /// Mallas dibujadas que llevan textura y se han pintado sin ella.
@@ -239,6 +247,7 @@ impl FrameStats {
             culled_early_z: 0,
             clipped_near: 0,
             dropped: 0,
+            bins_desbordados: 0,
 
             unresolved_cmds: 0,
             textured_meshes: 0,
@@ -374,7 +383,29 @@ impl SoftwareRenderer {
     /// Lo que costó el último frame.
     #[must_use]
     pub const fn stats(&self) -> FrameStats {
-        self.stats
+        // El contador de bins vive en el binning, que es quien lo sabe; se copia aquí al leer
+        // para que quien mide tenga los dos topes en la misma estructura y no se le olvide uno.
+        let mut s = self.stats;
+        s.bins_desbordados = self.binning.desbordados();
+        s
+    }
+
+    /// Cuántas parejas triángulo-tile va a procesar el rasterizado.
+    ///
+    /// # Por qué este número y no el de triángulos
+    ///
+    /// Porque el bucle de rasterizado corre **una vez por tile que el triángulo toca**, no una vez
+    /// por triángulo. Dividir los ciclos entre los triángulos atribuye a cada uno el trabajo de
+    /// sus copias y da un coste inflado; dividir entre las parejas da el coste de verdad.
+    ///
+    /// Con triángulos grandes la diferencia es enorme —uno que cruce la pantalla toca los doce— y
+    /// con triángulos de diez píxeles casi ninguna. Justo por eso hay que medirlo en vez de
+    /// suponerlo.
+    #[must_use]
+    pub fn pares_triangulo_tile(&self) -> usize {
+        (0..crate::geometry::TILE_COUNT)
+            .map(|t| self.binning.tile_len(t))
+            .sum()
     }
 
     /// Cuántos triángulos hay en la lista del frame.
@@ -719,6 +750,15 @@ impl SoftwareRenderer {
     /// Es un cambio de firma que no toca el bucle interior, así que no puede degradar lo que se
     /// está midiendo.
     pub fn render_tile_contado(&mut self, tile_idx: usize) -> raster::RasterStats {
+        self.render_tile_corte::<{ raster::corte::TODO }>(tile_idx)
+    }
+
+    /// Igual, pero cortando el rasterizado en el punto que se le pida. Ver `raster::corte`.
+    ///
+    /// Existe para la ablación y no la usa nadie más. Con `TODO` es literalmente
+    /// [`SoftwareRenderer::render_tile_contado`]: el genérico constante se resuelve al compilar y
+    /// no deja ni una comparación en el binario que se embarca.
+    pub fn render_tile_corte<const CORTE: u8>(&mut self, tile_idx: usize) -> raster::RasterStats {
         // **Préstamos disjuntos, y por eso la función es libre y no un método.**
         //
         // El búfer sale de `self` en préstamo mutable y todo lo demás en préstamo compartido. El
@@ -727,7 +767,7 @@ impl SoftwareRenderer {
         // Antes del préstamo mutable: `ajustes()` toma `&self` entero, así que dentro de la
         // llamada chocaría con el búfer.
         let ajustes = self.ajustes();
-        let cuentas = rasteriza_tile(
+        let cuentas = rasteriza_tile::<CORTE>(
             &mut self.tile_buffer,
             tile_idx,
             &self.binning,
@@ -764,7 +804,7 @@ impl SoftwareRenderer {
     /// No toca [`FrameStats`]: las cuentas vuelven en el valor de retorno y las suma quien
     /// coordina, que es el único que sabe qué tiles hizo cada núcleo.
     pub fn rasteriza_tile_en(&self, tile_idx: usize, tile: &mut TileBuffer) -> raster::RasterStats {
-        rasteriza_tile(
+        rasteriza_tile::<{ raster::corte::TODO }>(
             tile,
             tile_idx,
             &self.binning,
@@ -1152,9 +1192,9 @@ mod tests {
             )
         };
 
-        // **El que de verdad importa.** Se multiplica por 1 200 y el bucle de rasterizado lo
-        // copia por triángulo y por tile: son 48 KiB de conjunto de trabajo caliente. A 52 bytes
-        // eran 62 KiB y la placa perdió un 9,6 %.
+        // **El que de verdad importa.** Se multiplica por `MAX_VISIBLE_TRIS` y el bucle de
+        // rasterizado lo copia por triángulo y por tile: es el conjunto de trabajo caliente. A 52
+        // bytes por triángulo la placa perdió un 9,6 %.
         assert!(
             size_of::<ScreenTriangle>() <= 40,
             "ScreenTriangle son {} bytes × {MAX_VISIBLE_TRIS}. Desglose {:?}",
@@ -1164,8 +1204,15 @@ mod tests {
 
         // El total incluye el array paralelo de UV, que ocupa lo mismo que ocupaban dentro del
         // triángulo. **Esto no baja la SRAM**: la saca del camino caliente, que es otra cosa.
+        //
+        // **El tope no es un número redondo: es lo que queda de `dram_seg`.** El renderizador vive
+        // en `.data`, y `.stack` es lo que sobra después de `.data` y `.bss`
+        // (`ld/sections/stack.x`). Con 1 800 triángulos y `BIN_CAPACITY` a 512 son 122 104 bytes,
+        // y la pila del núcleo 0 queda en 18 364 — eso después de mudar los 25 600 del búfer del
+        // DMA a `dram2_seg`, que es lo que hizo sitio. Si este límite sube, la pila baja, y
+        // desbordarla no da error: pisa lo de al lado y la placa entra en bucle de arranque.
         assert!(
-            size_of::<SoftwareRenderer>() <= 86_000,
+            size_of::<SoftwareRenderer>() <= 124_000,
             "el renderizador ocupa {} bytes. (total, ScreenTriangle, TileBuffer, TileBinning) = {:?}",
             size_of::<SoftwareRenderer>(),
             desglose(size_of::<SoftwareRenderer>())

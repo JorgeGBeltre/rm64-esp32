@@ -67,6 +67,48 @@ static mut APP_CORE_STACK: Stack<APP_CORE_STACK_SIZE> = Stack::new();
 /// ella el número real salió a la primera: 1 152 bytes.
 const PATRON_PILA: u32 = 0xC0DE_BEEF;
 
+/// Cuánta pila del núcleo 0 se deja sin teñir por debajo del puntero actual.
+///
+/// El teñido corre desde la base de `.stack` hacia arriba y tiene que parar antes de llegar a lo
+/// que se está usando. Lo que hay que cubrir es el marco de `main` en el punto donde se tiñe, que
+/// son **672 bytes**; un kilobyte deja margen y lo que se pierde es precisión en la medida, no
+/// seguridad.
+///
+/// (El marco más grande de todo el binario son 2 112 bytes, pero pertenece a una función que aquí
+/// todavía no se ha llamado: por debajo del puntero de pila no hay nada que respetar.)
+const MARGEN_PILA_CORE0: usize = 1024;
+
+// Los extremos de `.stack`, que pone el script de enlazado de esp-hal. Son símbolos absolutos: lo
+// que vale es su DIRECCIÓN, nunca su contenido.
+unsafe extern "C" {
+    static _stack_end_cpu0: u8;
+    static _stack_start_cpu0: u8;
+
+    /// El canario de pila, **que vive DENTRO de `.stack`**, sesenta bytes por encima del fondo.
+    ///
+    /// # Por qué se nombra aquí, y lo que costó no saberlo
+    ///
+    /// esp-hal lo coloca ahí a propósito —una pila que crece hacia abajo lo pisa antes de salirse
+    /// de su región— y le arma un **punto de ruptura de datos por hardware** en el prólogo de
+    /// `main` (`wsr.dbreaka0`). Escribir esos cuatro bytes desde cualquier sitio dispara una
+    /// excepción que acaba en `esp-hal/src/exception_handler/mod.rs`.
+    ///
+    /// El teñido de la pila lo pisaba: empezaba en `_stack_end_cpu0` y subía, así que a la palabra
+    /// quince escribía justo encima. La placa se quedaba muda —el manejador de pánico no hablaba
+    /// todavía— y el síntoma parecía un cuelgue del segundo núcleo. Tres ejecuciones.
+    ///
+    /// Comprobar que `_stack_end_cpu0` coincide con el inicio de `.stack` no basta: hay que mirar
+    /// también qué hay DENTRO.
+    static __stack_chk_guard: u32;
+}
+
+/// Cuántas palabras de la pila del núcleo 0 se llegaron a teñir.
+///
+/// El barrido para bajo el puntero de pila del momento, así que el tamaño de la zona teñida no se
+/// conoce hasta que se hace. Guardarlo evita que quien cuenta después use un límite distinto del
+/// que se escribió, que daría una marca de agua inventada.
+static PALABRAS_TENIDAS_CORE0: AtomicU32 = AtomicU32::new(0);
+
 /// Transferencias de DMA al panel que fallaron, desde el arranque.
 ///
 /// Cualquier valor distinto de cero significa tiles que no llegaron a la pantalla.
@@ -85,6 +127,26 @@ static PILA_APP_USADA: AtomicU32 = AtomicU32::new(0);
 
 /// Renderizador global en BSS.
 static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
+
+/// La lista de órdenes de dibujo del frame, que el núcleo 0 escribe y el 1 consume.
+///
+/// # Por qué vive en `dram2_seg` y no en `.bss` como todo lo demás
+///
+/// No cabe. `dram_seg` son 341 760 bytes y ya está llena por construcción:
+/// `.rwdata_dummy` 5 728 + `.data` 88 344 + `.bss` 217 552 dejan 30 128,
+/// y esos 30 128 **son la pila del núcleo 0** — `ld/sections/stack.x` hace
+/// `. = ORIGIN(RWDATA) + LENGTH(RWDATA)`, o sea que `.stack` es literalmente lo
+/// que sobra. Meter aquí 37 KB dejaría la pila en negativo y el enlace fallaría
+/// con «cannot move location counter backwards».
+///
+/// `dram2_seg` son otros 73 744 bytes que esp-hal expone y que este proyecto no usaba.
+///
+/// # La sección es NOLOAD: llega sin inicializar
+///
+/// Nadie pone esta memoria a cero al arrancar, así que hay que escribirla entera antes de leerla.
+/// De ahí el `MaybeUninit` y la escritura única en `main`, antes de que exista el segundo núcleo.
+#[unsafe(link_section = ".dram2_uninit")]
+static mut LISTA: core::mem::MaybeUninit<rm64_assets::DrawList> = core::mem::MaybeUninit::uninit();
 
 /// **El juego.** Mario, objetos, colisión, cámara y nivel.
 ///
@@ -132,9 +194,14 @@ unsafe fn inicializa_el_juego() -> &'static mut rm64_core::simulacion::Simulacio
     let p = (*addr_of_mut!(JUEGO)).as_mut_ptr();
 
     // Los grandes, desde constantes: `write` sobre el puntero del campo no reserva temporal.
+    //
+    // **Los tres tienen que ser constantes, no llamadas.** `colision_dinamica` usaba
+    // `DynamicSurfaces::new()`, y una llamada que devuelve 54 KB los construye en la pila de esta
+    // función antes de copiarlos. El prólogo reservaba 54 288 bytes contra los ~20 000 de
+    // `.stack`, y la placa se quedaba en bucle de arranque justo después de imprimir «Recursos:».
     addr_of_mut!((*p).level_surfaces).write(LevelSurfaces::VACIAS);
     addr_of_mut!((*p).objects).write(ObjectPool::VACIO);
-    addr_of_mut!((*p).colision_dinamica).write(DynamicSurfaces::new());
+    addr_of_mut!((*p).colision_dinamica).write(DynamicSurfaces::VACIAS);
 
     // Los pequeños: 296 + 48 + 192 bytes de temporal entre todos.
     addr_of_mut!((*p).mario).write(rm64_core::mario::MarioState::new(rm64_math::Vec3f::ZERO));
@@ -183,8 +250,34 @@ static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDma<'static>> =
 static mut DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
     rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2] =
     [esp_hal::dma::DmaDescriptor::EMPTY; rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2];
-static mut DMA_BUFFER: [u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES] =
-    [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES];
+/// El búfer del DMA, alineado a cuatro y fuera de `dram_seg`.
+///
+/// # Por qué el envoltorio de alineación
+///
+/// `[u8; N]` se alinea a uno. En `.bss` caía alineado por casualidad, detrás de otra cosa que sí
+/// lo estaba; en una sección propia esa casualidad desaparece. El GDMA quiere la dirección
+/// alineada a palabra y un búfer desalineado no da error: da píxeles corridos.
+#[repr(C, align(4))]
+struct BufferDma([u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES]);
+
+/// Los 25 600 bytes del búfer, en `dram2_seg`.
+///
+/// # Por qué se muda
+///
+/// Para devolverle a la pila del núcleo 0 el sitio que ocupaba, y con él subir
+/// `MAX_VISIBLE_TRIS`. `.stack` es lo que sobra de `dram_seg` después de `.data` y `.bss`
+/// (`ld/sections/stack.x`), así que sacar de `.bss` estos 25 600 bytes es sacarlos de la nada.
+///
+/// `dram2_seg` es SRAM interna igual que `dram_seg` —el GDMA llega a las dos—, y ahí quedaban
+/// 36 612 bytes libres después de la `DrawList`.
+///
+/// # La sección es NOLOAD y aquí da igual
+///
+/// Llega con basura, y para un `[u8; N]` cualquier patrón de bits es un valor válido. El driver
+/// escribe el tile entero antes de mandarlo, así que nadie lee nada que no haya escrito.
+#[unsafe(link_section = ".dram2_uninit")]
+static mut DMA_BUFFER_ALINEADO: BufferDma =
+    BufferDma([0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES]);
 
 /// El número de frame que el núcleo 0 ha dejado listo para dibujar.
 ///
@@ -232,20 +325,73 @@ static CORE1_PANEL: AtomicU32 = AtomicU32::new(0);
 /// un dato de presupuesto y sale por la UART, no un error del que recuperarse.
 static TRIS_PERDIDOS: AtomicU32 = AtomicU32::new(0);
 
+/// Cuántas órdenes de dibujo llevaba la lista del frame.
+///
+/// Se publica aparte de los triángulos porque los dos topes son distintos y fallan distinto:
+/// `DrawList::CAPACITY` corta piezas enteras —un objeto que desaparece— y `MAX_VISIBLE_TRIS`
+/// corta triángulos sueltos, que salen como agujeros.
+static ORDENES: AtomicU32 = AtomicU32::new(0);
+
+/// Parejas triángulo-tile que no cupieron en el bin de su tile.
+///
+/// Tercer tope del frame, y el único que se descartaba en silencio hasta que se le puso contador.
+/// Deja un agujero en un rectángulo de 80×40 concreto, no repartido por la imagen.
+static BINS_DESBORDADOS: AtomicU32 = AtomicU32::new(0);
+
+/// Hasta dónde ha llegado el núcleo 1 en el frame que está haciendo.
+///
+/// # Para qué: la barrera no dice nada cuando falla
+///
+/// El núcleo 0 espera `FRAME_HECHO` girando, y si el otro no la publica se queda ahí para
+/// siempre **sin imprimir**: la telemetría va después de la barrera. El síntoma es la placa muda,
+/// y es el mismo tanto si el núcleo 1 se colgó como si entró en pánico como si nunca arrancó.
+///
+/// Con esto, el núcleo 0 puede decir en qué punto exacto se quedó el otro. Ver [`etapa`].
+static CORE1_ETAPA: AtomicU32 = AtomicU32::new(ETAPA_SIN_ARRANCAR);
+
+/// El núcleo 1 no ha ejecutado ni una instrucción de `app_core_main`.
+const ETAPA_SIN_ARRANCAR: u32 = 0;
+
+/// Qué significa cada valor de [`CORE1_ETAPA`], para el volcado.
+const fn etapa(n: u32) -> &'static str {
+    match n {
+        ETAPA_SIN_ARRANCAR => "no arranco",
+        1 => "en el bucle, esperando frame",
+        2 => "tomando renderizador y panel",
+        3 => "dentro de dibuja_el_mundo",
+        4 => "rasterizando tiles",
+        5 => "cerrando el DMA del panel",
+        _ => "publicando el frame",
+    }
+}
+
+/// Cuántos ciclos espera el núcleo 0 en la barrera antes de dar el frame por perdido.
+///
+/// A 240 MHz son dos segundos. El frame más lento medido son 29 ms, así que el margen es de casi
+/// setenta veces: si se agota, no es lentitud.
+const CICLOS_ESPERA_BARRERA: u32 = 480_000_000;
+
 /// Mete en el renderizador la geometría de colisión del área y a Mario.
 ///
-/// # Se dibuja la colisión porque las mallas no están en la placa
+/// # Se sigue dibujando la colisión aunque las mallas ya estén en la placa
 ///
-/// `assets.bin` son 2,1 MB de mallas de render que **no** están en la flash: no hay código que
-/// las cargue. La colisión sí, compilada dentro del binario. Es lo único con lo que hoy se puede
-/// enseñar el mundo de verdad, y no es lo mismo que el juego — ver
-/// `rm64_core::simulacion::color_de_superficie`.
-fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simulacion) {
+/// `assets.bin` ya viaja en la flash (`rm64_platform_esp::assets_flash`) y el área instancia sus
+/// objetos, pero el dibujo todavía va por aquí y no por `DrawList` + `Renderer::draw`. El motivo
+/// es de presupuesto, no de cableado: la escena con mallas son ~12 000 triángulos contra los
+/// `MAX_VISIBLE_TRIS = 1200` del rasterizador, así que cambiar el dibujo hoy da un mundo con
+/// agujeros. Se cambia cuando el presupuesto lo aguante.
+///
+/// Lo que se dibuja mientras tanto es la colisión, que va compilada dentro del binario y no es lo
+/// mismo que el juego — ver `rm64_core::simulacion::color_de_superficie`.
+fn dibuja_el_mundo(
+    r: &mut SoftwareRenderer,
+    juego: &rm64_core::simulacion::Simulacion,
+    lista: &rm64_assets::DrawList,
+) {
     use rm64_math::Mat4;
 
     // La cámara del juego, no una órbita de bench.
-    let ojo = juego.camera.pos;
-    let vista = Mat4::look_at(ojo, juego.camera.focus, 0);
+    let vista = Mat4::look_at(juego.camera.pos, juego.camera.focus, 0);
     let proy = Mat4::perspective(
         45.0,
         rm64_render::geometry::WIDTH as f32 / rm64_render::geometry::HEIGHT as f32,
@@ -253,29 +399,20 @@ fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simu
         20_000.0,
         1.0,
     );
-    let vp = vista.mul(&proy);
 
+    // **`set_view_and_projection`, no `set_view_projection`.**
+    //
+    // El renderizador necesita la vista SUELTA para dos cosas que el producto ya hecho no permite
+    // deshacer: ordenar de delante hacia atrás —la clave del ordenado es la profundidad en
+    // cámara— y construir la matriz de billboard, que se hace *desde* la de cámara descartando su
+    // orientación. Pasando solo el producto, el orden de dibujo sale arbitrario y las monedas,
+    // que son cuadrados planos, aparecen de canto.
+    r.set_view_and_projection(vista, proy);
+
+    let t_dibujo = profiler::ccount();
     r.begin_frame();
-
-    // **Cuánto de la geometría es leer el blob y cuánto es transformar.**
-    //
-    // La fase cuesta 8 ms para 1 072 triángulos: **1 790 ciclos cada uno**, y transformar tres
-    // vértices por una matriz de 4×4 son unos pocos cientos. El resto está en otro sitio, y
-    // hasta saber en cuál cualquier optimización sería a ciegas.
-    //
-    // Los dos sospechosos son leer el blob —vive en flash, mapeada y con caché pequeña— y el
-    // coste por llamada de `draw_mesh`, que aquí se invoca **una vez por triángulo** en vez de
-    // una por malla. El cronómetro solo mide dentro del cierre, así que la diferencia con el
-    // total es lo que cuesta sacar los vértices de la flash.
-    let mut ciclos_dibujo = 0_u32;
-
-    juego.dibuja_colision(NIVEL, AREA, |v, color| {
-        let t = profiler::ccount();
-        r.draw_mesh(&vp, v, &[0, 1, 2], color);
-        ciclos_dibujo += profiler::cycles_since(t);
-    });
-
-    GEOM_DIBUJO.store(ciclos_dibujo, Ordering::Relaxed);
+    r.draw(lista);
+    GEOM_DIBUJO.store(profiler::cycles_since(t_dibujo), Ordering::Relaxed);
 
     // **Perdidos son los que la lista no admitió, no los que se descartaron.**
     //
@@ -284,53 +421,45 @@ fn dibuja_el_mundo(r: &mut SoftwareRenderer, juego: &rm64_core::simulacion::Simu
     // había tirado a propósito, que es trabajo ahorrado y no geometría perdida.
     //
     // Lo que de verdad es una pérdida lo cuenta el renderizador en `dropped`: triángulos que
-    // llegaron a `push_triangle` con la lista llena. Eso sí son agujeros.
+    // llegaron a `push_triangle` con la lista llena. Eso sí son agujeros, y **hoy son muchos**:
+    // medido en PC, Bob área 1 pide 5 831 triángulos contra los que caben. Ver `medir-dibujo`.
     TRIS_PERDIDOS.store(r.stats().dropped as u32, Ordering::Relaxed);
-
-    // Mario, como un cubo. No hay malla suya en la placa y un cubo dice la verdad: que está ahí
-    // y dónde. Dibujar un muñeco inventado sería peor.
-    dibuja_cubo(r, &vp, juego.mario.pos, 80.0, 0xFFE0);
+    ORDENES.store(lista.cmds().len() as u32, Ordering::Relaxed);
+    BINS_DESBORDADOS.store(r.stats().bins_desbordados, Ordering::Relaxed);
 }
 
-/// Un cubo sólido, para marcar dónde está algo que no tiene malla.
-fn dibuja_cubo(
-    r: &mut SoftwareRenderer,
-    vp: &rm64_math::Mat4,
-    centro: rm64_math::Vec3f,
-    lado: f32,
-    color: u16,
-) {
-    let h = (lado / 2.0) as i16;
-    let v = |x: i16, y: i16, z: i16| rm64_assets::Vertex {
-        pos: [x, y, z],
-        ..rm64_assets::Vertex::default()
+/// Cuántos bytes de la pila del núcleo 1 se han llegado a tocar.
+///
+/// Cuenta **todas** las palabras que siguen teñidas, no las seguidas desde la base: esp-hal
+/// escribe el cierre de entrada del segundo núcleo justo en la base, y contar desde ahí daba
+/// «99 %» con cualquier tamaño de pila. Ver [`PATRON_PILA`].
+///
+/// Se llama desde dos sitios —la telemetría periódica y el aviso de barrera agotada—, y por eso
+/// vive aquí en vez de estar escrito en línea.
+fn pila_app_usada() -> u32 {
+    // SAFETY: solo se lee memoria propia del programa, palabra a palabra y dentro del array.
+    let libre = unsafe {
+        let base = core::ptr::addr_of!(APP_CORE_STACK).cast::<u32>();
+        let mut n = 0;
+        for i in 0..APP_CORE_STACK_SIZE / 4 {
+            if base.add(i).read_volatile() == PATRON_PILA {
+                n += 1;
+            }
+        }
+        n * 4
     };
-    let verts = [
-        v(-h, -h, -h),
-        v(h, -h, -h),
-        v(h, h, -h),
-        v(-h, h, -h),
-        v(-h, -h, h),
-        v(h, -h, h),
-        v(h, h, h),
-        v(-h, h, h),
-    ];
-    // Las seis caras, dos triángulos cada una.
-    const IDX: [u16; 36] = [
-        0, 1, 2, 0, 2, 3, 5, 4, 7, 5, 7, 6, 4, 0, 3, 4, 3, 7, 1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6, 7,
-        4, 5, 1, 4, 1, 0,
-    ];
-    let modelo = rm64_math::Mat4::from_translation(centro.x, centro.y, centro.z);
-    r.draw_mesh(&modelo.mul(vp), &verts, &IDX, color);
+    (APP_CORE_STACK_SIZE - libre) as u32
 }
 
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
 fn app_core_main() {
     let mut ultimo = 0_u32;
+    CORE1_ETAPA.store(1, Ordering::Relaxed);
 
     loop {
         let marca = FRAME_LISTO.load(Ordering::Acquire);
         if marca != ultimo {
+            CORE1_ETAPA.store(2, Ordering::Relaxed);
             let t0 = profiler::ccount();
 
             let render_ref = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
@@ -354,7 +483,13 @@ fn app_core_main() {
                 // `FRAME_LISTO`, y esta lectura va después del `Acquire` sobre ese mismo dato.
                 if let Some(juego) = juego() {
                     let t_geom = profiler::ccount();
-                    dibuja_el_mundo(render_ref, juego);
+                    // SAFETY: préstamo compartido de la lista. El núcleo 0 la escribe entera
+                    // antes de publicar `FRAME_LISTO` con `Release`, y esta lectura va después
+                    // del `Acquire` sobre esa misma marca. Está inicializada desde `main`.
+                    CORE1_ETAPA.store(3, Ordering::Relaxed);
+                    let lista = unsafe { (*core::ptr::addr_of!(LISTA)).assume_init_ref() };
+                    dibuja_el_mundo(render_ref, juego, lista);
+                    CORE1_ETAPA.store(4, Ordering::Relaxed);
                     GEOM_TOTAL.store(profiler::cycles_since(t_geom), Ordering::Relaxed);
                 }
 
@@ -431,6 +566,7 @@ fn app_core_main() {
                 CORE1_WORST_TILE_IDX.store(worst_idx, Ordering::Relaxed);
             }
 
+            CORE1_ETAPA.store(6, Ordering::Relaxed);
             ultimo = marca;
             FRAME_HECHO.store(marca, Ordering::Release);
         } else {
@@ -509,7 +645,7 @@ fn main() -> ! {
 
     // SAFETY: se toman una vez, aquí, y no los nombra nadie más.
     let descriptores = unsafe { &mut *core::ptr::addr_of_mut!(DMA_DESCRIPTORES) };
-    let memoria = unsafe { &mut *core::ptr::addr_of_mut!(DMA_BUFFER) };
+    let memoria = unsafe { &mut (*core::ptr::addr_of_mut!(DMA_BUFFER_ALINEADO)).0 };
 
     let mut lcd_driver = match rm64_platform_esp::display::St7796sDma::new(
         i8080,
@@ -534,11 +670,77 @@ fn main() -> ! {
     unsafe {
         LCD_DRIVER = Some(lcd_driver);
     }
-    // 3 bis. **El mundo.** Antes de arrancar el segundo núcleo, que solo lo lee.
+    // 3 bis. **Los recursos.** Van incrustados en `.rodata`, o sea en la flash mapeada; esto
+    // no copia nada, solo comprueba la cabecera.
+    //
+    // Se vuelca antes de tocar el mundo porque los tres modos de fallo se distinguen por lo
+    // que sale aquí: si la placa no llega a imprimir esta línea, no es el blob — es que el
+    // gestor de arranque no ha mapeado los 2,8 MB de DROM. Si la imprime y dice FALLO, es la
+    // alineación o la magia. Y si imprime números buenos pero luego el área carga 0 objetos,
+    // es la tabla de apariciones.
+    let archivo = rm64_platform_esp::assets_flash::archivo();
+    match &archivo {
+        Some(a) => {
+            let h = a.header();
+            let _ = writeln!(
+                uart0,
+                "Recursos: {} B, v{} | {} verts, {} indices, {} mallas, {} modelos, {} apariciones",
+                rm64_platform_esp::assets_flash::bytes().len(),
+                h.version,
+                h.vertices_count,
+                h.indices_count,
+                h.meshes_count,
+                h.models_count,
+                h.spawns_count
+            );
+        }
+        None => {
+            let _ = writeln!(
+                uart0,
+                "FALLO: assets.bin no analiza (magia o alineacion). Se sigue sin mallas."
+            );
+        }
+    }
+
+    // La lista de dibujo vive en `.dram2_uninit`, que es NOLOAD: nadie la ha puesto a cero. Esta
+    // escritura es la que hace válido cualquier préstamo posterior, y por eso va antes de que
+    // exista el segundo núcleo.
+    //
+    // **Por copia desde `.rodata`, no construyéndola aquí.** Escribir
+    // `(*p).write(DrawList::new())` parece lo mismo y no lo es: el valor de treinta y siete
+    // kilobytes se materializa primero en la pila de `main` y luego se copia. Con eso el prólogo
+    // de `main` pasó a reservar **74 192 bytes** contra los 19 724 de `.stack`, y la placa entró
+    // en bucle de arranque sin llegar a imprimir una sola línea — `rst:0x10 (RTCWDT_RTC_RST)`,
+    // el perro guardián, porque desbordar la pila no da error: pisa lo de al lado.
+    //
+    // Es el mismo fallo que los 183 KB de `Simulacion` de `inicializa_el_juego`, y la misma cura:
+    // el valor vive en flash y llega por `copy_nonoverlapping`, que es un memcpy sin intermediario.
+    //
+    // SAFETY: una sola vez, el segundo núcleo todavía no existe, y origen y destino no se solapan
+    // —uno está en `.rodata` mapeada en flash y el otro en `dram2_seg`.
+    unsafe {
+        static LISTA_VACIA: rm64_assets::DrawList = rm64_assets::DrawList::new();
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(LISTA_VACIA),
+            core::ptr::addr_of_mut!(LISTA).cast::<rm64_assets::DrawList>(),
+            1,
+        );
+    }
+
+    // Y los recursos al renderizador, que es de donde `draw` saca las mallas.
+    //
+    // SAFETY: el segundo núcleo todavía no existe.
+    if let Some(a) = archivo {
+        unsafe {
+            (*core::ptr::addr_of_mut!(RENDER)).set_assets(a);
+        }
+    }
+
+    // 3 ter. **El mundo.** Antes de arrancar el segundo núcleo, que solo lo lee.
     //
     // SAFETY: una sola vez, y el segundo núcleo todavía no existe.
     let mundo = unsafe { inicializa_el_juego() };
-    let (superficies, objetos) = mundo.entrar_en_area(NIVEL, AREA, None);
+    let (superficies, objetos) = mundo.entrar_en_area(NIVEL, AREA, archivo.as_ref());
     let colocado = mundo.colocar_a_mario(NIVEL, AREA, NODO);
 
     let _ = writeln!(
@@ -560,6 +762,35 @@ fn main() -> ! {
     let _ = writeln!(uart0, "Poniendo en marcha tubería Dual-Core (Fase 2A)...");
 
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
+    // **Teñir también la pila del núcleo 0**, que es de donde hay que sacar la memoria si
+    // `MAX_VISIBLE_TRIS` tiene que subir: subirlo encoge `.stack`, porque el enlazador le da lo
+    // que sobra de `dram_seg` y nada más. Sin este número, subirlo es apostar el arranque.
+    //
+    // Se tiñe desde la base hacia arriba y se para **muy por debajo del puntero de pila actual**,
+    // porque lo que hay entre el SP y la cima es el marco de esta misma función y el camino que
+    // llevó hasta aquí: pisarlo sería volver de `main` a una dirección inventada.
+    //
+    // SAFETY: se escribe solo la parte de `.stack` que queda por debajo del SP menos un margen,
+    // que por construcción nadie está usando en este instante.
+    unsafe {
+        let sp: usize;
+        core::arch::asm!("mov {}, a1", out(reg) sp, options(nomem, nostack, preserves_flags));
+        // **Justo por encima del canario, no desde el fondo de `.stack`.** Ver
+        // [`__stack_chk_guard`]: el fondo lleva dentro los cuatro bytes vigilados por hardware, y
+        // escribirlos dispara una excepción. Se pierden esos bytes de precisión en la medida, que
+        // además no valen nada: si la pila llegara hasta ahí ya estaría desbordada.
+        let base = core::ptr::addr_of!(__stack_chk_guard).add(1).cast_mut();
+        let tope = (sp - MARGEN_PILA_CORE0) & !3;
+        let mut p = base;
+        let mut palabras = 0_u32;
+        while (p as usize) < tope {
+            p.write_volatile(PATRON_PILA);
+            p = p.add(1);
+            palabras += 1;
+        }
+        PALABRAS_TENIDAS_CORE0.store(palabras, Ordering::Relaxed);
+    }
+
     // **Teñir la pila antes de que nadie la use.** Ver `PATRON_PILA`.
     //
     // SAFETY: el segundo núcleo todavía no existe, así que esta memoria no la nombra nadie más.
@@ -616,6 +847,26 @@ fn main() -> ! {
             // publicar `FRAME_LISTO`; el `Release` de esa publicación la ordena.
             let j = unsafe { (*core::ptr::addr_of_mut!(JUEGO)).assume_init_mut() };
             j.paso(&input, &partida);
+
+            // **La lista de dibujo se construye aquí, en el núcleo 0, y no es por repartir carga.**
+            //
+            // Ya está medido que mover trabajo entre núcleos no acorta la pared: las dos fases son
+            // seriales a través de la barrera. El motivo es de memoria: construirla en el núcleo 1
+            // exigiría o una segunda lista —otros 37 KB que no existen— o leer `JUEGO` mientras el
+            // núcleo 0 lo escribe. Construyéndola aquí, dentro de la misma ventana en la que ya se
+            // toca `JUEGO`, el `Release` de `FRAME_LISTO` publica las dos cosas a la vez.
+            //
+            // SAFETY: misma ventana y mismo argumento que `JUEGO`. El núcleo 1 solo lee, y solo
+            // después del `Acquire`.
+            let lista = unsafe { (*core::ptr::addr_of_mut!(LISTA)).assume_init_mut() };
+            rm64_core::draw::FrameDrawListBuilder::build(
+                archivo.as_ref(),
+                NIVEL as u8,
+                AREA,
+                &j.mario,
+                &j.objects,
+                lista,
+            );
         }
 
         // **Publicar, y esperar a que el otro termine antes de volver a simular.**
@@ -627,7 +878,33 @@ fn main() -> ! {
         // siguiente (ver `bench_dual`).
         let marca = frame_count.wrapping_add(1);
         FRAME_LISTO.store(marca, Ordering::Release);
+        // **La espera tiene tope, y el tope es lo que convierte un cuelgue en un informe.**
+        //
+        // Sin él, si el núcleo 1 no publica el frame este bucle gira para siempre y la placa se
+        // queda muda: la telemetría va después. Y muda es exactamente lo que se ve cuando el otro
+        // núcleo entra en pánico, cuando se cuelga y cuando nunca llegó a arrancar — tres causas
+        // distintas con el mismo síntoma.
+        //
+        // Al agotarse no se aborta: se dice qué pasó y se sigue. Un frame perdido es un parpadeo;
+        // callarse es una tarde de depuración.
+        let t_espera = profiler::ccount();
         while FRAME_HECHO.load(Ordering::Acquire) != marca {
+            if profiler::cycles_since(t_espera) > CICLOS_ESPERA_BARRERA {
+                let e = CORE1_ETAPA.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    uart0,
+                    "\r\nBARRERA AGOTADA en el frame {marca}: el nucleo 1 esta en la etapa {e} ({})",
+                    etapa(e)
+                );
+                let _ = writeln!(
+                    uart0,
+                    "  FRAME_LISTO={} FRAME_HECHO={} | pila del nucleo 1: {} B de {APP_CORE_STACK_SIZE}",
+                    FRAME_LISTO.load(Ordering::Relaxed),
+                    FRAME_HECHO.load(Ordering::Relaxed),
+                    pila_app_usada()
+                );
+                break;
+            }
             core::hint::spin_loop();
         }
 
@@ -714,31 +991,23 @@ fn main() -> ! {
             // Contando todas las palabras teñidas da igual dónde escriba nadie: los bytes que
             // esp-hal usa cuentan como usados, que es lo que son.
             //
-            // SAFETY: solo se lee, y el núcleo 1 está parado en su espera.
-            let libre = unsafe {
-                let base = core::ptr::addr_of!(APP_CORE_STACK).cast::<u32>();
-                let mut n = 0;
-                for i in 0..APP_CORE_STACK_SIZE / 4 {
-                    if base.add(i).read_volatile() == PATRON_PILA {
-                        n += 1;
-                    }
-                }
-                n * 4
-            };
-            PILA_APP_USADA.store((APP_CORE_STACK_SIZE - libre) as u32, Ordering::Relaxed);
+            PILA_APP_USADA.store(pila_app_usada(), Ordering::Relaxed);
 
             if let Some(juego) = juego() {
                 let p = juego.mario.pos;
                 let _ = writeln!(
                     uart0,
-                    "  Mario: accion {:#06x} en ({}, {}, {}) | suelo {} | objetos {} | tris perdidos {}",
+                    "  Mario: accion {:#06x} en ({}, {}, {}) | suelo {} | objetos {} | ordenes {}/{} | tris perdidos {} | bins {}",
                     juego.mario.action,
                     p.x as i32,
                     p.y as i32,
                     p.z as i32,
                     if juego.mario.floor.is_some() { "SI" } else { "NO" },
                     juego.objects.active_count(),
+                    ORDENES.load(Ordering::Relaxed),
+                    rm64_assets::DrawList::CAPACITY,
                     TRIS_PERDIDOS.load(Ordering::Relaxed),
+                    BINS_DESBORDADOS.load(Ordering::Relaxed),
                 );
                 // **El reparto que faltaba.** Con los dos costes en un solo número, el frame
                 // parecía un problema de rasterizado y no lo es.
@@ -762,18 +1031,40 @@ fn main() -> ! {
                 let g_dibujo = GEOM_DIBUJO.load(Ordering::Relaxed);
                 let _ = writeln!(
                     uart0,
-                    "  Geometria: {} c ({} ms) = draw_mesh {} c ({}%) + leer blob {} c | {} c por triangulo ENVIADO",
+                    "  Geometria: {} c ({} ms), de los que draw() {} c | {} c por triangulo ENVIADO",
                     g_total,
                     g_total / 240_000,
                     g_dibujo,
-                    g_dibujo.saturating_mul(100).checked_div(g_total.max(1)).unwrap_or(0),
-                    g_total.saturating_sub(g_dibujo),
                     // **Enviados, no rasterizados.** Dividir por `raster_tris` —que ya ha pasado
                     // el descarte— reparte el coste entre menos triángulos de los que se
                     // trabajaron y da un número inflado: 3 273 en vez de 1 706.
                     g_total
                         .checked_div((raster_tris + culled_tris).max(1))
                         .unwrap_or(0),
+                );
+
+                // La pila del núcleo 0, medida igual que la del 1: cuántas palabras siguen
+                // teñidas, estén donde estén. Es el número que decide cuánto puede subir
+                // `MAX_VISIBLE_TRIS`, porque lo que ese array crece sale justamente de aquí.
+                //
+                // SAFETY: solo se lee, y solo la parte que se tiñó al arrancar.
+                let (usada0, total0) = unsafe {
+                    // El mismo origen y el mismo número de palabras que se escribieron. Contar
+                    // sobre un rango distinto del que se tiñó daría una marca de agua inventada.
+                    let base = core::ptr::addr_of!(__stack_chk_guard).add(1);
+                    let palabras = PALABRAS_TENIDAS_CORE0.load(Ordering::Relaxed) as usize;
+                    let tenidas = (0..palabras)
+                        .filter(|&i| base.add(i).read_volatile() == PATRON_PILA)
+                        .count();
+                    let cima = core::ptr::addr_of!(_stack_start_cpu0) as usize;
+                    let total = cima - base as usize;
+                    (total - tenidas * 4, total)
+                };
+                let _ = writeln!(
+                    uart0,
+                    "  Pila Core 0: {usada0} B de {total0} usados ({}%) | libres {}",
+                    usada0 * 100 / total0.max(1),
+                    total0.saturating_sub(usada0)
                 );
 
                 let usada = PILA_APP_USADA.load(Ordering::Relaxed);
@@ -795,9 +1086,112 @@ fn main() -> ! {
     }
 }
 
+/// Escribe un byte en la FIFO de transmisión de UART0 tocando el registro a pelo.
+///
+/// # Por qué a pelo y no con el driver
+///
+/// Porque quien llama a esto es el manejador de pánico, y allí no hay forma de llegar al `Uart`
+/// que vive en `main`: no es `Sync`, no es estático, y pedirlo prestado desde otro núcleo sería
+/// justamente la clase de cosa que provoca el pánico que se está intentando contar.
+///
+/// La FIFO son 128 bytes. Se espera a que baje de 126 mirando `UART_STATUS_REG`, con un tope de
+/// vueltas para que un periférico apagado no convierta el aviso en un segundo cuelgue.
+fn uart0_byte(b: u8) {
+    const UART0_FIFO: *mut u32 = 0x6000_0000 as *mut u32;
+    const UART0_STATUS: *const u32 = 0x6000_001C as *const u32;
+
+    // SAFETY: dos registros de un periférico que ya está inicializado, escritos como palabras
+    // alineadas. Es la única vía que no depende de estado que el pánico pueda haber roto.
+    unsafe {
+        let mut vueltas = 0_u32;
+        while (core::ptr::read_volatile(UART0_STATUS) >> 16) & 0x3FF >= 126 && vueltas < 100_000 {
+            vueltas += 1;
+            core::hint::spin_loop();
+        }
+        core::ptr::write_volatile(UART0_FIFO, u32::from(b));
+    }
+}
+
+/// Saca una cadena por UART0 sin depender de nada.
+fn uart0_str(s: &str) {
+    for b in s.as_bytes() {
+        uart0_byte(*b);
+    }
+}
+
+/// Un destino de `write!` que va directo a la FIFO de UART0.
+///
+/// Existe para que el manejador de pánico pueda imprimir el **mensaje**, no solo el sitio. La
+/// primera versión solo daba `fichero:línea`, y con eso el diagnóstico fue deducir qué había en
+/// esa línea de una crate del registro — funcionó, pero el mensaje lo decía directamente:
+/// «Detected a write to the stack guard value».
+struct Uart0;
+
+impl core::fmt::Write for Uart0 {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        uart0_str(s);
+        Ok(())
+    }
+}
+
+/// El identificador del núcleo que está ejecutando esto, leído del registro PRID.
+///
+/// En el Xtensa del ESP32-S3 el bit 13 de PRID distingue los dos núcleos.
+fn nucleo_actual() -> u32 {
+    let prid: u32;
+    // SAFETY: lectura de un registro especial, sin efectos.
+    unsafe {
+        core::arch::asm!("rsr.prid {}", out(reg) prid, options(nomem, nostack, preserves_flags));
+    }
+    u32::from(prid & 0x2000 != 0)
+}
+
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    // Si la placa entra en pánico, se aborta sin unwind (ADR-003, ADR-012)
+fn panic(info: &PanicInfo) -> ! {
+    // **Un pánico mudo es indistinguible de un cuelgue, y eso costó dos ejecuciones.**
+    //
+    // Esto giraba en silencio. Con el perro guardián ya desactivado el síntoma es que la placa
+    // deja de imprimir y no reinicia — exactamente igual que si un núcleo se hubiera quedado
+    // esperando en la barrera. Sin saber cuál de las dos cosas pasó, cualquier diagnóstico es
+    // adivinar.
+    //
+    // Se aborta sin desenrollar igual (ADR-003, ADR-012); lo único que se añade es decirlo.
+    uart0_str("\r\n*** PANICO en el nucleo ");
+    uart0_byte(b'0' + (nucleo_actual() as u8 & 1));
+    uart0_str(" ***\r\n");
+
+    if let Some(l) = info.location() {
+        uart0_str(l.file());
+        uart0_str(":");
+        // Sin `write!`: el formateador de `core` puede entrar en pánico, y un pánico dentro del
+        // manejador de pánico es un cuelgue sin salida. Tres dígitos a mano bastan para localizar
+        // la línea dentro de un fichero.
+        let mut n = l.line();
+        let mut d = [0_u8; 10];
+        let mut i = 0;
+        while i < d.len() {
+            d[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            i += 1;
+            if n == 0 {
+                break;
+            }
+        }
+        while i > 0 {
+            i -= 1;
+            uart0_byte(d[i]);
+        }
+        uart0_str("\r\n");
+    }
+
+    // **El mensaje va el ÚLTIMO, y a propósito.**
+    //
+    // Formatearlo ejecuta código arbitrario —los `{:?}` de esp-hal vuelcan un `TrapFrame`
+    // entero— y si algo de eso entra en pánico, el pánico anidado es un cuelgue sin salida. Con
+    // el núcleo y el sitio ya impresos, lo peor que puede pasar es perder el mensaje, no el
+    // diagnóstico.
+    let _ = writeln!(Uart0, "{}", info.message());
+
     loop {
         core::hint::spin_loop();
     }

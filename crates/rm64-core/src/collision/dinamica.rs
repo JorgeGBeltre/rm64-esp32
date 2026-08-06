@@ -126,6 +126,20 @@ impl Default for DynamicSurfaces {
 }
 
 impl DynamicSurfaces {
+    /// Un depósito vacío, como **constante**.
+    ///
+    /// # Por qué existe además de [`DynamicSurfaces::new`]
+    ///
+    /// Porque `new()` es una llamada, y una llamada que devuelve cincuenta y cuatro kilobytes los
+    /// construye **en la pila** de quien la invoca antes de copiarlos a su sitio. En el PC eso no
+    /// se nota; en el ESP32-S3 la pila del núcleo 0 es lo que sobra de la DRAM —unos veinte
+    /// kilobytes— y el prólogo de `inicializa_el_juego` reservaba 54 288 bytes, con el resultado
+    /// de un bucle de arranque sin una sola línea por la UART.
+    ///
+    /// Con la constante, el valor vive en `.rodata` —o sea en flash— y llega por copia. Es el
+    /// mismo motivo por el que existen `LevelSurfaces::VACIAS` y `ObjectPool::VACIO`.
+    pub const VACIAS: Self = Self::new();
+
     /// Un depósito vacío.
     #[must_use]
     pub const fn new() -> Self {

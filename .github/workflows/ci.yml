@@ -236,6 +236,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Extraer recursos
+        run: cargo run -p asset-extract
+
       - name: Build release
         # Desde el directorio del crate: su .cargo/config.toml es el que aporta
         # build-std y los rustflags del linker. Release porque la PSRAM lo exige.

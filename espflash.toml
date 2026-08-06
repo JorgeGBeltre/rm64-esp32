@@ -1,0 +1,10 @@
+partition_table = "crates/rm64-platform-esp/partitions.csv"
+
+[connection]
+
+[[usb_device]]
+vid = "1a86"
+pid = "55d3"
+
+[flash]
+size = "16MB"

@@ -29,6 +29,7 @@ use rm64_assets::DrawList;
 pub mod binning;
 pub mod escena;
 pub mod raster;
+pub mod rejilla;
 pub mod software;
 pub mod tile;
 
@@ -110,17 +111,52 @@ pub mod geometry {
 pub mod budget {
     /// Triángulos visibles tras culling.
     ///
-    /// Deriva del presupuesto de SRAM interna: 1200 × 40 B = 48 000 B (46,9 KiB).
+    /// Cuesta **52 bytes cada uno**: 40 de `ScreenTriangle` más 12 del `TriUv` paralelo. Cuarenta
+    /// y no cuarenta y ocho porque `ScreenTriangle` son tres `[f32; 3]` (36 B) más un `u16` y dos
+    /// de relleno; medido en el target con un `const assert`, no estimado.
     ///
-    /// Cuarenta y no cuarenta y ocho: `ScreenTriangle` son tres `[f32; 3]` (36 B) más un `u16`
-    /// y dos de relleno. El número está medido en el target, no estimado.
-    pub const MAX_VISIBLE_TRIS: usize = 1200;
+    /// # Este número se paga con la pila del núcleo 0
+    ///
+    /// `.stack` es **lo que sobra** de `dram_seg` después de `.data` y `.bss`
+    /// (`ld/sections/stack.x` hace `. = ORIGIN(RWDATA) + LENGTH(RWDATA)`). El renderizador vive en
+    /// `.data`, así que cada triángulo que se añade aquí se lo quita literalmente a la pila. Con
+    /// 1 800 quedan 18 168 bytes, y el núcleo 0 usa **4 848** medidos en el marco de excepción:
+    /// casi cuatro veces de margen. El marco de pila más grande de todo el binario son 2 112.
+    ///
+    /// # Aviso, porque este número ya se culpó en falso
+    ///
+    /// Hubo tres ejecuciones en las que la placa arrancaba y se quedaba muda, y la explicación
+    /// aparente era que subir esto había ahogado la pila. **Era falsa.** El culpable era el
+    /// barrido que tiñe la pila del núcleo 0 para medirla: empezaba en el fondo de `.stack` y ahí
+    /// dentro vive `__stack_chk_guard`, que esp-hal vigila con un punto de ruptura de hardware.
+    ///
+    /// La lección para la próxima vez que se sospeche de este número: **mirar la línea
+    /// `Pila Core 0` del volcado antes de tocarlo.** El presupuesto real es ese; esto es solo lo
+    /// que queda después.
+    ///
+    /// # Qué cubre y qué no
+    ///
+    /// Medido con `medir-dibujo` sobre las 45 áreas con la configuración de la placa: Bob área 1
+    /// —el nivel que corre— pide **1 732 y no pierde ninguno**. Cuatro áreas siguen desbordando,
+    /// la peor Hmc área 1 con 5 552; cubrirla pediría 281 KiB y la `dram_seg` entera son 341 760
+    /// bytes con `.data` y `.bss` ya dentro.
+    ///
+    /// Y lo que bajó el peor caso de 9 651 a 5 552 no fue memoria, sino arreglar el compilador de
+    /// geo layouts, que dibujaba cuatro Marios superpuestos.
+    pub const MAX_VISIBLE_TRIS: usize = 1800;
 
     /// Vértices transformados por frame: 4k × 16 B = 64 KB.
     pub const MAX_TRANSFORMED_VERTS: usize = 4096;
 
-    /// Entradas por bin list. 12 tiles × 256 × 2 B = 6 KB.
-    pub const BIN_CAPACITY: usize = 256;
+    /// Entradas por bin list: 12 tiles × 512 × 2 B = 12 KB.
+    ///
+    /// Es un tope **distinto** de [`MAX_VISIBLE_TRIS`] y falla distinto: quedarse sin sitio aquí
+    /// deja un agujero en un rectángulo de 80×40 concreto, no repartido por la imagen. Y se
+    /// descartaba en silencio hasta que `TileBinning::desbordados` le puso contador.
+    ///
+    /// Subió de 256 a 512 con `MAX_VISIBLE_TRIS`: con más triángulos por frame, un tile recibe
+    /// más. Medido después: **ninguna de las 45 áreas lo desborda.**
+    pub const BIN_CAPACITY: usize = 512;
 }
 
 #[cfg(test)]
