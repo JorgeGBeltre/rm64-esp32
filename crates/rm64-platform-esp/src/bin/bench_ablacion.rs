@@ -108,6 +108,16 @@ fn main() -> ! {
     let rej = Rejilla::nueva("rejilla", DIVISIONES);
     rej.geometria(render);
 
+    // **Una pasada completa ANTES de leer las cuentas.**
+    //
+    // `stats()` acumula durante el rasterizado, así que leerlo justo después de la geometría
+    // devuelve cero píxeles cubiertos — y la primera medición imprimió exactamente eso, con la
+    // columna «por pixel cubierto» convertida en basura. La geometría no se repite: los triángulos
+    // ya clasificados siguen siendo los mismos.
+    for tile in 0..rm64_render::geometry::TILE_COUNT {
+        let _ = render.render_tile_corte::<{ corte::TODO }>(tile);
+    }
+
     let s = render.stats();
     let pares = render.pares_triangulo_tile() as u32;
     let _ = writeln!(

@@ -74,9 +74,19 @@ pub mod corte {
 /// Sin esto la ablación no mediría nada: con el resultado sin usar, LLVM borra el bloque entero
 /// por inobservable y las variantes cortas saldrían todas a cero. Es el mismo motivo por el que el
 /// bench lee el checksum del tile.
+///
+/// # Toma UN número, y no una tupla, porque la tupla se medía a sí misma
+///
+/// La primera versión recibía todo lo calculado en una tupla. `black_box` obliga a materializar su
+/// argumento en memoria, así que cada corte pagaba un coste proporcional al tamaño de SU tupla — y
+/// el primero, con nueve flotantes más las UV, era el que más pagaba.
+///
+/// El resultado fue imposible y por eso se cazó: el corte de área midió **673 061 ciclos contra
+/// los 878 415** del corte anterior, o sea que hacer más trabajo salía más barato. Con un solo
+/// `f32` el coste de instrumentar es el mismo en todos y las diferencias vuelven a ser el código.
 #[inline(always)]
-fn corta<T>(calculado: T) -> RasterStats {
-    core::hint::black_box(calculado);
+fn corta(resumen: f32) -> RasterStats {
+    core::hint::black_box(resumen);
     RasterStats::default()
 }
 
@@ -200,7 +210,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
     let mut uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
 
     if CORTE == corte::ENTRADA {
-        return corta((x0, y0, z0, x1, y1, z1, x2, y2, z2, mezcla, uvs));
+        return corta(x0 + y0 + z0 + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(mezcla) + f32::from(uvs[0][0]));
     }
 
     let mut area = edge(x0, y0, x1, y1, x2, y2);
@@ -233,7 +243,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
     }
 
     if CORTE == corte::AREA {
-        return corta((area, x1, y1, z1, x2, y2, z2, uvs));
+        return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(uvs[0][0]));
     }
 
     // Caja envolvente, acotada al tile. `max(0)` antes del cast: un `f32` negativo convertido a
@@ -248,7 +258,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
     }
 
     if CORTE == corte::CAJA {
-        return corta((min_x, min_y, max_x, max_y));
+        return corta((min_x + min_y + max_x + max_y) as f32);
     }
 
     // **Rechazo temprano por Z (Early-Z por Tile)**:
@@ -269,7 +279,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
     }
 
     if CORTE == corte::EARLY_Z {
-        return corta((min_z_f, min_z_u16));
+        return corta(min_z_f + f32::from(min_z_u16));
     }
 
     // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
@@ -296,9 +306,11 @@ pub fn rasterize_atlas<const CORTE: u8>(
     let (za, zb, zc) = (z0 * inv_area, z1 * inv_area, z2 * inv_area);
 
     if CORTE == corte::SETUP {
-        return corta((
-            a12, b12, a20, b20, a01, b01, s12, s20, s01, w12_fila, w20_fila, w01_fila, za, zb, zc,
-        ));
+        return corta(
+            a12 + b12 + a20 + b20 + a01 + b01
+                + f32::from(s12) + f32::from(s20) + f32::from(s01)
+                + w12_fila + w20_fila + w01_fila + za + zb + zc,
+        );
     }
 
     // **Contadores en variables locales, no en la estructura.**
