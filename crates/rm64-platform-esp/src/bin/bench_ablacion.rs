@@ -163,7 +163,8 @@ fn main() -> ! {
         uart,
         "\r\ntotal por pareja: {} c | por pixel cubierto: {} c | (suma {suma:#x})",
         todo.checked_div(pares.max(1)).unwrap_or(0),
-        todo.checked_div(s.pixels_covered.max(1) as u32).unwrap_or(0)
+        todo.checked_div(s.pixels_covered.max(1) as u32)
+            .unwrap_or(0)
     );
 
     // **Lo que queda por debajo del primer corte.** Los doce `clear_color` y `clear_depth` no

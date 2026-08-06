@@ -92,7 +92,9 @@ fn rasteriza_tile<const CORTE: u8>(
             // doce bytes por triángulo y por tile para descubrir que están a cero, que es
             // exactamente el coste que se quitó de `ScreenTriangle`.
             let uv = ajustes.hay_uv.then(|| &uvs[idx as usize]);
-            cuentas.add(raster::rasterize_atlas::<CORTE>(tile, &tri, tx, ty, None, uv));
+            cuentas.add(raster::rasterize_atlas::<CORTE>(
+                tile, &tri, tx, ty, None, uv,
+            ));
         }
     }
 

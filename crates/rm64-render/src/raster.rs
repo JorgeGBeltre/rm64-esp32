@@ -680,7 +680,8 @@ mod tests {
         let tex_bytes = [0x1F, 0x00];
         let atlas = rm64_assets::TextureAtlas::new(&tex_bytes);
 
-        let stats = rasterize_atlas::<{ corte::TODO }>(&mut tile, &tri, 0, 0, Some(&atlas), Some(&uv));
+        let stats =
+            rasterize_atlas::<{ corte::TODO }>(&mut tile, &tri, 0, 0, Some(&atlas), Some(&uv));
         assert!(stats.written > 0);
     }
 
