@@ -108,6 +108,16 @@ fn main() -> ! {
     let rej = Rejilla::nueva("rejilla", DIVISIONES);
     rej.geometria(render);
 
+    // **Una pasada completa ANTES de leer las cuentas.**
+    //
+    // `stats()` acumula durante el rasterizado, así que leerlo justo después de la geometría
+    // devuelve cero píxeles cubiertos — y la primera medición imprimió exactamente eso, con la
+    // columna «por pixel cubierto» convertida en basura. La geometría no se repite: los triángulos
+    // ya clasificados siguen siendo los mismos.
+    for tile in 0..rm64_render::geometry::TILE_COUNT {
+        let _ = render.render_tile_corte::<{ corte::TODO }>(tile);
+    }
+
     let s = render.stats();
     let pares = render.pares_triangulo_tile() as u32;
     let _ = writeln!(
@@ -130,6 +140,8 @@ fn main() -> ! {
     let caja = mide::<{ corte::CAJA }>(render);
     let early = mide::<{ corte::EARLY_Z }>(render);
     let setup = mide::<{ corte::SETUP }>(render);
+    let sin_suelo = mide::<{ corte::LINEAS_SIN_SUELO }>(render);
+    let lineas = mide::<{ corte::LINEAS }>(render);
     let todo = mide::<{ corte::TODO }>(render);
 
     // Sin nadie que lea el búfer, LLVM puede borrar las escrituras del bucle de píxel y la
@@ -148,7 +160,13 @@ fn main() -> ! {
         ("+ caja envolvente", caja, caja.saturating_sub(area)),
         ("+ early-Z", early, early.saturating_sub(caja)),
         ("+ aristas y 1/area", setup, setup.saturating_sub(early)),
-        ("+ bucle de pixel (TODO)", todo, todo.saturating_sub(setup)),
+        (
+            "+ recorte, suelo BARATO",
+            sin_suelo,
+            sin_suelo.saturating_sub(setup),
+        ),
+        ("+ suelo exacto", lineas, lineas.saturating_sub(sin_suelo)),
+        ("+ pintar pixeles (TODO)", todo, todo.saturating_sub(lineas)),
     ];
 
     for (nombre, ciclos, delta) in filas {

@@ -65,8 +65,21 @@ pub mod corte {
     pub const EARLY_Z: u8 = 3;
     /// Y la preparación de las aristas, incluida la división `1/area`.
     pub const SETUP: u8 = 4;
+    /// Y el recorrido de líneas, pero con el suelo BARATO —truncar hacia cero— dentro de `recorta`.
+    ///
+    /// Separa **el trabajo por línea del trabajo por píxel**, que la primera ablación metía en el
+    /// mismo saco. Importa porque ahí dentro hay un bucle que avanza de uno en uno hasta el
+    /// principio del span, y su coste no depende de cuántos píxeles se pinten sino de dónde
+    /// empiecen.
+    pub const LINEAS_SIN_SUELO: u8 = 5;
+    /// Lo mismo, pero con el suelo exacto de `recorta`.
+    ///
+    /// La diferencia con [`LINEAS_SIN_SUELO`] es **el coste de redondear hacia abajo bien**: el
+    /// `clamp`, la reconversión a `f32` y el ajuste de menos uno, que existen porque en `no_std` no
+    /// hay `f32::floor` y truncar hacia cero no es lo mismo que truncar hacia abajo.
+    pub const LINEAS: u8 = 6;
     /// El rasterizado entero. **Es el que se embarca.**
-    pub const TODO: u8 = 5;
+    pub const TODO: u8 = 7;
 }
 
 /// Devuelve sin dibujar, pero **obligando a que lo calculado exista**.
@@ -74,9 +87,19 @@ pub mod corte {
 /// Sin esto la ablación no mediría nada: con el resultado sin usar, LLVM borra el bloque entero
 /// por inobservable y las variantes cortas saldrían todas a cero. Es el mismo motivo por el que el
 /// bench lee el checksum del tile.
+///
+/// # Toma UN número, y no una tupla, porque la tupla se medía a sí misma
+///
+/// La primera versión recibía todo lo calculado en una tupla. `black_box` obliga a materializar su
+/// argumento en memoria, así que cada corte pagaba un coste proporcional al tamaño de SU tupla — y
+/// el primero, con nueve flotantes más las UV, era el que más pagaba.
+///
+/// El resultado fue imposible y por eso se cazó: el corte de área midió **673 061 ciclos contra
+/// los 878 415** del corte anterior, o sea que hacer más trabajo salía más barato. Con un solo
+/// `f32` el coste de instrumentar es el mismo en todos y las diferencias vuelven a ser el código.
 #[inline(always)]
-fn corta<T>(calculado: T) -> RasterStats {
-    core::hint::black_box(calculado);
+fn corta(resumen: f32) -> RasterStats {
+    core::hint::black_box(resumen);
     RasterStats::default()
 }
 
@@ -200,7 +223,9 @@ pub fn rasterize_atlas<const CORTE: u8>(
     let mut uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
 
     if CORTE == corte::ENTRADA {
-        return corta((x0, y0, z0, x1, y1, z1, x2, y2, z2, mezcla, uvs));
+        return corta(
+            x0 + y0 + z0 + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(mezcla) + f32::from(uvs[0][0]),
+        );
     }
 
     let mut area = edge(x0, y0, x1, y1, x2, y2);
@@ -233,7 +258,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
     }
 
     if CORTE == corte::AREA {
-        return corta((area, x1, y1, z1, x2, y2, z2, uvs));
+        return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(uvs[0][0]));
     }
 
     // Caja envolvente, acotada al tile. `max(0)` antes del cast: un `f32` negativo convertido a
@@ -248,7 +273,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
     }
 
     if CORTE == corte::CAJA {
-        return corta((min_x, min_y, max_x, max_y));
+        return corta((min_x + min_y + max_x + max_y) as f32);
     }
 
     // **Rechazo temprano por Z (Early-Z por Tile)**:
@@ -269,7 +294,7 @@ pub fn rasterize_atlas<const CORTE: u8>(
     }
 
     if CORTE == corte::EARLY_Z {
-        return corta((min_z_f, min_z_u16));
+        return corta(min_z_f + f32::from(min_z_u16));
     }
 
     // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
@@ -296,9 +321,22 @@ pub fn rasterize_atlas<const CORTE: u8>(
     let (za, zb, zc) = (z0 * inv_area, z1 * inv_area, z2 * inv_area);
 
     if CORTE == corte::SETUP {
-        return corta((
-            a12, b12, a20, b20, a01, b01, s12, s20, s01, w12_fila, w20_fila, w01_fila, za, zb, zc,
-        ));
+        return corta(
+            a12 + b12
+                + a20
+                + b20
+                + a01
+                + b01
+                + f32::from(s12)
+                + f32::from(s20)
+                + f32::from(s01)
+                + w12_fila
+                + w20_fila
+                + w01_fila
+                + za
+                + zb
+                + zc,
+        );
     }
 
     // **Contadores en variables locales, no en la estructura.**
@@ -350,27 +388,60 @@ pub fn rasterize_atlas<const CORTE: u8>(
 
     let ancho = max_x - min_x;
 
+    // Solo lo toca el corte de líneas; en el resto es código muerto que el monomorfizado borra.
+    let mut resumen = 0.0_f32;
+
     for y in min_y..max_y {
         // **El span se resuelve, no se busca píxel a píxel.**
         let (mut lo, mut hi) = (0usize, ancho);
 
-        recorta(&mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho);
-        recorta(&mut lo, &mut hi, w20_fila, a20, inv20, s20, ancho);
-        recorta(&mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho);
+        let con_suelo = CORTE != corte::LINEAS_SIN_SUELO;
+        recorta(
+            &mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho, con_suelo,
+        );
+        recorta(
+            &mut lo, &mut hi, w20_fila, a20, inv20, s20, ancho, con_suelo,
+        );
+        recorta(
+            &mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho, con_suelo,
+        );
 
         if lo < hi {
             // **Al primer píxel del span se llega SUMANDO, no multiplicando.**
-            let mut w12 = w12_fila;
-            let mut w20 = w20_fila;
-            let mut w01 = w01_fila;
-            for _ in 0..lo {
-                w12 += a12;
-                w20 += a20;
-                w01 += a01;
-            }
+            // **Al inicio del span se llega multiplicando, no sumando `lo` veces.**
+            //
+            // Aquí había un bucle `for _ in 0..lo` con tres sumas flotantes por vuelta. `lo` es un
+            // desplazamiento dentro de un tile de ochenta píxeles de ancho, así que un triángulo
+            // pequeño colocado a la derecha daba setenta vueltas para luego pintar tres píxeles:
+            // el coste no dependía de lo que se dibuja sino de **dónde**.
+            //
+            // Medido con la ablación (`bench_ablacion`): el bloque de recorte y avance se llevaba
+            // **2 064 743 ciclos de 6 952 050, el 29,7 %** del rasterizado, contra el 47,5 % de
+            // pintar de verdad. Con 8 400 líneas de barrido salían unos 246 ciclos por línea, y
+            // los tres `recorta` que van al lado son tres comparaciones.
+            //
+            // El redondeo cambia: `a12 * lo` no da bit a bit lo mismo que sumar `a12` diez veces.
+            // Se comprobó que la imagen no se mueve —mismos píxeles cubiertos, escritos y mismo
+            // checksum— antes de dejarlo. Y este subsistema no tiene referencia que replicar: el
+            // RDP no se reproduce, así que lo que manda es que sea correcto y quepa.
+            let paso = lo as f32;
+            let mut w12 = w12_fila + a12 * paso;
+            let mut w20 = w20_fila + a20 * paso;
+            let mut w01 = w01_fila + a01 * paso;
 
             let row_offset = y * TILE_WIDTH;
             covered += (hi - lo) as u32;
+
+            // El corte que separa **lo que cuesta por línea** de lo que cuesta por píxel. Hasta
+            // aquí van los tres `recorta` y el avance hasta el inicio del span; lo que queda es
+            // pintar. Ver `corte::LINEAS`.
+            if CORTE == corte::LINEAS || CORTE == corte::LINEAS_SIN_SUELO {
+                resumen += w12 + w20 + w01;
+                w12_fila += b12;
+                w20_fila += b20;
+                w01_fila += b01;
+                continue;
+            }
 
             // **Dos bucles y no un `if` dentro de uno.**
             //
@@ -466,6 +537,10 @@ pub fn rasterize_atlas<const CORTE: u8>(
         w01_fila += b01;
     }
 
+    if CORTE == corte::LINEAS || CORTE == corte::LINEAS_SIN_SUELO {
+        return corta(resumen);
+    }
+
     RasterStats {
         covered: covered as usize,
         written: written as usize,
@@ -532,7 +607,16 @@ fn suelo(t: f32) -> i32 {
 /// `+1` en el índice y no un salto en el bucle.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn recorta(lo: &mut usize, hi: &mut usize, w0: f32, a: f32, inv_a: f32, s: bool, ancho: usize) {
+fn recorta(
+    lo: &mut usize,
+    hi: &mut usize,
+    w0: f32,
+    a: f32,
+    inv_a: f32,
+    s: bool,
+    ancho: usize,
+    con_suelo: bool,
+) {
     if a == 0.0 {
         // Arista paralela a la línea: no acota nada, pero puede vaciarla entera.
         if !dentro(w0, s) {
@@ -544,7 +628,9 @@ fn recorta(lo: &mut usize, hi: &mut usize, w0: f32, a: f32, inv_a: f32, s: bool,
     // `k` donde la arista cambia de signo. Con `a` negativo la desigualdad se da la vuelta al
     // dividir, y por eso los dos casos no son simétricos.
     let t = -w0 * inv_a;
-    let piso = suelo(t);
+    // `con_suelo` llega SIEMPRE como constante desde el corte, así que esta rama no existe en el
+    // binario: se pliega al monomorfizar. Es la perilla que aísla lo que cuesta redondear bien.
+    let piso = if con_suelo { suelo(t) } else { t as i32 };
     let exacto = (piso as f32) == t;
 
     if a > 0.0 {

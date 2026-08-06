@@ -572,13 +572,31 @@ mod tests {
         }
 
         // El trabajo, que es lo que el bench compara contra el anfitrión frame a frame.
+        //
+        // # Los escritos cambiaron una vez, el 2026-08-06, y fue deliberado
+        //
+        // De 9 564 043 a 9 564 131: **ochenta y ocho píxeles en trescientos frames**, tres
+        // décimas por frame. Los cubiertos no se movieron ni uno, o sea que ningún triángulo
+        // cambió de forma ni de sitio; lo que cambió es de qué lado cae un puñado de píxeles en
+        // el test de profundidad.
+        //
+        // El motivo: llegar al inicio de cada span dejó de hacerse sumando el incremento `lo`
+        // veces y pasó a hacerse con una multiplicación. El bucle que se quitó costaba parte de
+        // los 2 064 743 ciclos —el 29,7 % del rasterizado— que `bench_ablacion` midió en el
+        // bloque de recorte y avance, y su coste no dependía de cuántos píxeles se pintan sino de
+        // dónde empieza el span.
+        //
+        // Multiplicar y sumar `lo` veces no dan bit a bit lo mismo en coma flotante, y esa
+        // diferencia de última cifra es la que mueve los ochenta y ocho. Se aceptó a sabiendas:
+        // este rasterizador no replica al RDP —ver la cabecera de `raster.rs`—, así que esta
+        // puerta es de auto-consistencia y no de fidelidad.
         assert_eq!(
             cubiertos, 16_577_251,
             "píxeles cubiertos en la vuelta entera"
         );
-        assert_eq!(escritos, 9_564_043, "píxeles escritos en la vuelta entera");
+        assert_eq!(escritos, 9_564_131, "píxeles escritos en la vuelta entera");
         assert_eq!(
-            checksum, 1_167_958_893,
+            checksum, 1_999_700_285,
             "huella de la imagen del bench: es el MISMO numero que imprime bench_placa"
         );
     }
