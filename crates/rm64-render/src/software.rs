@@ -388,6 +388,24 @@ impl SoftwareRenderer {
         s
     }
 
+    /// Cuántas parejas triángulo-tile va a procesar el rasterizado.
+    ///
+    /// # Por qué este número y no el de triángulos
+    ///
+    /// Porque el bucle de rasterizado corre **una vez por tile que el triángulo toca**, no una vez
+    /// por triángulo. Dividir los ciclos entre los triángulos atribuye a cada uno el trabajo de
+    /// sus copias y da un coste inflado; dividir entre las parejas da el coste de verdad.
+    ///
+    /// Con triángulos grandes la diferencia es enorme —uno que cruce la pantalla toca los doce— y
+    /// con triángulos de diez píxeles casi ninguna. Justo por eso hay que medirlo en vez de
+    /// suponerlo.
+    #[must_use]
+    pub fn pares_triangulo_tile(&self) -> usize {
+        (0..crate::geometry::TILE_COUNT)
+            .map(|t| self.binning.tile_len(t))
+            .sum()
+    }
+
     /// Cuántos triángulos hay en la lista del frame.
     #[must_use]
     pub const fn triangle_count(&self) -> usize {

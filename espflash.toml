@@ -1,33 +1,10 @@
-# Configuración de espflash para flasheos lanzados DESDE LA RAÍZ del workspace.
-#
-# ---------------------------------------------------------------------------
-# POR QUÉ HAY DOS ESPFLASH.TOML Y LOS DOS TIENEN QUE EXISTIR
-#
-# espflash busca su configuración en el directorio de trabajo y en el padre
-# INMEDIATO, un solo nivel. Y el directorio de trabajo del runner que lanza cargo
-# es EL DIRECTORIO DESDE EL QUE SE INVOCÓ CARGO — ni la raíz del workspace, ni el
-# del crate, ni el del manifiesto. Comprobado ejecutando un runner que imprime su
-# %CD% desde tres sitios distintos:
-#
-#   cd crates/rm64-platform-esp && cargo run --release --bin X  -> cwd = el crate
-#   cargo esp-flash X            (desde aquí)                   -> cwd = la raíz
-#   cd <subdir> && cargo run --manifest-path ...                -> cwd = subdir
-#
-# El proyecto documenta las dos primeras formas, así que cada una necesita su
-# fichero: la de dentro del crate lee crates/rm64-platform-esp/espflash.toml, y
-# ESTA lee este.
-#
-# SIN ESTE FICHERO EL FALLO ES SILENCIOSO. espflash cae a sus valores por defecto
-# —cabecera de 4 MB y una partición de aplicación de 1 MB— y no dice nada. La
-# placa arranca, imprime «SPI Flash Size: 4MB», y `save_flash.rs` no encuentra la
-# partición «savegame». Ese fue exactamente el estado de la placa hasta ahora.
-#
-# La ruta del CSV es relativa al directorio de trabajo (la raíz), no a este
-# fichero.
-# ---------------------------------------------------------------------------
 partition_table = "crates/rm64-platform-esp/partitions.csv"
 
-# La mayúscula importa: «16MB» sí, «16mb» no. Ver el porqué extendido en
-# crates/rm64-platform-esp/espflash.toml.
+[connection]
+
+[[usb_device]]
+vid = "1a86"
+pid = "55d3"
+
 [flash]
 size = "16MB"
