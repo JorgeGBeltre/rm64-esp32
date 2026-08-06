@@ -54,6 +54,36 @@ use crate::tile::TileBuffer;
 /// proyecto, que es justamente lo que se está midiendo. Siendo genérico constante, cada variante
 /// se monomorfiza por separado y las comparaciones se resuelven al compilar: con
 /// [`corte::TODO`] el código que sale es el de siempre, sin una instrucción de más.
+///
+/// # El reparto, medido en placa el 2026-08-06
+///
+/// Rejilla de 22 divisiones: 968 triángulos, 1 200 parejas triángulo-tile, 27 840 píxeles
+/// cubiertos. Tabla monótona en los siete cortes, que es la comprobación de que la medida vale.
+///
+/// | bloque | ciclos | % |
+/// |---|---|---|
+/// | entrada + los 12 `clear` | 652 826 | 9,6 % |
+/// | área y giro | 46 668 | 0,7 % |
+/// | caja envolvente | 399 335 | 5,9 % |
+/// | early-Z | 177 635 | 2,6 % |
+/// | aristas y `1/area` | 310 176 | 4,6 % |
+/// | `recorta` sin el suelo | 1 444 016 | 21,2 % |
+/// | `suelo()` exacto | 539 505 | 7,9 % |
+/// | pintar píxeles | 3 226 738 | 47,5 % |
+///
+/// **No queda ningún punto caliente.** Pintar cuesta 116 ciclos por píxel, en línea con el bench
+/// histórico. Lo que sale caro es el trabajo **por línea de barrido**: unos 236 ciclos para tres
+/// `recorta`, repartidos entre spans que en esta escena promedian **3,3 píxeles**. O sea que la
+/// preparación de cada línea vale el 61 % de lo que vale pintarla entera.
+///
+/// Y ese es un problema de forma, no de código: con triángulos de diez píxeles cualquier coste
+/// por línea compite con el coste por píxel. Abaratarlo pide cambiar la geometría —menos
+/// triángulos y más grandes, o sea LOD— o el tamaño de tile, no micro-optimizar estas funciones.
+///
+/// Antes de volver a sospechar de un bloque concreto: en el camino hasta esta tabla cayeron
+/// **cinco hipótesis** que encajaban con los datos y eran falsas —early-Z, la segunda pasada de
+/// mezcla, recorrer la caja envolvente, un coste fijo por triángulo, y el bucle que avanzaba al
+/// inicio del span—. La última llegó a implementarse y valió un 2,2 %. Medir sale más barato.
 pub mod corte {
     /// Solo pasar a coordenadas del tile. Es el suelo: la llamada y poco más.
     pub const ENTRADA: u8 = 0;
