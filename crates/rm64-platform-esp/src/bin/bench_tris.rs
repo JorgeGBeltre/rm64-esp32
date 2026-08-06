@@ -67,6 +67,9 @@ const DESCARTES: usize = 5;
 /// rango medido y no haya que extrapolar.
 const DIVISIONES: [usize; 5] = [4, 8, 16, 24, 32];
 
+/// El tile que se usa para el checksum: el del centro de la rejilla en 3x4.
+const TILE_CENTRAL: usize = 4;
+
 /// Mediana de un array pequeño, ordenándolo por inserción.
 fn mediana(v: &mut [u32]) -> u32 {
     for i in 1..v.len() {
@@ -127,6 +130,12 @@ fn main() -> ! {
         // **El checksum se lee fuera de la ventana medida**, pero se lee: sin nadie que mire el
         // búfer, LLVM puede borrar las escrituras por inobservables y el bench mediría un bucle
         // vacío.
+        //
+        // Se rasteriza el tile CENTRAL a propósito. `end_frame` deja en el búfer el último, el
+        // once, y con pocas divisiones ese cae fuera de la rejilla: la primera medición dio
+        // `suma 0x0` en dos filas, o sea que justo donde el checksum tenía que probar algo no
+        // probaba nada. El cuatro está en el centro y siempre tiene geometría encima.
+        let _ = render.render_tile(TILE_CENTRAL);
         let suma = render.checksum_tile();
 
         let s = render.stats();

@@ -33,7 +33,18 @@ use crate::{Renderer as _, SoftwareRenderer};
 /// Elegido para que a la distancia de cámara de abajo llene la pantalla sin salirse: si se saliera,
 /// el recorte contra el tile cambiaría con las divisiones y los píxeles dejarían de ser constantes,
 /// que es justo lo que el experimento necesita que no pase.
-const LADO_MUNDO: f32 = 1400.0;
+///
+/// # Y por qué 1536 y no un número redondo
+///
+/// Porque `Vertex::pos` son `i16` y el paso de la rejilla es `LADO_MUNDO / divisiones`. Con 1400 y
+/// 32 divisiones el paso vale 43,75, y al truncar cada casilla se corre un poco: unas degeneran,
+/// otras se solapan. **Se midió con 1400 y se notó**: los píxeles cubiertos, que tenían que ser
+/// constantes, cayeron de 25 281 a 22 500 en la última fila —un 11 %— y el coste marginal por
+/// pareja se hundió con ellos, porque las casillas degeneradas salen por el atajo de área cero.
+///
+/// 1536 es divisible por 4, 8, 16, 24 y 32, así que todas las divisiones del barrido dan pasos
+/// enteros y no hay truncamiento en ninguna.
+const LADO_MUNDO: f32 = 1536.0;
 
 /// A qué distancia se pone la cámara.
 const DISTANCIA: f32 = 1700.0;
@@ -176,11 +187,15 @@ mod tests {
             s4.clipped_near,
             s4.dropped
         );
-        // El margen es por el redondeo de la caja envolvente, que con casillas pequeñas añade
-        // algún píxel de borde por casilla.
+        // **El margen es estrecho a propósito.** Con `LADO_MUNDO` divisible por todas las
+        // divisiones no hay truncamiento a `i16`, así que lo único que queda es el redondeo de la
+        // caja envolvente, que añade algún píxel de borde por casilla. Un margen ancho dejaría
+        // pasar justo el fallo que este test existe para cazar: la primera versión usaba 1400,
+        // las casillas degeneraban con 32 divisiones y la cobertura caía un 11 % sin que nada
+        // avisara — y con ella se hundía el número que el experimento quiere medir.
         let ratio = muchos as f32 / pocos as f32;
         assert!(
-            (0.85..=1.30).contains(&ratio),
+            (0.95..=1.15).contains(&ratio),
             "los píxeles cubiertos deberían ser casi los mismos: {pocos} contra {muchos}"
         );
     }
