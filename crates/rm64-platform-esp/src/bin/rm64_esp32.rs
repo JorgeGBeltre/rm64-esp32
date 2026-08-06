@@ -16,7 +16,6 @@ use esp_hal::main;
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::uart::{Config as UartConfig, Uart};
 
-use rm64_platform_esp::input::poll_esp_input;
 use rm64_platform_esp::profiler;
 use rm64_render::{Renderer, SoftwareRenderer, RENDERIZADOR_INICIAL};
 
@@ -759,6 +758,16 @@ fn main() -> ! {
         );
     }
 
+    // El mapa de teclas, impreso al arrancar. Un mando cuyos botones hay que buscar en el código
+    // no es un mando.
+    let _ = writeln!(
+        uart0,
+        "\r\nMando por el puerto serie (el de 74HC165 todavia no esta cableado):\r\n\
+         \x20 WASD  stick     ESPACIO/J  A     K  B     L  Z     P  Start\r\n\
+         \x20 U/I   L/R       TFGH       C arriba/izq/abajo/der\r\n\
+         Escribe en esta misma ventana; manten la tecla para mantener el boton.\r\n"
+    );
+
     let _ = writeln!(uart0, "Poniendo en marcha tubería Dual-Core (Fase 2A)...");
 
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
@@ -823,13 +832,38 @@ fn main() -> ! {
     // todavía no se persiste, así que es una partida nueva cada arranque y eso se sabe.
     let partida = rm64_core::save::SaveFile::new();
 
+    // **El mando, de momento por el puerto serie.**
+    //
+    // El de verdad son dos 74HC165 y un joystick por ADC1, que no están cableados. Esto usa el
+    // monitor que ya está abierto en cada flasheo, así que funciona hoy y no estorba luego: lo
+    // único que cambia el día que haya hardware son los bytes que entran.
+    //
+    // Vive fuera del bucle porque recuerda el frame anterior —para los flancos— y la retención
+    // de cada tecla. Ver `rm64_core::teclas`.
+    let mut teclado = rm64_core::teclas::Teclado::nuevo();
+    let mut buzon = [0_u8; 32];
+    // Cuántos bytes han entrado por el puerto y cuál fue el último. Sin esto, «Mario no se mueve»
+    // no distingue entre que no pulses nada, que el monitor no reenvíe las teclas, y que lleguen
+    // pero el mapa falle. Son tres causas con el mismo síntoma.
+    let mut bytes_entrados = 0_u32;
+    let mut ultimo_byte = 0_u8;
+
     loop {
         profiler::reset_subsystem_cycles();
         let t0 = profiler::ccount();
 
         let input = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
-            poll_esp_input(0, 2048, 2048)
+            // Lo que haya llegado por el puerto, sin bloquear. Si no hay nada, el mando decae
+            // solo por la retención.
+            if let Ok(n) = uart0.read_buffered(&mut buzon) {
+                for &b in &buzon[..n] {
+                    teclado.tecla(b);
+                    bytes_entrados += 1;
+                    ultimo_byte = b;
+                }
+            }
+            teclado.frame()
         };
 
         {
@@ -1008,6 +1042,29 @@ fn main() -> ! {
                     rm64_assets::DrawList::CAPACITY,
                     TRIS_PERDIDOS.load(Ordering::Relaxed),
                     BINS_DESBORDADOS.load(Ordering::Relaxed),
+                );
+
+                // **El estado del mando, para poder separar tres causas del mismo síntoma.**
+                //
+                // «Mario no se mueve» puede ser que no llegue nada por el puerto, que llegue y el
+                // mapa no lo reconozca, o que llegue bien y la simulación lo ignore. Con los bytes
+                // entrados, el último recibido y el estado ya mapeado, las tres se distinguen de
+                // un vistazo:
+                //
+                //   bytes 0             -> el monitor no reenvía las teclas (o no pulsaste)
+                //   bytes >0, stick 0   -> llegan, pero el mapa no las reconoce; mira el ultimo
+                //   stick != 0 y quieto -> llegan y se mapean; el problema está en la simulación
+                let _ = writeln!(
+                    uart0,
+                    "  Mando: {bytes_entrados} bytes | ultimo {ultimo_byte:#04x} ('{}') | stick ({}, {}) | botones {:#06x}",
+                    if ultimo_byte.is_ascii_graphic() {
+                        ultimo_byte as char
+                    } else {
+                        '.'
+                    },
+                    input.stick_x,
+                    input.stick_y,
+                    input.buttons,
                 );
                 // **El reparto que faltaba.** Con los dos costes en un solo número, el frame
                 // parecía un problema de rasterizado y no lo es.

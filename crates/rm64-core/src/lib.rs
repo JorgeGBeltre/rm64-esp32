@@ -48,6 +48,7 @@ pub mod objects;
 pub mod save;
 pub mod simulacion;
 pub mod star;
+pub mod teclas;
 pub mod state_machine;
 pub mod trace;
 
@@ -133,11 +134,46 @@ impl ControllerState {
         buttons_pressed: 0,
     };
 
+    /// Monta el estado de un frame derivando el flanco de los botones del frame anterior.
+    ///
+    /// # Por qué existe, en vez de que cada plataforma lo derive
+    ///
+    /// Porque `buttons_pressed` es un **flanco** y no un estado —«pasaron de sueltos a
+    /// pulsados»—, y quien no lo sepa escribe `buttons_pressed: buttons`. Eso no da un error:
+    /// da un Mario que salta cada frame mientras se mantiene A, que es un síntoma que no apunta
+    /// a esta línea.
+    ///
+    /// Pasó. El anfitrión lo derivaba bien al leer un replay y el camino del ESP32 lo copiaba
+    /// del estado, así que la placa habría interpretado mal cualquier botón sostenido en cuanto
+    /// hubiera un mando que leer. La regla vive aquí para que haya **una sola**.
+    #[inline]
+    #[must_use]
+    pub const fn con_flanco(stick_x: i8, stick_y: i8, buttons: u16, anteriores: u16) -> Self {
+        Self {
+            stick_x,
+            stick_y,
+            buttons,
+            buttons_pressed: buttons & !anteriores,
+        }
+    }
+
     /// Si un botón está pulsado.
     #[inline]
     #[must_use]
     pub fn held(&self, mask: u16) -> bool {
         self.buttons & mask != 0
+    }
+
+    /// La memoria de un frame que hace falta para derivar los flancos.
+    ///
+    /// # Por qué vive aquí y no en la plataforma
+    ///
+    /// Porque es lógica pura y `rm64-platform-esp` **no compila en el anfitrión** —arrastra
+    /// `esp-hal`, que quiere el Xtensa—, así que cualquier prueba escrita allí no la corre nadie.
+    /// Una regla que ya se ha equivocado una vez y que no puede tener pruebas es la peor
+    /// combinación posible.
+    pub const fn memoria() -> Memoria {
+        Memoria { anteriores: 0 }
     }
 
     /// Si un botón se acaba de pulsar en este frame.
@@ -239,5 +275,83 @@ mod tests {
         assert!(c.held(buttons::Z));
         assert!(c.just_pressed(buttons::A));
         assert!(!c.just_pressed(buttons::Z));
+    }
+}
+
+/// Recuerda los botones del frame anterior para poder derivar los flancos.
+///
+/// Ver [`ControllerState::con_flanco`], que es la regla, y [`ControllerState::memoria`], que
+/// construye esto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Memoria {
+    anteriores: u16,
+}
+
+impl Memoria {
+    /// El estado de este frame, avanzando la memoria.
+    ///
+    /// Hay que llamarla **una vez por frame y solo una**: cada llamada avanza la memoria, así que
+    /// dos llamadas seguidas con los mismos botones dejarían la segunda sin ninguna pulsación
+    /// nueva aunque el frame no hubiera cambiado.
+    pub const fn siguiente(&mut self, stick_x: i8, stick_y: i8, buttons: u16) -> ControllerState {
+        let estado = ControllerState::con_flanco(stick_x, stick_y, buttons, self.anteriores);
+        self.anteriores = buttons;
+        estado
+    }
+}
+
+#[cfg(test)]
+mod tests_mando {
+    use super::*;
+
+    /// **Mantener un botón no es pulsarlo cada frame.**
+    ///
+    /// Es el fallo que tenía el camino del ESP32 —`buttons_pressed` copiado del estado— y el que
+    /// esta prueba impide que vuelva. El síntoma habría sido un Mario saltando en todos los
+    /// frames mientras se sostiene A, que no apunta a la entrada sino a la física.
+    #[test]
+    fn sostener_un_boton_solo_cuenta_como_pulsacion_una_vez() {
+        let mut m = ControllerState::memoria();
+
+        let primero = m.siguiente(0, 0, buttons::A);
+        assert!(primero.held(buttons::A), "está pulsado");
+        assert!(primero.just_pressed(buttons::A), "y acaba de pulsarse");
+
+        let segundo = m.siguiente(0, 0, buttons::A);
+        assert!(segundo.held(buttons::A), "sigue pulsado");
+        assert!(
+            !segundo.just_pressed(buttons::A),
+            "pero ya no es una pulsación nueva"
+        );
+    }
+
+    /// Soltar y volver a pulsar sí cuenta otra vez.
+    #[test]
+    fn soltar_y_volver_a_pulsar_cuenta_de_nuevo() {
+        let mut m = ControllerState::memoria();
+
+        m.siguiente(0, 0, buttons::A);
+        assert!(!m.siguiente(0, 0, 0).held(buttons::A));
+        assert!(m.siguiente(0, 0, buttons::A).just_pressed(buttons::A));
+    }
+
+    /// Un botón nuevo mientras otro se sostiene marca flanco **solo el nuevo**.
+    #[test]
+    fn el_flanco_es_por_boton_y_no_por_frame() {
+        let mut m = ControllerState::memoria();
+
+        m.siguiente(0, 0, buttons::A);
+        let dos = m.siguiente(0, 0, buttons::A | buttons::B);
+
+        assert!(!dos.just_pressed(buttons::A), "A ya venía pulsado");
+        assert!(dos.just_pressed(buttons::B), "B es nuevo");
+    }
+
+    /// El stick pasa tal cual: la memoria es solo de botones.
+    #[test]
+    fn el_stick_no_lo_toca() {
+        let mut m = ControllerState::memoria();
+        let e = m.siguiente(-80, 80, 0);
+        assert_eq!((e.stick_x, e.stick_y), (-80, 80));
     }
 }
