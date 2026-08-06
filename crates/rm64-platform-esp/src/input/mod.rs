@@ -8,16 +8,40 @@ pub use shift_register::{buttons, ShiftRegisterState};
 
 use rm64_core::ControllerState;
 
-/// Lee el estado combinado del mando (74HC165) y del joystick (ADC1).
-#[must_use]
-pub fn poll_esp_input(raw_buttons: u16, raw_adc_x: u16, raw_adc_y: u16) -> ControllerState {
-    let stick_x = map_adc_to_n64_stick(raw_adc_x);
-    let stick_y = map_adc_to_n64_stick(raw_adc_y);
+/// El mando de la placa, con la memoria de un frame que hace falta para los flancos.
+///
+/// # Por qué es una estructura y no una función suelta
+///
+/// Porque `buttons_pressed` es un flanco: «botones que pasaron de sueltos a pulsados». Eso no se
+/// puede saber mirando solo el frame actual, hace falta recordar el anterior — y la función
+/// suelta que había aquí no lo hacía: copiaba el estado, así que mantener A pulsado se habría
+/// leído como una pulsación nueva cada frame.
+///
+/// No llegó a notarse porque el binario de placa pasaba ceros; se habría notado el día que
+/// hubiera un mando de verdad, y como un fallo de física, no de entrada.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mando {
+    memoria: rm64_core::Memoria,
+}
 
-    ControllerState {
-        stick_x,
-        stick_y,
-        buttons: raw_buttons,
-        buttons_pressed: raw_buttons,
+impl Mando {
+    /// Un mando sin nada pulsado.
+    #[must_use]
+    pub const fn nuevo() -> Self {
+        Self {
+            memoria: ControllerState::memoria(),
+        }
+    }
+
+    /// Convierte las lecturas crudas del 74HC165 y del ADC1 en el estado de un frame.
+    ///
+    /// Hay que llamarla **una vez por frame y solo una**: cada llamada avanza la memoria del
+    /// flanco, así que llamarla dos veces dejaría el segundo estado sin ninguna pulsación nueva.
+    pub fn lee(&mut self, raw_buttons: u16, raw_adc_x: u16, raw_adc_y: u16) -> ControllerState {
+        self.memoria.siguiente(
+            map_adc_to_n64_stick(raw_adc_x),
+            map_adc_to_n64_stick(raw_adc_y),
+            raw_buttons,
+        )
     }
 }
