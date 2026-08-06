@@ -83,7 +83,31 @@ const MARGEN_PILA_CORE0: usize = 1024;
 unsafe extern "C" {
     static _stack_end_cpu0: u8;
     static _stack_start_cpu0: u8;
+
+    /// El canario de pila, **que vive DENTRO de `.stack`**, sesenta bytes por encima del fondo.
+    ///
+    /// # Por qué se nombra aquí, y lo que costó no saberlo
+    ///
+    /// esp-hal lo coloca ahí a propósito —una pila que crece hacia abajo lo pisa antes de salirse
+    /// de su región— y le arma un **punto de ruptura de datos por hardware** en el prólogo de
+    /// `main` (`wsr.dbreaka0`). Escribir esos cuatro bytes desde cualquier sitio dispara una
+    /// excepción que acaba en `esp-hal/src/exception_handler/mod.rs`.
+    ///
+    /// El teñido de la pila lo pisaba: empezaba en `_stack_end_cpu0` y subía, así que a la palabra
+    /// quince escribía justo encima. La placa se quedaba muda —el manejador de pánico no hablaba
+    /// todavía— y el síntoma parecía un cuelgue del segundo núcleo. Tres ejecuciones.
+    ///
+    /// Comprobar que `_stack_end_cpu0` coincide con el inicio de `.stack` no basta: hay que mirar
+    /// también qué hay DENTRO.
+    static __stack_chk_guard: u32;
 }
+
+/// Cuántas palabras de la pila del núcleo 0 se llegaron a teñir.
+///
+/// El barrido para bajo el puntero de pila del momento, así que el tamaño de la zona teñida no se
+/// conoce hasta que se hace. Guardarlo evita que quien cuenta después use un límite distinto del
+/// que se escribió, que daría una marca de agua inventada.
+static PALABRAS_TENIDAS_CORE0: AtomicU32 = AtomicU32::new(0);
 
 /// Transferencias de DMA al panel que fallaron, desde el arranque.
 ///
@@ -751,13 +775,20 @@ fn main() -> ! {
     unsafe {
         let sp: usize;
         core::arch::asm!("mov {}, a1", out(reg) sp, options(nomem, nostack, preserves_flags));
-        let base = core::ptr::addr_of!(_stack_end_cpu0).cast::<u32>().cast_mut();
+        // **Justo por encima del canario, no desde el fondo de `.stack`.** Ver
+        // [`__stack_chk_guard`]: el fondo lleva dentro los cuatro bytes vigilados por hardware, y
+        // escribirlos dispara una excepción. Se pierden esos bytes de precisión en la medida, que
+        // además no valen nada: si la pila llegara hasta ahí ya estaría desbordada.
+        let base = core::ptr::addr_of!(__stack_chk_guard).add(1).cast_mut();
         let tope = (sp - MARGEN_PILA_CORE0) & !3;
         let mut p = base;
+        let mut palabras = 0_u32;
         while (p as usize) < tope {
             p.write_volatile(PATRON_PILA);
             p = p.add(1);
+            palabras += 1;
         }
+        PALABRAS_TENIDAS_CORE0.store(palabras, Ordering::Relaxed);
     }
 
     // **Teñir la pila antes de que nadie la use.** Ver `PATRON_PILA`.
@@ -1018,12 +1049,15 @@ fn main() -> ! {
                 //
                 // SAFETY: solo se lee, y solo la parte que se tiñó al arrancar.
                 let (usada0, total0) = unsafe {
-                    let base = core::ptr::addr_of!(_stack_end_cpu0).cast::<u32>();
-                    let cima = core::ptr::addr_of!(_stack_start_cpu0) as usize;
-                    let total = cima - base as usize;
-                    let tenidas = (0..total / 4)
+                    // El mismo origen y el mismo número de palabras que se escribieron. Contar
+                    // sobre un rango distinto del que se tiñó daría una marca de agua inventada.
+                    let base = core::ptr::addr_of!(__stack_chk_guard).add(1);
+                    let palabras = PALABRAS_TENIDAS_CORE0.load(Ordering::Relaxed) as usize;
+                    let tenidas = (0..palabras)
                         .filter(|&i| base.add(i).read_volatile() == PATRON_PILA)
                         .count();
+                    let cima = core::ptr::addr_of!(_stack_start_cpu0) as usize;
+                    let total = cima - base as usize;
                     (total - tenidas * 4, total)
                 };
                 let _ = writeln!(
@@ -1085,6 +1119,21 @@ fn uart0_str(s: &str) {
     }
 }
 
+/// Un destino de `write!` que va directo a la FIFO de UART0.
+///
+/// Existe para que el manejador de pánico pueda imprimir el **mensaje**, no solo el sitio. La
+/// primera versión solo daba `fichero:línea`, y con eso el diagnóstico fue deducir qué había en
+/// esa línea de una crate del registro — funcionó, pero el mensaje lo decía directamente:
+/// «Detected a write to the stack guard value».
+struct Uart0;
+
+impl core::fmt::Write for Uart0 {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        uart0_str(s);
+        Ok(())
+    }
+}
+
 /// El identificador del núcleo que está ejecutando esto, leído del registro PRID.
 ///
 /// En el Xtensa del ESP32-S3 el bit 13 de PRID distingue los dos núcleos.
@@ -1134,6 +1183,14 @@ fn panic(info: &PanicInfo) -> ! {
         }
         uart0_str("\r\n");
     }
+
+    // **El mensaje va el ÚLTIMO, y a propósito.**
+    //
+    // Formatearlo ejecuta código arbitrario —los `{:?}` de esp-hal vuelcan un `TrapFrame`
+    // entero— y si algo de eso entra en pánico, el pánico anidado es un cuelgue sin salida. Con
+    // el núcleo y el sitio ya impresos, lo peor que puede pasar es perder el mensaje, no el
+    // diagnóstico.
+    let _ = writeln!(Uart0, "{}", info.message());
 
     loop {
         core::hint::spin_loop();
