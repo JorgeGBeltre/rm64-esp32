@@ -114,31 +114,39 @@ pub mod budget {
     /// y no cuarenta y ocho porque `ScreenTriangle` son tres `[f32; 3]` (36 B) más un `u16` y dos
     /// de relleno; medido en el target con un `const assert`, no estimado.
     ///
-    /// # Por qué 1400 y no lo que la escena pide
+    /// # De dónde sale el 1800
     ///
-    /// Lo que la escena pide no cabe, y no por poco. Medido con `medir-dibujo` sobre las 45 áreas
-    /// con la configuración de la placa: la peor —Hmc área 1— pide **9 651 triángulos**, que
-    /// serían 490 KiB. El ESP32-S3 tiene 512 KiB de SRAM interna en total y la `dram_seg` que
-    /// alimenta a `.data`/`.bss`/`.stack` son 341 760 bytes.
+    /// De la pila del núcleo 0, literalmente. `.stack` es lo que sobra de `dram_seg` después de
+    /// `.data` y `.bss` (`ld/sections/stack.x` hace `. = ORIGIN(RWDATA) + LENGTH(RWDATA)`), así
+    /// que cada triángulo que se añade se lo quita a la pila. Con 1 400 la pila quedaba en 19 724
+    /// bytes; sacar los 25 600 del búfer del DMA a `dram2_seg` liberó ese sitio y permitió llegar
+    /// a 1 800 dejándola todavía en **18 364**. El marco de pila más grande de todo el binario son
+    /// 2 112 bytes.
     ///
-    /// El techo real lo pone el enlazador: `.stack` es lo que sobra de `dram_seg`
-    /// (`ld/sections/stack.x` hace `. = ORIGIN(RWDATA) + LENGTH(RWDATA)`), así que cada triángulo
-    /// que se añade se lo quita a la pila del núcleo 0. Con 1600 el enlace todavía pasa y deja la
-    /// pila en 9 324 bytes; con 1800 ya no enlaza. 1400 la deja en 19 724, que es margen de
-    /// verdad: el marco de pila más grande de todo el binario son 240 bytes.
+    /// # Qué cubre y qué no
     ///
-    /// # Lo que de verdad sobra no es memoria, es geometría
+    /// Medido con `medir-dibujo` sobre las 45 áreas y con la configuración de la placa: **Bob área
+    /// 1 pide 1 732 y no pierde ninguno**. Cuatro áreas siguen desbordando, la peor Hmc área 1 con
+    /// 5 552 — cubrirla pediría 281 KiB y la `dram_seg` entera son 341 760 bytes con `.data` y
+    /// `.bss` ya dentro.
     ///
-    /// De los 5 831 triángulos que pide Bob área 1, **4 375 son Mario él solo** — el de la
-    /// referencia son unos 750. Hasta que eso se aclare, subir este número compra agujeros más
-    /// pequeños, no una imagen. El binario `medir-dibujo` mantiene el reparto a la vista.
-    pub const MAX_VISIBLE_TRIS: usize = 1400;
+    /// Antes de tocar este número, mirar `medir-dibujo`: llegó a estar en 9 651 el peor caso, y lo
+    /// que lo bajó a 5 552 no fue memoria sino arreglar el compilador de geo layouts, que dibujaba
+    /// cuatro Marios superpuestos.
+    pub const MAX_VISIBLE_TRIS: usize = 1800;
 
     /// Vértices transformados por frame: 4k × 16 B = 64 KB.
     pub const MAX_TRANSFORMED_VERTS: usize = 4096;
 
-    /// Entradas por bin list. 12 tiles × 256 × 2 B = 6 KB.
-    pub const BIN_CAPACITY: usize = 256;
+    /// Entradas por bin list: 12 tiles × 512 × 2 B = 12 KB.
+    ///
+    /// Es un tope **distinto** de [`MAX_VISIBLE_TRIS`] y falla distinto: quedarse sin sitio aquí
+    /// deja un agujero en un rectángulo de 80×40 concreto, no repartido por la imagen. Y se
+    /// descartaba en silencio hasta que `TileBinning::desbordados` le puso contador.
+    ///
+    /// Subió de 256 a 512 con `MAX_VISIBLE_TRIS`: con más triángulos por frame, un tile recibe
+    /// más. Medido después: **ninguna de las 45 áreas lo desborda.**
+    pub const BIN_CAPACITY: usize = 512;
 }
 
 #[cfg(test)]

@@ -70,9 +70,12 @@ const PATRON_PILA: u32 = 0xC0DE_BEEF;
 /// Cuánta pila del núcleo 0 se deja sin teñir por debajo del puntero actual.
 ///
 /// El teñido corre desde la base de `.stack` hacia arriba y tiene que parar antes de llegar a lo
-/// que se está usando. Un kilobyte cubre de sobra el marco de `main` y el camino hasta él —el
-/// marco más grande de todo el binario son 240 bytes—, y lo que se pierde es solo precisión en la
-/// medida, no seguridad.
+/// que se está usando. Lo que hay que cubrir es el marco de `main` en el punto donde se tiñe, que
+/// son **672 bytes**; un kilobyte deja margen y lo que se pierde es precisión en la medida, no
+/// seguridad.
+///
+/// (El marco más grande de todo el binario son 2 112 bytes, pero pertenece a una función que aquí
+/// todavía no se ha llamado: por debajo del puntero de pila no hay nada que respetar.)
 const MARGEN_PILA_CORE0: usize = 1024;
 
 // Los extremos de `.stack`, que pone el script de enlazado de esp-hal. Son símbolos absolutos: lo
@@ -252,10 +255,6 @@ static mut DMA_BUFFER_ALINEADO: BufferDma = BufferDma(
     [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES],
 );
 
-#[allow(dead_code)]
-static mut DMA_BUFFER_VIEJO: [u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES] =
-    [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES];
-
 /// El número de frame que el núcleo 0 ha dejado listo para dibujar.
 ///
 /// # Sustituye a la cola SPSC de `DrawList`, y el motivo es de memoria
@@ -308,6 +307,12 @@ static TRIS_PERDIDOS: AtomicU32 = AtomicU32::new(0);
 /// `DrawList::CAPACITY` corta piezas enteras —un objeto que desaparece— y `MAX_VISIBLE_TRIS`
 /// corta triángulos sueltos, que salen como agujeros.
 static ORDENES: AtomicU32 = AtomicU32::new(0);
+
+/// Parejas triángulo-tile que no cupieron en el bin de su tile.
+///
+/// Tercer tope del frame, y el único que se descartaba en silencio hasta que se le puso contador.
+/// Deja un agujero en un rectángulo de 80×40 concreto, no repartido por la imagen.
+static BINS_DESBORDADOS: AtomicU32 = AtomicU32::new(0);
 
 /// Mete en el renderizador la geometría de colisión del área y a Mario.
 ///
@@ -363,6 +368,7 @@ fn dibuja_el_mundo(
     // medido en PC, Bob área 1 pide 5 831 triángulos contra los que caben. Ver `medir-dibujo`.
     TRIS_PERDIDOS.store(r.stats().dropped as u32, Ordering::Relaxed);
     ORDENES.store(lista.cmds().len() as u32, Ordering::Relaxed);
+    BINS_DESBORDADOS.store(r.stats().bins_desbordados, Ordering::Relaxed);
 }
 
 /// Función de entrada principal del Core 1 (AppCpu) para el rasterizador.
@@ -554,7 +560,7 @@ fn main() -> ! {
 
     // SAFETY: se toman una vez, aquí, y no los nombra nadie más.
     let descriptores = unsafe { &mut *core::ptr::addr_of_mut!(DMA_DESCRIPTORES) };
-    let memoria = unsafe { &mut *core::ptr::addr_of_mut!(DMA_BUFFER) };
+    let memoria = unsafe { &mut (*core::ptr::addr_of_mut!(DMA_BUFFER_ALINEADO)).0 };
 
     let mut lcd_driver = match rm64_platform_esp::display::St7796sDma::new(
         i8080,
@@ -884,7 +890,7 @@ fn main() -> ! {
                 let p = juego.mario.pos;
                 let _ = writeln!(
                     uart0,
-                    "  Mario: accion {:#06x} en ({}, {}, {}) | suelo {} | objetos {} | ordenes {}/{} | tris perdidos {}",
+                    "  Mario: accion {:#06x} en ({}, {}, {}) | suelo {} | objetos {} | ordenes {}/{} | tris perdidos {} | bins {}",
                     juego.mario.action,
                     p.x as i32,
                     p.y as i32,
@@ -894,6 +900,7 @@ fn main() -> ! {
                     ORDENES.load(Ordering::Relaxed),
                     rm64_assets::DrawList::CAPACITY,
                     TRIS_PERDIDOS.load(Ordering::Relaxed),
+                    BINS_DESBORDADOS.load(Ordering::Relaxed),
                 );
                 // **El reparto que faltaba.** Con los dos costes en un solo número, el frame
                 // parecía un problema de rasterizado y no lo es.

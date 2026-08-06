@@ -54,6 +54,7 @@ fn main() {
     let mut peor_nombre = String::new();
     let mut areas_que_desbordan = 0_usize;
     let mut areas_que_desbordan_ordenes = 0_usize;
+    let mut areas_que_desbordan_bins = 0_usize;
 
     for v in 0..=u8::MAX {
         let Some(nivel) = LevelId::from_u8(v) else {
@@ -136,6 +137,9 @@ fn main() {
             if s.dropped > 0 {
                 areas_que_desbordan += 1;
             }
+            if s.bins_desbordados > 0 {
+                areas_que_desbordan_bins += 1;
+            }
             if lista.dropped() > 0 {
                 areas_que_desbordan_ordenes += 1;
             }
@@ -162,6 +166,12 @@ fn main() {
     println!(
         "áreas que desbordan DrawList::CAPACITY ({}): {areas_que_desbordan_ordenes}",
         rm64_assets::DrawList::CAPACITY
+    );
+    // Tope distinto y fallo distinto: este deja un agujero en un rectángulo de 80×40 concreto,
+    // no repartido por toda la imagen. Se descartaba en silencio hasta que se le puso contador.
+    println!(
+        "áreas que desbordan BIN_CAPACITY ({}): {areas_que_desbordan_bins}",
+        rm64_render::budget::BIN_CAPACITY
     );
     println!(
         "\nmemoria si MAX_VISIBLE_TRIS cubriera el peor caso: {} B ({} KiB)",

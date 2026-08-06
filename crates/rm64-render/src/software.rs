@@ -204,6 +204,12 @@ pub struct FrameStats {
     pub clipped_near: usize,
     /// Triángulos descartados porque la lista estaba llena.
     pub dropped: usize,
+    /// Parejas triángulo-tile que no cupieron en el bin de su tile.
+    ///
+    /// Es un tope **distinto** de `dropped` y falla distinto: `dropped` es quedarse sin sitio en
+    /// la lista global —agujeros repartidos por toda la imagen— y esto es quedarse sin sitio en un
+    /// tile concreto, o sea un agujero en un rectángulo de 80×40 y no en el de al lado.
+    pub bins_desbordados: u32,
     /// Órdenes de dibujo que no se pudieron resolver por falta del blob de assets.
     pub unresolved_cmds: usize,
     /// Mallas dibujadas que llevan textura y se han pintado sin ella.
@@ -239,6 +245,7 @@ impl FrameStats {
             culled_early_z: 0,
             clipped_near: 0,
             dropped: 0,
+            bins_desbordados: 0,
 
             unresolved_cmds: 0,
             textured_meshes: 0,
@@ -374,7 +381,11 @@ impl SoftwareRenderer {
     /// Lo que costó el último frame.
     #[must_use]
     pub const fn stats(&self) -> FrameStats {
-        self.stats
+        // El contador de bins vive en el binning, que es quien lo sabe; se copia aquí al leer
+        // para que quien mide tenga los dos topes en la misma estructura y no se le olvide uno.
+        let mut s = self.stats;
+        s.bins_desbordados = self.binning.desbordados();
+        s
     }
 
     /// Cuántos triángulos hay en la lista del frame.
@@ -1167,11 +1178,12 @@ mod tests {
         //
         // **El tope no es un número redondo: es lo que queda de `dram_seg`.** El renderizador vive
         // en `.data`, y `.stack` es lo que sobra después de `.data` y `.bss`
-        // (`ld/sections/stack.x`). Con 1 400 triángulos son 95 152 bytes y la pila del núcleo 0
-        // queda en 19 724; con 1 800 el enlace ya falla. Si este límite sube, la pila baja — y
-        // desbordarla no da error, pisa lo de al lado.
+        // (`ld/sections/stack.x`). Con 1 800 triángulos y `BIN_CAPACITY` a 512 son 122 104 bytes,
+        // y la pila del núcleo 0 queda en 18 364 — eso después de mudar los 25 600 del búfer del
+        // DMA a `dram2_seg`, que es lo que hizo sitio. Si este límite sube, la pila baja, y
+        // desbordarla no da error: pisa lo de al lado y la placa entra en bucle de arranque.
         assert!(
-            size_of::<SoftwareRenderer>() <= 96_000,
+            size_of::<SoftwareRenderer>() <= 124_000,
             "el renderizador ocupa {} bytes. (total, ScreenTriangle, TileBuffer, TileBinning) = {:?}",
             size_of::<SoftwareRenderer>(),
             desglose(size_of::<SoftwareRenderer>())

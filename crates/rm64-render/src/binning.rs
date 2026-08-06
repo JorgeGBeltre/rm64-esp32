@@ -77,6 +77,8 @@ pub struct TileBinning {
     bins: [[u16; BIN_CAPACITY]; TILE_COUNT],
     /// Cantidad de triángulos asignados a cada tile.
     counts: [usize; TILE_COUNT],
+    /// Triangulo-tiles que no cupieron en su bin. Ver `add_triangle`.
+    desbordados: u32,
 }
 
 impl Default for TileBinning {
@@ -84,6 +86,7 @@ impl Default for TileBinning {
         Self {
             bins: [[0u16; BIN_CAPACITY]; TILE_COUNT],
             counts: [0usize; TILE_COUNT],
+            desbordados: 0,
         }
     }
 }
@@ -95,12 +98,23 @@ impl TileBinning {
         Self {
             bins: [[0u16; BIN_CAPACITY]; TILE_COUNT],
             counts: [0usize; TILE_COUNT],
+            desbordados: 0,
         }
     }
 
     /// Limpia todas las listas de binning antes de procesar el frame.
     pub fn clear(&mut self) {
         self.counts.fill(0);
+        self.desbordados = 0;
+    }
+
+    /// Cuántas parejas triángulo-tile no cupieron en su bin este frame.
+    ///
+    /// Son parejas y no triángulos: uno que cruza cuatro tiles y no cabe en ninguno suma cuatro.
+    /// Lo que interesa saber es si el tope aprieta, y para eso el número crudo vale.
+    #[must_use]
+    pub const fn desbordados(&self) -> u32 {
+        self.desbordados
     }
 
     /// Asigna un triángulo a los tiles que solapa su bounding box 2D. Devuelve false si quedó fuera de pantalla.
@@ -127,6 +141,18 @@ impl TileBinning {
                 if count < BIN_CAPACITY {
                     self.bins[tile_idx][count] = tri_idx;
                     self.counts[tile_idx] += 1;
+                } else {
+                    // **Se descartaba en silencio, y ese es el peor modo de fallo que hay.**
+                    //
+                    // `MAX_VISIBLE_TRIS` tiene su contador (`FrameStats::dropped`) y este tope no
+                    // tenía ninguno: un tile con más de `BIN_CAPACITY` triángulos perdía los
+                    // siguientes sin dejar rastro, y el síntoma —un agujero en un trozo de
+                    // pantalla y no en otro— no apunta a esta línea.
+                    //
+                    // Importa ahora porque el número de triángulos por frame ha subido: con la
+                    // geometría de Mario arreglada caben más, y lo que antes no llegaba a los 256
+                    // por tile puede llegar.
+                    self.desbordados = self.desbordados.saturating_add(1);
                 }
             }
         }
