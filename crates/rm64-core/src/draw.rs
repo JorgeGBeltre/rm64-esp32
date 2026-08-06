@@ -105,10 +105,19 @@ impl FrameDrawListBuilder {
 
         let mut n = 0;
         for pieza in piezas {
-            if pieza.branch != ModelPart::SIN_RAMA && pieza.branch != 0 {
-                continue;
-            }
-
+            // **Aquí NO se filtra por rama, y es lo contrario que en un modelo.**
+            //
+            // Un `GEO_SWITCH_CASE` significa dos cosas distintas según dónde esté. En un actor son
+            // variantes del mismo sitio —el gorro puesto o quitado, los ojos abiertos o cerrados—
+            // y dibujar dos a la vez da z-fighting. En un nivel el selector elige **habitación**, y
+            // las habitaciones son geometría disjunta: quedarse solo con la rama cero deja el
+            // nivel con una sala y el resto vacío.
+            //
+            // Se midió al revés: con el filtro puesto, Big Boo's Haunt bajaba de 2 135 triángulos
+            // de terreno a 73, y el interior del castillo de 3 398 a 248. Casi todo el nivel.
+            //
+            // Lo correcto acabará siendo dibujar la habitación de Mario y sus vecinas —`DrawCmd`
+            // ya tiene el campo `room`—, pero eso es selección, no descarte.
             lista.push(DrawCmd {
                 transform: Self::transformada(pieza, &Mat4::IDENTITY, &Mat4::IDENTITY).0,
                 mesh: MeshRef(pieza.mesh),

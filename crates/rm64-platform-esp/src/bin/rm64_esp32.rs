@@ -166,9 +166,14 @@ unsafe fn inicializa_el_juego() -> &'static mut rm64_core::simulacion::Simulacio
     let p = (*addr_of_mut!(JUEGO)).as_mut_ptr();
 
     // Los grandes, desde constantes: `write` sobre el puntero del campo no reserva temporal.
+    //
+    // **Los tres tienen que ser constantes, no llamadas.** `colision_dinamica` usaba
+    // `DynamicSurfaces::new()`, y una llamada que devuelve 54 KB los construye en la pila de esta
+    // función antes de copiarlos. El prólogo reservaba 54 288 bytes contra los ~20 000 de
+    // `.stack`, y la placa se quedaba en bucle de arranque justo después de imprimir «Recursos:».
     addr_of_mut!((*p).level_surfaces).write(LevelSurfaces::VACIAS);
     addr_of_mut!((*p).objects).write(ObjectPool::VACIO);
-    addr_of_mut!((*p).colision_dinamica).write(DynamicSurfaces::new());
+    addr_of_mut!((*p).colision_dinamica).write(DynamicSurfaces::VACIAS);
 
     // Los pequeños: 296 + 48 + 192 bytes de temporal entre todos.
     addr_of_mut!((*p).mario).write(rm64_core::mario::MarioState::new(rm64_math::Vec3f::ZERO));
@@ -217,7 +222,38 @@ static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDma<'static>> =
 static mut DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
     rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2] =
     [esp_hal::dma::DmaDescriptor::EMPTY; rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2];
-static mut DMA_BUFFER: [u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES] =
+/// El búfer del DMA, alineado a cuatro y fuera de `dram_seg`.
+///
+/// # Por qué el envoltorio de alineación
+///
+/// `[u8; N]` se alinea a uno. En `.bss` caía alineado por casualidad, detrás de otra cosa que sí
+/// lo estaba; en una sección propia esa casualidad desaparece. El GDMA quiere la dirección
+/// alineada a palabra y un búfer desalineado no da error: da píxeles corridos.
+#[repr(C, align(4))]
+struct BufferDma([u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES]);
+
+/// Los 25 600 bytes del búfer, en `dram2_seg`.
+///
+/// # Por qué se muda
+///
+/// Para devolverle a la pila del núcleo 0 el sitio que ocupaba, y con él subir
+/// `MAX_VISIBLE_TRIS`. `.stack` es lo que sobra de `dram_seg` después de `.data` y `.bss`
+/// (`ld/sections/stack.x`), así que sacar de `.bss` estos 25 600 bytes es sacarlos de la nada.
+///
+/// `dram2_seg` es SRAM interna igual que `dram_seg` —el GDMA llega a las dos—, y ahí quedaban
+/// 36 612 bytes libres después de la `DrawList`.
+///
+/// # La sección es NOLOAD y aquí da igual
+///
+/// Llega con basura, y para un `[u8; N]` cualquier patrón de bits es un valor válido. El driver
+/// escribe el tile entero antes de mandarlo, así que nadie lee nada que no haya escrito.
+#[unsafe(link_section = ".dram2_uninit")]
+static mut DMA_BUFFER_ALINEADO: BufferDma = BufferDma(
+    [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES],
+);
+
+#[allow(dead_code)]
+static mut DMA_BUFFER_VIEJO: [u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES] =
     [0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES];
 
 /// El número de frame que el núcleo 0 ha dejado listo para dibujar.
@@ -579,9 +615,25 @@ fn main() -> ! {
     // escritura es la que hace válido cualquier préstamo posterior, y por eso va antes de que
     // exista el segundo núcleo.
     //
-    // SAFETY: una sola vez, y el segundo núcleo todavía no existe.
+    // **Por copia desde `.rodata`, no construyéndola aquí.** Escribir
+    // `(*p).write(DrawList::new())` parece lo mismo y no lo es: el valor de treinta y siete
+    // kilobytes se materializa primero en la pila de `main` y luego se copia. Con eso el prólogo
+    // de `main` pasó a reservar **74 192 bytes** contra los 19 724 de `.stack`, y la placa entró
+    // en bucle de arranque sin llegar a imprimir una sola línea — `rst:0x10 (RTCWDT_RTC_RST)`,
+    // el perro guardián, porque desbordar la pila no da error: pisa lo de al lado.
+    //
+    // Es el mismo fallo que los 183 KB de `Simulacion` de `inicializa_el_juego`, y la misma cura:
+    // el valor vive en flash y llega por `copy_nonoverlapping`, que es un memcpy sin intermediario.
+    //
+    // SAFETY: una sola vez, el segundo núcleo todavía no existe, y origen y destino no se solapan
+    // —uno está en `.rodata` mapeada en flash y el otro en `dram2_seg`.
     unsafe {
-        (*core::ptr::addr_of_mut!(LISTA)).write(rm64_assets::DrawList::new());
+        static LISTA_VACIA: rm64_assets::DrawList = rm64_assets::DrawList::new();
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(LISTA_VACIA),
+            core::ptr::addr_of_mut!(LISTA).cast::<rm64_assets::DrawList>(),
+            1,
+        );
     }
 
     // Y los recursos al renderizador, que es de donde `draw` saca las mallas.

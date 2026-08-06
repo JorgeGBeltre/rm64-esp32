@@ -95,6 +95,20 @@ impl Default for Marco {
 /// Denominador de la escala en punto fijo 16.16: `0x10000` es 1.0.
 const ESCALA_UNO: f32 = 65536.0;
 
+/// Nombre del selector implícito de los `GEO_RENDER_RANGE`.
+///
+/// No lo trae la referencia: allí los rangos son nodos hermanos sin un padre que los agrupe. Se
+/// inventa un nombre para que encajen en la misma maquinaria de ramas que los `GEO_SWITCH_CASE`,
+/// y para que quien lea el blob vea de dónde salió la exclusión.
+const RANGO: &str = "__render_range";
+
+/// Marca de un nivel que **sí** es de ramas excluyentes pero cuyo número no se avanca por hijo.
+///
+/// Ver [`GeoCompiler::marca_rama`]. Es `u16::MAX - 1` y no otro valor porque `u16::MAX` ya
+/// significa «este nivel no es un selector», y los dos casos tienen que distinguirse al cerrar el
+/// nodo: uno saca una rama de la pila y el otro no.
+const RAMA_FIJA: u16 = u16::MAX - 1;
+
 /// Tope de anidamiento de geo layouts que se siguen por `GEO_BRANCH`.
 ///
 /// La referencia no anida tanto; el tope existe para que un ciclo no desborde la pila del
@@ -218,6 +232,10 @@ impl GeoCompiler {
         let mut selector: Option<String> = None;
         // Cuántas ramas se llevan del selector abierto en cada nivel.
         let mut cuenta_ramas: Vec<u16> = Vec::new();
+        // El nivel de detalle que abre el `GEO_RENDER_RANGE` que acaba de verse, si hay uno.
+        let mut rango_pendiente: Option<u16> = None;
+        // Cuántos `GEO_RENDER_RANGE` van vistos en este layout. Es el número de rama de cada uno.
+        let mut rangos_vistos: u16 = 0;
 
         for linea in cuerpo.lines() {
             let l = linea.trim();
@@ -225,7 +243,12 @@ impl GeoCompiler {
 
             if l.starts_with("GEO_OPEN_NODE") {
                 pila.push(pendiente.take().unwrap_or(actual));
-                if let Some(sel) = selector.take() {
+                if let Some(n) = rango_pendiente.take() {
+                    // Un nivel de detalle: la rama ya viene numerada y **no se avanza**, porque
+                    // todo lo que cuelga de este nodo pertenece al mismo rango de distancia.
+                    ramas.push((RANGO.to_string(), n));
+                    cuenta_ramas.push(RAMA_FIJA);
+                } else if let Some(sel) = selector.take() {
                     ramas.push((sel, 0));
                     cuenta_ramas.push(0);
                 } else {
@@ -246,6 +269,19 @@ impl GeoCompiler {
                 if let Some((_, funcion)) = args.split_once(',') {
                     selector = Some(funcion.trim().to_string());
                 }
+            } else if Self::args(l, "GEO_RENDER_RANGE").is_some() {
+                // **El nivel de detalle por distancia, que también es excluyente.**
+                //
+                // `GEO_RENDER_RANGE(min, max)` dice a qué distancias se dibuja lo que cuelga de
+                // él. Varios seguidos son alternativas: el original dibuja exactamente uno. No es
+                // un `GEO_SWITCH_CASE` —no hay función selectora ni un padre común—, son nodos
+                // hermanos, y por eso se les numera con un contador propio.
+                //
+                // Sin esto los tres cuerpos de Mario salían a la vez. Medido: **4 375 triángulos
+                // donde la referencia dibuja unos 750**, el 75 % de la escena de Bob-omb
+                // Battlefield gastado en tres copias del mismo fontanero.
+                rango_pendiente = Some(rangos_vistos);
+                rangos_vistos = rangos_vistos.saturating_add(1);
             } else if let Some(args) = Self::args(l, "GEO_ANIMATED_PART") {
                 // (capa, x, y, z, display_list). El desplazamiento es relativo al padre y se
                 // escala con lo que hayan puesto los ancestros.
@@ -298,11 +334,20 @@ impl GeoCompiler {
                     Self::emite(piezas, p[1], p[0], actual, ramas);
                 }
             } else if let Some(args) = Self::args(l, "GEO_BRANCH_AND_LINK") {
+                Self::marca_rama(ramas, &mut cuenta_ramas);
                 Self::recorre(args.trim(), layouts, pila, piezas, ramas, hondura + 1);
             } else if let Some(args) = Self::args(l, "GEO_BRANCH") {
                 // (tipo, destino). Los 155 usos de la referencia son de tipo 1: inclusión en
                 // línea con retorno, que no cambia la profundidad del árbol.
+                //
+                // **Un `GEO_BRANCH` bajo un selector ES una alternativa, y hay que numerarlo.**
+                // Faltaba, y por eso las cuatro variantes de Mario —normal, invisible, metálico y
+                // metálico invisible, que son cuatro `GEO_BRANCH` seguidos bajo el selector del
+                // efecto de gorra— salían las cuatro con rama 0 y se dibujaban a la vez. Es la
+                // mayor parte de los 4 375 triángulos que costaba Mario frente a los ~750 de la
+                // referencia.
                 if let Some((_, destino)) = args.split_once(',') {
+                    Self::marca_rama(ramas, &mut cuenta_ramas);
                     Self::recorre(destino.trim(), layouts, pila, piezas, ramas, hondura + 1);
                 }
             }
@@ -318,7 +363,10 @@ impl GeoCompiler {
             return;
         };
         // `u16::MAX` marca «este nivel no es un selector»: sus nodos no son alternativas.
-        if *n == u16::MAX {
+        // `RAMA_FIJA` marca «sí lo es, pero con el número ya puesto»: es el caso de
+        // `GEO_RENDER_RANGE`, donde todo lo que cuelga pertenece al mismo rango de distancia y
+        // renumerarlo por hijo repartiría un solo nivel de detalle entre varias ramas.
+        if *n == u16::MAX || *n == RAMA_FIJA {
             return;
         }
         actual.1 = *n;
@@ -360,8 +408,27 @@ impl GeoCompiler {
             capa: capa.trim().to_string(),
             offset: m.offset,
             escala: m.escala,
-            // La rama más interna: es la que decide si esta pieza se dibuja.
-            rama: ramas.last().cloned(),
+            // **La primera rama no-cero de toda la cadena, no la más interna.**
+            //
+            // Una pieza se dibuja cuando *cada* selector que la envuelve elige la rama en la que
+            // está. Guardando solo la más interna, un nodo profundo que cae en la rama 0 de su
+            // propio selector tapa el hecho de que un ancestro lo dejó fuera.
+            //
+            // Es exactamente lo que pasaba con Mario: sus tres niveles de detalle son ramas 0, 1
+            // y 2 de un `GEO_RENDER_RANGE`, pero dentro de cada uno hay otro selector —el del
+            // efecto de gorra— cuya rama 0 se guardaba y borraba la de arriba. Los tres cuerpos
+            // salían con rama 0 y se dibujaban a la vez: **4 375 triángulos donde la referencia
+            // pone unos 750**.
+            //
+            // Con un solo `u8` no se puede expresar «rama 0 de A y rama 2 de B»; lo que sí se
+            // puede, y es lo que el dibujo necesita saber, es si la pieza está en el camino por
+            // defecto. Si algún ancestro dice que no, se guarda ese número y quien dibuja la
+            // salta.
+            rama: ramas
+                .iter()
+                .find(|(_, n)| *n != 0)
+                .or_else(|| ramas.last())
+                .cloned(),
         });
     }
 
