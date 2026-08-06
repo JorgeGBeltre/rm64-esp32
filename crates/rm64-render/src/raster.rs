@@ -382,14 +382,26 @@ pub fn rasterize_atlas<const CORTE: u8>(
 
         if lo < hi {
             // **Al primer píxel del span se llega SUMANDO, no multiplicando.**
-            let mut w12 = w12_fila;
-            let mut w20 = w20_fila;
-            let mut w01 = w01_fila;
-            for _ in 0..lo {
-                w12 += a12;
-                w20 += a20;
-                w01 += a01;
-            }
+            // **Al inicio del span se llega multiplicando, no sumando `lo` veces.**
+            //
+            // Aquí había un bucle `for _ in 0..lo` con tres sumas flotantes por vuelta. `lo` es un
+            // desplazamiento dentro de un tile de ochenta píxeles de ancho, así que un triángulo
+            // pequeño colocado a la derecha daba setenta vueltas para luego pintar tres píxeles:
+            // el coste no dependía de lo que se dibuja sino de **dónde**.
+            //
+            // Medido con la ablación (`bench_ablacion`): el bloque de recorte y avance se llevaba
+            // **2 064 743 ciclos de 6 952 050, el 29,7 %** del rasterizado, contra el 47,5 % de
+            // pintar de verdad. Con 8 400 líneas de barrido salían unos 246 ciclos por línea, y
+            // los tres `recorta` que van al lado son tres comparaciones.
+            //
+            // El redondeo cambia: `a12 * lo` no da bit a bit lo mismo que sumar `a12` diez veces.
+            // Se comprobó que la imagen no se mueve —mismos píxeles cubiertos, escritos y mismo
+            // checksum— antes de dejarlo. Y este subsistema no tiene referencia que replicar: el
+            // RDP no se reproduce, así que lo que manda es que sea correcto y quepa.
+            let paso = lo as f32;
+            let mut w12 = w12_fila + a12 * paso;
+            let mut w20 = w20_fila + a20 * paso;
+            let mut w01 = w01_fila + a01 * paso;
 
             let row_offset = y * TILE_WIDTH;
             covered += (hi - lo) as u32;
