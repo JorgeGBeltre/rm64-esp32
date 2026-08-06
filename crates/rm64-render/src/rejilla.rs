@@ -64,10 +64,7 @@ impl Rejilla {
     /// Una rejilla de `divisiones` por lado.
     #[must_use]
     pub const fn nueva(nombre: &'static str, divisiones: usize) -> Self {
-        Self {
-            nombre,
-            divisiones,
-        }
+        Self { nombre, divisiones }
     }
 
     /// Cuántos triángulos manda a transformar.
@@ -117,12 +114,7 @@ impl Rejilla {
                     pos: [(x + dx) as i16, (y + dy) as i16, 0],
                     ..rm64_assets::Vertex::default()
                 };
-                let verts = [
-                    v(0.0, 0.0),
-                    v(paso, 0.0),
-                    v(paso, paso),
-                    v(0.0, paso),
-                ];
+                let verts = [v(0.0, 0.0), v(paso, 0.0), v(paso, paso), v(0.0, paso)];
 
                 // Un color por casilla, para que un fallo de orden se vea en una captura.
                 let color = ((f * self.divisiones + c) as u16).wrapping_mul(2731) | 0x0821;

@@ -93,7 +93,10 @@ fn main() -> ! {
     let mut uart = Uart::new(peripherals.UART0, UartConfig::default())
         .expect("la configuración por defecto de UART siempre es válida");
 
-    let _ = writeln!(uart, "\r\n=== RM64 — coste por triangulo del rasterizador ===");
+    let _ = writeln!(
+        uart,
+        "\r\n=== RM64 — coste por triangulo del rasterizador ==="
+    );
     let _ = writeln!(
         uart,
         "240 MHz | {REPETICIONES} repeticiones por fila, {DESCARTES} descartadas, mediana"

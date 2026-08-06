@@ -40,6 +40,51 @@ use crate::tile::TileBuffer;
 /// Positiva si `p` queda a un lado de la recta `a→b` y negativa al otro. Cuál es cuál depende
 /// del sentido de giro, y por eso [`rasterize`] normaliza antes de usarla.
 #[inline]
+/// Hasta dónde llega [`rasterize_atlas`]. Es la perilla de la ablación.
+///
+/// # Para qué
+///
+/// El barrido de rejillas midió el coste marginal por pareja triángulo-tile y salió **decreciente**
+/// —3 872, 2 847, 2 302 ciclos— con la cobertura constante y ninguna fila recortada. O sea que no
+/// hay «un coste por triángulo»: hay bloques distintos, unos que dependen del tamaño del triángulo
+/// y otros que no, y sumados no forman una recta.
+///
+/// Separarlos con dos perillas es imposible: al subdividir la rejilla cambian a la vez. Lo que sí
+/// los separa es cortar el rasterizado en un punto y medir: **la diferencia entre dos cortes es
+/// exactamente el bloque que hay entre ellos**, sin modelo que suponer.
+///
+/// # Por qué genérico constante y no un parámetro
+///
+/// Un `u8` normal metería una rama por triángulo y por tile en el camino más caliente del
+/// proyecto, que es justamente lo que se está midiendo. Siendo genérico constante, cada variante
+/// se monomorfiza por separado y las comparaciones se resuelven al compilar: con
+/// [`corte::TODO`] el código que sale es el de siempre, sin una instrucción de más.
+pub mod corte {
+    /// Solo pasar a coordenadas del tile. Es el suelo: la llamada y poco más.
+    pub const ENTRADA: u8 = 0;
+    /// Y el área con el desempate de giro.
+    pub const AREA: u8 = 1;
+    /// Y la caja envolvente acotada al tile.
+    pub const CAJA: u8 = 2;
+    /// Y el rechazo temprano por Z.
+    pub const EARLY_Z: u8 = 3;
+    /// Y la preparación de las aristas, incluida la división `1/area`.
+    pub const SETUP: u8 = 4;
+    /// El rasterizado entero. **Es el que se embarca.**
+    pub const TODO: u8 = 5;
+}
+
+/// Devuelve sin dibujar, pero **obligando a que lo calculado exista**.
+///
+/// Sin esto la ablación no mediría nada: con el resultado sin usar, LLVM borra el bloque entero
+/// por inobservable y las variantes cortas saldrían todas a cero. Es el mismo motivo por el que el
+/// bench lee el checksum del tile.
+#[inline(always)]
+fn corta<T>(calculado: T) -> RasterStats {
+    core::hint::black_box(calculado);
+    RasterStats::default()
+}
+
 fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (bx - ax) * (py - ay) - (by - ay) * (px - ax)
 }
@@ -131,7 +176,7 @@ pub fn rasterize(
 ///
 /// `None` cuando el frame no trae ninguna malla texturada, que es el caso de todo lo que el
 /// proyecto dibuja hoy: así el array paralelo ni se toca.
-pub fn rasterize_atlas(
+pub fn rasterize_atlas<const CORTE: u8>(
     tile: &mut TileBuffer,
     tri: &ScreenTriangle,
     tile_x: usize,
@@ -153,6 +198,10 @@ pub fn rasterize_atlas(
 
     // Solo se copian si de verdad hay textura. Un frame sin ninguna ni las mira.
     let mut uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
+
+    if CORTE == corte::ENTRADA {
+        return corta((x0, y0, z0, x1, y1, z1, x2, y2, z2, mezcla, uvs));
+    }
 
     let mut area = edge(x0, y0, x1, y1, x2, y2);
 
@@ -181,6 +230,10 @@ pub fn rasterize_atlas(
         // bloque nunca se ejecuta. Es un fallo dormido, y se arregla ahora que se toca.
         uvs.swap(1, 2);
         area = -area;
+    }
+
+    if CORTE == corte::AREA {
+        return corta((area, x1, y1, z1, x2, y2, z2, uvs));
     }
 
     // Caja envolvente, acotada al tile. `max(0)` antes del cast: un `f32` negativo convertido a
