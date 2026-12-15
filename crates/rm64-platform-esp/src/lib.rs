@@ -112,29 +112,40 @@ pub mod profiler {
         dma: 500,
     };
 
-    /// Contadores estáticos de ciclos medidos por subsistema en el frame activo.
-    static mut SUBSYSTEM_CYCLES: [u32; 6] = [0; 6];
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// Contadores estáticos atómicos de ciclos medidos por subsistema en el frame activo.
+    ///
+    /// Atómicos (`Relaxed`) en lugar de `static mut` sin sincronización: evita comportamiento
+    /// indefinido (carrera de datos) si `ProfileGuard` se suelta en Core 1 mientras Core 0 lee o
+    /// reinicia los contadores del frame.
+    static SUBSYSTEM_CYCLES: [AtomicU32; 6] = [
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+    ];
 
     /// Registra la muestra de ciclos transcurridos para un subsistema.
     #[inline(always)]
     pub fn record_subsystem_cycles(subsystem: Subsystem, elapsed: u32) {
-        unsafe {
-            SUBSYSTEM_CYCLES[subsystem as usize] =
-                SUBSYSTEM_CYCLES[subsystem as usize].wrapping_add(elapsed);
-        }
+        SUBSYSTEM_CYCLES[subsystem as usize].fetch_add(elapsed, Ordering::Relaxed);
     }
 
     /// Retorna los ciclos acumulados en el frame para un subsistema dado.
     #[inline(always)]
+    #[must_use]
     pub fn get_subsystem_cycles(subsystem: Subsystem) -> u32 {
-        unsafe { SUBSYSTEM_CYCLES[subsystem as usize] }
+        SUBSYSTEM_CYCLES[subsystem as usize].load(Ordering::Relaxed)
     }
 
     /// Resetea los acumuladores de ciclos por subsistema para el nuevo frame.
     #[inline(always)]
     pub fn reset_subsystem_cycles() {
-        unsafe {
-            SUBSYSTEM_CYCLES = [0; 6];
+        for slot in &SUBSYSTEM_CYCLES {
+            slot.store(0, Ordering::Relaxed);
         }
     }
 

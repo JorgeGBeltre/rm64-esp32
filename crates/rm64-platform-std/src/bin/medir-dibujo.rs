@@ -34,10 +34,13 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "target/assets.bin".to_string());
 
-    if HostRunner::new().cargar_assets(&ruta).is_err() {
+    let Some(archive) = std::fs::read(&ruta)
+        .ok()
+        .and_then(|b| rm64_assets::AssetArchive::parse(b.leak()))
+    else {
         eprintln!("no se pudo leer {ruta} — corre antes `cargo run -p asset-extract`");
         std::process::exit(1);
-    }
+    };
 
     println!("RM64 — presupuesto de triángulos por área");
     println!(
@@ -66,10 +69,7 @@ fn main() {
 
         for area in 0..=8_u8 {
             // Runner nuevo por área: `poblar_area` instancia, no reemplaza.
-            let mut runner = HostRunner::new();
-            if runner.cargar_assets(&ruta).is_err() {
-                continue;
-            }
+            let mut runner = nuevo_runner(archive);
 
             let (superficies, objetos, _) = runner.entrar_y_colocar(nivel, area, 0x0A);
             if superficies == 0 && objetos == 0 {
@@ -179,4 +179,11 @@ fn main() {
         peor * 52 / 1024
     );
     println!("  (40 B de ScreenTriangle + 12 B de TriUv por triángulo)");
+}
+
+#[inline(never)]
+fn nuevo_runner(archive: rm64_assets::AssetArchive<'static>) -> Box<HostRunner> {
+    let mut r = Box::new(HostRunner::new());
+    r.set_assets(archive);
+    r
 }

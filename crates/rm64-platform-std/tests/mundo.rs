@@ -213,15 +213,15 @@ fn la_deuda_de_comportamientos_no_crece() {
 
     por_cada_area(|r, _, _| {
         for obj in r.sim.objects.active_objects() {
-            if obj.comportamiento().is_some_and(|b| !b.loop_fn.is_empty()) {
+            if obj.tiene_bucle_sin_ejecutor() {
                 sin_ejecutor += 1;
             }
         }
     });
 
     assert!(
-        sin_ejecutor <= 652,
-        "la deuda era de 652 objetos sin ejecutor y ahora es de {sin_ejecutor}"
+        sin_ejecutor <= 535,
+        "la deuda bajó de 652 a 535 objetos sin ejecutor y ahora es de {sin_ejecutor}"
     );
 }
 
@@ -431,5 +431,76 @@ fn ningun_area_desborda_el_pool() {
     assert!(
         peor >= 74,
         "el área más poblada tenía 74 objetos, ahora {peor}"
+    );
+}
+
+/// **Mario gira y se desplaza sobre una plataforma cuyo propio ejecutor la hace rotar.**
+///
+/// A diferencia de [`mario_viaja_con_la_plataforma`], aquí nadie escribe `vel` ni `angle_vel` a
+/// mano desde fuera: el script compilado de `bhvWFRotatingWoodenPlatform` corre su bucle nativo,
+/// espera sus 61 frames de pausa, arranca a `0x100` unidades angulares por frame y arrastra tanto
+/// la posición excéntrica como el rumbo de Mario.
+#[test]
+fn mario_gira_sobre_una_plataforma_con_ejecutor_propio() {
+    use rm64_core::objects::BehaviorType;
+    use rm64_math::Vec3f;
+
+    if !hay_geometria() || runner().is_none() {
+        eprintln!("sin blob de assets: se salta");
+        return;
+    }
+    let Some(mut r) = runner() else { return };
+
+    let bhv = rm64_assets::behaviors::BEHAVIORS
+        .binary_search_by_key(&"bhvWFRotatingWoodenPlatform", |(n, _)| n)
+        .expect("la referencia trae bhvWFRotatingWoodenPlatform");
+
+    // A y=200 para quedar por encima del triángulo estático de prueba (y=0) de `HostRunner::new`.
+    let origen_plat = Vec3f::new(0.0, 200.0, 0.0);
+    let id = r
+        .sim
+        .objects
+        .spawn_del_nivel(origen_plat, BehaviorType::MovingPlatform, 0, 0, bhv as u16)
+        .expect("cabe en el pool");
+
+    // Encontrar la altura exacta de la cara superior de la plataforma en un punto excéntrico.
+    r.sim
+        .objects
+        .cargar_colisiones(&mut r.sim.colision_dinamica, Vec3f::new(150.0, 400.0, 0.0));
+    let grid = r
+        .sim
+        .level_surfaces
+        .grid()
+        .con_dinamica(&r.sim.colision_dinamica);
+    let cara = grid
+        .find_floor(Vec3f::new(150.0, 500.0, 0.0))
+        .expect("la plataforma de madera cubre x=150, z=0");
+    assert!(
+        cara.surface.es_dinamica(),
+        "el suelo encontrado debe ser la plataforma dinámica y no el plano de prueba"
+    );
+
+    r.sim.mario.pos = Vec3f::new(150.0, cara.height, 0.0);
+    let yaw_inicial = r.sim.mario.face_angle.0 .0;
+
+    // 61 frames de pausa + 20 frames de giro real, sin inyectar nada desde el test.
+    for _ in 0..85 {
+        r.step_simulation(rm64_core::ControllerState::default());
+    }
+
+    let plat = r.sim.objects.get(id).expect("sigue activa");
+    assert!(
+        plat.face_angle.y > 0,
+        "la plataforma debía haber girado sola"
+    );
+    assert_eq!(r.sim.plataforma_de_mario, Some(id));
+    assert!(
+        r.sim.mario.pos.z.abs() > 1.0,
+        "Mario debía haberse desplazado en arco fuera de z=0: pos={:?}",
+        r.sim.mario.pos
+    );
+    assert_ne!(
+        r.sim.mario.face_angle.0 .0, yaw_inicial,
+        "y su rumbo debía girar con la plataforma"
     );
 }

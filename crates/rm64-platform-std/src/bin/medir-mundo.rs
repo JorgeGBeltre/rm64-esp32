@@ -37,11 +37,10 @@ const FRAMES: usize = 60;
 const EPSILON: f32 = 0.5;
 
 fn main() {
-    let mut runner = HostRunner::new();
-    if runner.cargar_assets("target/assets.bin").is_err() {
+    let Some(archive) = cargar_archivo("target/assets.bin") else {
         eprintln!("no se pudo leer target/assets.bin — corre antes `cargo run -p asset-extract`");
         std::process::exit(1);
-    }
+    };
 
     println!("RM64 — cuánto mundo está simulado");
     println!(
@@ -71,10 +70,7 @@ fn main() {
         for area in 0..=8_u8 {
             // Runner nuevo por área: `poblar_area` instancia, no reemplaza, y reutilizarlo
             // acumularía los objetos de las áreas anteriores en el mismo pool.
-            let mut runner = HostRunner::new();
-            if runner.cargar_assets("target/assets.bin").is_err() {
-                continue;
-            }
+            let mut runner = nuevo_runner(archive);
 
             let (superficies, objetos, _) = runner.entrar_y_colocar(nivel, area, 0x0A);
             if superficies == 0 && objetos == 0 {
@@ -125,10 +121,12 @@ fn main() {
                 let Some(b) = obj.comportamiento() else {
                     continue;
                 };
-                // Todas sus funciones de bucle, no la primera: 98 scripts tienen más de una y
-                // quedarse con una daría objetos que casi funcionan.
-                for f in b.loop_fn {
-                    *t.bucles.entry(*f).or_default() += 1;
+                // Todas sus funciones de bucle pendientes, no la primera: 98 scripts tienen más de
+                // una y quedarse con una daría objetos que casi funcionan.
+                for &f in b.loop_fn {
+                    if !rm64_core::objects::ejecutores::tiene_ejecutor_para(obj, f) {
+                        *t.bucles.entry(f).or_default() += 1;
+                    }
                 }
             }
         }
@@ -193,6 +191,21 @@ fn main() {
 
     reparto_de_bucles(&t.bucles);
     presupuesto_de_colision_dinamica(&t.dinamica);
+}
+
+/// Lee y valida el blob una sola vez para no filtrar 2,2 MB por área ni inflar la pila de `main`.
+fn cargar_archivo(ruta: &str) -> Option<rm64_assets::AssetArchive<'static>> {
+    let bytes: &'static [u8] = std::fs::read(ruta).ok()?.leak();
+    rm64_assets::AssetArchive::parse(bytes)
+}
+
+/// Reserva el runner en el montículo fuera del marco de `main` (en Windows la pila principal es de
+/// 1 MiB y dos `HostRunner` de ~345 KiB en el mismo marco la desbordan).
+#[inline(never)]
+fn nuevo_runner(archive: rm64_assets::AssetArchive<'static>) -> Box<HostRunner> {
+    let mut r = Box::new(HostRunner::new());
+    r.set_assets(archive);
+    r
 }
 
 /// Cuánta superficie dinámica necesita el área que más necesita.
@@ -415,7 +428,7 @@ impl Info {
             pos: o.pos,
             fisica: b.is_some_and(|b| b.physics.is_some()),
             caja: b.is_some_and(|b| b.hitbox.is_some()),
-            bucle: b.is_some_and(|b| !b.loop_fn.is_empty()),
+            bucle: o.tiene_bucle_sin_ejecutor(),
         }
     }
 

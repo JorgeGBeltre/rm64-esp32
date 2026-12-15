@@ -1,6 +1,16 @@
 //! Estado del Heads-Up Display (HUD).
 //!
-//! Reimplementación en `no_std` del HUD de SM64 para vidas, monedas, estrellas y pastel de salud.
+//! Reimplementación en `no_std` del HUD de SM64 (`src/game/hud.c` y `level_update.c:888`) para
+//! vidas, monedas, estrellas y el medidor circular de ocho cuñas de energía, adaptado a la
+//! rejilla interna de `240×160` (ADR-007 / ADR-012).
+
+use rm64_assets::{DrawElement2D, Hud2DList};
+
+use crate::mario::MarioState;
+use crate::save::SaveFile;
+
+/// Avance horizontal entre glifos de escala 1 (`8×8` píxeles más 1 píxel de sombra/separación).
+const AVANCE_GLIFO_X: i16 = 9;
 
 /// Estado del HUD en un frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +46,39 @@ impl HudState {
         Self::default()
     }
 
+    /// Deriva el estado del HUD directamente del estado vivo de Mario.
+    ///
+    /// El cálculo de cuñas replica `update_hud_values` (`level_update.c:890`):
+    /// `health > 0 ? health >> 8 : 0`, acotado a `8` porque `MAX_HEALTH` es `0x0880`.
+    #[must_use]
+    pub fn from_mario(mario: &MarioState) -> Self {
+        let health_wedges = if mario.health > 0 {
+            ((mario.health >> 8) as u8).min(8)
+        } else {
+            0
+        };
+
+        Self {
+            lives: mario.num_lives,
+            coins: mario.num_coins.clamp(0, 999) as u16,
+            stars: mario.num_stars.clamp(0, 120) as u8,
+            health_wedges,
+            visible: true,
+        }
+    }
+
+    /// Igual que [`HudState::from_mario`], sincronizando el total de estrellas con la partida
+    /// guardada cuando esta supera el contador local de Mario.
+    #[must_use]
+    pub fn from_mario_y_partida(mario: &MarioState, partida: &SaveFile) -> Self {
+        let mut hud = Self::from_mario(mario);
+        let guardadas = partida.total_stars().min(120);
+        if guardadas > hud.stars {
+            hud.stars = guardadas;
+        }
+        hud
+    }
+
     /// Añade monedas al contador.
     pub fn add_coins(&mut self, amount: u16) {
         self.coins = self.coins.saturating_add(amount);
@@ -58,61 +101,111 @@ impl HudState {
         self.health_wedges = 8;
     }
 
-    /// Emite los elementos 2D a la lista de dibujo (monedas, estrellas, medidor de salud y vidas).
-    pub fn emit_2d_elements(&self, list: &mut rm64_assets::Hud2DList) {
+    /// Emite los elementos 2D a la lista de dibujo (vidas, medidor de salud, estrellas y monedas).
+    ///
+    /// Todos los elementos quedan en la banda superior (`y < 40`, tiles 0..=2) para concentrar la
+    /// composición 2D en tres de los doce tiles del frame y dejar despejada la vista central.
+    /// Igual que `render_hud_stars` en `src/game/hud.c:292`, el símbolo `×` (`'*'`) se omite
+    /// cuando el contador alcanza tres dígitos (`>= 100`).
+    pub fn emit_2d_elements(&self, list: &mut Hud2DList) {
         if !self.visible {
             return;
         }
 
-        // 1. Icono de estrella e icono de moneda en la parte superior derecha
-        list.push(rm64_assets::DrawElement2D::Sprite {
-            x: 200,
-            y: 15,
-            sprite_id: 1,
-        }); // Estrella
-        list.push(rm64_assets::DrawElement2D::Text {
-            x: 215,
-            y: 15,
-            char_code: self.stars,
-            scale: 1,
+        // 1. Vidas arriba a la izquierda (tile 0: x = 0..80, y = 0..40).
+        list.push(DrawElement2D::Sprite {
+            x: 10,
+            y: 10,
+            sprite_id: 2, // Mario
         });
+        emitir_contador_con_signo(list, 21, 10, i32::from(self.lives));
 
-        list.push(rm64_assets::DrawElement2D::Sprite {
-            x: 200,
-            y: 30,
-            sprite_id: 0,
-        }); // Moneda
-        list.push(rm64_assets::DrawElement2D::Text {
-            x: 215,
-            y: 30,
-            char_code: self.coins as u8,
-            scale: 1,
-        });
-
-        // 2. Medidor de Salud (8 cuñas de energía) centrado superior
-        list.push(rm64_assets::DrawElement2D::HealthPie {
+        // 2. Medidor de salud (8 cuñas) centrado arriba (tile 1: x = 80..160, y = 0..40).
+        list.push(DrawElement2D::HealthPie {
             x: 120,
-            y: 25,
-            health_wedges: self.health_wedges,
+            y: 20,
+            health_wedges: self.health_wedges.min(8),
         });
 
-        // 3. Vidas en la parte inferior izquierda
-        list.push(rm64_assets::DrawElement2D::Sprite {
-            x: 15,
-            y: 140,
-            sprite_id: 2,
-        }); // Mario
-        list.push(rm64_assets::DrawElement2D::Text {
-            x: 30,
-            y: 140,
-            char_code: self.lives as u8,
+        // 3. Estrellas y monedas arriba a la derecha (tile 2: x = 160..240, y = 0..40).
+        list.push(DrawElement2D::Sprite {
+            x: 184,
+            y: 10,
+            sprite_id: 1, // Estrella
+        });
+        emitir_contador(list, 195, 10, u32::from(self.stars.min(120)));
+
+        list.push(DrawElement2D::Sprite {
+            x: 184,
+            y: 22,
+            sprite_id: 0, // Moneda
+        });
+        emitir_contador(list, 195, 22, u32::from(self.coins.min(999)));
+    }
+}
+
+/// Emite un contador entero no negativo precedido de `'*'` (`×`) si tiene menos de tres dígitos.
+fn emitir_contador(list: &mut Hud2DList, mut x: i16, y: i16, valor: u32) {
+    if valor < 100 {
+        list.push(DrawElement2D::Text {
+            x,
+            y,
+            char_code: b'*',
             scale: 1,
         });
+        x += AVANCE_GLIFO_X;
+    }
+    emitir_digitos_u32(list, x, y, valor.min(999));
+}
+
+/// Emite un contador con signo (para `num_lives`, que en SM64 es `s8`).
+fn emitir_contador_con_signo(list: &mut Hud2DList, mut x: i16, y: i16, valor: i32) {
+    if valor < 0 {
+        list.push(DrawElement2D::Text {
+            x,
+            y,
+            char_code: b'-',
+            scale: 1,
+        });
+        x += AVANCE_GLIFO_X;
+        emitir_digitos_u32(list, x, y, valor.unsigned_abs().min(999));
+    } else {
+        emitir_contador(list, x, y, valor as u32);
+    }
+}
+
+/// Descompone `0..=999` en caracteres ASCII `'0'..='9'` sin asignación dinámica.
+fn emitir_digitos_u32(list: &mut Hud2DList, mut x: i16, y: i16, valor: u32) {
+    let mut buf = [0_u8; 3];
+    let len = if valor >= 100 {
+        buf[0] = b'0' + ((valor / 100) % 10) as u8;
+        buf[1] = b'0' + ((valor / 10) % 10) as u8;
+        buf[2] = b'0' + (valor % 10) as u8;
+        3
+    } else if valor >= 10 {
+        buf[0] = b'0' + ((valor / 10) % 10) as u8;
+        buf[1] = b'0' + (valor % 10) as u8;
+        2
+    } else {
+        buf[0] = b'0' + (valor % 10) as u8;
+        1
+    };
+
+    for &ch in &buf[..len] {
+        list.push(DrawElement2D::Text {
+            x,
+            y,
+            char_code: ch,
+            scale: 1,
+        });
+        x += AVANCE_GLIFO_X;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use rm64_math::Vec3f;
+
     use super::*;
 
     #[test]
@@ -124,5 +217,70 @@ mod tests {
         assert_eq!(hud.coins, 5);
         assert_eq!(hud.stars, 1);
         assert_eq!(hud.health_wedges, 8);
+    }
+
+    #[test]
+    fn from_mario_extrae_cunas_igual_que_level_update() {
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.health = 0x0880; // MAX_HEALTH: medio sector extra sigue dando 8 cuñas
+        assert_eq!(HudState::from_mario(&mario).health_wedges, 8);
+
+        mario.health = 0x0340;
+        assert_eq!(HudState::from_mario(&mario).health_wedges, 3);
+
+        mario.health = 0x00FF; // DYING_HEALTH
+        assert_eq!(HudState::from_mario(&mario).health_wedges, 0);
+
+        mario.health = -10;
+        assert_eq!(HudState::from_mario(&mario).health_wedges, 0);
+    }
+
+    #[test]
+    fn emit_2d_elements_emite_ascii_multidigito_y_omite_cruz_en_100() {
+        let hud = HudState {
+            lives: 4,
+            coins: 257,
+            stars: 120,
+            health_wedges: 6,
+            visible: true,
+        };
+        let mut list = Hud2DList::new();
+        hud.emit_2d_elements(&mut list);
+
+        let textos: [u8; 8] = {
+            let mut out = [0_u8; 8];
+            let mut i = 0;
+            for elem in list.as_slice() {
+                if let DrawElement2D::Text { char_code, .. } = *elem {
+                    out[i] = char_code;
+                    i += 1;
+                }
+            }
+            assert_eq!(i, 8, "vidas '*4' + estrellas '120' + monedas '257'");
+            out
+        };
+
+        assert_eq!(&textos, b"*4120257");
+
+        // Todo cabe dentro del frame interno 240×160 con margen de seguridad.
+        for elem in list.as_slice() {
+            match *elem {
+                DrawElement2D::Sprite { x, y, .. }
+                | DrawElement2D::Text { x, y, .. }
+                | DrawElement2D::HealthPie { x, y, .. } => {
+                    assert!((0..=230).contains(&x), "x fuera de margen: {x}");
+                    assert!((0..=150).contains(&y), "y fuera de margen: {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hud_invisible_no_emite_elementos() {
+        let mut hud = HudState::new();
+        hud.visible = false;
+        let mut list = Hud2DList::new();
+        hud.emit_2d_elements(&mut list);
+        assert!(list.is_empty());
     }
 }

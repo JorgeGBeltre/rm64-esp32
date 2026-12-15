@@ -92,7 +92,9 @@ fn main() -> ExitCode {
     while ventana.is_open() && !ventana.is_key_down(Key::Escape) {
         let entrada = lee_teclado(&ventana);
 
-        let lista = runner.step_frame(entrada).clone();
+        let mut lista = runner.step_frame(entrada).clone();
+        rm64_core::HudState::from_mario_y_partida(&runner.sim.mario, runner.save.file())
+            .emit_2d_elements(&mut lista.hud_2d);
 
         // `begin_frame` + `draw` y NO `end_frame`: componer la pantalla ya rasteriza los doce
         // tiles, y llamar a los dos los rasterizaría dos veces por frame.

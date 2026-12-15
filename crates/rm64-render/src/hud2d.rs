@@ -1,0 +1,532 @@
+//! Composición 2D del HUD directamente sobre el [`TileBuffer`] activo (ADR-006 / ADR-012).
+//!
+//! # Cero RAM de framebuffer
+//!
+//! El ESP32-S3 no tiene un framebuffer de pantalla completa donde pintar los iconos al final del
+//! frame: solo existe el [`TileBuffer`] de `80×40` que está a punto de salir por DMA hacia el
+//! ST7796S. Por eso el HUD se recorta contra el rectángulo `[tx..tx+80, ty..ty+40)` de cada tile
+//! justo después de rasterizar sus triángulos 3D.
+//!
+//! # Coste cero cuando no hay HUD
+//!
+//! Las escenas sintéticas del banco (`muro_denso`, `bench_placa`, `bench_dual`) dejan `hud_2d`
+//! vacía. `SoftwareRenderer` guarda una bandera `hay_hud` por frame y ni siquiera llama a este
+//! módulo cuando vale `false`, conservando intactos los checksums y las cuentas de ciclos.
+
+use rm64_assets::{DrawElement2D, Hud2DList};
+
+use crate::geometry::{TILE_HEIGHT, TILE_WIDTH};
+use crate::tile::TileBuffer;
+
+/// Sombra de 1 píxel para garantizar contraste de lectura sobre cielo, nieve o lava.
+const COLOR_SOMBRA: u16 = 0x0000;
+/// Dorado cálido para los dígitos numéricos del HUD.
+const COLOR_DIGITO: u16 = 0xFFE6;
+/// Blanco nítido para el símbolo `×` (`*`), signos y letras.
+const COLOR_SIMBOLO: u16 = 0xFFFF;
+
+/// Bisel exterior oscuro del medidor de salud.
+const COLOR_PASTEL_BISEL: u16 = 0x1082;
+/// Eje central del medidor de salud.
+const COLOR_PASTEL_CENTRO: u16 = 0x18E3;
+/// Cuña vacía del medidor de salud.
+const COLOR_CUNA_VACIA: u16 = 0x2945;
+/// Salud alta (5..=8 cuñas): azul cielo SM64.
+const COLOR_CUNA_ALTA: u16 = 0x05BF;
+/// Salud media (3..=4 cuñas): amarillo intenso SM64.
+const COLOR_CUNA_MEDIA: u16 = 0xFFE0;
+/// Salud crítica (1..=2 cuñas): rojo anaranjado SM64.
+const COLOR_CUNA_BAJA: u16 = 0xF980;
+
+/// Radio exterior del medidor de salud en píxeles de `240×160`.
+pub const RADIO_PASTEL_EXT: i32 = 10;
+/// Radio interior de las ocho cuñas de energía.
+const RADIO_PASTEL_INT: i32 = 8;
+
+/// Paleta RGB565 de los sprites `8×8` (`0` es transparente).
+const PALETA_SPRITES: [u16; 9] = [
+    0x0000, // 0: transparente
+    0x0841, // 1: contorno casi negro / ojos
+    0xFFE0, // 2: oro vivo (moneda / estrella)
+    0xFFF6, // 3: brillo especular dorado
+    0xCA60, // 4: sombra ámbar
+    0xF800, // 5: rojo gorra de Mario
+    0xFFFF, // 6: emblema blanco gorra
+    0xFD69, // 7: piel de Mario
+    0x6180, // 8: cabello / bigote castaño
+];
+
+/// Sprite `0`: Moneda (`8×8`).
+const SPRITE_MONEDA: [u8; 64] = [
+    0, 0, 1, 1, 1, 1, 0, 0, //
+    0, 1, 3, 2, 2, 4, 1, 0, //
+    1, 3, 2, 3, 4, 2, 4, 1, //
+    1, 2, 2, 3, 4, 2, 4, 1, //
+    1, 2, 2, 3, 4, 2, 4, 1, //
+    1, 2, 2, 3, 4, 2, 4, 1, //
+    0, 1, 2, 2, 4, 4, 1, 0, //
+    0, 0, 1, 1, 1, 1, 0, 0, //
+];
+
+/// Sprite `1`: Estrella (`8×8`).
+const SPRITE_ESTRELLA: [u8; 64] = [
+    0, 0, 0, 1, 1, 0, 0, 0, //
+    0, 0, 1, 3, 2, 1, 0, 0, //
+    1, 1, 2, 2, 2, 2, 1, 1, //
+    1, 3, 2, 1, 2, 1, 2, 1, //
+    0, 1, 2, 1, 2, 1, 1, 0, //
+    0, 1, 2, 2, 2, 4, 1, 0, //
+    1, 2, 4, 1, 1, 4, 4, 1, //
+    1, 1, 0, 0, 0, 0, 1, 1, //
+];
+
+/// Sprite `2`: Icono de Mario (`8×8`).
+const SPRITE_MARIO: [u8; 64] = [
+    0, 0, 1, 5, 5, 5, 1, 0, //
+    0, 1, 5, 6, 5, 5, 5, 1, //
+    0, 1, 5, 5, 5, 5, 5, 5, //
+    0, 1, 8, 7, 7, 1, 7, 0, //
+    1, 8, 7, 7, 7, 7, 7, 7, //
+    1, 8, 7, 7, 8, 8, 8, 1, //
+    0, 1, 7, 7, 7, 7, 1, 0, //
+    0, 0, 1, 1, 1, 1, 0, 0, //
+];
+
+/// Compone sobre `tile` los elementos 2D que intersecten `[tile_x..tile_x+80, tile_y..tile_y+40)`.
+///
+/// Opera exclusivamente con enteros y no modifica el Z-buffer: el HUD vive en el plano de pantalla
+/// por encima de toda la geometría 3D.
+pub fn composite_tile(tile: &mut TileBuffer, tile_x: usize, tile_y: usize, hud: &Hud2DList) {
+    let tx0 = tile_x as i32;
+    let ty0 = tile_y as i32;
+    let tx1 = tx0 + TILE_WIDTH as i32;
+    let ty1 = ty0 + TILE_HEIGHT as i32;
+
+    for &elem in hud.as_slice() {
+        match elem {
+            DrawElement2D::Sprite { x, y, sprite_id } => {
+                pinta_sprite(
+                    tile,
+                    tx0,
+                    ty0,
+                    tx1,
+                    ty1,
+                    i32::from(x),
+                    i32::from(y),
+                    sprite_id,
+                );
+            }
+            DrawElement2D::Text {
+                x,
+                y,
+                char_code,
+                scale,
+            } => {
+                pinta_glifo(
+                    tile,
+                    tx0,
+                    ty0,
+                    tx1,
+                    ty1,
+                    i32::from(x),
+                    i32::from(y),
+                    char_code,
+                    scale,
+                );
+            }
+            DrawElement2D::HealthPie {
+                x,
+                y,
+                health_wedges,
+            } => {
+                pinta_pastel(
+                    tile,
+                    tx0,
+                    ty0,
+                    tx1,
+                    ty1,
+                    i32::from(x),
+                    i32::from(y),
+                    health_wedges,
+                );
+            }
+        }
+    }
+}
+
+/// Pinta un sprite `8×8` recortado contra los límites del tile.
+#[allow(clippy::too_many_arguments)]
+fn pinta_sprite(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    sx: i32,
+    sy: i32,
+    sprite_id: u8,
+) {
+    let ex1 = sx + 8;
+    let ey1 = sy + 8;
+    if ex1 <= tx0 || sx >= tx1 || ey1 <= ty0 || sy >= ty1 {
+        return;
+    }
+
+    let pixeles = match sprite_id {
+        0 => &SPRITE_MONEDA,
+        1 => &SPRITE_ESTRELLA,
+        _ => &SPRITE_MARIO,
+    };
+
+    let x_ini = sx.max(tx0);
+    let x_fin = ex1.min(tx1);
+    let y_ini = sy.max(ty0);
+    let y_fin = ey1.min(ty1);
+
+    for py in y_ini..y_fin {
+        let fila_sprite = ((py - sy) as usize) * 8;
+        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        for px in x_ini..x_fin {
+            let idx_paleta = pixeles[fila_sprite + (px - sx) as usize] as usize;
+            if idx_paleta != 0 {
+                tile.color[fila_tile + (px - tx0) as usize] = PALETA_SPRITES[idx_paleta];
+            }
+        }
+    }
+}
+
+/// Pinta un carácter `8×8` con escala entera y sombra de 1 píxel en `(x + scale, y + scale)`.
+#[allow(clippy::too_many_arguments)]
+fn pinta_glifo(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    gx: i32,
+    gy: i32,
+    char_code: u8,
+    scale: u8,
+) {
+    let s = i32::from(scale.max(1));
+    let lado = 8 * s;
+    // La caja envolvente incluye el desplazamiento `+s` de la sombra proyectada.
+    let ex1 = gx + lado + s;
+    let ey1 = gy + lado + s;
+    if ex1 <= tx0 || gx >= tx1 || ey1 <= ty0 || gy >= ty1 {
+        return;
+    }
+
+    let normalizado = if char_code <= 9 {
+        b'0' + char_code
+    } else {
+        char_code.to_ascii_uppercase()
+    };
+
+    let Some(filas) = glifo_8x8(normalizado) else {
+        return;
+    };
+
+    let color_frente = if normalizado.is_ascii_digit() {
+        COLOR_DIGITO
+    } else {
+        COLOR_SIMBOLO
+    };
+
+    // Dos pasadas: primero toda la sombra, luego el frente, para que la sombra de un trazo nunca
+    // pise un píxel vecino del propio carácter.
+    pinta_mascara_glifo(
+        tile,
+        tx0,
+        ty0,
+        tx1,
+        ty1,
+        gx + s,
+        gy + s,
+        s,
+        &filas,
+        COLOR_SOMBRA,
+    );
+    pinta_mascara_glifo(tile, tx0, ty0, tx1, ty1, gx, gy, s, &filas, color_frente);
+}
+
+/// Rasteriza una máscara `8×8` escalada `s×` y recortada al tile.
+#[allow(clippy::too_many_arguments)]
+fn pinta_mascara_glifo(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    ox: i32,
+    oy: i32,
+    s: i32,
+    filas: &[u8; 8],
+    color: u16,
+) {
+    let lado = 8 * s;
+    let ex1 = ox + lado;
+    let ey1 = oy + lado;
+    if ex1 <= tx0 || ox >= tx1 || ey1 <= ty0 || oy >= ty1 {
+        return;
+    }
+
+    let x_ini = ox.max(tx0);
+    let x_fin = ex1.min(tx1);
+    let y_ini = oy.max(ty0);
+    let y_fin = ey1.min(ty1);
+
+    for py in y_ini..y_fin {
+        let mascara = filas[((py - oy) / s) as usize];
+        if mascara == 0 {
+            continue;
+        }
+        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        for px in x_ini..x_fin {
+            let col = ((px - ox) / s) as u8;
+            if (mascara & (0x80 >> col)) != 0 {
+                tile.color[fila_tile + (px - tx0) as usize] = color;
+            }
+        }
+    }
+}
+
+/// Pinta el medidor circular de ocho cuñas de salud centrado en `(cx, cy)`.
+#[allow(clippy::too_many_arguments)]
+fn pinta_pastel(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    cx: i32,
+    cy: i32,
+    health_wedges: u8,
+) {
+    let ex0 = cx - RADIO_PASTEL_EXT;
+    let ey0 = cy - RADIO_PASTEL_EXT;
+    let ex1 = cx + RADIO_PASTEL_EXT + 1;
+    let ey1 = cy + RADIO_PASTEL_EXT + 1;
+
+    if ex1 <= tx0 || ex0 >= tx1 || ey1 <= ty0 || ey0 >= ty1 {
+        return;
+    }
+
+    let cunas = health_wedges.min(8);
+    let color_activo = match cunas {
+        5..=8 => COLOR_CUNA_ALTA,
+        3..=4 => COLOR_CUNA_MEDIA,
+        1..=2 => COLOR_CUNA_BAJA,
+        _ => COLOR_CUNA_VACIA,
+    };
+
+    let r_ext2 = RADIO_PASTEL_EXT * RADIO_PASTEL_EXT;
+    let r_int2 = RADIO_PASTEL_INT * RADIO_PASTEL_INT;
+
+    let x_ini = ex0.max(tx0);
+    let x_fin = ex1.min(tx1);
+    let y_ini = ey0.max(ty0);
+    let y_fin = ey1.min(ty1);
+
+    for py in y_ini..y_fin {
+        let dy = py - cy;
+        let dy2 = dy * dy;
+        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        for px in x_ini..x_fin {
+            let dx = px - cx;
+            let r2 = dx * dx + dy2;
+            if r2 > r_ext2 {
+                continue;
+            }
+
+            let color = if r2 > r_int2 {
+                COLOR_PASTEL_BISEL
+            } else if r2 <= 4 {
+                COLOR_PASTEL_CENTRO
+            } else if octante_horario(dx, dy) < cunas {
+                color_activo
+            } else {
+                COLOR_CUNA_VACIA
+            };
+
+            tile.color[fila_tile + (px - tx0) as usize] = color;
+        }
+    }
+}
+
+/// Clasifica un vector entero `(dx, dy) != (0, 0)` en uno de los 8 octantes horarios (`0..=7`),
+/// arrancando a las 12 en punto (`dx == 0, dy < 0`) con intervalos semiabiertos `[inicio, fin)`
+/// que garantizan simetría rotacional exacta de `90°` (`C_4`). Cero divisiones y cero flotantes.
+#[inline]
+#[must_use]
+pub const fn octante_horario(dx: i32, dy: i32) -> u8 {
+    if dx >= 0 && dy < 0 && dx < -dy {
+        0
+    } else if dx > 0 && dy < 0 {
+        1
+    } else if dx > 0 && dy >= 0 && dy < dx {
+        2
+    } else if dx > 0 && dy > 0 {
+        3
+    } else if dx <= 0 && dy > 0 && -dx < dy {
+        4
+    } else if dx < 0 && dy > 0 {
+        5
+    } else if dx < 0 && dy <= 0 && -dy < -dx {
+        6
+    } else {
+        7
+    }
+}
+
+/// Tabla de glifos `8×8` en `.rodata` (bit 7 = columna izquierda). `None` para espacios o códigos
+/// no imprimibles.
+const fn glifo_8x8(ch: u8) -> Option<[u8; 8]> {
+    Some(match ch {
+        b'0' => [0x7C, 0xC6, 0xCE, 0xD6, 0xE6, 0xC6, 0x7C, 0x00],
+        b'1' => [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
+        b'2' => [0x7C, 0xC6, 0x06, 0x3C, 0x60, 0xC6, 0xFE, 0x00],
+        b'3' => [0x7C, 0xC6, 0x06, 0x3C, 0x06, 0xC6, 0x7C, 0x00],
+        b'4' => [0x1C, 0x3C, 0x6C, 0xCC, 0xFE, 0x0C, 0x1E, 0x00],
+        b'5' => [0xFE, 0xC0, 0xFC, 0x06, 0x06, 0xC6, 0x7C, 0x00],
+        b'6' => [0x38, 0x60, 0xC0, 0xFC, 0xC6, 0xC6, 0x7C, 0x00],
+        b'7' => [0xFE, 0xC6, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00],
+        b'8' => [0x7C, 0xC6, 0xC6, 0x7C, 0xC6, 0xC6, 0x7C, 0x00],
+        b'9' => [0x7C, 0xC6, 0xC6, 0x7E, 0x06, 0x0C, 0x78, 0x00],
+        // En `src/game/hud.c` de SM64, `"*"` selecciona el glifo de cruz `×`.
+        b'*' => [0x00, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x00, 0x00],
+        b'-' => [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00],
+        b'+' => [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00],
+        b':' => [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x00],
+        b'/' => [0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x80, 0x00],
+        b'!' => [0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00],
+        b'?' => [0x7C, 0xC6, 0x0C, 0x18, 0x18, 0x00, 0x18, 0x00],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00],
+        b'A' => [0x38, 0x6C, 0xC6, 0xFE, 0xC6, 0xC6, 0xC6, 0x00],
+        b'B' => [0xFC, 0x66, 0x66, 0x7C, 0x66, 0x66, 0xFC, 0x00],
+        b'C' => [0x3C, 0x66, 0xC0, 0xC0, 0xC0, 0x66, 0x3C, 0x00],
+        b'D' => [0xF8, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0xF8, 0x00],
+        b'E' => [0xFE, 0x62, 0x68, 0x78, 0x68, 0x62, 0xFE, 0x00],
+        b'F' => [0xFE, 0x62, 0x68, 0x78, 0x68, 0x60, 0xF0, 0x00],
+        b'G' => [0x3C, 0x66, 0xC0, 0xC0, 0xCE, 0x66, 0x3E, 0x00],
+        b'H' => [0xC6, 0xC6, 0xC6, 0xFE, 0xC6, 0xC6, 0xC6, 0x00],
+        b'I' => [0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
+        b'J' => [0x1E, 0x0C, 0x0C, 0x0C, 0xCC, 0xCC, 0x78, 0x00],
+        b'K' => [0xE6, 0x66, 0x6C, 0x78, 0x6C, 0x66, 0xE6, 0x00],
+        b'L' => [0xF0, 0x60, 0x60, 0x60, 0x62, 0x66, 0xFE, 0x00],
+        b'M' => [0xC6, 0xEE, 0xFE, 0xFE, 0xD6, 0xC6, 0xC6, 0x00],
+        b'N' => [0xC6, 0xE6, 0xF6, 0xDE, 0xCE, 0xC6, 0xC6, 0x00],
+        b'O' => [0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C, 0x00],
+        b'P' => [0xFC, 0x66, 0x66, 0x7C, 0x60, 0x60, 0xF0, 0x00],
+        b'Q' => [0x7C, 0xC6, 0xC6, 0xC6, 0xD6, 0xDE, 0x7C, 0x0E],
+        b'R' => [0xFC, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0xE6, 0x00],
+        b'S' => [0x7C, 0xC6, 0x60, 0x38, 0x0C, 0xC6, 0x7C, 0x00],
+        b'T' => [0x7E, 0x7E, 0x5A, 0x18, 0x18, 0x18, 0x3C, 0x00],
+        b'U' => [0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C, 0x00],
+        b'V' => [0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x6C, 0x38, 0x00],
+        b'W' => [0xC6, 0xC6, 0xD6, 0xFE, 0xFE, 0xEE, 0xC6, 0x00],
+        b'X' => [0xC6, 0xC6, 0x6C, 0x38, 0x6C, 0xC6, 0xC6, 0x00],
+        b'Y' => [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x3C, 0x00],
+        b'Z' => [0xFE, 0xC6, 0x8C, 0x18, 0x32, 0x66, 0xFE, 0x00],
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn los_ocho_octantes_cubren_el_anillo_de_forma_equitativa() {
+        let mut cuentas = [0_usize; 8];
+        for dy in -10..=10 {
+            for dx in -10..=10 {
+                let r2 = dx * dx + dy * dy;
+                if r2 > 4 && r2 <= 64 {
+                    let oct = octante_horario(dx, dy) as usize;
+                    assert!(oct < 8);
+                    cuentas[oct] += 1;
+                }
+            }
+        }
+        // En la red entera Z², los 4 octantes pares incluyen un semieje cardinal (24 px) y los 4
+        // impares una semidiagonal (22 px): simetría rotacional C_4 exacta.
+        assert_eq!(cuentas, [24, 22, 24, 22, 24, 22, 24, 22]);
+    }
+
+    #[test]
+    fn el_pastel_cambia_de_color_segun_las_cunas_activas() {
+        let cuenta_color = |wedges: u8, buscado: u16| -> usize {
+            let mut tile = TileBuffer::new();
+            tile.clear_color(0x0000);
+            let mut hud = Hud2DList::new();
+            hud.push(DrawElement2D::HealthPie {
+                x: 40,
+                y: 20,
+                health_wedges: wedges,
+            });
+            composite_tile(&mut tile, 0, 0, &hud);
+            tile.color.iter().filter(|&&c| c == buscado).count()
+        };
+
+        let lleno = cuenta_color(8, COLOR_CUNA_ALTA);
+        let medio = cuenta_color(4, COLOR_CUNA_MEDIA);
+        let critico = cuenta_color(1, COLOR_CUNA_BAJA);
+        let muerto = cuenta_color(0, COLOR_CUNA_VACIA);
+
+        assert!(lleno > medio && medio > critico && critico > 0);
+        assert_eq!(
+            muerto, lleno,
+            "con 0 cuñas todo el anillo interior queda vacío"
+        );
+    }
+
+    #[test]
+    fn un_elemento_que_cruza_cuatro_tiles_se_recorta_sin_costura() {
+        let mut hud = Hud2DList::new();
+        // Centrado exactamente en la esquina común `(80, 40)` entre los tiles 0, 1, 3 y 4.
+        hud.push(DrawElement2D::HealthPie {
+            x: 80,
+            y: 40,
+            health_wedges: 7,
+        });
+        hud.push(DrawElement2D::Text {
+            x: 76,
+            y: 36,
+            char_code: b'8',
+            scale: 1,
+        });
+
+        // Referencia: todo dentro de un único tile en `(40, 20)`.
+        let mut ref_hud = Hud2DList::new();
+        ref_hud.push(DrawElement2D::HealthPie {
+            x: 40,
+            y: 20,
+            health_wedges: 7,
+        });
+        ref_hud.push(DrawElement2D::Text {
+            x: 36,
+            y: 16,
+            char_code: b'8',
+            scale: 1,
+        });
+        let mut ref_tile = TileBuffer::new();
+        ref_tile.clear_color(0x1234);
+        composite_tile(&mut ref_tile, 0, 0, &ref_hud);
+        let esperados = ref_tile.color.iter().filter(|&&c| c != 0x1234).count();
+
+        // Suma de los 4 tiles que se reparten la esquina `(80, 40)`.
+        let mut total_partido = 0;
+        for &(tx, ty) in &[(0, 0), (80, 0), (0, 40), (80, 40)] {
+            let mut tile = TileBuffer::new();
+            tile.clear_color(0x1234);
+            composite_tile(&mut tile, tx, ty, &hud);
+            total_partido += tile.color.iter().filter(|&&c| c != 0x1234).count();
+        }
+
+        assert_eq!(
+            total_partido, esperados,
+            "el recorte entre cuatro tiles no debe perder ni duplicar ni un solo píxel"
+        );
+    }
+}

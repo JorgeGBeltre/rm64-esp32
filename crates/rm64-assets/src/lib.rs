@@ -669,28 +669,49 @@ impl<'a> TextureAtlas<'a> {
     }
 
     /// Muestrea un téxel RGB565 desde un offset de textura de dimensiones `width x height`.
+    ///
+    /// - Dimensiones nulas devuelven `0x0000`.
+    /// - Cualquier región que exceda `self.data` (incluido desbordamiento aritmético en `usize` de
+    ///   32 bits) devuelve `0xF800` de forma idéntica en x86-64, aarch64 y Xtensa.
+    /// - Coordenadas `u`/`v` negativas o no finitas (`NaN`, `±inf`) caen a `0` y el truncado pasa
+    ///   por `u32` para que la saturación no dependa del ancho de `usize`.
     #[must_use]
     pub fn sample_rgb565(&self, offset: usize, width: usize, height: usize, u: f32, v: f32) -> u16 {
         if width == 0 || height == 0 {
             return 0x0000;
         }
-        let bytes_necesarios = match (width * height).checked_mul(2) {
-            Some(b) => b,
-            None => return 0x0000,
-        };
-        let fin = match offset.checked_add(bytes_necesarios) {
-            Some(f) => f,
-            None => return 0x0000,
+        let Some(fin) = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(2))
+            .and_then(|bytes| offset.checked_add(bytes))
+        else {
+            return 0xF800;
         };
         if self.data.len() < fin {
             return 0xF800;
         }
 
-        let ui = (u.max(0.0) as usize) % width;
-        let vi = (v.max(0.0) as usize) % height;
-        let idx = offset + (vi * width + ui) * 2;
-        let b0 = self.data[idx];
-        let b1 = self.data[idx + 1];
+        let a_texel = |coord: f32, dim: usize| -> usize {
+            if coord.is_finite() && coord > 0.0 {
+                (coord as u32 as usize) % dim
+            } else {
+                0
+            }
+        };
+
+        let ui = a_texel(u, width);
+        let vi = a_texel(v, height);
+        let Some(idx) = vi
+            .checked_mul(width)
+            .and_then(|fila| fila.checked_add(ui))
+            .and_then(|px| px.checked_mul(2))
+            .and_then(|rel| offset.checked_add(rel))
+        else {
+            return 0xF800;
+        };
+        let Some(&[b0, b1]) = self.data.get(idx..idx + 2) else {
+            return 0xF800;
+        };
         u16::from_le_bytes([b0, b1])
     }
 }
@@ -854,6 +875,23 @@ impl Hud2DList {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+
+    /// Si no hay elementos 2D acumulados en el frame.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Devuelve los elementos activos, acotados a la capacidad estática.
+    #[must_use]
+    pub fn as_slice(&self) -> &[DrawElement2D] {
+        let n = if self.len <= self.elements.len() {
+            self.len
+        } else {
+            self.elements.len()
+        };
+        &self.elements[..n]
+    }
 }
 
 impl Default for Hud2DList {
@@ -957,6 +995,28 @@ mod tests {
         assert_eq!(atlas.sample_rgb565(0, 2, 2, 1.0, 0.0), 0x07E0);
         assert_eq!(atlas.sample_rgb565(0, 2, 2, 0.0, 1.0), 0x001F);
         assert_eq!(atlas.sample_rgb565(0, 2, 2, 1.0, 1.0), 0xFFFF);
+    }
+
+    /// **Dimensiones o desplazamientos desbordados y UV no finitas no entran en pánico.**
+    ///
+    /// En el target `usize` es de 32 bits y `release` desactiva `overflow-checks`: multiplicar
+    /// `width * height` antes de `checked_mul(2)` envolvía a cero para `65536 × 65536`, saltaba la
+    /// guarda de tamaño y terminaba indexando fuera del slice.
+    #[test]
+    fn sample_rgb565_resiste_desbordamiento_y_uv_no_finitas() {
+        let tex_bytes = [0x00, 0xF8, 0xE0, 0x07, 0x1F, 0x00, 0xFF, 0xFF];
+        let atlas = TextureAtlas::new(&tex_bytes);
+
+        assert_eq!(atlas.sample_rgb565(0, usize::MAX, 2, 0.0, 0.0), 0xF800);
+        assert_eq!(atlas.sample_rgb565(0, 65_536, 65_536, 1.0, 1.0), 0xF800);
+        assert_eq!(atlas.sample_rgb565(usize::MAX, 2, 2, 0.0, 0.0), 0xF800);
+        assert_eq!(atlas.sample_rgb565(0, 0, 2, 0.0, 0.0), 0x0000);
+        assert_eq!(atlas.sample_rgb565(0, 2, 0, 0.0, 0.0), 0x0000);
+        assert_eq!(atlas.sample_rgb565(0, 2, 2, f32::NAN, f32::NAN), 0xF800);
+        assert_eq!(
+            atlas.sample_rgb565(0, 2, 2, f32::INFINITY, f32::NEG_INFINITY),
+            0xF800
+        );
     }
 
     /// **Las cajas de agua se extraen y responden.**

@@ -28,6 +28,7 @@ use rm64_assets::DrawList;
 
 pub mod binning;
 pub mod escena;
+pub mod hud2d;
 pub mod raster;
 pub mod rejilla;
 pub mod software;
