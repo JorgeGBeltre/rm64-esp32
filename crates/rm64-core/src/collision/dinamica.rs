@@ -174,9 +174,7 @@ impl DynamicSurfaces {
         self.perdidas = 0;
         self.entradas_perdidas = 0;
         for fila in &mut self.cabezas {
-            for celda in fila {
-                *celda = [FIN; 3];
-            }
+            fila.fill([FIN; 3]);
         }
     }
 

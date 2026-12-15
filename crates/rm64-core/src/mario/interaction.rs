@@ -973,12 +973,13 @@ mod tests {
     fn bajo_el_agua_no_hay_retroceso_fuerte() {
         let agua = Terrain::Water as usize;
 
-        for fuerza in 0..3 {
-            assert_eq!(FORWARD_KNOCKBACK[agua][fuerza], FORWARD_KNOCKBACK[agua][0]);
-            assert_eq!(
-                BACKWARD_KNOCKBACK[agua][fuerza],
-                BACKWARD_KNOCKBACK[agua][0]
-            );
+        for (&fwd, &bwd) in FORWARD_KNOCKBACK[agua]
+            .iter()
+            .zip(&BACKWARD_KNOCKBACK[agua])
+            .take(3)
+        {
+            assert_eq!(fwd, FORWARD_KNOCKBACK[agua][0]);
+            assert_eq!(bwd, BACKWARD_KNOCKBACK[agua][0]);
         }
 
         // En tierra sí se distinguen las tres.

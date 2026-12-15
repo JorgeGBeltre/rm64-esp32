@@ -837,10 +837,8 @@ mod tests {
         // La columna vertical es la normal tal cual.
         assert!((m.0[1][1] - 1.0f32).abs() < 1e-6f32);
         // Y la matriz es ortonormal: sus tres ejes tienen longitud uno.
-        for fila in 0..3 {
-            let n = m.0[fila][0] * m.0[fila][0]
-                + m.0[fila][1] * m.0[fila][1]
-                + m.0[fila][2] * m.0[fila][2];
+        for (fila, eje) in m.0.iter().enumerate().take(3) {
+            let n = eje[0] * eje[0] + eje[1] * eje[1] + eje[2] * eje[2];
             assert!((n - 1.0f32).abs() < 1e-5f32, "fila {fila} mide {n}");
         }
     }
@@ -1062,13 +1060,9 @@ mod tests {
     fn cuatro_cuartos_de_vuelta_son_la_identidad() {
         let q = Mat4::from_rotation_y(0x4000);
         let full = q.mul(&q).mul(&q).mul(&q);
-        for i in 0..4 {
-            for j in 0..4 {
-                assert!(
-                    (full.0[i][j] - Mat4::IDENTITY.0[i][j]).abs() < 1e-5f32,
-                    "[{i}][{j}] = {}",
-                    full.0[i][j]
-                );
+        for (i, (fila, id_fila)) in full.0.iter().zip(&Mat4::IDENTITY.0).enumerate() {
+            for (j, (&celda, &id_celda)) in fila.iter().zip(id_fila).enumerate() {
+                assert!((celda - id_celda).abs() < 1e-5f32, "[{i}][{j}] = {celda}");
             }
         }
     }

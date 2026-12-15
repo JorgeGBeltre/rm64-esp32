@@ -296,6 +296,8 @@ impl Default for SoftwareRenderer {
 /// kilobytes; construirlo en la pila de `main` haría que el compilador pudiera materializar
 /// una copia temporal del mismo tamaño antes de moverlo, y ciento cuarenta kilobytes de pila
 /// transitorios no son algo que se quiera descubrir en la placa.
+// Debe ser `const` y no `static` porque inicializa `static mut RENDER` en los binarios del target.
+#[allow(unknown_lints, clippy::large_const_arrays)]
 pub const RENDERIZADOR_INICIAL: SoftwareRenderer = SoftwareRenderer::const_new();
 
 impl SoftwareRenderer {
@@ -464,7 +466,7 @@ impl SoftwareRenderer {
         alpha: u8,
         layer: rm64_assets::Layer,
     ) {
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let (Some(a), Some(b), Some(c)) = (
                 verts.get(tri[0] as usize),
                 verts.get(tri[1] as usize),
@@ -532,7 +534,7 @@ impl SoftwareRenderer {
             layer,
         } = mat;
 
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let v0 = verts.get(tri[0] as usize);
 
             let color = if let (true, Some((def, dir)), Some(v)) = (normales, luz, v0) {

@@ -158,8 +158,7 @@ impl Escena {
         let vista = Self::camara(n).mul(&Self::proyeccion());
 
         r.begin_frame();
-        for i in 0..self.objetos {
-            let p = self.posiciones[i];
+        for (i, &p) in self.posiciones[..self.objetos].iter().enumerate() {
             let modelo = Mat4::from_translation(p.x, p.y, p.z);
             // El color varía por objeto para que un fallo de orden se vea en una captura.
             let color = (i as u16).wrapping_mul(2731) | 0x0821;

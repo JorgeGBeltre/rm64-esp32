@@ -273,9 +273,9 @@ impl SurfacePartition {
         }
 
         let (x0, x1, z0, z1) = celdas_de(surf);
-        for cz in z0..=z1 {
-            for cx in x0..=x1 {
-                let r = &mut self.rangos[cz][cx][lista];
+        for fila in &mut self.rangos[z0..=z1] {
+            for celda in &mut fila[x0..=x1] {
+                let r = &mut celda[lista];
                 let cupo = usize::from(r.inicio) + usize::from(r.largo);
 
                 // El sitio ya está reservado por la suma acumulada; solo puede faltar si el

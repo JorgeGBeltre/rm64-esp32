@@ -57,9 +57,9 @@ pub fn step_chain_chomp(
     }
 
     // Interpolar las posiciones de los 5 eslabones entre el poste y la cabeza
-    for i in 0..5 {
+    for (i, link) in state.chain_links.iter_mut().enumerate() {
         let t = (i + 1) as f32 / 6.0;
-        state.chain_links[i] = Vec3f::new(
+        *link = Vec3f::new(
             state.pivot_pos.x + dir_x * scale_t(t, dist_from_pivot, state.max_chain_len),
             state.pivot_pos.y,
             state.pivot_pos.z + dir_z * scale_t(t, dist_from_pivot, state.max_chain_len),
