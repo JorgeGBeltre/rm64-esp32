@@ -89,11 +89,11 @@ The canonical milestone roadmap spans from **M0 to M14** (Phase 1: Graphics engi
 | **M0** | Infrastructure & Toolchain | **Completed** | 6-crate workspace, `esp-hal` 1.1.1, IEEE754 test, `trace-diff`, `inp-to-c`, 8 input traces (.inp), dual-core hello binary. |
 | **M1** | Display & i80 Bus | **In Progress** | ST7796S init, max pclk benchmark, `CCOUNT` profiler, PSRAM instrumentation. |
 | **M2** | DMA & Flush Chain | **In Progress** | 2× vertical hardware line-duplication via GDMA, TE sync, 160×40 staging. |
-| **M3** | Input System | **In Progress** | 74HC165 driver (10 buttons), ADC1 joystick (±80 N64 range), NVS calibration. |
-| **M4** | Embedded Asset Pipeline | **Completed** | Offline extractor `asset-extract`, zero-copy XIP mapping via `bytemuck`, vertex & drawlist structs. |
-| **M5** | Software Rasterizer | **Completed** | Sort-middle tile pipeline in `rm64-render`, 80×40 tiles, 16-bit Z-buffer, frustum/backface culling. |
-| **M6** | Core Engine (`rm64-core`) | **Completed** | Complete `rm64-math`, `s16` physics, Mario action state machine (air, ground, water, sliding, holding, knockback, death), triangle collision, camera, HUD, save system, audio synthesis. |
-| **M7** | Bob-omb Battlefield | **In Progress** | Level loading, surface collision types, object behaviors (Star, Goombas, Coins, platforms). |
+| **M3** | Input System | **In Progress** | 74HC165 wire-bit decoder & symmetric ADC1 (±80 N64 range) verified in `rm64-core::mando_hw`; physical board wiring & NVS calibration pending. |
+| **M4** | Embedded Asset Pipeline | **In Progress** | Offline extractor `asset-extract`, zero-copy XIP geometry/collision/warps/behaviors via `bytemuck`; ROM-extracted texture pixels pending `baserom`. |
+| **M5** | Software Rasterizer | **Completed** | Sort-middle tile pipeline in `rm64-render`, 80×40 tiles, 16-bit Z-buffer, early-Z, alpha blending, per-tile 2D HUD overlay. |
+| **M6** | Core Engine (`rm64-core`) | **In Progress** | Complete `rm64-math`, `s16` physics, Mario action state machine (verified by 8 golden traces), dynamic platform displacement, save journal, 2D HUD emission; full Lakitu modes, skeletal animation poses & VADPCM banks pending. |
+| **M7** | Bob-omb Battlefield | **In Progress** | 45-area geometry/collision loading, billboards, object collision & loop executors (338/873 world objects covered; 535 pending native loop hooks). |
 | **M8** | Playable Mario on ESP32 | Pending | Fixed 30 Hz timestep, dual-core pipeline with SPSC queue, bit-exact UART verification. |
 | **M9** | PIE SIMD Optimization | Pending | Inner loop spans in `asm!`, horizontal SIMD unpack, LOD/frustum tuning. |
 | **M10** | Core Engine Release | Pending | Documentation, hardware schematics, playable MVP engine release. |
@@ -132,22 +132,24 @@ Milestone M0 is **100% Complete**. All infrastructure deliverables, dependency c
 ├── Full core game engine in `rm64-core`:
 │   ├── Complete Mario action state machine (Airborne, Moving, Stationary, Water, Sliding, Knockback, Death, Holding, Jumps).
 │   ├── Spatial triangle collision engine (Floor, Wall, Ceiling, Water bounds, Cell partitioning).
-│   ├── Object behavior & entity system (Goombas, Coins, Star, Collectibles, Random generator).
-│   ├── Camera system (Lakitu radial & Fixed modes, partitioned structurally).
-│   ├── Level loading & Warp transition engine.
-│   └── Save state manager & HUD overlay state.
-├── Sort-middle software tile rasterizer in `rm64-render` (80×40 tiles, 16-bit Z-buffer, binning).
+│   ├── Object behavior & entity system (Goombas, Bob-ombs, Doors, Stars, Coins, Butterflies, Rotating/Sinking platforms, dynamic object collision & platform displacement).
+│   ├── Camera system (radial follow & `Mat4::look_at`; full Lakitu/Close/Boss partition designed in `docs/CAMERA-PARTITION.md`).
+│   ├── Level loading & Warp transition engine across 45 extracted areas.
+│   ├── N64 74HC165 wire-button & 12-bit ADC1 (±80) hardware translation (`mando_hw`) + UART serial fallback (`teclas`).
+│   └── Wear-leveled 128-byte flash save journal (`save/`) & multi-digit ASCII HUD emitter (`hud.rs`).
+├── Sort-middle software tile rasterizer in `rm64-render` (80×40 tiles, 16-bit Z-buffer, early-Z, alpha blending, zero-RAM per-tile 2D HUD compositor).
 ├── Tooling suite in `tools/`:
 │   ├── lut-extract (Trigonometric LUT extractor & FNV-1a sqrt checksum verifier).
 │   ├── trace-diff (Per-frame execution dump diffing utility).
 │   ├── inp-to-c (Converts .inp files to C array headers for sm64 decompilation).
-│   └── asset-extract (N64 ROM zero-copy binary blob extractor).
-├── Complete test suite (87 host unit & integration tests passing in CI).
-└── Dual-core bring-up test binary for Xtensa LX7 initializing both cores (`hello_dual_core`).
+│   └── asset-extract (Decompilation geometry, geo layouts, lighting & spawns zero-copy binary blob extractor).
+├── Complete test suite (980+ host unit & integration tests passing in CI, including 8 golden traces and 45-area world coverage checks).
+└── ESP32-S3 target binaries (`hello_dual_core`, `bench_placa`, `bench_dual`, `juego_colision`, and `rm64_esp32` with ST7796S `LCD_CAM` i8080 DMA).
 
 [ IN DEVELOPMENT / NEXT MILESTONES ]
-├── Hardware peripheral integration on physical board (ST7796S i80 DMA driver, 74HC165 shift register, ADC1).
-├── Final golden trace recordings against instrumented C reference execution.
+├── Physical wiring & board benchmarking of 74HC165 shift registers, ADC1 joystick, per-line GDMA vertical duplication, and PIE SIMD inner loops.
+├── ROM-dependent asset extraction (`baserom` RGBA16 texture pixels, skeletal animation pose tables, VADPCM audio banks) and C-side MIPS trace dumps.
+├── Remaining native object behavior loop executors (535 of 873 world spawns) and full Lakitu camera modes (`ADR-022`).
 └── I2S DMA physical audio buffer coupling on target hardware.
 ```
 
@@ -379,7 +381,7 @@ The `RM64_DECOMP` environment variable (configured in `.cargo/config.toml`) poin
 Primary build, test, and verification commands:
 
 ```bash
-# 1. Run full test suite on Host (87 unit & integration tests)
+# 1. Run full test suite on Host (980+ unit & integration tests)
 cargo test
 
 # 2. Check workspace lints via Clippy (-D warnings enforced)
@@ -510,14 +512,14 @@ rm64-esp32/
 │   ├── rm64-assets/              # Mesh vocabulary, Vertex (16 B), Layer, and DrawList
 │   │   └── src/lib.rs            # Zero-copy structs and AssetSource trait
 │   ├── rm64-core/                # no_std game engine: physics, collision, actions, camera, HUD, audio
-│   │   └── src/                  # mario/, collision/, camera/, objects/, level/, save.rs, star.rs, trace.rs
-│   ├── rm64-render/              # Renderer trait, tile geometry (80×40), binning, and software rasterizer
-│   │   └── src/                  # software.rs, binning.rs, tile.rs
+│   │   └── src/                  # mario/, collision/, objects/, level/, save/, hud.rs, mando_hw.rs, simulacion.rs
+│   ├── rm64-render/              # Renderer trait, tile geometry (80×40), binning, HUD 2D, and software rasterizer
+│   │   └── src/                  # software.rs, binning.rs, raster.rs, hud2d.rs, tile.rs
 │   ├── rm64-platform-esp/        # ESP32-S3 target platform (esp-hal 1.1.1)
 │   │   ├── .cargo/config.toml    # Xtensa flags, linkall.x, build-std = ["core"]
-│   │   └── src/                  # profiler.rs (CCOUNT), spsc.rs, bin/hello_dual_core.rs
+│   │   └── src/                  # display/, input/, spsc.rs, save_flash.rs, bin/{rm64_esp32,bench_placa,bench_dual,hello_dual_core}.rs
 │   └── rm64-platform-std/        # PC (x86-64) & Raspberry Pi Zero 2 W (aarch64) platform
-│       └── src/                  # replay.rs, runner.rs, trace.rs, bin/trace-gen.rs
+│       └── src/                  # replay.rs, runner.rs, trace.rs, bin/{ver,medir-mundo,medir-dibujo,bench-render,trace-gen}.rs
 ├── docs/                         # Technical documentation & partitioning specifications
 │   ├── CAMERA-PARTITION.md       # Lakitu camera subsystem architecture
 │   ├── DECOMP-INSTRUMENTATION.md # Decompilation instrumentation guide
@@ -570,7 +572,8 @@ The **ESP32-S3-WROOM-1U-N16R8** variant utilizes an Octal PSRAM interface, perma
 ## 9. Known Technical Debt & Project Status
 
 - **MVP Scope & Scalability**: The MVP remains strictly bounded to Bob-omb Battlefield with 1 Star to ensure feasibility within microcontroller SRAM constraints. Decoupled crate architecture enables straightforward extension to additional courses after closing M10.
-- **`.flash.appdesc` Header Verification**: In native `no_std` `esp-hal` 1.1.1, the `.flash.appdesc` section is reserved in the linker script but not populated by default; if a standard ESP-IDF bootloader requiring this header is used, `esp-bootloader-esp-idf` is added invoking `esp_app_desc!()`.
+- **`.flash.appdesc` Header Populated (`H11` Closed)**: `crates/rm64-platform-esp` links `esp-bootloader-esp-idf` (`0.5`) and invokes `esp_bootloader_esp_idf::esp_app_desc!()` across the library and target binaries so standard ESP-IDF bootloaders validate the image header cleanly.
+- **World Behavior & ROM-Dependent Asset Status**: All 873 world spawns resolve against the 533 compiled behaviors in `BEHAVIORS`, with dynamic object collision, rotating/sinking platform displacement, stars, coins, and butterflies active (`338 / 873` spawns covered; `535` awaiting native C loop hooks). Texture pixels, skeletal animation poses, and VADPCM audio banks require a user-extracted SM64 `baserom` (`docs/ESTADO-Y-CAMINO-A-JUGABLE.md`).
 - **Reference Base Input Sequences**: All 8 base `.inp` input sequences (`idle`, `walk`, `jumps`, `slide`, `edge`, `wallkick`, `water`, `enemies`) are implemented and committed in `tests/inputs/`. Golden trace comparison pipeline is verified with `trace-diff` and `inp-to-c`.
 - **Physical Target Square Root Verification**: `rm64-math` (ADR-020) validates `libm::sqrtf` under soft-floats bit-exact on x86-64 and aarch64; the ESP32 bring-up binary confirms via UART output that the FNV-1a checksum matches **`0x02be27d46f06d1dd`**.
 

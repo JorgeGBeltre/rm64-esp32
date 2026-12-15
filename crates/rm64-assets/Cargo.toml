@@ -6,7 +6,6 @@ license.workspace = true
 description = "Tipos de asset de RM64, acceso zero-copy al blob, y el DrawList de frontera"
 
 [dependencies]
-rm64-math.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
 
 [lints.rust]

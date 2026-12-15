@@ -294,8 +294,12 @@ pub fn step_transpiled_behavior(
             resolve_vertical(&mut st, floor.height, floor.normal);
             obj.pos = st.pos;
             obj.vel = st.vel;
+            obj.forward_vel = st.forward_vel;
+            obj.move_yaw = st.move_yaw;
         }
     }
+
+    super::ejecutores::ejecutar_bucle(obj, grid, mario_pos);
 
     // Orientar hacia la cámara si el script del objeto lo declara billboard. Se pregunta al
     // objeto y no a su `BehaviorType`: la bandera está compilada para los 233 comportamientos
@@ -304,6 +308,7 @@ pub fn step_transpiled_behavior(
         let dx = mario_pos.x - obj.pos.x;
         let dz = mario_pos.z - obj.pos.z;
         obj.move_yaw = atan2s(dz, dx);
+        obj.face_angle.y = obj.move_yaw;
     }
 }
 

@@ -12,6 +12,7 @@ pub mod collectible;
 pub mod complex_enemies;
 pub mod door;
 pub mod door_interact;
+pub mod ejecutores;
 pub mod enemies;
 pub mod mechanisms;
 pub mod plataforma;
@@ -294,6 +295,8 @@ pub enum ObjectState {
         /// Frames que lleva ardiendo.
         fuse_timer: u16,
     },
+    /// Objeto gobernado por su script compilado en `BEHAVIORS`.
+    Script(ejecutores::EstadoScript),
 }
 
 impl Default for GameObject {
@@ -356,6 +359,18 @@ impl GameObject {
     pub fn es_billboard(&self) -> bool {
         self.comportamiento()
             .map_or_else(|| self.behavior.es_billboard(), |b| b.billboard)
+    }
+
+    /// Si el script compilado de este objeto declara alguna función nativa de bucle que el motor
+    /// todavía no ejecuta.
+    #[must_use]
+    pub fn tiene_bucle_sin_ejecutor(&self) -> bool {
+        let Some(b) = self.comportamiento() else {
+            return false;
+        };
+        b.loop_fn
+            .iter()
+            .any(|&f| !ejecutores::tiene_ejecutor_para(self, f))
     }
 }
 
@@ -742,7 +757,7 @@ impl ObjectPool {
                 // Una puerta no se mueve ni cae: solo cuenta frames de su animación.
                 ObjectState::Door { ref mut state, .. } => door::door_step(state),
                 // Transpilados del blob o sin estado propio: se procesan con step_transpiled_behavior.
-                ObjectState::None => {
+                ObjectState::None | ObjectState::Script(_) => {
                     step::step_transpiled_behavior(obj, grid, mario_pos);
                 }
             }
@@ -1028,6 +1043,8 @@ impl GameObject {
         st.vel.z = self.forward_vel * rm64_math::coss(self.move_yaw);
         step::simple_step(&mut st);
         self.apply_step_state(st);
+        // `bhvGoomba` lleva `OBJ_FLAG_SET_FACE_YAW_TO_MOVE_YAW`: la malla mira hacia donde anda.
+        self.face_angle.y = self.move_yaw;
 
         // El suelo se resuelve **en cualquier acción**, no solo saltando.
         //
@@ -1118,6 +1135,8 @@ impl GameObject {
         let mut st = self.to_step_state();
         step::full_step(&mut st, grid, crate::mario::step::FLOOR_LOWER_LIMIT);
         self.apply_step_state(st);
+        // `bhvBobomb` lleva `OBJ_FLAG_SET_FACE_YAW_TO_MOVE_YAW`.
+        self.face_angle.y = self.move_yaw;
     }
 }
 
@@ -1183,7 +1202,7 @@ impl ObjectPool {
                     enemies::GOOMBA_HITBOX.height,
                     1,
                 ),
-                ObjectState::None => continue,
+                ObjectState::None | ObjectState::Script(_) => continue,
             };
 
             let caja_mario = crate::mario::interaction::Cylinder {
@@ -1295,7 +1314,7 @@ impl GameObject {
             ObjectState::Bobomb { ref mut act, .. } => {
                 *act = enemies::BobombAct::Explode;
             }
-            ObjectState::None => {}
+            ObjectState::None | ObjectState::Script(_) => {}
         }
     }
 }

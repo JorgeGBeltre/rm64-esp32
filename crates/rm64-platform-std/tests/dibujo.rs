@@ -324,3 +324,46 @@ fn la_rejilla_reparte_el_area_en_celdas() {
 
     println!("Bob: {superficies} superficies en {entradas} entradas de celda");
 }
+
+/// **El HUD 2D se rasteriza por tiles encima del frame sin necesitar el blob 3D.**
+#[test]
+fn el_hud_2d_pinta_sobre_la_banda_superior_de_tiles() {
+    use rm64_platform_std::pantalla::{a_argb, Pantalla};
+
+    let mut r = HostRunner::new();
+    const FONDO: u16 = 0x001F;
+    r.renderer.set_clear_color(FONDO);
+    r.sim.mario.num_coins = 42;
+    r.sim.mario.num_stars = 7;
+
+    let mut lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+    rm64_core::HudState::from_mario(&r.sim.mario).emit_2d_elements(&mut lista.hud_2d);
+
+    r.renderer.begin_frame();
+    r.renderer.draw(&lista);
+
+    // Los tres tiles superiores (0 = vidas, 1 = pastel de salud, 2 = estrellas/monedas) deben
+    // recibir píxeles distintos del fondo, y los nueve inferiores quedar limpios.
+    for tile_idx in 0..3 {
+        let tile = r.renderer.render_tile(tile_idx);
+        assert!(
+            tile.color.iter().any(|&c| c != FONDO),
+            "el tile superior {tile_idx} no recibió su sección del HUD"
+        );
+    }
+    for tile_idx in 3..rm64_render::geometry::TILE_COUNT {
+        let tile = r.renderer.render_tile(tile_idx);
+        assert!(
+            tile.color.iter().all(|&c| c == FONDO),
+            "el tile inferior {tile_idx} no debe tocarse cuando solo hay HUD superior"
+        );
+    }
+
+    // Y compuesto a 480×320 también aparece.
+    r.renderer.begin_frame();
+    r.renderer.draw(&lista);
+    let mut p = Pantalla::new();
+    p.componer(&mut r.renderer);
+    let fondo_argb = a_argb(FONDO);
+    assert!(p.pixeles().iter().any(|&c| c != fondo_argb));
+}

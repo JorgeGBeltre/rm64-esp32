@@ -46,6 +46,7 @@ fn rasteriza_tile<const CORTE: u8>(
     binning: &TileBinning,
     triangles: &[ScreenTriangle],
     uvs: &[crate::binning::TriUv],
+    hud: Option<&rm64_assets::Hud2DList>,
     ajustes: Ajustes,
 ) -> raster::RasterStats {
     let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
@@ -96,6 +97,10 @@ fn rasteriza_tile<const CORTE: u8>(
                 tile, &tri, tx, ty, None, uv,
             ));
         }
+    }
+
+    if let Some(hud) = hud {
+        crate::hud2d::composite_tile(tile, tx, ty, hud);
     }
 
     cuentas
@@ -158,6 +163,13 @@ pub struct SoftwareRenderer {
     /// de cada tile —hasta doce veces por frame— para no dibujar nada. La escena típica es
     /// **toda opaca**, así que se paga siempre para el caso que casi nunca ocurre.
     hay_translucido: bool,
+    /// Elementos 2D del HUD acumulados para el frame actual.
+    hud_2d: rm64_assets::Hud2DList,
+    /// Si el frame actual lleva algún elemento 2D que superponer al cerrar cada tile.
+    ///
+    /// Mismo principio que `hay_uv` y `hay_translucido`: las escenas sintéticas del banco no
+    /// traen HUD y no pagan ni una llamada ni alteran su checksum.
+    hay_hud: bool,
     /// El blob de geometría, si se ha cargado.
     ///
     /// # Por qué `'static` y no un parámetro de tiempo de vida
@@ -284,6 +296,8 @@ impl Default for SoftwareRenderer {
 /// kilobytes; construirlo en la pila de `main` haría que el compilador pudiera materializar
 /// una copia temporal del mismo tamaño antes de moverlo, y ciento cuarenta kilobytes de pila
 /// transitorios no son algo que se quiera descubrir en la placa.
+// Debe ser `const` y no `static` porque inicializa `static mut RENDER` en los binarios del target.
+#[allow(unknown_lints, clippy::large_const_arrays)]
 pub const RENDERIZADOR_INICIAL: SoftwareRenderer = SoftwareRenderer::const_new();
 
 impl SoftwareRenderer {
@@ -325,6 +339,8 @@ impl SoftwareRenderer {
             orden: [0; DrawList::CAPACITY],
             claves: [0.0; DrawList::CAPACITY],
             hay_translucido: false,
+            hud_2d: rm64_assets::Hud2DList::new(),
+            hay_hud: false,
             assets: None,
             enable_backface_culling: false,
             enable_early_z: false,
@@ -450,7 +466,7 @@ impl SoftwareRenderer {
         alpha: u8,
         layer: rm64_assets::Layer,
     ) {
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let (Some(a), Some(b), Some(c)) = (
                 verts.get(tri[0] as usize),
                 verts.get(tri[1] as usize),
@@ -518,7 +534,7 @@ impl SoftwareRenderer {
             layer,
         } = mat;
 
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let v0 = verts.get(tri[0] as usize);
 
             let color = if let (true, Some((def, dir)), Some(v)) = (normales, luz, v0) {
@@ -767,12 +783,14 @@ impl SoftwareRenderer {
         // Antes del préstamo mutable: `ajustes()` toma `&self` entero, así que dentro de la
         // llamada chocaría con el búfer.
         let ajustes = self.ajustes();
+        let hud = self.hay_hud.then_some(&self.hud_2d);
         let cuentas = rasteriza_tile::<CORTE>(
             &mut self.tile_buffer,
             tile_idx,
             &self.binning,
             &self.triangles,
             &self.uvs,
+            hud,
             ajustes,
         );
 
@@ -810,6 +828,7 @@ impl SoftwareRenderer {
             &self.binning,
             &self.triangles,
             &self.uvs,
+            self.hay_hud.then_some(&self.hud_2d),
             self.ajustes(),
         )
     }
@@ -864,9 +883,16 @@ impl Renderer for SoftwareRenderer {
         // Igual que la de arriba: sin esto, el primer frame con una malla texturada dejaría la
         // bandera encendida para siempre y todos los demás pagarían el array paralelo.
         self.hay_uv = false;
+        self.hud_2d.clear();
+        self.hay_hud = false;
     }
 
     fn draw(&mut self, list: &DrawList) {
+        for &elem in list.hud_2d.as_slice() {
+            self.hud_2d.push(elem);
+        }
+        self.hay_hud = !self.hud_2d.is_empty();
+
         let Some(archive) = self.assets else {
             // Sin blob no se puede resolver ningún `MeshRef`. Se cuentan y no se dibuja nada:
             // fingir un triángulo por orden daría una imagen que no significa nada.

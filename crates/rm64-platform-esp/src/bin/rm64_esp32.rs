@@ -581,8 +581,14 @@ fn main() -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    // 2. Inicialización de UART para trazado de ciclos
-    let mut uart0 = Uart::new(peripherals.UART0, UartConfig::default()).unwrap();
+    // 2. Inicialización de UART0 con pines explícitos GPIO43 (TX) y GPIO44 (RX).
+    //
+    // Igual que en `hello_dual_core`, `bench_placa`, `bench_dual` y `save_smoke`: sin enrutar
+    // explícitamente `GPIO44` como RX, `read_buffered` no recibe las teclas del monitor serie.
+    let mut uart0 = Uart::new(peripherals.UART0, UartConfig::default())
+        .expect("la configuración por defecto de UART siempre es válida")
+        .with_tx(peripherals.GPIO43)
+        .with_rx(peripherals.GPIO44);
     let _ = writeln!(
         uart0,
         "\r\n=== RM64 ESP32-S3 Bare-Metal Runtime (Dual-Core ADR-017) ==="
@@ -901,6 +907,8 @@ fn main() -> ! {
                 &j.objects,
                 lista,
             );
+            rm64_core::HudState::from_mario_y_partida(&j.mario, &partida)
+                .emit_2d_elements(&mut lista.hud_2d);
         }
 
         // **Publicar, y esperar a que el otro termine antes de volver a simular.**

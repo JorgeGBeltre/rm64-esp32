@@ -166,9 +166,14 @@ impl HostRunner {
             )
         })?;
 
+        self.set_assets(archive);
+        Ok(())
+    }
+
+    /// Conecta un archivo de assets ya mapeado en memoria estática.
+    pub fn set_assets(&mut self, archive: rm64_assets::AssetArchive<'static>) {
         self.renderer.set_assets(archive);
         self.assets = Some(archive);
-        Ok(())
     }
 
     /// Entra en un área: su colisión, su terreno y sus objetos.

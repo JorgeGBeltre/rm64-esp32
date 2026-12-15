@@ -42,6 +42,7 @@ pub mod dialog;
 pub mod draw;
 pub mod hud;
 pub mod level;
+pub mod mando_hw;
 pub mod mario;
 pub mod menu;
 pub mod objects;

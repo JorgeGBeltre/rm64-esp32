@@ -228,9 +228,16 @@ jobs:
       - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
 
       - name: Instalar el toolchain Xtensa
+        # Fijado a `1.95.0.0` mientras `esp-hal` esté en `1.1.1`: `esp-hal 1.1.1`
+        # (`src/soc/mod.rs:188-201`) separa `global_asm!(".section .rwtext,...")` y los
+        # `.literal` de `__pre_init` en dos invocaciones `global_asm!` distintas. A partir de
+        # `esp >= 1.96` (`esp-16.1.0`), `rustc` restablece `.text` entre bloques `global_asm!`,
+        # enviando esos tres literales a `.literal` (Flash `0x4200_0020`) detrás de `.rwtext`
+        # (IRAM `0x4037_8400`) y rompiendo el enlace con `l32r: literal placed after use`.
         uses: esp-rs/xtensa-toolchain@v1.5
         with:
           default: true
+          version: "1.95.0.0"
           buildtargets: esp32s3
           ldproxy: false
 

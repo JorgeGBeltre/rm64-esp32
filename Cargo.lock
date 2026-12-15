@@ -1391,7 +1391,6 @@ name = "rm64-assets"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "rm64-math",
 ]
 
 [[package]]

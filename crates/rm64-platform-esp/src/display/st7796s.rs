@@ -116,11 +116,11 @@ impl<'a> St7796sDriver<'a> {
     /// Escribe un byte en el bus de datos de 8 bits y genera un pulso en WR.
     #[inline(always)]
     fn write_bus(&mut self, val: u8) {
-        for i in 0..8 {
+        for (i, pin) in self.data_pins.iter_mut().enumerate() {
             if (val & (1 << i)) != 0 {
-                self.data_pins[i].set_high();
+                pin.set_high();
             } else {
-                self.data_pins[i].set_low();
+                pin.set_low();
             }
         }
         self.wr.set_low();

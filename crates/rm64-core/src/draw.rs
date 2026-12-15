@@ -70,17 +70,17 @@ impl FrameDrawListBuilder {
         );
 
         for obj in objects.active_objects() {
-            // El comportamiento sabe si su modelo mira siempre a la cámara: la referencia lo
-            // declara con `BILLBOARD` en el script del objeto y `rm64-assets` ya lo extrae. Sin
-            // esto, una moneda —que es un cuadrado plano— se ve de canto y desaparece en cuanto
-            // la cámara se pone de lado.
+            // El comportamiento compilado sabe si su modelo mira siempre a la cámara (`BILLBOARD`
+            // en `data/behavior_data.c`, 233 comportamientos del mundo y no solo los 7 de
+            // `BehaviorType`) y la orientación visual/colisión sale de `face_angle.y`
+            // (`obj_build_transform_from_pos_and_angle`), no de `move_yaw`.
             Self::push_model_con(
                 archive,
                 nivel,
                 obj.model,
                 obj.pos,
-                obj.move_yaw,
-                obj.behavior.es_billboard(),
+                obj.face_angle.y,
+                obj.es_billboard(),
                 target_list,
             );
         }
@@ -321,5 +321,37 @@ mod tests {
         assert_eq!(capa(4), Layer::Alpha);
         assert_eq!(capa(7), Layer::TransparentInter);
         assert_eq!(capa(99), Layer::Opaque, "lo desconocido cae a opaca");
+    }
+
+    /// **Un objeto estático cuyo script compilado declara `BILLBOARD` (p. ej. un árbol) recibe la
+    /// bandera `BILLBOARD` aunque `BehaviorType::Static` no lo sepa.**
+    #[test]
+    fn el_billboard_sale_del_comportamiento_compilado_del_objeto() {
+        let Ok(idx) =
+            rm64_assets::behaviors::BEHAVIORS.binary_search_by_key(&"bhvTree", |(n, _)| n)
+        else {
+            return;
+        };
+        let mut pool = ObjectPool::new();
+        let id = pool
+            .spawn_del_nivel(
+                Vec3f::ZERO,
+                crate::objects::BehaviorType::Static,
+                0x17,
+                0x2000,
+                idx as u16,
+            )
+            .expect("cabe");
+        let arbol = pool.get(id).expect("existe");
+
+        assert!(
+            !arbol.behavior.es_billboard(),
+            "BehaviorType::Static diría que no"
+        );
+        assert!(
+            arbol.es_billboard(),
+            "pero el script compilado de bhvTree sí lo es"
+        );
+        assert_eq!(arbol.face_angle.y, 0x2000);
     }
 }
