@@ -63,7 +63,7 @@ impl Default for Camera {
         // guiñada cero, y eso no es una posición que el modo radial genere nunca: el primer
         // frame salía con los controles espejados respecto a todos los demás.
         Self {
-            pos: Vec3f::new(0.0, 420.0, -800.0),
+            pos: Vec3f::new(0.0, 280.0, -800.0),
             focus: Vec3f::new(0.0, 120.0, 0.0),
             yaw: Angle(HALF_TURN),
             pitch: Angle::ZERO,
@@ -102,7 +102,10 @@ impl Camera {
                 let cos_y = coss(mario_face_yaw.0);
                 let cam_x = self.focus.x - self.distance * sin_y;
                 let cam_z = self.focus.z - self.distance * cos_y;
-                let cam_y = self.focus.y + 300.0;
+                // Elevación natural de Lakitu en SM64 (~160 unidades sobre `focus`, ~11° de
+                // cabeceo): sitúa el horizonte en el tercio superior de la pantalla para mostrar
+                // el cielo, montañas, árboles y torres del castillo sin alterar `self.yaw`.
+                let cam_y = self.focus.y + 160.0;
 
                 self.pos = Vec3f::new(cam_x, cam_y, cam_z);
 
@@ -158,34 +161,127 @@ impl Camera {
         }
     }
 
-    /// Actualiza la posición de la cámara comprobando colisiones con el terreno.
+    /// Actualiza la posición de la cámara evitando atravesar muros perimetrales, acantilados o el
+    /// suelo del nivel (`camera.c`: `SURFACE_CLOSE_CAMERA` + trazado desde `focus` hasta `pos`).
     ///
-    /// Si la posición preferida de la cámara cae debajo del suelo o dentro de una pared,
-    /// acerca la cámara al enfoque para prevenir traspasos (wall check culling).
+    /// Conserva intacto `self.yaw` (calculado en [`Camera::update`]) para no alterar en ni un bit
+    /// el rumbo de entrada de Mario ni los 8 golden traces.
     pub fn update_with_collision(
         &mut self,
         mario_pos: Vec3f,
         mario_face_yaw: Angle,
         grid: &crate::collision::SpatialCollisionGrid,
     ) {
+        use crate::collision::SurfaceType;
+
         self.update(mario_pos, mario_face_yaw);
 
-        // Comprobar si la posición de la cámara penetra el suelo
-        if let Some(floor) = grid.find_floor(self.pos) {
-            if self.pos.y < floor.height + 40.0 {
-                self.pos.y = floor.height + 40.0;
+        // Si el mundo no tiene malla real cargada (o Mario está fuera de ella), no recortar nada.
+        let Some(suelo_mario) =
+            grid.find_floor(Vec3f::new(mario_pos.x, mario_pos.y + 120.0, mario_pos.z))
+        else {
+            return;
+        };
+
+        let mut deseado = self.pos;
+        // En esquinas cerradas como el inicio de Bob-omb Battlefield, la referencia planta 55
+        // triángulos `SURFACE_CLOSE_CAMERA` (0x0B) para acercar a Lakitu antes del muro exterior.
+        if suelo_mario.surface_type == SurfaceType::CLOSE_CAMERA
+            && matches!(self.mode, CameraMode::LakituRadial)
+        {
+            let delta = deseado - self.focus;
+            deseado = Vec3f::new(
+                self.focus.x + delta.x * 0.55,
+                self.focus.y + delta.y * 0.75,
+                self.focus.z + delta.z * 0.55,
+            );
+        }
+
+        const PASOS: usize = 12;
+        let delta = deseado - self.focus;
+        let mut segura = self.focus
+            + Vec3f::new(
+                delta.x / PASOS as f32,
+                delta.y / PASOS as f32,
+                delta.z / PASOS as f32,
+            );
+
+        for paso in 1..=PASOS {
+            let t = paso as f32 / PASOS as f32;
+            let cand = self.focus + Vec3f::new(delta.x * t, delta.y * t, delta.z * t);
+
+            // 1. Si el candidato sale fuera de los límites del nivel (`None`), entra en una
+            //    frontera de cámara (`CAMERA_BOUNDARY` / `DEATH_PLANE`) o pasa bajo una cornisa /
+            //    techo colgante entre Mario y Lakitu, nos quedamos justo delante.
+            let consulta_suelo = Vec3f::new(cand.x, cand.y.max(self.focus.y) + 250.0, cand.z);
+            let Some(suelo) = grid.find_camera_floor(consulta_suelo) else {
+                break;
+            };
+            if suelo.surface_type == SurfaceType::DEATH_PLANE
+                || suelo.surface_type == SurfaceType::CAMERA_BOUNDARY
+                || suelo.height > self.focus.y + 140.0
+            {
+                break;
             }
+            if paso >= 5
+                && suelo.surface_type == SurfaceType::CLOSE_CAMERA
+                && matches!(self.mode, CameraMode::LakituRadial)
+            {
+                segura = cand;
+                break;
+            }
+            if let Some(techo) =
+                grid.find_camera_ceil(Vec3f::new(cand.x, suelo.height + 10.0, cand.z))
+            {
+                if techo.height < cand.y + 120.0 {
+                    break;
+                }
+            }
+
+            // 2. Comprobar colisión horizontal contra paredes (incluidos `SURFACE_CAMERA_BOUNDARY`)
+            //    tanto a la altura de Mario como a la altura de la lente de Lakitu.
+            let sonda_baja = Vec3f::new(cand.x, self.focus.y + 30.0, cand.z);
+            let paredes_bajas = grid.find_camera_wall_collisions(sonda_baja, 0.0, 110.0);
+            if paredes_bajas.num_collisions > 0 {
+                segura = Vec3f::new(
+                    paredes_bajas.pos.x,
+                    cand.y + (1.0 - t) * 80.0,
+                    paredes_bajas.pos.z,
+                );
+                break;
+            }
+            let sonda_alta = Vec3f::new(cand.x, cand.y, cand.z);
+            let paredes_altas = grid.find_camera_wall_collisions(sonda_alta, 0.0, 110.0);
+            if paredes_altas.num_collisions > 0 {
+                segura = Vec3f::new(
+                    paredes_altas.pos.x,
+                    cand.y + (1.0 - t) * 80.0,
+                    paredes_altas.pos.z,
+                );
+                break;
+            }
+
+            segura = cand;
+        }
+
+        if let Some(floor) = grid.find_floor(Vec3f::new(segura.x, segura.y + 160.0, segura.z)) {
+            if segura.y < floor.height + 80.0 {
+                segura.y = floor.height + 80.0;
+            }
+        }
+
+        // Evitar que `pos` colapse sobre `focus` (dejaría `look_at` sin vector horizontal).
+        let dx = segura.x - self.focus.x;
+        let dz = segura.z - self.focus.z;
+        if dx * dx + dz * dz >= 120.0 * 120.0 {
+            self.pos = segura;
         }
     }
 
-    /// Calcula la matriz de vista (View Matrix) para la transformación 3D de geometría.
+    /// Calcula la matriz de vista (`mtxf_lookat` de SM64) mirando desde `pos` hacia `focus`.
     #[must_use]
     pub fn view_matrix(&self) -> Mat4 {
-        let dir = (self.focus - self.pos).normalize();
-        let yaw_s16 = atan2s(dir.x, dir.z);
-        let t = Mat4::from_translation(-self.pos.x, -self.pos.y, -self.pos.z);
-        let r = Mat4::from_rotation_y(-yaw_s16);
-        t.mul(&r)
+        Mat4::look_at(self.pos, self.focus, 0)
     }
 }
 
@@ -201,5 +297,13 @@ mod tests {
 
         assert_eq!(cam.focus, Vec3f::new(100.0, 120.0, 100.0));
         assert!(cam.pos.y > mario_pos.y);
+
+        // `focus` debe caer delante de la cámara (`z_cam < 0`) en la convención de `Mat4::perspective`.
+        let v = cam.view_matrix().0;
+        let z_cam = cam.focus.x * v[0][2] + cam.focus.y * v[1][2] + cam.focus.z * v[2][2] + v[3][2];
+        assert!(
+            z_cam < -100.0,
+            "el punto enfocado debe quedar delante (-Z): {z_cam}"
+        );
     }
 }

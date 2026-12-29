@@ -21,11 +21,17 @@
 
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
-use rm64_assets::{AssetArchive, DrawCmd, DrawList, Layer, MaterialRef, MeshRef, ModelPart};
+use rm64_assets::{
+    mario_poses, AssetArchive, DrawCmd, DrawList, Layer, MaterialRef, MeshRef, ModelPart,
+    MARIO_POSE_LEVEL,
+};
 use rm64_math::{Mat4, Vec3f};
 
-use crate::mario::MarioState;
+use crate::mario::{actions, animation::ids as anim_ids, MarioState};
 use crate::objects::ObjectPool;
+
+/// Sin modelo visual (`include/model_ids.h`: `MODEL_NONE = 0x00`).
+pub const MODEL_NONE: u8 = 0x00;
 
 /// El modelo de Mario, de `include/model_ids.h`.
 pub const MODEL_MARIO: u8 = 0x01;
@@ -60,16 +66,14 @@ impl FrameDrawListBuilder {
         // y el terreno es lo que más superficie cubre.
         Self::push_area(archive, nivel, area, target_list);
 
-        Self::push_model(
-            archive,
-            nivel,
-            MODEL_MARIO,
-            mario.pos,
-            mario.face_angle.0 .0,
-            target_list,
-        );
+        if mario.visible {
+            Self::push_mario(archive, nivel, mario, target_list);
+        }
 
         for obj in objects.active_objects() {
+            if obj.model == MODEL_NONE {
+                continue;
+            }
             // El comportamiento compilado sabe si su modelo mira siempre a la cámara (`BILLBOARD`
             // en `data/behavior_data.c`, 233 comportamientos del mundo y no solo los 7 de
             // `BehaviorType`) y la orientación visual/colisión sale de `face_angle.y`
@@ -124,12 +128,122 @@ impl FrameDrawListBuilder {
                 material: MaterialRef(0),
                 room: 0,
                 layer: capa(pieza.layer),
-                flags: 0,
+                flags: if pieza.part_flags & ModelPart::PART_BILLBOARD != 0 {
+                    rm64_assets::draw_flags::BILLBOARD
+                } else {
+                    0
+                },
             });
             n += 1;
         }
 
         n
+    }
+
+    /// Emite las piezas de Mario seleccionando su pose esquelética 3D activa desde Flash XIP,
+    /// con respaldo automático a `(nivel, MODEL_MARIO)` si el blob no incluye poses dedicadas.
+    pub fn push_mario(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        mario: &MarioState,
+        lista: &mut DrawList,
+    ) -> usize {
+        let pose = Self::pose_de_mario(mario);
+        let yaw = mario.face_angle.0 .0;
+        if archive.model(MARIO_POSE_LEVEL, pose).is_some() {
+            Self::push_model_con(
+                archive,
+                MARIO_POSE_LEVEL,
+                pose,
+                mario.pos,
+                yaw,
+                false,
+                lista,
+            )
+        } else {
+            Self::push_model_con(archive, nivel, MODEL_MARIO, mario.pos, yaw, false, lista)
+        }
+    }
+
+    /// Traduce el estado de animación y acción de Mario al índice de pose de [`mario_poses`].
+    #[must_use]
+    pub fn pose_de_mario(mario: &MarioState) -> u8 {
+        let fase_ciclo = |base: u8, fases: u8| -> u8 {
+            let total = mario.anim.meta.loop_end.max(1) as u32;
+            let f = mario.anim.frame.max(0) as u32 % total;
+            let idx = ((f * u32::from(fases)) / total).min(u32::from(fases - 1)) as u8;
+            base + idx
+        };
+
+        if let Some(id) = mario.anim.id {
+            match id {
+                anim_ids::WALKING => {
+                    return if mario.forward_vel > 28.0 {
+                        fase_ciclo(mario_poses::RUN_BASE, mario_poses::RUN_PHASES)
+                    } else {
+                        fase_ciclo(mario_poses::WALK_BASE, mario_poses::WALK_PHASES)
+                    };
+                }
+                0x72 => return fase_ciclo(mario_poses::RUN_BASE, mario_poses::RUN_PHASES),
+                anim_ids::SINGLE_JUMP => return mario_poses::SINGLE_JUMP,
+                0x4C | anim_ids::LAND_FROM_DOUBLE_JUMP => return mario_poses::DOUBLE_JUMP,
+                anim_ids::FORWARD_SPINNING => return mario_poses::FORWARD_SPIN,
+                anim_ids::GENERAL_FALL => return mario_poses::GENERAL_FALL,
+                anim_ids::START_CROUCHING | 0x98 => return mario_poses::CROUCH,
+                anim_ids::DIVE | anim_ids::SLIDE_DIVE => return mario_poses::DIVE,
+                anim_ids::SLIDE | anim_ids::SLIDE_KICK => return mario_poses::SLIDE,
+                anim_ids::SKID_ON_GROUND
+                | anim_ids::STOP_SKID
+                | anim_ids::TURNING_PART1
+                | anim_ids::TURNING_PART2 => return mario_poses::SKID,
+                anim_ids::BACKWARD_KB
+                | anim_ids::BACKWARD_AIR_KB
+                | anim_ids::FALL_OVER_BACKWARDS
+                | anim_ids::SOFT_BACK_KB => return mario_poses::BACKWARD_KB,
+                anim_ids::WATER_IDLE => return mario_poses::WATER_IDLE,
+                anim_ids::TAKE_CAP_OFF_THEN_ON | anim_ids::THROW_CATCH_KEY => {
+                    return mario_poses::CELEBRATE;
+                }
+                anim_ids::IDLE_HEAD_LEFT => return mario_poses::IDLE,
+                _ => {}
+            }
+        }
+
+        // Respaldo por grupo/acción cuando el reloj aún no ha fijado una animación específica.
+        match mario.action & actions::ACT_GROUP_MASK {
+            actions::ACT_GROUP_SUBMERGED => mario_poses::WATER_IDLE,
+            actions::ACT_GROUP_AIRBORNE => {
+                if mario.action & actions::ACT_FLAG_DIVING != 0 {
+                    mario_poses::DIVE
+                } else if mario.vel.y > 4.0 {
+                    mario_poses::SINGLE_JUMP
+                } else {
+                    mario_poses::GENERAL_FALL
+                }
+            }
+            actions::ACT_GROUP_MOVING => {
+                if mario.action == actions::ACT_CROUCH_SLIDE {
+                    mario_poses::SLIDE
+                } else if mario.action == actions::ACT_BRAKING {
+                    mario_poses::SKID
+                } else if mario.forward_vel.abs() > 1.0 {
+                    let paso =
+                        ((mario.action_timer / 2) % u16::from(mario_poses::WALK_PHASES)) as u8;
+                    mario_poses::WALK_BASE + paso
+                } else {
+                    mario_poses::IDLE
+                }
+            }
+            _ => {
+                if mario.action == actions::ACT_CROUCHING
+                    || mario.action == actions::ACT_START_CROUCHING
+                {
+                    mario_poses::CROUCH
+                } else {
+                    mario_poses::IDLE
+                }
+            }
+        }
     }
 
     /// Mete en la lista una orden por cada pieza de un modelo.
@@ -162,6 +276,9 @@ impl FrameDrawListBuilder {
         billboard: bool,
         lista: &mut DrawList,
     ) -> usize {
+        if modelo == MODEL_NONE && nivel != MARIO_POSE_LEVEL {
+            return 0;
+        }
         let Some(piezas) = archive.model(nivel, modelo) else {
             return 0;
         };
@@ -179,13 +296,15 @@ impl FrameDrawListBuilder {
                 continue;
             }
 
+            let es_billboard = billboard || (pieza.part_flags & ModelPart::PART_BILLBOARD != 0);
+
             lista.push(DrawCmd {
                 transform: Self::transformada(pieza, &rotacion, &sitio).0,
                 mesh: MeshRef(pieza.mesh),
                 material: MaterialRef(0),
                 room: 0,
                 layer: capa(pieza.layer),
-                flags: if billboard {
+                flags: if es_billboard {
                     rm64_assets::draw_flags::BILLBOARD
                 } else {
                     0
@@ -205,21 +324,19 @@ impl FrameDrawListBuilder {
     /// pie de un Goomba gira con el Goomba en vez de quedarse apuntando al norte. Y la escala va
     /// la primera, porque encoge el modelo y no la distancia a la que está.
     fn transformada(pieza: &ModelPart, rotacion: &Mat4, sitio: &Mat4) -> Mat4 {
-        // Q8.8: 256 es 1.0.
-        let s = f32::from(pieza.scale_q8) / 256.0;
+        // Q8.8 (`256 = 1.0`) combinado con Q2.14 (`16384 = 1.0`) en una sola constante de escala.
+        let s = (f32::from(pieza.scale_q8) / 256.0) / f32::from(ModelPart::ROT_Q14_ONE);
+        let mut local = Mat4::IDENTITY;
+        for (fila_l, fila_r) in local.0.iter_mut().take(3).zip(pieza.rot_q14.iter()) {
+            for (celda_l, &q) in fila_l.iter_mut().take(3).zip(fila_r.iter()) {
+                *celda_l = f32::from(q) * s;
+            }
+        }
+        local.0[3][0] = f32::from(pieza.offset[0]);
+        local.0[3][1] = f32::from(pieza.offset[1]);
+        local.0[3][2] = f32::from(pieza.offset[2]);
 
-        let desplaza = Mat4::from_translation(
-            f32::from(pieza.offset[0]),
-            f32::from(pieza.offset[1]),
-            f32::from(pieza.offset[2]),
-        );
-
-        // `scale_vec3f` escala las filas, que en la convención de vector-fila de la referencia
-        // es aplicar la escala ANTES: exactamente lo que hace falta.
-        desplaza
-            .scale_vec3f(Vec3f::new(s, s, s))
-            .mul_affine(rotacion)
-            .mul_affine(sitio)
+        local.mul_affine(rotacion).mul_affine(sitio)
     }
 }
 
@@ -267,6 +384,7 @@ mod tests {
             layer: 1,
             branch: ModelPart::SIN_RAMA,
             offset: [0, 0, 0],
+            ..ModelPart::default()
         };
         let m = FrameDrawListBuilder::transformada(
             &pieza,
@@ -293,6 +411,7 @@ mod tests {
             layer: 1,
             branch: ModelPart::SIN_RAMA,
             offset: [100, 0, 0],
+            ..ModelPart::default()
         };
 
         // Un cuarto de vuelta. Con la convención de la referencia —yaw 0 mira a +Z, ADR-014—
@@ -353,5 +472,20 @@ mod tests {
             "pero el script compilado de bhvTree sí lo es"
         );
         assert_eq!(arbol.face_angle.y, 0x2000);
+    }
+
+    /// **`MODEL_NONE` (`0x00`) es un objeto invisible (warps, triggers, spawners) y nunca emite
+    /// geometría en niveles de juego.**
+    #[test]
+    fn model_none_nunca_emite_geometria_de_objeto() {
+        let bytes = [0_u8; 64];
+        if let Some(ar) = AssetArchive::parse(&bytes) {
+            let mut lista = DrawList::new();
+            assert_eq!(
+                FrameDrawListBuilder::push_model(&ar, 9, MODEL_NONE, Vec3f::ZERO, 0, &mut lista),
+                0
+            );
+        }
+        assert_eq!(MODEL_NONE, 0);
     }
 }

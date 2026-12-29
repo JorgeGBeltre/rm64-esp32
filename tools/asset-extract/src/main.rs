@@ -11,19 +11,26 @@
 //!
 //! En el target (ESP32-S3) no hay código C, ni intérpretes, ni parsers de texto.
 
+mod anim_compiler;
 mod bhv_compiler;
 mod blob_writer;
 mod geo_compiler;
 mod level_compiler;
+mod material_palette;
 mod mesh_compiler;
 mod spawn_compiler;
 
+use anim_compiler::AnimCursor;
 use bhv_compiler::BehaviorCompiler;
 use blob_writer::BlobWriter;
 use geo_compiler::{GeoCompiler, Modelo};
 use level_compiler::LevelCompiler;
+use material_palette::{modula_rgb, MaterialPalette};
 use mesh_compiler::MeshCompiler;
-use rm64_assets::{AreaHeader, MeshHeader, ModelHeader, ModelPart, Spawn, MODEL_LEVEL_GLOBAL};
+use rm64_assets::{
+    mario_poses, AreaHeader, LightDef, MeshHeader, ModelHeader, ModelPart, Spawn, Vertex,
+    MARIO_POSE_LEVEL, MODEL_LEVEL_GLOBAL,
+};
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -64,10 +71,12 @@ fn main() {
 
     // La geometría: el trabajo de verdad.
     let mut geo = Geometria::default();
-    for dir in [&levels_dir, &decomp_path.join("actors")] {
-        if dir.exists() {
-            recoge_mallas(dir, &raices_geo, &mut geo);
-        }
+    if levels_dir.exists() {
+        recoge_mallas(&levels_dir, None, 1, true, &raices_geo, &mut geo);
+    }
+    let actors_dir = decomp_path.join("actors");
+    if actors_dir.exists() {
+        recoge_mallas(&actors_dir, None, 1, false, &raices_geo, &mut geo);
     }
 
     {
@@ -86,74 +95,17 @@ fn main() {
             sin_tamano
         );
         println!(
-            "  [M11] Sus pixeles ocuparian {} KiB y NO estan: la referencia no trae datos de imagen.",
+            "  [M11] Sus pixeles ocuparian {} KiB; se resuelve paleta cromática SM64 determinista sin ROM.",
             bytes / 1024
         );
-
-        // El desglose importa: una malla con textura Y normales sale gris, y una con textura y
-        // sin normales sale del color plano de su primer vertice, que en las texturadas suele ser
-        // el blanco neutro. Ninguna de las dos ensena la imagen, pero se ven distinto.
-        let con_normales = geo
-            .meshes
-            .iter()
-            .filter(|m| {
-                m.flags & rm64_assets::mesh_flags::TEXTURED != 0
-                    && m.flags & rm64_assets::mesh_flags::NORMALS != 0
-            })
-            .count();
-        println!(
-            "  [M11]   de ellas {} tambien traen normales (salen grises) y {} van a color plano.",
-            con_normales,
-            geo.con_textura - con_normales
-        );
     }
 
-    let (luces, luces_sin_resolver) = geo.resuelve_luces();
-    {
-        let con_luz = geo
-            .meshes
-            .iter()
-            .filter(|m| m.light != MeshHeader::SIN_LUZ)
-            .count();
-        let con_normales = geo
-            .meshes
-            .iter()
-            .filter(|m| m.flags & rm64_assets::mesh_flags::NORMALS != 0)
-            .count();
-        let iluminables = geo
-            .meshes
-            .iter()
-            .filter(|m| {
-                m.flags & rm64_assets::mesh_flags::NORMALS != 0 && m.light != MeshHeader::SIN_LUZ
-            })
-            .count();
-
-        println!(
-            "  [M11] Luces: {} definiciones distintas; {} mallas cargan una ({} sin resolver).",
-            luces.len(),
-            con_luz,
-            luces_sin_resolver
-        );
-        println!(
-            "  [M11]   de las {} mallas con normales, {} ya se pueden iluminar de verdad.",
-            con_normales, iluminables
-        );
-    }
-
-    println!(
-        "  [M11] Compiladas {} mallas: {} vertices, {} triangulos, de {} ficheros de modelo.",
-        geo.meshes.len(),
-        geo.vertices.len(),
-        geo.indices.len() / 3,
-        geo.ficheros
-    );
-
-    // Los modelos: qué display lists dibuja cada uno y dónde.
+    // Los modelos: qué display lists dibuja cada uno, con sus rotaciones esqueléticas y luces RSP.
     let modelos = recoge_modelos(decomp_path, &geo);
     let (resueltas, huerfanas) = cuenta_resolucion(&modelos, &geo.por_nombre);
 
     println!(
-        "  [M11] Resueltos {} modelos con {} piezas; {resueltas} apuntan a una malla y {huerfanas} no.",
+        "  [M11] Resueltos {} modelos/poses con {} piezas; {resueltas} apuntan a una malla y {huerfanas} no.",
         modelos.len(),
         modelos.iter().map(|m| m.piezas.len()).sum::<usize>(),
     );
@@ -167,8 +119,35 @@ fn main() {
     }
 
     // El terreno de cada área, que es la mayor parte de lo que se ve.
-    let areas_crudas = recoge_areas(decomp_path);
-    let (tabla, piezas, tabla_areas) = tabla_de_modelos(&modelos, &areas_crudas, &geo.por_nombre);
+    let areas_crudas = recoge_areas(decomp_path, &geo.luces_finales);
+    let (tabla, piezas, tabla_areas) = tabla_de_modelos(&modelos, &areas_crudas, &mut geo);
+
+    // Resolvemos albedos y luces por vértice DESPUÉS de especializar las mallas con luz heredada
+    // (p. ej. antebrazos rojos y espinillas/torso azules de Mario).
+    let paleta = MaterialPalette::from_decomp(decomp_path);
+    let (luces, luces_sin_resolver) = geo.resuelve_materiales(&paleta);
+    {
+        let con_luz = geo
+            .vertices
+            .iter()
+            .filter(|v| v.light != Vertex::SIN_LUZ)
+            .count();
+        println!(
+            "  [M11] Materiales: {} luces moduladas en tabla; {} de {} vértices con iluminación direccional ({} mallas sin símbolo).",
+            luces.len(),
+            con_luz,
+            geo.vertices.len(),
+            luces_sin_resolver
+        );
+    }
+
+    println!(
+        "  [M11] Compiladas {} mallas: {} vertices, {} triangulos, de {} ficheros de modelo.",
+        geo.meshes.len(),
+        geo.vertices.len(),
+        geo.indices.len() / 3,
+        geo.ficheros
+    );
     println!(
         "  [M11] Terreno: {} areas con geometria.",
         tabla_areas.len()
@@ -229,50 +208,49 @@ fn salida() -> PathBuf {
 #[derive(Default)]
 struct Geometria {
     vertices: Vec<rm64_assets::Vertex>,
+    meta_vertices: Vec<mesh_compiler::MetaVertice>,
     indices: Vec<u16>,
     meshes: Vec<MeshHeader>,
+    origen_de_malla: Vec<(Option<String>, u8)>,
     ficheros: usize,
     /// Las texturas que las mallas piden, por simbolo: `(bits, ancho, alto)`.
-    ///
-    /// **Solo los metadatos.** Los pixeles no estan en el arbol de la referencia: los
-    /// `#include "*.rgba16.inc.c"` apuntan a ficheros que genera `extract_assets.py` a partir de
-    /// una ROM base, y aqui no hay ni ROM ni ficheros. Se recogen igual porque el vinculo
-    /// —que malla usa que textura, de que tamano y formato— si esta en el codigo, y es
-    /// exactamente la mitad del trabajo que no depende del dato que falta.
     texturas: std::collections::BTreeMap<String, (u32, u16, u16)>,
     /// Cuantas mallas quedaron vinculadas a una textura.
     con_textura: usize,
     /// Las definiciones de luz vistas, por simbolo.
-    ///
-    /// A diferencia de las texturas, **el dato esta entero**: un `Lights1` son nueve numeros en
-    /// el propio codigo C. Se recogen al leer cada fichero y se resuelven a indice al final,
-    /// porque una malla puede cargar una luz definida mas arriba en su mismo fichero.
     luces: std::collections::BTreeMap<String, rm64_assets::LightDef>,
     /// Que luz pidio cada malla, por su indice en `meshes`.
     luz_de_malla: Vec<Option<String>>,
+    /// Último `Lights1` que cada display list deja cargado en el RSP al terminar.
+    luces_finales: std::collections::HashMap<String, Option<String>>,
     /// De nombre de display list a índice de malla.
-    ///
-    /// Es la costura entre los dos compiladores: el de mallas produce geometría con el nombre
-    /// de la display list raíz, y el de geo layouts pide geometría por ese mismo nombre.
     por_nombre: std::collections::HashMap<String, u16>,
+    /// Caché de mallas clonadas con una luz RSP heredada `(mesh_base, simbolo_luz) -> mesh_id`.
+    especializadas: std::collections::HashMap<(u16, String), u16>,
 }
 
 impl Geometria {
     /// Añade una malla ya compilada, rebasando sus índices al slice global.
-    ///
-    /// Los índices se guardan **relativos a la malla**, no absolutos: así el rasterizador
-    /// indexa el slice que le dan sin sumar nada dentro del bucle.
-    fn anade(&mut self, m: &mesh_compiler::CompiledMesh) {
+    fn anade(
+        &mut self,
+        m: &mesh_compiler::CompiledMesh,
+        carpeta_nivel: Option<&str>,
+        area_hint: u8,
+    ) {
         let Ok(id) = u16::try_from(self.meshes.len()) else {
             return;
         };
 
         self.luz_de_malla
             .push(m.luz.as_ref().map(|l| l.simbolo.clone()));
+        self.origen_de_malla
+            .push((carpeta_nivel.map(str::to_string), area_hint));
+        self.luces_finales
+            .entry(m.name.clone())
+            .or_insert_with(|| m.luz_final.clone());
 
         self.meshes.push(MeshHeader {
             mesh_id: id,
-            // Se resuelve al final, cuando estan todas las definiciones. Ver `resuelve_luces`.
             light: MeshHeader::SIN_LUZ,
             _pad: 0,
             flags: if m.normals {
@@ -281,6 +259,10 @@ impl Geometria {
                 0
             } | if m.textura.is_some() {
                 rm64_assets::mesh_flags::TEXTURED
+            } else {
+                0
+            } | if m.two_sided {
+                rm64_assets::mesh_flags::TWO_SIDED
             } else {
                 0
             },
@@ -303,10 +285,84 @@ impl Geometria {
         }
 
         self.vertices.extend_from_slice(&m.vertices);
+        self.meta_vertices.extend_from_slice(&m.meta_vertices);
         self.indices.extend_from_slice(&m.indices);
-        // Si dos ficheros definieran una display list con el mismo nombre, gana la primera. No
-        // pasa: los nombres llevan el segmento y la dirección de origen.
         self.por_nombre.entry(m.name.clone()).or_insert(id);
+    }
+
+    /// Si la malla `base` contiene vértices con normales sin luz propia y la pieza trae
+    /// `luz_heredada` del hermano anterior del `GeoLayout`, especializa una copia con esa luz.
+    fn especializa_con_luz(&mut self, base: u16, luz_heredada: Option<&str>) -> u16 {
+        let Some(sim_luz) = luz_heredada else {
+            return base;
+        };
+        let Some(&cab) = self.meshes.get(base as usize) else {
+            return base;
+        };
+        let vs = cab.vertex_start as usize;
+        let ve = vs + cab.vertex_count as usize;
+        let es_normal_unitaria = |v: &Vertex| -> bool {
+            let (nx, ny, nz) = (
+                i32::from(v.color[0] as i8),
+                i32::from(v.color[1] as i8),
+                i32::from(v.color[2] as i8),
+            );
+            let n2 = nx * nx + ny * ny + nz * nz;
+            (11_000..=20_500).contains(&n2)
+        };
+        let necesita = self.meta_vertices[vs..ve]
+            .iter()
+            .zip(&self.vertices[vs..ve])
+            .any(|(mv, v)| {
+                mv.luz.is_none()
+                    && !mv.luz_apagada_explicita
+                    && (mv.iluminado || es_normal_unitaria(v))
+            });
+        if !necesita {
+            return base;
+        }
+
+        let clave = (base, sim_luz.to_string());
+        if let Some(&existente) = self.especializadas.get(&clave) {
+            return existente;
+        }
+        let Ok(nuevo_id) = u16::try_from(self.meshes.len()) else {
+            return base;
+        };
+
+        let nuevos_verts = self.vertices[vs..ve].to_vec();
+        let mut nuevas_metas = self.meta_vertices[vs..ve].to_vec();
+        for (mv, v) in nuevas_metas.iter_mut().zip(&nuevos_verts) {
+            if mv.luz.is_none()
+                && !mv.luz_apagada_explicita
+                && (mv.iluminado || es_normal_unitaria(v))
+            {
+                mv.iluminado = true;
+                mv.luz = Some(sim_luz.to_string());
+            }
+        }
+        let is = cab.index_start as usize;
+        let ie = is + cab.index_count as usize;
+        let nuevos_indices = self.indices[is..ie].to_vec();
+        let origen = self.origen_de_malla[base as usize].clone();
+
+        self.luz_de_malla.push(Some(sim_luz.to_string()));
+        self.origen_de_malla.push(origen);
+        self.meshes.push(MeshHeader {
+            mesh_id: nuevo_id,
+            light: MeshHeader::SIN_LUZ,
+            _pad: 0,
+            flags: cab.flags | rm64_assets::mesh_flags::NORMALS,
+            vertex_start: self.vertices.len() as u32,
+            vertex_count: nuevos_verts.len() as u32,
+            index_start: self.indices.len() as u32,
+            index_count: nuevos_indices.len() as u32,
+        });
+        self.vertices.extend_from_slice(&nuevos_verts);
+        self.meta_vertices.extend_from_slice(&nuevas_metas);
+        self.indices.extend_from_slice(&nuevos_indices);
+        self.especializadas.insert(clave, nuevo_id);
+        nuevo_id
     }
 }
 
@@ -317,7 +373,14 @@ impl Geometria {
 /// Era el filtro obvio y dejaba fuera 76 display lists que los geo layouts sí dibujan: los
 /// submodelos de actor viven en `1.inc.c`, `2.inc.c`…, los cuadros en `painting.inc.c` y algún
 /// nivel las mete en `leveldata.c`. El nombre del fichero no es la regla; tener un `Gfx[]` sí.
-fn recoge_mallas(dir: &Path, raices_geo: &std::collections::HashSet<String>, geo: &mut Geometria) {
+fn recoge_mallas(
+    dir: &Path,
+    carpeta_nivel: Option<&str>,
+    area_actual: u8,
+    en_niveles: bool,
+    raices_geo: &std::collections::HashSet<String>,
+    geo: &mut Geometria,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -325,7 +388,25 @@ fn recoge_mallas(dir: &Path, raices_geo: &std::collections::HashSet<String>, geo
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            recoge_mallas(&path, raices_geo, geo);
+            let nombre_sub = path.file_name().and_then(|n| n.to_str());
+            let sub_nivel = if en_niveles && carpeta_nivel.is_none() {
+                nombre_sub
+            } else {
+                carpeta_nivel
+            };
+            let sub_area = if path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("areas")
+            {
+                nombre_sub
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(area_actual)
+            } else {
+                area_actual
+            };
+            recoge_mallas(&path, sub_nivel, sub_area, en_niveles, raices_geo, geo);
             continue;
         }
 
@@ -342,7 +423,6 @@ fn recoge_mallas(dir: &Path, raices_geo: &std::collections::HashSet<String>, geo
 
         geo.ficheros += 1;
 
-        // Las luces del fichero, antes que sus mallas: son datos y no comandos, viven arriba.
         for (nombre, d) in MeshCompiler::luces_de(&contenido) {
             geo.luces.insert(
                 nombre,
@@ -358,12 +438,12 @@ fn recoge_mallas(dir: &Path, raices_geo: &std::collections::HashSet<String>, geo
         }
 
         for m in MeshCompiler::parse_content_con_raices(&contenido, raices_geo) {
-            geo.anade(&m);
+            geo.anade(&m, carpeta_nivel, area_actual);
         }
     }
 }
 
-/// Junta las display lists que los geo layouts dibujan directamente.
+/// Junta las display lists que los geo layouts o scripts de nivel dibujan directamente.
 fn recoge_raices_geo(dir: &Path, fuera: &mut std::collections::HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -381,18 +461,33 @@ fn recoge_raices_geo(dir: &Path, fuera: &mut std::collections::HashSet<String>) 
         let Ok(contenido) = std::fs::read_to_string(&path) else {
             continue;
         };
+
+        if contenido.contains("LOAD_MODEL_FROM_DL(") {
+            for (_, dl, _) in GeoCompiler::parse_direct_dl_loads(&contenido) {
+                if !dl.is_empty() && dl != "NULL" && dl != "0" {
+                    fuera.insert(dl);
+                }
+            }
+        }
+
         if !contenido.contains("GeoLayout ") {
             continue;
         }
 
-        // Se recogen de las propias líneas: no hace falta aplanar el árbol para saber qué
-        // display lists menciona.
         for l in contenido.lines() {
-            let l = l.trim();
+            let limpia = sin_comentarios(l);
+            let l = limpia.trim();
             for nodo in [
                 "GEO_DISPLAY_LIST",
                 "GEO_ANIMATED_PART",
                 "GEO_TRANSLATE_NODE_WITH_DL",
+                "GEO_TRANSLATE_WITH_DL",
+                "GEO_TRANSLATE_ROTATE_WITH_DL",
+                "GEO_ROTATION_NODE_WITH_DL",
+                "GEO_ROTATE_WITH_DL",
+                "GEO_ROTATE_Y_WITH_DL",
+                "GEO_BILLBOARD_WITH_PARAMS_AND_DL",
+                "GEO_SCALE_WITH_DL",
             ] {
                 let Some(args) = l
                     .strip_prefix(nodo)
@@ -402,6 +497,7 @@ fn recoge_raices_geo(dir: &Path, fuera: &mut std::collections::HashSet<String>) 
                     continue;
                 };
                 if let Some(dl) = args.split(',').next_back() {
+                    let dl = sin_comentarios(dl);
                     let dl = dl.trim();
                     if !dl.is_empty() && dl != "NULL" && dl != "0" {
                         fuera.insert(dl.to_string());
@@ -446,32 +542,61 @@ fn scan_directory_recursive(dir: &Path, total_spawns: &mut usize, total_scripts:
     }
 }
 
-/// Recorre la referencia montando los modelos: `MODEL_*` → piezas colocadas.
+/// Recorre la referencia montando los modelos (`MODEL_*` → piezas colocadas y animadas) y el banco
+/// de poses esqueléticas de Mario (`MARIO_POSE_LEVEL`).
 fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
-    let _ = geo;
-
-    // Los identificadores numéricos.
     let ids = std::fs::read_to_string(decomp.join("include/model_ids.h"))
         .map(|s| GeoCompiler::parse_model_ids(&s))
         .unwrap_or_default();
 
-    // Todos los geo layouts del juego, de cualquier fichero que los declare.
     let mut layouts = std::collections::HashMap::new();
-    recoge_layouts(&decomp.join("levels"), &mut layouts);
-    recoge_layouts(&decomp.join("actors"), &mut layouts);
+    let mut actor_de_layout = std::collections::HashMap::new();
+    recoge_layouts(
+        &decomp.join("levels"),
+        None,
+        &mut layouts,
+        &mut actor_de_layout,
+    );
+    recoge_layouts_actores(&decomp.join("actors"), &mut layouts, &mut actor_de_layout);
 
-    // Y las asociaciones modelo → layout de los scripts de nivel.
+    let anims_actores = anim_compiler::load_actor_default_animations(&decomp.join("actors"));
+    let anim_mario_idle = anim_compiler::load_mario_animation(decomp, 0xC3);
+
     let mut cargas = Vec::new();
-    recoge_cargas(&decomp.join("levels"), MODEL_LEVEL_GLOBAL, &mut cargas);
+    let mut cargas_dl = Vec::new();
+    recoge_cargas(
+        &decomp.join("levels"),
+        MODEL_LEVEL_GLOBAL,
+        &mut cargas,
+        &mut cargas_dl,
+    );
 
     let mut fuera = Vec::new();
     for (modelo, layout, nivel) in cargas {
-        let piezas = GeoCompiler::aplana(&layout, &layouts);
+        let Some(&id) = ids.get(&modelo) else {
+            continue;
+        };
+        if id == 0 {
+            continue;
+        }
+        let cursor = if layout == "mario_geo" {
+            anim_mario_idle
+                .as_ref()
+                .map(|a| AnimCursor::new(a, 0, true))
+        } else {
+            actor_de_layout
+                .get(&layout)
+                .and_then(|actor| anims_actores.get(actor))
+                .map(|a| AnimCursor::new(a, 0, false))
+        };
+
+        let piezas =
+            GeoCompiler::aplana_con_contexto(&layout, &layouts, cursor, Some(&geo.luces_finales));
         if piezas.is_empty() {
             continue;
         }
         fuera.push(Modelo {
-            id: ids.get(&modelo).copied().unwrap_or(0),
+            id,
             nombre: modelo,
             geo: layout,
             piezas,
@@ -479,11 +604,131 @@ fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
         });
     }
 
+    for (modelo, dl, capa, nivel) in cargas_dl {
+        let Some(&id) = ids.get(&modelo) else {
+            continue;
+        };
+        if id == 0 {
+            continue;
+        }
+        fuera.push(Modelo {
+            id,
+            nombre: modelo,
+            geo: dl.clone(),
+            piezas: vec![geo_compiler::Pieza {
+                display_list: dl,
+                capa,
+                offset: [0, 0, 0],
+                escala: 1.0,
+                rot_q14: ModelPart::IDENTIDAD_ROT_Q14,
+                billboard: false,
+                luz_heredada: None,
+                rama: None,
+            }],
+            nivel,
+        });
+    }
+
+    // Banco de 24 poses esqueléticas reales de Mario (`MARIO_POSE_LEVEL = 0xFE`).
+    genera_poses_mario(decomp, &layouts, &geo.luces_finales, &mut fuera);
+
     fuera
 }
 
+/// Evalúa `mario_geo` sobre las animaciones C clave de Mario y las guarda bajo `MARIO_POSE_LEVEL`.
+fn genera_poses_mario(
+    decomp: &Path,
+    layouts: &std::collections::HashMap<String, String>,
+    luces_finales: &std::collections::HashMap<String, Option<String>>,
+    fuera: &mut Vec<Modelo>,
+) {
+    if !layouts.contains_key("mario_geo") {
+        return;
+    }
+
+    let mut anade_pose = |pose_slot: u8, anim_id: u16, num: u16, den: u16| {
+        let Some(anim) = anim_compiler::load_mario_animation(decomp, anim_id) else {
+            return;
+        };
+        let total = anim.frame_count();
+        let frame = if den == 0 {
+            0
+        } else {
+            ((u32::from(total) * u32::from(num)) / u32::from(den)).min(u32::from(total - 1)) as u16
+        };
+        let cursor = AnimCursor::new(&anim, frame, true);
+        let piezas = GeoCompiler::aplana_con_contexto(
+            "mario_geo",
+            layouts,
+            Some(cursor),
+            Some(luces_finales),
+        );
+        if !piezas.is_empty() {
+            fuera.push(Modelo {
+                id: u16::from(pose_slot),
+                nombre: format!("MARIO_POSE_{pose_slot}"),
+                geo: "mario_geo".to_string(),
+                piezas,
+                nivel: MARIO_POSE_LEVEL,
+            });
+        }
+    };
+
+    anade_pose(mario_poses::IDLE, 0xC3, 0, 1);
+    for k in 0..mario_poses::WALK_PHASES {
+        anade_pose(
+            mario_poses::WALK_BASE + k,
+            0x48,
+            u16::from(k),
+            u16::from(mario_poses::WALK_PHASES),
+        );
+    }
+    for k in 0..mario_poses::RUN_PHASES {
+        anade_pose(
+            mario_poses::RUN_BASE + k,
+            0x72,
+            u16::from(k),
+            u16::from(mario_poses::RUN_PHASES),
+        );
+    }
+    anade_pose(mario_poses::SINGLE_JUMP, 0x4D, 1, 2);
+    anade_pose(mario_poses::DOUBLE_JUMP, 0x4C, 1, 2);
+    anade_pose(mario_poses::FORWARD_SPIN, 0x6F, 1, 4);
+    anade_pose(mario_poses::GENERAL_FALL, 0x56, 0, 1);
+    anade_pose(mario_poses::CROUCH, 0x98, 0, 1);
+    anade_pose(mario_poses::DIVE, 0x88, 1, 2);
+    anade_pose(mario_poses::SLIDE, 0x91, 0, 1);
+    anade_pose(mario_poses::SKID, 0x0F, 0, 1);
+    anade_pose(mario_poses::BACKWARD_KB, 0x7B, 1, 3);
+    anade_pose(mario_poses::WATER_IDLE, 0xB2, 0, 1);
+    anade_pose(mario_poses::CELEBRATE, 0x37, 1, 2);
+}
+
+/// Junta los `GeoLayout[]` de `actors/<carpeta>/...`, asociando cada layout a su carpeta de actor.
+fn recoge_layouts_actores(
+    actors_dir: &Path,
+    layouts: &mut std::collections::HashMap<String, String>,
+    actor_de_layout: &mut std::collections::HashMap<String, String>,
+) {
+    let Ok(entries) = std::fs::read_dir(actors_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let nombre = p.file_name().and_then(|n| n.to_str());
+            recoge_layouts(&p, nombre, layouts, actor_de_layout);
+        }
+    }
+}
+
 /// Junta los `GeoLayout[]` de todos los ficheros de un árbol.
-fn recoge_layouts(dir: &Path, fuera: &mut std::collections::HashMap<String, String>) {
+fn recoge_layouts(
+    dir: &Path,
+    actor: Option<&str>,
+    fuera: &mut std::collections::HashMap<String, String>,
+    actor_de_layout: &mut std::collections::HashMap<String, String>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -491,7 +736,7 @@ fn recoge_layouts(dir: &Path, fuera: &mut std::collections::HashMap<String, Stri
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            recoge_layouts(&path, fuera);
+            recoge_layouts(&path, actor, fuera, actor_de_layout);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("c") {
@@ -503,22 +748,22 @@ fn recoge_layouts(dir: &Path, fuera: &mut std::collections::HashMap<String, Stri
         if !contenido.contains("GeoLayout ") {
             continue;
         }
-        fuera.extend(GeoCompiler::parse_layouts(&contenido));
+        for (nombre_geo, cuerpo) in GeoCompiler::parse_layouts(&contenido) {
+            if let Some(a) = actor {
+                actor_de_layout.insert(nombre_geo.clone(), a.to_string());
+            }
+            fuera.insert(nombre_geo, cuerpo);
+        }
     }
 }
 
-/// Junta los `LOAD_MODEL_FROM_GEO`, anotando de qué nivel es cada uno.
-///
-/// # Por qué hace falta el nivel
-///
-/// Los `MODEL_*` **se reutilizan**: `0x17` es el árbol de cuatro niveles distintos. Sin el
-/// nivel, la tabla se quedaría con el último que se leyera y tres mundos dibujarían el árbol
-/// equivocado — sin error, solo con el árbol de otro sitio.
-///
-/// El nivel sale del nombre de la carpeta bajo `levels/`. Lo que está suelto ahí —
-/// `levels/scripts.c` tiene 145 cargas— es común a todo el juego y va como
-/// [`MODEL_LEVEL_GLOBAL`].
-fn recoge_cargas(dir: &Path, nivel: u8, fuera: &mut Vec<(String, String, u8)>) {
+/// Junta los `LOAD_MODEL_FROM_GEO` y `LOAD_MODEL_FROM_DL`, anotando de qué nivel es cada uno.
+fn recoge_cargas(
+    dir: &Path,
+    nivel: u8,
+    fuera: &mut Vec<(String, String, u8)>,
+    fuera_dl: &mut Vec<(String, String, String, u8)>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -526,16 +771,23 @@ fn recoge_cargas(dir: &Path, nivel: u8, fuera: &mut Vec<(String, String, u8)>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            // Solo el primer nivel de carpetas nombra un nivel; más abajo (areas/1/…) se
-            // hereda el de arriba.
             let hijo = if nivel == MODEL_LEVEL_GLOBAL {
-                path.file_name()
+                let Some(id_nivel) = path
+                    .file_name()
                     .and_then(|n| n.to_str())
-                    .map_or(MODEL_LEVEL_GLOBAL, nivel_por_carpeta)
+                    .map(nivel_por_carpeta)
+                    .filter(|&id| id != MODEL_LEVEL_GLOBAL)
+                else {
+                    // Subdirectorios fuera de `LevelId` (`menu`, `intro`, `ending`) reescriben
+                    // `MODEL_LEVEL_GEOMETRY_03..0C` con botones 3D del selector de partida y no
+                    // son cargas globales de `levels/scripts.c`.
+                    continue;
+                };
+                id_nivel
             } else {
                 nivel
             };
-            recoge_cargas(&path, hijo, fuera);
+            recoge_cargas(&path, hijo, fuera, fuera_dl);
             continue;
         }
         let Ok(contenido) = std::fs::read_to_string(&path) else {
@@ -546,6 +798,13 @@ fn recoge_cargas(dir: &Path, nivel: u8, fuera: &mut Vec<(String, String, u8)>) {
                 GeoCompiler::parse_model_loads(&contenido)
                     .into_iter()
                     .map(|(m, g)| (m, g, nivel)),
+            );
+        }
+        if contenido.contains("LOAD_MODEL_FROM_DL(") {
+            fuera_dl.extend(
+                GeoCompiler::parse_direct_dl_loads(&contenido)
+                    .into_iter()
+                    .map(|(m, dl, capa)| (m, dl, capa, nivel)),
             );
         }
     }
@@ -574,7 +833,7 @@ fn nivel_por_carpeta(carpeta: &str) -> u8 {
 fn tabla_de_modelos(
     modelos: &[Modelo],
     areas: &[(u8, u8, Vec<geo_compiler::Pieza>)],
-    por_nombre: &std::collections::HashMap<String, u16>,
+    geo: &mut Geometria,
 ) -> (Vec<ModelHeader>, Vec<ModelPart>, Vec<AreaHeader>) {
     let mut tabla = Vec::new();
     let mut piezas = Vec::new();
@@ -584,10 +843,10 @@ fn tabla_de_modelos(
         let inicio = piezas.len();
 
         for p in &m.piezas {
-            let Some(&mesh) = por_nombre.get(&p.display_list) else {
+            let Some(&mesh_base) = geo.por_nombre.get(&p.display_list) else {
                 continue;
             };
-
+            let mesh = geo.especializa_con_luz(mesh_base, p.luz_heredada.as_deref());
             piezas.push(pieza_a_blob(p, mesh));
         }
 
@@ -610,15 +869,14 @@ fn tabla_de_modelos(
         });
     }
 
-    // Y el terreno, que comparte el array de piezas: una pieza de área y una de modelo son la
-    // misma cosa —una malla con su sitio— y separarlas duplicaría el código que las lee.
     for (nivel, area, lista) in areas {
         let inicio = piezas.len();
 
         for p in lista {
-            let Some(&mesh) = por_nombre.get(&p.display_list) else {
+            let Some(&mesh_base) = geo.por_nombre.get(&p.display_list) else {
                 continue;
             };
+            let mesh = geo.especializa_con_luz(mesh_base, p.luz_heredada.as_deref());
             piezas.push(pieza_a_blob(p, mesh));
         }
 
@@ -641,40 +899,184 @@ fn tabla_de_modelos(
         });
     }
 
-    // La búsqueda en la placa es binaria, así que el orden no es cosmético: sin él, `model()`
-    // devolvería `None` para modelos que sí están.
     tabla.sort_by_key(|m| (m.level, m.model));
+    tabla.dedup_by_key(|m| (m.level, m.model));
     tabla_areas.sort_by_key(|a| (a.level, a.area));
+    tabla_areas.dedup_by_key(|a| (a.level, a.area));
     (tabla, piezas, tabla_areas)
 }
 
 impl Geometria {
-    /// Convierte los simbolos de luz en indices, y devuelve la tabla.
-    ///
-    /// # Se resuelve al final y no al vuelo
-    ///
-    /// Una display list puede cargar una luz definida en otro fichero —los niveles comparten sus
-    /// `Lights1` entre varias mallas—, asi que al compilar una malla la definicion puede no
-    /// haberse leido todavia. Resolver al final es lo que evita perder esas.
-    ///
-    /// Una malla que pida una luz que no aparece en ninguna parte se queda en
-    /// [`MeshHeader::SIN_LUZ`] y **se cuenta**: es geometria que se vera plana sin que nadie lo
-    /// haya decidido.
-    fn resuelve_luces(&mut self) -> (Vec<rm64_assets::LightDef>, usize) {
-        let tabla: Vec<rm64_assets::LightDef> = self.luces.values().copied().collect();
-        let indice: std::collections::BTreeMap<&String, u16> = self
-            .luces
-            .keys()
-            .enumerate()
-            .filter_map(|(i, k)| u16::try_from(i).ok().map(|i| (k, i)))
-            .collect();
+    /// Resuelve para cada vértice del juego su iluminación direccional modulada por albedo
+    /// (`Vertex::light`) o su color RGBA horneado modulado por albedo (`Vertex::SIN_LUZ`).
+    fn resuelve_materiales(&mut self, paleta: &MaterialPalette) -> (Vec<LightDef>, usize) {
+        const LUZ_SOL_POR_DEFECTO: LightDef = LightDef {
+            ambient: [0x66, 0x66, 0x66],
+            _pad0: 0,
+            diffuse: [0xFF, 0xFF, 0xFF],
+            _pad1: 0,
+            dir: [0x28, 0x28, 0x28],
+            _pad2: 0,
+        };
+
+        let clave_luz = |l: &LightDef| -> [u8; 9] {
+            [
+                l.ambient[0],
+                l.ambient[1],
+                l.ambient[2],
+                l.diffuse[0],
+                l.diffuse[1],
+                l.diffuse[2],
+                l.dir[0] as u8,
+                l.dir[1] as u8,
+                l.dir[2] as u8,
+            ]
+        };
+
+        let mut tabla: Vec<LightDef> = Vec::new();
+        let mut internadas: std::collections::BTreeMap<[u8; 9], u16> =
+            std::collections::BTreeMap::new();
+        let mut indice_simbolo: std::collections::HashMap<String, u16> =
+            std::collections::HashMap::new();
+
+        let interna = |def: LightDef,
+                       tabla: &mut Vec<LightDef>,
+                       internadas: &mut std::collections::BTreeMap<[u8; 9], u16>|
+         -> u16 {
+            let k = clave_luz(&def);
+            if let Some(&id) = internadas.get(&k) {
+                return id;
+            }
+            let Ok(id) = u16::try_from(tabla.len()) else {
+                return Vertex::SIN_LUZ;
+            };
+            if id == Vertex::SIN_LUZ {
+                return Vertex::SIN_LUZ;
+            }
+            tabla.push(def);
+            internadas.insert(k, id);
+            id
+        };
+
+        for (sim, &def) in &self.luces {
+            let id = interna(def, &mut tabla, &mut internadas);
+            indice_simbolo.insert(sim.clone(), id);
+        }
 
         let mut sin_resolver = 0;
         for (m, simbolo) in self.meshes.iter_mut().zip(&self.luz_de_malla) {
-            let Some(sim) = simbolo else { continue };
-            match indice.get(sim) {
-                Some(&i) => m.light = i,
-                None => sin_resolver += 1,
+            if let Some(sim) = simbolo {
+                match indice_simbolo.get(sim) {
+                    Some(&i) => m.light = i,
+                    None => sin_resolver += 1,
+                }
+            }
+        }
+
+        // 0. En SM64 `init_rcp` arranca con `G_LIGHTING` ENCENDIDO: muchas sub-display-lists de
+        //    nivel (`bob/areas/1/2..6`, etc.) heredan `G_LIGHTING` y la luz solar del área sin
+        //    repetir `gsSPLight`. Si la malla NO apagó `G_LIGHTING` explícitamente y al menos el
+        //    75 % de sus vértices son normales unitarias (`|n| ≈ 127`), la marcamos iluminada.
+        for cab in &mut self.meshes {
+            let vs = cab.vertex_start as usize;
+            let ve = vs + cab.vertex_count as usize;
+            if vs >= ve {
+                continue;
+            }
+            let alguna_apagada = self.meta_vertices[vs..ve]
+                .iter()
+                .any(|mv| mv.luz_apagada_explicita || mv.iluminado);
+            if alguna_apagada {
+                continue;
+            }
+            let unitarias = self.vertices[vs..ve]
+                .iter()
+                .filter(|v| {
+                    let (nx, ny, nz) = (
+                        i32::from(v.color[0] as i8),
+                        i32::from(v.color[1] as i8),
+                        i32::from(v.color[2] as i8),
+                    );
+                    let n2 = nx * nx + ny * ny + nz * nz;
+                    (11_500..=20_500).contains(&n2)
+                })
+                .count();
+            if unitarias * 4 >= (ve - vs) * 3 {
+                cab.flags |= rm64_assets::mesh_flags::NORMALS;
+                for mv in &mut self.meta_vertices[vs..ve] {
+                    mv.iluminado = true;
+                }
+            }
+        }
+
+        // 1. Calculamos el albedo por vértice a partir de su triángulo 3D y textura activa.
+        let mut albedos: Vec<Option<[u8; 3]>> = vec![None; self.vertices.len()];
+        for (idx_malla, cab) in self.meshes.iter().enumerate() {
+            let (ref carpeta_opt, area_hint) = self.origen_de_malla[idx_malla];
+            let carpeta = carpeta_opt.as_deref();
+            let vs = cab.vertex_start as usize;
+            let is = cab.index_start as usize;
+            let ie = is + cab.index_count as usize;
+
+            for tri in self.indices[is..ie].as_chunks::<3>().0 {
+                let (i0, i1, i2) = (
+                    vs + tri[0] as usize,
+                    vs + tri[1] as usize,
+                    vs + tri[2] as usize,
+                );
+                let coords = [
+                    self.vertices[i0].pos,
+                    self.vertices[i1].pos,
+                    self.vertices[i2].pos,
+                ];
+                for vi in [i0, i1, i2] {
+                    if albedos[vi].is_none() {
+                        if let Some(tex) = self.meta_vertices[vi].textura.as_ref() {
+                            albedos[vi] =
+                                Some(paleta.albedo_triangulo(tex, carpeta, area_hint, coords));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Modulamos cada vértice: si está iluminado, generamos/reutilizamos su `LightDef`
+        //    multiplicado por el albedo; si no, modulamos su RGBA horneado directamente.
+        for (vi, v) in self.vertices.iter_mut().enumerate() {
+            let albedo = albedos[vi].unwrap_or([255, 255, 255]);
+            let meta = &self.meta_vertices[vi];
+
+            if meta.iluminado {
+                let base = meta
+                    .luz
+                    .as_ref()
+                    .and_then(|s| self.luces.get(s))
+                    .copied()
+                    .unwrap_or(LUZ_SOL_POR_DEFECTO);
+                let modulada = LightDef {
+                    ambient: modula_rgb(base.ambient, albedo),
+                    _pad0: 0,
+                    diffuse: modula_rgb(base.diffuse, albedo),
+                    _pad1: 0,
+                    dir: base.dir,
+                    _pad2: 0,
+                };
+                v.light = interna(modulada, &mut tabla, &mut internadas);
+            } else {
+                let es_sombra_ia = meta
+                    .textura
+                    .as_ref()
+                    .is_some_and(|t| t.formato == "IA" && v.color[3] < 0xF8);
+                if es_sombra_ia {
+                    // Las sombras proyectadas (`LAYER_TRANSPARENT_DECAL` con textura `G_IM_FMT_IA`
+                    // y alfa < 255) llevan color de vértice blanco `{0xff, 0xff, 0xff, 0xb4}`
+                    // porque la silueta oscura estaba en el canal intensidad de la textura.
+                    v.color = [0x14, 0x1A, 0x14, (v.color[3] / 2).max(72)];
+                } else {
+                    let rgb = modula_rgb([v.color[0], v.color[1], v.color[2]], albedo);
+                    v.color = [rgb[0], rgb[1], rgb[2], v.color[3]];
+                }
+                v.light = Vertex::SIN_LUZ;
             }
         }
 
@@ -686,40 +1088,41 @@ impl Geometria {
 fn pieza_a_blob(p: &geo_compiler::Pieza, mesh: u16) -> ModelPart {
     ModelPart {
         mesh,
-        // Q8.8: 256 es 1.0. Se acota a lo que cabe; la escala mayor de la referencia es ocho,
-        // así que el tope no se toca.
         scale_q8: (p.escala * 256.0).clamp(0.0, 65535.0) as u16,
         layer: capa_a_numero(&p.capa),
         branch: p
             .rama
             .as_ref()
             .map_or(ModelPart::SIN_RAMA, |(_, n)| *n as u8),
+        part_flags: if p.billboard {
+            ModelPart::PART_BILLBOARD
+        } else {
+            0
+        },
         offset: p.offset,
+        rot_q14: p.rot_q14,
     }
 }
 
 /// El terreno de cada área: `(nivel, área, piezas)`.
-///
-/// # De dónde sale
-///
-/// El script de un nivel declara sus áreas con `AREA(índice, geo)`, y ese geo layout es la raíz
-/// de todo lo que se dibuja en ella: el terreno, el cielo y los nodos de cámara. El compilador
-/// de geo layouts ya sabe aplanarlo — no hace falta nada nuevo, solo saber por dónde empezar.
-fn recoge_areas(decomp: &Path) -> Vec<(u8, u8, Vec<geo_compiler::Pieza>)> {
+fn recoge_areas(
+    decomp: &Path,
+    luces_finales: &std::collections::HashMap<String, Option<String>>,
+) -> Vec<(u8, u8, Vec<geo_compiler::Pieza>)> {
     let mut layouts = std::collections::HashMap::new();
-    recoge_layouts(&decomp.join("levels"), &mut layouts);
-    recoge_layouts(&decomp.join("actors"), &mut layouts);
+    let mut ignorado = std::collections::HashMap::new();
+    recoge_layouts(&decomp.join("levels"), None, &mut layouts, &mut ignorado);
+    recoge_layouts(&decomp.join("actors"), None, &mut layouts, &mut ignorado);
 
     let mut declaradas = Vec::new();
     recoge_declaraciones_de_area(&decomp.join("levels"), MODEL_LEVEL_GLOBAL, &mut declaradas);
 
     let mut fuera = Vec::new();
     for (nivel, area, raiz) in declaradas {
-        // Un área sin nivel conocido no se puede indexar: el terreno no tiene versión global.
         if nivel == MODEL_LEVEL_GLOBAL {
             continue;
         }
-        let piezas = GeoCompiler::aplana(&raiz, &layouts);
+        let piezas = GeoCompiler::aplana_con_contexto(&raiz, &layouts, None, Some(luces_finales));
         if !piezas.is_empty() {
             fuera.push((nivel, area, piezas));
         }
@@ -776,19 +1179,38 @@ fn recoge_declaraciones_de_area(dir: &Path, nivel: u8, fuera: &mut Vec<(u8, u8, 
     }
 }
 
-/// Quita los comentarios de bloque de un trozo de argumentos.
+/// Quita comentarios de bloque (`/* ... */`) y de fin de línea (`// ...`).
+///
+/// Es indispensable antes de extraer argumentos de macros `GEO_*`: `actors/mario/geo.inc.c` añade
+/// comentarios `// ... (blue)` / `(red)` / `(white)` / `(brown)` al final de nueve huesos de
+/// Mario, y buscar `)` sin limpiar `//` capturaba el paréntesis del comentario y descartaba nueve
+/// piezas del cuerpo además de desincronizar el cursor de animación.
 pub(crate) fn sin_comentarios(s: &str) -> String {
-    let mut fuera = String::with_capacity(s.len());
+    let mut sin_bloque = String::with_capacity(s.len());
     let mut resto = s;
 
     while let Some(i) = resto.find("/*") {
-        fuera.push_str(&resto[..i]);
+        sin_bloque.push_str(&resto[..i]);
         match resto[i..].find("*/") {
             Some(j) => resto = &resto[i + j + 2..],
-            None => return fuera,
+            None => {
+                resto = "";
+                break;
+            }
         }
     }
-    fuera.push_str(resto);
+    sin_bloque.push_str(resto);
+
+    let mut fuera = String::with_capacity(sin_bloque.len());
+    for (idx, linea) in sin_bloque.lines().enumerate() {
+        if idx > 0 {
+            fuera.push('\n');
+        }
+        match linea.find("//") {
+            Some(c) => fuera.push_str(&linea[..c]),
+            None => fuera.push_str(linea),
+        }
+    }
     fuera
 }
 

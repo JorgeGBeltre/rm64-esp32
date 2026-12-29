@@ -28,6 +28,19 @@ use std::collections::{HashMap, HashSet};
 
 use rm64_assets::Vertex;
 
+/// Material e iluminación activos en el RSP/RDP en el instante de emitir un vértice.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MetaVertice {
+    /// Si `G_LIGHTING` estaba encendido (o había una luz `Lights1` activa) al emitir el vértice.
+    pub iluminado: bool,
+    /// Si la display list apagó explícitamente `G_LIGHTING` (`gsSPClearGeometryMode(G_LIGHTING)`).
+    pub luz_apagada_explicita: bool,
+    /// Símbolo C del `Lights1` activo en ese punto, si había alguno cargado.
+    pub luz: Option<String>,
+    /// Textura activa si `gsSPTexture` estaba habilitado (`G_ON`) al emitir el vértice.
+    pub textura: Option<TexturaActiva>,
+}
+
 /// Una malla ya resuelta: vértices propios e índices que los referencian.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledMesh {
@@ -35,6 +48,8 @@ pub struct CompiledMesh {
     pub name: String,
     /// Vértices sin repetir.
     pub vertices: Vec<Vertex>,
+    /// Estado de material por vértice (paralelo 1:1 a [`CompiledMesh::vertices`]).
+    pub meta_vertices: Vec<MetaVertice>,
     /// Índices, de tres en tres.
     pub indices: Vec<u16>,
     /// Si los cuatro bytes de color de sus vértices son en realidad una normal.
@@ -42,6 +57,8 @@ pub struct CompiledMesh {
     /// Sale del bit `G_LIGHTING` del modo de geometría vigente cuando se emitieron los
     /// triángulos, no de los vértices. Ver `rm64_assets::mesh_flags::NORMALS`.
     pub normals: bool,
+    /// Si algún triángulo de la malla se emitió con `G_CULL_BACK` apagado (doble cara).
+    pub two_sided: bool,
     /// Con qué textura se dibuja, si la lista puso alguna.
     ///
     /// **Solo los metadatos.** Los píxeles no están: ver la nota del módulo.
@@ -51,6 +68,11 @@ pub struct CompiledMesh {
     /// A diferencia de la textura, **el dato sí está entero**: un `Lights1` son nueve números en
     /// el propio código C, no una imagen que haya que sacar de una ROM.
     pub luz: Option<LuzActiva>,
+    /// Último `Lights1` que quedó cargado en el RSP al terminar esta display list.
+    ///
+    /// Permite propagar luces heredadas entre hermanos de un `GeoLayout` (p. ej. `mario_butt` ->
+    /// `mario_torso`, `mario_left_arm` -> `mario_left_forearm_shared_dl`).
+    pub luz_final: Option<String>,
 }
 
 impl CompiledMesh {
@@ -126,7 +148,7 @@ pub struct LuzActiva {
 /// de agua—, porque su tamano esta en el destino del salto.
 ///
 /// Asi que se lleva en el estado que atraviesa llamadas y saltos, igual que `iluminando`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TexturaActiva {
     /// El simbolo C de la textura, que es su identidad.
     pub simbolo: String,
@@ -153,6 +175,12 @@ struct Estado {
     cache: [Option<Vertex>; CACHE],
     /// Si `G_LIGHTING` está encendido, y por tanto los cuatro bytes del vértice son una normal.
     iluminando: bool,
+    /// Si una orden explícita apagó `G_LIGHTING` en este recorrido.
+    luz_apagada_explicita: bool,
+    /// Si `G_CULL_BACK` está activo (encendido por defecto en `init_rcp` de SM64).
+    cull_back: bool,
+    /// Si el muestreo de textura del RSP está habilitado (`gsSPTexture(..., G_ON)`).
+    textura_habilitada: bool,
     /// La textura puesta, si hay alguna. Ver [`TexturaActiva`].
     textura: Option<TexturaActiva>,
     /// La luz cargada, si hay alguna. Ver [`LuzActiva`].
@@ -166,10 +194,22 @@ impl Default for Estado {
             // Apagada: es el caso mayoritario de la geometría de nivel, que va pintada con
             // color de vértice.
             iluminando: false,
+            luz_apagada_explicita: false,
+            cull_back: true,
+            textura_habilitada: false,
             textura: None,
             luz: None,
         }
     }
+}
+
+/// Clave de deduplicación de un vértice emitido: geometría cruda más estado de material vigente.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClaveVertice {
+    bytes: [u8; 16],
+    iluminado: bool,
+    luz: Option<String>,
+    textura: Option<String>,
 }
 
 /// Compilador de display lists a mallas.
@@ -232,7 +272,7 @@ impl MeshCompiler {
                         pos: [n[0] as i16, n[1] as i16, n[2] as i16],
                         uv: [n[4] as i16, n[5] as i16],
                         color: [n[6] as u8, n[7] as u8, n[8] as u8, n[9] as u8],
-                        _pad: [0, 0],
+                        light: Vertex::SIN_LUZ,
                     });
                 }
             }
@@ -291,7 +331,7 @@ impl MeshCompiler {
                 name: nombre.clone(),
                 ..CompiledMesh::default()
             };
-            let mut vistos: HashMap<[u8; 16], u16> = HashMap::new();
+            let mut vistos: HashMap<ClaveVertice, u16> = HashMap::new();
 
             Self::recorre(
                 nombre,
@@ -302,6 +342,7 @@ impl MeshCompiler {
                 &mut vistos,
                 0,
             );
+            malla.luz_final = estado.luz.map(|l| l.simbolo);
 
             if !malla.indices.is_empty() {
                 fuera.push(malla);
@@ -360,7 +401,7 @@ impl MeshCompiler {
         arrays: &HashMap<String, Vec<Vertex>>,
         estado: &mut Estado,
         malla: &mut CompiledMesh,
-        vistos: &mut HashMap<[u8; 16], u16>,
+        vistos: &mut HashMap<ClaveVertice, u16>,
         hondura: usize,
     ) {
         let Some(cuerpo) = listas.get(nombre).copied() else {
@@ -378,13 +419,13 @@ impl MeshCompiler {
             } else if let Some(args) = Self::llamada(l, "gsSP2Triangles") {
                 let n = Self::enteros(&args);
                 if n.len() >= 8 {
-                    Self::emite(&estado.cache, malla, vistos, n[0], n[1], n[2]);
-                    Self::emite(&estado.cache, malla, vistos, n[4], n[5], n[6]);
+                    Self::emite(estado, malla, vistos, n[0], n[1], n[2]);
+                    Self::emite(estado, malla, vistos, n[4], n[5], n[6]);
                 }
             } else if let Some(args) = Self::llamada(l, "gsSP1Triangle") {
                 let n = Self::enteros(&args);
                 if n.len() >= 3 {
-                    Self::emite(&estado.cache, malla, vistos, n[0], n[1], n[2]);
+                    Self::emite(estado, malla, vistos, n[0], n[1], n[2]);
                 }
             } else if let Some(args) = Self::llamada(l, "gsSPBranchList") {
                 // Salto sin retorno: lo que venga detrás en esta lista es inalcanzable.
@@ -404,17 +445,8 @@ impl MeshCompiler {
             }
             // Todo lo demás cambia estado de render, no geometría. Se ignora a propósito.
 
-            // Se marca en cuanto hay algo emitido con la luz encendida. Una malla que mezcle
-            // tramos iluminados y sin iluminar queda marcada, que es el lado seguro: sale gris
-            // en vez de con basura.
-            if !malla.indices.is_empty() && estado.iluminando {
-                malla.normals = true;
-            }
-
-            // La textura se anota con el mismo criterio que las normales: la que estuviera puesta
-            // cuando se emitio geometria. Se queda la **primera**, porque una malla que cambie de
-            // textura a media lista solo puede quedarse con una hasta que el blob soporte
-            // sub-rangos, y la primera es la del grueso de sus triangulos.
+            // La textura se anota con el mismo criterio: la que estuviera puesta cuando se emitió
+            // geometría.
             if !malla.indices.is_empty() && malla.textura.is_none() {
                 malla.textura = estado.textura.clone();
             }
@@ -422,23 +454,6 @@ impl MeshCompiler {
             // La luz, con el mismo criterio: la que estuviera cargada al emitir geometría.
             if !malla.indices.is_empty() && malla.luz.is_none() {
                 malla.luz = estado.luz.clone();
-            }
-
-            // **Cargar una luz es la prueba de que la malla se ilumina.**
-            //
-            // Mirar solo `G_LIGHTING` deja fuera casi todo: de los 416 ficheros que cargan una
-            // luz, **385 no mencionan `G_LIGHTING` en ninguna parte**. Se enciende una vez, fuera
-            // del modelo, y ya no se vuelve a declarar — así que el bit nunca se ve pasar y la
-            // malla queda marcada como si sus cuatro bytes fueran un color.
-            //
-            // Nadie gasta dos comandos de DMA en cargar una luz que no va a usar. Y el dato lo
-            // confirma: en los ficheros que cargan luz, el **91,6%** de los vértices tienen
-            // `|cn| ≈ 127`, o sea normales unitarias; en los que no la cargan, el 36,7%.
-            //
-            // Sin esto, esas mallas se dibujan usando una normal como si fuera RGB: sale un color
-            // plausible y equivocado, que es la peor clase de error porque no parece uno.
-            if malla.luz.is_some() {
-                malla.normals = true;
             }
         }
     }
@@ -541,9 +556,18 @@ impl MeshCompiler {
     ///
     /// De los 2.229 vínculos del juego, 2.118 son RGBA de 16 bits, 110 IA de 16 y uno IA de 8.
     fn aplica_textura(l: &str, estado: &mut Estado) {
+        if let Some(args) = Self::llamada(l, "gsSPTexture") {
+            if let Some(ultimo) = args.split(',').next_back() {
+                let on = ultimo.trim();
+                estado.textura_habilitada = on != "G_OFF" && on != "0";
+            }
+            return;
+        }
+
         if let Some(args) = Self::llamada(l, "gsDPSetTextureImage") {
             let p: Vec<&str> = args.split(',').map(str::trim).collect();
             if p.len() >= 4 {
+                estado.textura_habilitada = true;
                 estado.textura = Some(TexturaActiva {
                     simbolo: p[3].trim_end_matches(')').trim().to_string(),
                     formato: p[0].trim_start_matches("G_IM_FMT_").to_string(),
@@ -615,18 +639,35 @@ impl MeshCompiler {
             if let Some((apaga, enciende)) = args.split_once(',') {
                 if apaga.contains("G_LIGHTING") {
                     estado.iluminando = false;
+                    estado.luz_apagada_explicita = true;
                 }
                 if enciende.contains("G_LIGHTING") {
                     estado.iluminando = true;
+                    estado.luz_apagada_explicita = false;
+                }
+                if apaga.contains("G_CULL_BACK") {
+                    estado.cull_back = false;
+                }
+                if enciende.contains("G_CULL_BACK") {
+                    estado.cull_back = true;
                 }
             }
-        } else if Self::llamada(l, "gsSPSetGeometryMode").is_some_and(|a| a.contains("G_LIGHTING"))
-        {
-            estado.iluminando = true;
-        } else if Self::llamada(l, "gsSPClearGeometryMode")
-            .is_some_and(|a| a.contains("G_LIGHTING"))
-        {
-            estado.iluminando = false;
+        } else if let Some(args) = Self::llamada(l, "gsSPSetGeometryMode") {
+            if args.contains("G_LIGHTING") {
+                estado.iluminando = true;
+                estado.luz_apagada_explicita = false;
+            }
+            if args.contains("G_CULL_BACK") {
+                estado.cull_back = true;
+            }
+        } else if let Some(args) = Self::llamada(l, "gsSPClearGeometryMode") {
+            if args.contains("G_LIGHTING") {
+                estado.iluminando = false;
+                estado.luz_apagada_explicita = true;
+            }
+            if args.contains("G_CULL_BACK") {
+                estado.cull_back = false;
+            }
         }
     }
 
@@ -661,16 +702,23 @@ impl MeshCompiler {
         }
     }
 
-    /// Mete un triángulo en la malla, reutilizando vértices ya emitidos.
+    /// Mete un triángulo en la malla, reutilizando vértices ya emitidos con el mismo material.
     fn emite(
-        cache: &[Option<Vertex>; CACHE],
+        estado: &Estado,
         malla: &mut CompiledMesh,
-        vistos: &mut HashMap<[u8; 16], u16>,
+        vistos: &mut HashMap<ClaveVertice, u16>,
         a: i64,
         b: i64,
         c: i64,
     ) {
         let mut idx = [0_u16; 3];
+        let iluminado = estado.iluminando || estado.luz.is_some();
+        let luz_sim = estado.luz.as_ref().map(|l| l.simbolo.clone());
+        let tex_activa = if estado.textura_habilitada {
+            estado.textura.clone()
+        } else {
+            None
+        };
 
         for (k, &i) in [a, b, c].iter().enumerate() {
             let Ok(i) = usize::try_from(i) else {
@@ -678,19 +726,36 @@ impl MeshCompiler {
             };
             // Un índice fuera de la caché, o un hueco sin cargar, significa que la display list
             // no se entendió. Se descarta el triángulo entero: media cara es peor que ninguna.
-            let Some(Some(v)) = cache.get(i) else {
+            let Some(Some(v)) = estado.cache.get(i) else {
                 return;
             };
 
-            let clave = Self::clave(v);
+            let clave = ClaveVertice {
+                bytes: Self::clave(v),
+                iluminado,
+                luz: luz_sim.clone(),
+                textura: tex_activa.as_ref().map(|t| t.simbolo.clone()),
+            };
             let n = vistos.len();
             let entrada = *vistos.entry(clave).or_insert_with(|| {
                 malla.vertices.push(*v);
+                malla.meta_vertices.push(MetaVertice {
+                    iluminado,
+                    luz_apagada_explicita: estado.luz_apagada_explicita,
+                    luz: luz_sim.clone(),
+                    textura: tex_activa.clone(),
+                });
                 u16::try_from(n).unwrap_or(u16::MAX)
             });
             idx[k] = entrada;
         }
 
+        if !estado.cull_back {
+            malla.two_sided = true;
+        }
+        if iluminado {
+            malla.normals = true;
+        }
         malla.indices.extend_from_slice(&idx);
     }
 

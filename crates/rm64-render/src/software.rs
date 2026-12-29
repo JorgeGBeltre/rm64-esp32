@@ -30,9 +30,53 @@ use rm64_math::{Mat4, Vec3f, Viewport};
 #[derive(Clone, Copy)]
 struct Ajustes {
     clear_color: u16,
+    sky_bottom: u16,
     early_z: bool,
     hay_uv: bool,
     hay_translucido: bool,
+}
+
+/// Vértice intermedio en espacio homogéneo de recorte `(cx, cy, cz, cw)`.
+///
+/// Vive exclusivamente en la pila durante `draw_mesh_recortada` (máximo 4 vértices tras recortar
+/// un triángulo contra el plano cercano `cz + cw >= 0.0`), añadiendo cero bytes a `SoftwareRenderer`.
+#[derive(Clone, Copy)]
+struct ClipVert {
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    cw: f32,
+    uv: [i16; 2],
+}
+
+impl ClipVert {
+    /// Distancia con signo al plano cercano del frustum (`ndc.z >= -1.0` <=> `cz + cw >= 0.0`).
+    #[inline]
+    fn dist_near(self) -> f32 {
+        self.cz + self.cw
+    }
+
+    /// Interpolación lineal en espacio homogéneo sobre la intersección `dist_near == 0`.
+    #[inline]
+    fn interpola(a: Self, b: Self, da: f32, db: f32) -> Self {
+        let denom = da - db;
+        let t = if denom.abs() > 1e-9 {
+            (da / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let lerp_uv = |ua: i16, ub: i16| -> i16 {
+            let f = f32::from(ua) + (f32::from(ub) - f32::from(ua)) * t;
+            f.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+        };
+        Self {
+            cx: a.cx + (b.cx - a.cx) * t,
+            cy: a.cy + (b.cy - a.cy) * t,
+            cz: a.cz + (b.cz - a.cz) * t,
+            cw: a.cw + (b.cw - a.cw) * t,
+            uv: [lerp_uv(a.uv[0], b.uv[0]), lerp_uv(a.uv[1], b.uv[1])],
+        }
+    }
 }
 
 /// Rasteriza un tile en el búfer que se le dé.
@@ -40,12 +84,14 @@ struct Ajustes {
 /// Libre y no método: quien la llama presta el búfer y los arrays **por separado**, que es lo que
 /// permite que salgan del mismo `self` sin que el comprobador se queje. Ver
 /// [`SoftwareRenderer::render_tile_contado`].
+#[allow(clippy::too_many_arguments)]
 fn rasteriza_tile<const CORTE: u8>(
     tile: &mut TileBuffer,
     tile_idx: usize,
     binning: &TileBinning,
     triangles: &[ScreenTriangle],
     uvs: &[crate::binning::TriUv],
+    atlas: Option<rm64_assets::TextureAtlas<'_>>,
     hud: Option<&rm64_assets::Hud2DList>,
     ajustes: Ajustes,
 ) -> raster::RasterStats {
@@ -54,7 +100,7 @@ fn rasteriza_tile<const CORTE: u8>(
     let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
 
     let n = binning.tile_len(tile_idx);
-    tile.clear_color(ajustes.clear_color);
+    tile.clear_sky_gradient(ty, ajustes.clear_color, ajustes.sky_bottom);
 
     if n > 0 {
         tile.clear_depth();
@@ -94,7 +140,12 @@ fn rasteriza_tile<const CORTE: u8>(
             // exactamente el coste que se quitó de `ScreenTriangle`.
             let uv = ajustes.hay_uv.then(|| &uvs[idx as usize]);
             cuentas.add(raster::rasterize_atlas::<CORTE>(
-                tile, &tri, tx, ty, None, uv,
+                tile,
+                &tri,
+                tx,
+                ty,
+                atlas.as_ref(),
+                uv,
             ));
         }
     }
@@ -134,8 +185,10 @@ pub struct SoftwareRenderer {
     hay_uv: bool,
     /// Cantidad de triángulos del frame actual.
     triangle_count: usize,
-    /// Color de fondo del frame.
+    /// Color de fondo superior (o único) del frame.
     clear_color: u16,
+    /// Color de horizonte inferior del cielo (igual a `clear_color` cuando no hay degradado).
+    sky_bottom: u16,
     /// A qué trozo de pantalla se proyecta.
     viewport: Viewport,
     /// La cadena vista × proyección del frame.
@@ -327,6 +380,7 @@ impl SoftwareRenderer {
             hay_uv: false,
             triangle_count: 0,
             clear_color: 0x0000,
+            sky_bottom: 0x0000,
             // El viewport de rasterizado son 240×160, no los 320×240 de la consola: se
             // rasteriza pequeño y se escala 2× entero al panel (ADR-007, ADR-016).
             viewport: Viewport::centrado(
@@ -358,9 +412,17 @@ impl SoftwareRenderer {
         self.enable_early_z = enable;
     }
 
-    /// Establece el color de fondo para limpiar los tiles.
+    /// Establece un color de fondo uniforme para limpiar los tiles (desactivando degradado).
     pub fn set_clear_color(&mut self, color: u16) {
         self.clear_color = color;
+        self.sky_bottom = color;
+    }
+
+    /// Establece un degradado vertical de cielo entre `top_rgb565` (cenit) y `bottom_rgb565`
+    /// (horizonte) al limpiar cada tile.
+    pub fn set_sky_gradient(&mut self, top_rgb565: u16, bottom_rgb565: u16) {
+        self.clear_color = top_rgb565;
+        self.sky_bottom = bottom_rgb565;
     }
 
     /// Dónde se proyecta.
@@ -485,8 +547,11 @@ impl SoftwareRenderer {
             };
 
             if self.enable_backface_culling {
+                // `Viewport::to_screen` invierte el eje Y hacia abajo, por lo que una cara frontal
+                // antihoraria (CCW en 3D) proyecta a sentido horario en pantalla (`area < 0.0`) y
+                // las caras traseras o degeneradas dan `area >= 0.0`.
                 let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-                if area <= 0.0 {
+                if area >= 0.0 {
                     self.stats.culled_backface += 1;
                     continue;
                 }
@@ -506,22 +571,132 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Dibuja una malla tomando el color de sus vértices.
+    /// Transforma, recorta en 3D homogéneo contra el plano cercano (`cz + cw >= 0.0`), proyecta y
+    /// clasifica una malla.
     ///
-    /// # El color es provisional, y conviene que se note
-    ///
-    /// El rasterizador pinta un color plano por triángulo, así que aquí se toma el del primer
-    /// vértice. La referencia lo resuelve con el combinador de texturas del RDP; hasta que RM64
-    /// texture, esto sirve para ver la geometría, no para juzgar el aspecto.
-    ///
-    /// # Y una malla iluminada NO tiene color que tomar
-    ///
-    /// Con `normales`, esos cuatro bytes son una normal y no un color. Se pinta un gris neutro
-    /// **a propósito**: fabricar un sombreado a partir de la normal se vería como progreso y
-    /// escondería lo que de verdad falta, que son las luces de la escena —las que la referencia
-    /// pasa con `gSPLight`— y que todavía nadie extrae.
+    /// A diferencia de [`SoftwareRenderer::draw_mesh_capa`] (conservada intacta para los bancos
+    /// sintéticos `Escena::muro` cuyo checksum histórico depende del descarte sin subdivisión),
+    /// esta ruta parte con Sutherland-Hodgman en pila (`[ClipVert; 4]`, cero montón y cero SRAM
+    /// extra) los polígonos grandes del suelo y paredes de SM64 que cruzan el plano cercano de la
+    /// cámara en 1 o 2 triángulos visibles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_mesh_recortada(
+        &mut self,
+        mvp: &Mat4,
+        verts: &[Vertex],
+        indices: &[u16],
+        color: u16,
+        alpha: u8,
+        layer: rm64_assets::Layer,
+        doble_cara: bool,
+        usar_uv: bool,
+    ) {
+        for tri in indices.as_chunks::<3>().0 {
+            let (Some(a), Some(b), Some(c)) = (
+                verts.get(tri[0] as usize),
+                verts.get(tri[1] as usize),
+                verts.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+
+            let entrada = [
+                Self::a_clip(mvp, a, usar_uv),
+                Self::a_clip(mvp, b, usar_uv),
+                Self::a_clip(mvp, c, usar_uv),
+            ];
+            let dist = [
+                entrada[0].dist_near(),
+                entrada[1].dist_near(),
+                entrada[2].dist_near(),
+            ];
+
+            if dist[0] < 0.0 && dist[1] < 0.0 && dist[2] < 0.0 {
+                self.stats.clipped_near += 1;
+                continue;
+            }
+
+            let mut poli = [entrada[0]; 4];
+            let n_verts = if dist[0] >= 0.0 && dist[1] >= 0.0 && dist[2] >= 0.0 {
+                poli[0] = entrada[0];
+                poli[1] = entrada[1];
+                poli[2] = entrada[2];
+                3
+            } else {
+                let mut n = 0_usize;
+                for i in 0..3 {
+                    let prev = (i + 2) % 3;
+                    let (vp, dp) = (entrada[prev], dist[prev]);
+                    let (vc, dc) = (entrada[i], dist[i]);
+                    let prev_in = dp >= 0.0;
+                    let curr_in = dc >= 0.0;
+
+                    if prev_in != curr_in && n < 4 {
+                        poli[n] = ClipVert::interpola(vp, vc, dp, dc);
+                        n += 1;
+                    }
+                    if curr_in && n < 4 {
+                        poli[n] = vc;
+                        n += 1;
+                    }
+                }
+                if n < 3 {
+                    self.stats.clipped_near += 1;
+                    continue;
+                }
+                n
+            };
+
+            let Some(p0) = self.clip_a_pantalla(poli[0]) else {
+                self.stats.clipped_near += 1;
+                continue;
+            };
+
+            for k in 1..(n_verts - 1) {
+                let (Some(p1), Some(p2)) = (
+                    self.clip_a_pantalla(poli[k]),
+                    self.clip_a_pantalla(poli[k + 1]),
+                ) else {
+                    self.stats.clipped_near += 1;
+                    continue;
+                };
+
+                if self.enable_backface_culling && !doble_cara {
+                    let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+                    if area >= 0.0 {
+                        self.stats.culled_backface += 1;
+                        continue;
+                    }
+                }
+
+                let uv = if usar_uv {
+                    [poli[0].uv, poli[k].uv, poli[k + 1].uv]
+                } else {
+                    crate::binning::SIN_UV
+                };
+
+                self.push_triangle_con_uv(
+                    ScreenTriangle {
+                        v0: [p0.x, p0.y, p0.z],
+                        v1: [p1.x, p1.y, p1.z],
+                        v2: [p2.x, p2.y, p2.z],
+                        color,
+                        alpha,
+                        layer: layer as u8,
+                    },
+                    uv,
+                );
+            }
+        }
+    }
+
+    /// Dibuja una malla resolviendo iluminación direccional por vértice (`Vertex::light`) o color
+    /// RGBA pre-modulado.
+    #[allow(clippy::too_many_arguments)]
     fn draw_mesh_coloreada(
         &mut self,
+        archive: AssetArchive<'_>,
+        modelo: &Mat4,
         mvp: &Mat4,
         verts: &[Vertex],
         indices: &[u16],
@@ -529,40 +704,60 @@ impl SoftwareRenderer {
     ) {
         let Material {
             normales,
-            texturada,
-            luz,
+            doble_cara,
+            usar_uv,
+            luz_malla,
             layer,
         } = mat;
 
+        // Caché local de la última luz transformada al espacio del modelo para no repetir
+        // `direccion_en_modelo` en triángulos consecutivos que comparten el mismo `Lights1`.
+        let mut cache_luz: Option<(u16, rm64_assets::LightDef, [f32; 3])> = None;
+
         for tri in indices.as_chunks::<3>().0 {
-            let v0 = verts.get(tri[0] as usize);
-
-            let color = if let (true, Some((def, dir)), Some(v)) = (normales, luz, v0) {
-                // Iluminada de verdad. Ver `ilumina`.
-                ilumina(&def, dir, v.color)
-            } else if normales {
-                GRIS_SIN_LUCES
-            } else if texturada {
-                // **Sin la imagen, el color del vértice miente.** En una malla texturada esos
-                // cuatro bytes son el multiplicador del combinador, y en la mayoría es blanco
-                // neutro: pintarlo daría geometría blanca de aspecto acabado donde falta el dato
-                // más grande que le queda al proyecto. Ver `mesh_flags::TEXTURED`.
-                MALVA_SIN_TEXTURA
-            } else {
-                v0.map_or(0xFFFF, |v| rgb565(v.color))
+            let Some(v) = verts.get(tri[0] as usize) else {
+                continue;
             };
 
-            // El cuarto byte del color de vértice es la opacidad. Con normales no hay color que
-            // leer —esos cuatro bytes son la normal—, así que se dibuja opaco: inventar una
-            // transparencia a partir de una normal daría geometría que desaparece sin motivo.
-            let alpha = if normales {
-                255
+            let (color, alpha) = if v.light != Vertex::SIN_LUZ {
+                if let Some((def, dir)) =
+                    Self::resuelve_luz_vertice(archive, v.light, modelo, &mut cache_luz)
+                {
+                    (ilumina(&def, dir, v.color), 255)
+                } else {
+                    (GRIS_SIN_LUCES, 255)
+                }
+            } else if normales && archive.header().lights_count == 0 {
+                // Respaldo exclusivo para blobs sintéticos de prueba sin luces por vértice.
+                if let Some((def, dir)) = luz_malla {
+                    (ilumina(&def, dir, v.color), 255)
+                } else {
+                    (GRIS_SIN_LUCES, 255)
+                }
             } else {
-                v0.map_or(255, |v| v.color[3])
+                (rgb565(v.color), v.color[3])
             };
 
-            self.draw_mesh_capa(mvp, verts, tri, color, alpha, layer);
+            self.draw_mesh_recortada(mvp, verts, tri, color, alpha, layer, doble_cara, usar_uv);
         }
+    }
+
+    /// Busca y transforma `light_id` al espacio del modelo reutilizando el último resultado.
+    fn resuelve_luz_vertice(
+        archive: AssetArchive<'_>,
+        light_id: u16,
+        modelo: &Mat4,
+        cache: &mut Option<(u16, rm64_assets::LightDef, [f32; 3])>,
+    ) -> Option<(rm64_assets::LightDef, [f32; 3])> {
+        if let Some((id_prev, def, dir)) = *cache {
+            if id_prev == light_id {
+                return Some((def, dir));
+            }
+        }
+        let def = *archive.light(light_id)?;
+        let dir = direccion_en_modelo(def.dir, modelo);
+        *cache = Some((light_id, def, dir));
+        Some((def, dir))
     }
 
     /// En qué orden dibujar las órdenes del frame, de delante hacia atrás.
@@ -668,29 +863,44 @@ impl SoftwareRenderer {
             .mul(&self.projection)
     }
 
-    /// Un vértice del modelo a coordenadas de pantalla. `None` si queda detrás de la cámara.
-    fn a_pantalla(&self, mvp: &Mat4, v: &Vertex) -> Option<Vec3f> {
+    /// Transforma un vértice del modelo a coordenadas homogéneas de recorte `(cx, cy, cz, cw)`.
+    #[inline]
+    fn a_clip(mvp: &Mat4, v: &Vertex, usar_uv: bool) -> ClipVert {
         let (x, y, z) = (
             f32::from(v.pos[0]),
             f32::from(v.pos[1]),
             f32::from(v.pos[2]),
         );
         let m = &mvp.0;
+        ClipVert {
+            cx: x * m[0][0] + y * m[1][0] + z * m[2][0] + m[3][0],
+            cy: x * m[0][1] + y * m[1][1] + z * m[2][1] + m[3][1],
+            cz: x * m[0][2] + y * m[1][2] + z * m[2][2] + m[3][2],
+            cw: x * m[0][3] + y * m[1][3] + z * m[2][3] + m[3][3],
+            uv: if usar_uv { v.uv } else { [0, 0] },
+        }
+    }
 
-        let cx = x * m[0][0] + y * m[1][0] + z * m[2][0] + m[3][0];
-        let cy = x * m[0][1] + y * m[1][1] + z * m[2][1] + m[3][1];
-        let cz = x * m[0][2] + y * m[1][2] + z * m[2][2] + m[3][2];
-        let cw = x * m[0][3] + y * m[1][3] + z * m[2][3] + m[3][3];
-
-        if cw <= 0.0 {
+    /// Proyecta un vértice homogéneo ya recortado a coordenadas de pantalla.
+    #[inline]
+    fn clip_a_pantalla(&self, c: ClipVert) -> Option<Vec3f> {
+        if c.cw <= 1e-4 {
             return None;
         }
-
-        let inv_w = 1.0 / cw;
+        let inv_w = 1.0 / c.cw;
         Some(
             self.viewport
-                .to_screen(Vec3f::new(cx * inv_w, cy * inv_w, cz * inv_w)),
+                .to_screen(Vec3f::new(c.cx * inv_w, c.cy * inv_w, c.cz * inv_w)),
         )
+    }
+
+    /// Un vértice del modelo a coordenadas de pantalla. `None` si queda detrás de la cámara.
+    fn a_pantalla(&self, mvp: &Mat4, v: &Vertex) -> Option<Vec3f> {
+        let c = Self::a_clip(mvp, v, false);
+        if c.cw <= 0.0 {
+            return None;
+        }
+        self.clip_a_pantalla(c)
     }
 
     /// Mete un triángulo ya proyectado en la lista del frame y lo clasifica por tiles.
@@ -783,6 +993,7 @@ impl SoftwareRenderer {
         // Antes del préstamo mutable: `ajustes()` toma `&self` entero, así que dentro de la
         // llamada chocaría con el búfer.
         let ajustes = self.ajustes();
+        let atlas = self.atlas_activo();
         let hud = self.hay_hud.then_some(&self.hud_2d);
         let cuentas = rasteriza_tile::<CORTE>(
             &mut self.tile_buffer,
@@ -790,6 +1001,7 @@ impl SoftwareRenderer {
             &self.binning,
             &self.triangles,
             &self.uvs,
+            atlas,
             hud,
             ajustes,
         );
@@ -828,15 +1040,31 @@ impl SoftwareRenderer {
             &self.binning,
             &self.triangles,
             &self.uvs,
+            self.atlas_activo(),
             self.hay_hud.then_some(&self.hud_2d),
             self.ajustes(),
         )
+    }
+
+    /// Devuelve el atlas de texturas solo cuando el blob cargado contiene píxeles (`textures_size > 0`).
+    fn atlas_activo(&self) -> Option<rm64_assets::TextureAtlas<'static>> {
+        let archive = self.assets?;
+        if archive.header().textures_size == 0 {
+            return None;
+        }
+        let bytes = archive.textures()?;
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(rm64_assets::TextureAtlas::new(bytes))
+        }
     }
 
     /// Lo que el rasterizado necesita saber del frame y no está en los arrays.
     const fn ajustes(&self) -> Ajustes {
         Ajustes {
             clear_color: self.clear_color,
+            sky_bottom: self.sky_bottom,
             early_z: self.enable_early_z,
             hay_uv: self.hay_uv,
             hay_translucido: self.hay_translucido,
@@ -900,6 +1128,11 @@ impl Renderer for SoftwareRenderer {
             return;
         };
 
+        // Solo se propagan UV al rasterizador cuando el blob trae de verdad un atlas de texturas.
+        // Sin ROM (`textures_size == 0`), pasar las UV crudas activaba `sample_checkerboard`
+        // (damero rojo/verde) y forzaba la división en perspectiva por píxel (14× más lenta).
+        let tiene_atlas = self.atlas_activo().is_some();
+
         // Devuelve cuántas y las deja en `self.orden`: un slice prestado de `self` impediría
         // tocar `self.stats` dentro del bucle.
         let n = self.orden_de_dibujo(list);
@@ -919,14 +1152,19 @@ impl Renderer for SoftwareRenderer {
             let banderas = cabecera.map_or(0, |m| m.flags);
             let normales = banderas & mesh_flags::NORMALS != 0;
             let texturada = banderas & mesh_flags::TEXTURED != 0;
-
-            // La luz de la malla, con su dirección ya pasada al espacio del modelo.
-            let luz = cabecera
-                .and_then(|m| archive.light(m.light))
-                .map(|l| (*l, direccion_en_modelo(l.dir, &Mat4(cmd.transform))));
+            let es_billboard = cmd.flags & rm64_assets::draw_flags::BILLBOARD != 0;
+            let doble_cara = (banderas & mesh_flags::TWO_SIDED != 0)
+                || es_billboard
+                || cmd.layer == rm64_assets::Layer::Alpha;
 
             let modelo = Mat4(cmd.transform);
-            let mvp = if cmd.flags & rm64_assets::draw_flags::BILLBOARD == 0 {
+
+            // La luz de cabecera de malla sirve como respaldo cuando el vértice no fija `v.light`.
+            let luz_malla = cabecera
+                .and_then(|m| archive.light(m.light))
+                .map(|l| (*l, direccion_en_modelo(l.dir, &modelo)));
+
+            let mvp = if !es_billboard {
                 modelo.mul(&self.view_projection)
             } else {
                 self.mvp_billboard(&modelo)
@@ -935,13 +1173,16 @@ impl Renderer for SoftwareRenderer {
                 self.stats.textured_meshes += 1;
             }
             self.draw_mesh_coloreada(
+                archive,
+                &modelo,
                 &mvp,
                 verts,
                 indices,
                 Material {
                     normales,
-                    texturada,
-                    luz,
+                    doble_cara,
+                    usar_uv: tiene_atlas && texturada,
+                    luz_malla,
                     layer: cmd.layer,
                 },
             );
@@ -962,12 +1203,14 @@ impl Renderer for SoftwareRenderer {
 /// sola cosa —el material resuelto de la malla— y separarlos invitaba a pasarlos en otro orden.
 #[derive(Clone, Copy)]
 struct Material {
-    /// Los cuatro bytes del vértice son una normal, no un color.
+    /// Los cuatro bytes del vértice son una normal si `Vertex::light == SIN_LUZ`.
     normales: bool,
-    /// La malla lleva textura, y la textura no está.
-    texturada: bool,
-    /// La luz que la ilumina, con la dirección ya en espacio de modelo.
-    luz: Option<(rm64_assets::LightDef, [f32; 3])>,
+    /// La malla debe dibujarse por ambas caras (sin Backface Culling).
+    doble_cara: bool,
+    /// Si se deben propagar coordenadas UV hacia el muestreador de atlas.
+    usar_uv: bool,
+    /// Luz de cabecera de la malla como respaldo, con dirección en espacio de modelo.
+    luz_malla: Option<(rm64_assets::LightDef, [f32; 3])>,
     /// La capa de render.
     layer: rm64_assets::Layer,
 }
@@ -1043,21 +1286,11 @@ fn ilumina(def: &rm64_assets::LightDef, dir: [f32; 3], cn: [u8; 4]) -> u16 {
     ])
 }
 
-/// Lo que se pinta cuando una malla trae normales en vez de color.
+/// Lo que se pinta cuando una malla trae normales en vez de color y ninguna luz aplicable.
 ///
 /// Un gris medio, y deliberadamente plano: es la señal visible de que a esa geometría le
 /// faltan las luces.
 const GRIS_SIN_LUCES: u16 = rgb565([0x80, 0x80, 0x80, 0xFF]);
-
-/// Lo que se pinta cuando una malla lleva textura y la textura no está.
-///
-/// Un malva que no aparece en ninguna paleta del juego, y a propósito: **1.146 de las 1.494
-/// mallas del juego llevan imagen**, así que si esto se pareciera a un color plausible medio
-/// juego se vería «terminado» y no lo está.
-///
-/// Es la misma idea que [`GRIS_SIN_LUCES`] y por el mismo motivo: la ausencia de un dato se
-/// enseña, no se disimula.
-const MALVA_SIN_TEXTURA: u16 = rgb565([0xC0, 0x40, 0xC0, 0xFF]);
 
 /// Empaqueta un color de vértice a RGB565, que es el formato del panel.
 ///
@@ -1403,5 +1636,129 @@ mod tests {
             torcida[0].abs() < 0.01,
             "girado 90° no puede seguir en +X: {torcida:?}"
         );
+    }
+
+    /// **El descarte de caras traseras conserva las caras frontales CCW y descarta el reverso CW.**
+    ///
+    /// Este test caza la inversión de signo por la negación de Y en `Viewport::to_screen`:
+    /// en pantalla Y crece hacia abajo, así que una cara frontal antihoraria en 3D tiene área 2D
+    /// negativa (`area < 0.0`) y una trasera positiva (`area > 0.0`).
+    #[test]
+    fn el_descarte_de_caras_traseras_conserva_el_frente_y_tira_el_reverso() {
+        let (verts, indices_ccw) = cuadrado(400);
+        let indices_cw: [u16; 6] = [0, 2, 1, 0, 3, 2];
+
+        let mut r = SoftwareRenderer::new();
+        r.set_backface_culling(true);
+
+        // 1. Frente CCW mirando hacia la cámara en +Z: DEBE dibujarse entero.
+        r.begin_frame();
+        r.draw_mesh(&mvp(), &verts, &indices_ccw, 0x07E0);
+        r.end_frame();
+        let s_frente = r.stats();
+        assert_eq!(
+            s_frente.triangles, 2,
+            "la cara frontal CCW debe conservarse"
+        );
+        assert_eq!(s_frente.culled_backface, 0);
+        assert!(s_frente.pixels > 0);
+
+        // 2. Reverso CW de espaldas a la cámara en +Z: DEBE descartarse entero.
+        r.begin_frame();
+        r.draw_mesh(&mvp(), &verts, &indices_cw, 0xF800);
+        r.end_frame();
+        let s_reverso = r.stats();
+        assert_eq!(
+            s_reverso.triangles, 0,
+            "la cara trasera CW debe descartarse"
+        );
+        assert_eq!(s_reverso.culled_backface, 2);
+        assert_eq!(s_reverso.pixels, 0);
+
+        // 3. Y una malla marcada `doble_cara` (`G_CULL_BACK` apagado / cutout) se dibuja igual.
+        r.begin_frame();
+        r.draw_mesh_recortada(
+            &mvp(),
+            &verts,
+            &indices_cw,
+            0x001F,
+            255,
+            rm64_assets::Layer::Opaque,
+            true,
+            false,
+        );
+        r.end_frame();
+        assert_eq!(r.stats().triangles, 2);
+        assert!(r.stats().pixels > 0);
+    }
+
+    /// **Un polígono grande de suelo que cruza el plano cercano se recorta y dibuja en vez de desaparecer.**
+    ///
+    /// En SM64 los triángulos de suelo miden 2 000–4 000 unidades: siempre hay uno o dos vértices
+    /// detrás de la cámara (`z > cam_z`), y descartar el triángulo entero abría un abismo negro
+    /// bajo los pies de Mario.
+    #[test]
+    fn un_suelo_que_cruza_el_plano_cercano_se_recorta_y_se_ve() {
+        let v = |x: i16, y: i16, z: i16| Vertex {
+            pos: [x, y, z],
+            ..Vertex::default()
+        };
+        // Cámara en (0, 200, 0) mirando hacia -Z; el suelo va de z = +1500 (detrás de la cámara)
+        // hasta z = -2500 (delante de la cámara), con giro CCW visto desde +Y.
+        let suelo = [
+            v(-1000, 0, 1500),
+            v(1000, 0, 1500),
+            v(1000, 0, -2500),
+            v(-1000, 0, -2500),
+        ];
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+        let cam = Mat4::look_at(
+            Vec3f::new(0.0, 200.0, 0.0),
+            Vec3f::new(0.0, 100.0, -1000.0),
+            0,
+        );
+        let proy = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 12_800.0, 1.0);
+        let vp = cam.mul(&proy);
+
+        let mut r = SoftwareRenderer::new();
+        r.set_backface_culling(true);
+        r.begin_frame();
+        r.draw_mesh_recortada(
+            &vp,
+            &suelo,
+            &indices,
+            0x07E0,
+            255,
+            rm64_assets::Layer::Opaque,
+            false,
+            false,
+        );
+        r.end_frame();
+
+        let s = r.stats();
+        assert!(
+            s.triangles >= 2,
+            "los dos triángulos que cruzan el plano cercano deben recortarse, no perderse: {s:?}"
+        );
+        assert!(
+            s.pixels > 500,
+            "el suelo delante de la cámara debe cubrir pantalla: {}",
+            s.pixels
+        );
+    }
+
+    /// **El degradado vertical de cielo interpola suavemente del cenit al horizonte sin coste extra en fondo plano.**
+    #[test]
+    fn el_degradado_de_cielo_interpola_de_arriba_a_abajo() {
+        let mut r = SoftwareRenderer::new();
+        r.set_sky_gradient(0x001F, 0xFFFF); // Azul arriba, blanco abajo.
+        r.begin_frame();
+
+        let arriba = r.render_tile(0).color[0];
+        let abajo = r.render_tile(9).color[(TILE_HEIGHT - 1) * TILE_WIDTH];
+
+        assert_eq!(arriba, 0x001F);
+        assert_eq!(abajo, 0xFFFF);
     }
 }

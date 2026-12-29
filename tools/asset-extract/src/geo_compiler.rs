@@ -43,17 +43,28 @@
 
 use std::collections::HashMap;
 
-/// Una pieza de un modelo: una display list colocada en su sitio.
+use rm64_assets::ModelPart;
+use rm64_math::{Mat4, Vec3f, Vec3s};
+
+use crate::anim_compiler::AnimCursor;
+
+/// Una pieza de un modelo: una display list colocada y orientada en su sitio.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pieza {
     /// Nombre de la display list que la dibuja.
     pub display_list: String,
     /// Capa de render, como la nombra la referencia (`LAYER_OPAQUE`, `LAYER_ALPHA`…).
     pub capa: String,
-    /// Desplazamiento acumulado desde el origen del modelo, ya con la escala aplicada.
+    /// Desplazamiento acumulado desde el origen del modelo, ya con la escala y rotación aplicadas.
     pub offset: [i16; 3],
     /// Escala uniforme acumulada. `1.0` si ningún ancestro la toca.
     pub escala: f32,
+    /// Rotación ortonormal 3×3 acumulada de los huesos ancestros en punto fijo Q2.14.
+    pub rot_q14: [[i16; 3]; 3],
+    /// Si la pieza cuelga de un nodo `GEO_BILLBOARD*` y debe encarar siempre a la cámara.
+    pub billboard: bool,
+    /// `Lights1` dejado cargado en el RSP por una pieza hermana previa en el mismo `GeoLayout`.
+    pub luz_heredada: Option<String>,
     /// A qué rama de un `GEO_SWITCH_CASE` pertenece, si pertenece a alguna.
     ///
     /// El nombre del selector y el número de rama. Dos piezas del mismo selector con números
@@ -76,20 +87,30 @@ pub struct Modelo {
     pub nivel: u8,
 }
 
-/// Lo que un nodo hereda de su padre.
+/// Lo que un nodo hereda de su padre en la pila de matrices del grafo de escena.
 #[derive(Clone, Copy, Debug)]
 struct Marco {
-    offset: [i16; 3],
+    matriz: Mat4,
     escala: f32,
+    billboard: bool,
 }
 
 impl Default for Marco {
     fn default() -> Self {
         Self {
-            offset: [0, 0, 0],
+            matriz: Mat4::IDENTITY,
             escala: 1.0,
+            billboard: false,
         }
     }
+}
+
+/// Estado compartido durante el recorrido de un árbol `GeoLayout`.
+struct ContextoRecorrido<'a, 'b> {
+    layouts: &'b HashMap<String, String>,
+    luces_finales: Option<&'b HashMap<String, Option<String>>>,
+    cursor: Option<AnimCursor<'a>>,
+    luz_rsp: Option<String>,
 }
 
 /// Denominador de la escala en punto fijo 16.16: `0x10000` es 1.0.
@@ -119,14 +140,16 @@ const HONDURA: usize = 8;
 pub struct GeoCompiler;
 
 impl GeoCompiler {
-    /// Los `MODEL_*` con su valor, de `include/model_ids.h`.
+    /// Los `MODEL_*` con su valor, de `include/model_ids.h` (incluidos alias simbólicos como
+    /// `#define MODEL_CASTLE_GROUNDS_WARP_PIPE MODEL_LEVEL_GEOMETRY_16`).
     #[must_use]
     pub fn parse_model_ids(src: &str) -> HashMap<String, u16> {
         let mut fuera = HashMap::new();
+        let mut alias: Vec<(String, String)> = Vec::new();
 
         for linea in src.lines() {
-            let l = linea.trim();
-            let Some(resto) = l.strip_prefix("#define MODEL_") else {
+            let l = crate::sin_comentarios(linea.trim());
+            let Some(resto) = l.trim().strip_prefix("#define MODEL_") else {
                 continue;
             };
 
@@ -135,13 +158,31 @@ impl GeoCompiler {
                 continue;
             };
 
+            let clave = format!("MODEL_{nombre}");
             let v = valor
                 .strip_prefix("0x")
                 .and_then(|h| u16::from_str_radix(h, 16).ok())
                 .or_else(|| valor.parse::<u16>().ok());
 
             if let Some(v) = v {
-                fuera.insert(format!("MODEL_{nombre}"), v);
+                fuera.insert(clave, v);
+            } else if valor.starts_with("MODEL_") {
+                alias.push((clave, valor.to_string()));
+            }
+        }
+
+        for _ in 0..4 {
+            let mut progreso = false;
+            for (clave, destino) in &alias {
+                if !fuera.contains_key(clave) {
+                    if let Some(&v) = fuera.get(destino) {
+                        fuera.insert(clave.clone(), v);
+                        progreso = true;
+                    }
+                }
+            }
+            if !progreso {
+                break;
             }
         }
 
@@ -174,6 +215,31 @@ impl GeoCompiler {
         fuera
     }
 
+    /// Las asociaciones directas `LOAD_MODEL_FROM_DL(MODEL_*, dl, LAYER_*)` de un script de nivel.
+    #[must_use]
+    pub fn parse_direct_dl_loads(src: &str) -> Vec<(String, String, String)> {
+        let mut fuera = Vec::new();
+        for linea in src.lines() {
+            let l = crate::sin_comentarios(linea.trim());
+            let Some(args) = l
+                .trim()
+                .strip_prefix("LOAD_MODEL_FROM_DL(")
+                .and_then(|r| r.split(')').next())
+            else {
+                continue;
+            };
+            let mut it = args.split(',');
+            if let (Some(modelo), Some(dl), Some(capa)) = (it.next(), it.next(), it.next()) {
+                fuera.push((
+                    modelo.trim().to_string(),
+                    dl.trim().to_string(),
+                    capa.trim().to_string(),
+                ));
+            }
+        }
+        fuera
+    }
+
     /// Todos los `GeoLayout[]` de un fichero, con su cuerpo.
     #[must_use]
     pub fn parse_layouts(src: &str) -> HashMap<String, String> {
@@ -193,26 +259,37 @@ impl GeoCompiler {
         fuera
     }
 
-    /// Aplana un geo layout a la lista de piezas que dibuja.
+    /// Aplana un geo layout a la lista de piezas que dibuja (sin animación activa).
     #[must_use]
     pub fn aplana(raiz: &str, layouts: &HashMap<String, String>) -> Vec<Pieza> {
+        Self::aplana_con_contexto(raiz, layouts, None, None)
+    }
+
+    /// Aplana un geo layout evaluando opcionalmente una animación esquelética y el rastro de luces
+    /// `Lights1` heredadas en el RSP entre piezas consecutivas.
+    #[must_use]
+    pub fn aplana_con_contexto(
+        raiz: &str,
+        layouts: &HashMap<String, String>,
+        cursor: Option<AnimCursor<'_>>,
+        luces_finales: Option<&HashMap<String, Option<String>>>,
+    ) -> Vec<Pieza> {
         let mut piezas = Vec::new();
-        // La pila de transformadas. El fondo es el origen del modelo, sin escalar.
         let mut pila: Vec<Marco> = vec![Marco::default()];
-        Self::recorre(raiz, layouts, &mut pila, &mut piezas, &mut Vec::new(), 0);
+        let mut ctx = ContextoRecorrido {
+            layouts,
+            luces_finales,
+            cursor,
+            luz_rsp: None,
+        };
+        Self::recorre(raiz, &mut ctx, &mut pila, &mut piezas, &mut Vec::new(), 0);
         piezas
     }
 
-    /// Recorre un layout acumulando desplazamientos.
-    ///
-    /// # Cómo se anida
-    ///
-    /// Un nodo con transformada la aplica **a sí mismo y a sus hijos**, y los hijos son lo que
-    /// va entre el `GEO_OPEN_NODE` siguiente y su `GEO_CLOSE_NODE`. Así que la transformada de
-    /// un nodo queda «pendiente» hasta que se abre el bloque de sus hijos, y ahí se apila.
+    /// Recorre un layout acumulando matrices 4×4, rotaciones de huesos y banderas de billboard.
     fn recorre(
         nombre: &str,
-        layouts: &HashMap<String, String>,
+        ctx: &mut ContextoRecorrido<'_, '_>,
         pila: &mut Vec<Marco>,
         piezas: &mut Vec<Pieza>,
         ramas: &mut Vec<(String, u16)>,
@@ -222,213 +299,463 @@ impl GeoCompiler {
             return;
         }
 
-        let Some(cuerpo) = layouts.get(nombre) else {
+        let Some(cuerpo) = ctx.layouts.get(nombre) else {
             return;
         };
 
-        // Lo que heredarán los hijos del último nodo con transformada que se haya visto.
         let mut pendiente: Option<Marco> = None;
-        // Si el nodo que acaba de verse es un selector, sus hijos son ramas excluyentes.
         let mut selector: Option<String> = None;
-        // Cuántas ramas se llevan del selector abierto en cada nivel.
         let mut cuenta_ramas: Vec<u16> = Vec::new();
-        // El nivel de detalle que abre el `GEO_RENDER_RANGE` que acaba de verse, si hay uno.
+        // Guarda `(cursor_entrada, cursor_tras_rama_0)` en cada nivel de `GEO_OPEN_NODE` para que
+        // las ramas alternativas de un `GEO_SWITCH_CASE` evalúen el mismo hueso sin desincronizar
+        // los huesos posteriores del cuerpo (`rendering_graph_node.c:545`).
+        let mut cursores_switch: Vec<Option<(Option<AnimCursor<'_>>, Option<AnimCursor<'_>>)>> =
+            Vec::new();
         let mut rango_pendiente: Option<u16> = None;
-        // Cuántos `GEO_RENDER_RANGE` van vistos en este layout. Es el número de rama de cada uno.
         let mut rangos_vistos: u16 = 0;
+        let mut cursor_antes_de_rangos: Option<Option<AnimCursor<'_>>> = None;
 
         for linea in cuerpo.lines() {
-            let l = linea.trim();
+            let limpia = crate::sin_comentarios(linea);
+            let l = limpia.trim();
+            if l.is_empty() {
+                continue;
+            }
             let actual = *pila.last().unwrap_or(&Marco::default());
 
             if l.starts_with("GEO_OPEN_NODE") {
                 pila.push(pendiente.take().unwrap_or(actual));
                 if let Some(n) = rango_pendiente.take() {
-                    // Un nivel de detalle: la rama ya viene numerada y **no se avanza**, porque
-                    // todo lo que cuelga de este nodo pertenece al mismo rango de distancia.
+                    if let Some(base) = cursor_antes_de_rangos {
+                        if n > 0 {
+                            ctx.cursor = base;
+                        }
+                    }
                     ramas.push((RANGO.to_string(), n));
                     cuenta_ramas.push(RAMA_FIJA);
+                    cursores_switch.push(None);
                 } else if let Some(sel) = selector.take() {
                     ramas.push((sel, 0));
                     cuenta_ramas.push(0);
+                    cursores_switch.push(Some((ctx.cursor, None)));
                 } else {
                     cuenta_ramas.push(u16::MAX);
+                    cursores_switch.push(None);
                 }
             } else if l.starts_with("GEO_CLOSE_NODE") {
-                // El fondo no se saca: es el origen del modelo, y un layout con las llaves
-                // descuadradas dejaría la pila vacía y todo lo siguiente en el sitio equivocado.
                 if pila.len() > 1 {
                     pila.pop();
                 }
                 if cuenta_ramas.pop() != Some(u16::MAX) {
                     ramas.pop();
                 }
+                if let Some(Some((_, Some(tras_cero)))) = cursores_switch.pop() {
+                    ctx.cursor = Some(tras_cero);
+                }
                 pendiente = None;
             } else if let Some(args) = Self::args(l, "GEO_SWITCH_CASE") {
-                // (cuántas, función selectora). Sus hijos son las alternativas.
                 if let Some((_, funcion)) = args.split_once(',') {
                     selector = Some(funcion.trim().to_string());
                 }
             } else if Self::args(l, "GEO_RENDER_RANGE").is_some() {
-                // **El nivel de detalle por distancia, que también es excluyente.**
-                //
-                // `GEO_RENDER_RANGE(min, max)` dice a qué distancias se dibuja lo que cuelga de
-                // él. Varios seguidos son alternativas: el original dibuja exactamente uno. No es
-                // un `GEO_SWITCH_CASE` —no hay función selectora ni un padre común—, son nodos
-                // hermanos, y por eso se les numera con un contador propio.
-                //
-                // Sin esto los tres cuerpos de Mario salían a la vez. Medido: **4 375 triángulos
-                // donde la referencia dibuja unos 750**, el 75 % de la escena de Bob-omb
-                // Battlefield gastado en tres copias del mismo fontanero.
+                if rangos_vistos == 0 {
+                    cursor_antes_de_rangos = Some(ctx.cursor);
+                }
                 rango_pendiente = Some(rangos_vistos);
                 rangos_vistos = rangos_vistos.saturating_add(1);
             } else if let Some(args) = Self::args(l, "GEO_ANIMATED_PART") {
-                // (capa, x, y, z, display_list). El desplazamiento es relativo al padre y se
-                // escala con lo que hayan puesto los ancestros.
                 let p: Vec<&str> = args.split(',').map(str::trim).collect();
                 if p.len() >= 5 {
-                    // El número de rama se avanza ANTES de emitir: la pieza tiene que llevar
-                    // el suyo, no el de la anterior.
-                    Self::marca_rama(ramas, &mut cuenta_ramas);
-                    let m =
-                        Self::desplaza(actual, [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])]);
-                    Self::emite(piezas, p[4], p[0], m, ramas);
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    let local_off = [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])];
+                    let (trans, rot) = match ctx.cursor.as_mut() {
+                        Some(cur) => cur.siguiente_pieza(local_off),
+                        None => (
+                            Vec3f::new(
+                                f32::from(local_off[0]),
+                                f32::from(local_off[1]),
+                                f32::from(local_off[2]),
+                            ),
+                            Vec3s::ZERO,
+                        ),
+                    };
+                    let m = Self::compone(actual, Mat4::rotate_xyz_and_translate(trans, rot));
+                    Self::emite(piezas, p[4], p[0], m, ramas, ctx);
                     pendiente = Some(m);
                 }
-            } else if let Some(args) = Self::args(l, "GEO_TRANSLATE_NODE_WITH_DL") {
+            } else if let Some(args) = Self::args(l, "GEO_TRANSLATE_ROTATE_WITH_DL") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 8 {
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    let m = Self::traslada_y_rota_grados(
+                        actual,
+                        [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])],
+                        [Self::num(p[4]), Self::num(p[5]), Self::num(p[6])],
+                    );
+                    Self::emite(piezas, p[7], p[0], m, ramas, ctx);
+                    pendiente = Some(m);
+                }
+            } else if let Some(args) = Self::args(l, "GEO_TRANSLATE_ROTATE") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 7 {
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    pendiente = Some(Self::traslada_y_rota_grados(
+                        actual,
+                        [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])],
+                        [Self::num(p[4]), Self::num(p[5]), Self::num(p[6])],
+                    ));
+                }
+            } else if let Some(args) = Self::args(l, "GEO_TRANSLATE_NODE_WITH_DL")
+                .or_else(|| Self::args(l, "GEO_TRANSLATE_WITH_DL"))
+            {
                 let p: Vec<&str> = args.split(',').map(str::trim).collect();
                 if p.len() >= 5 {
                     let m =
                         Self::desplaza(actual, [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])]);
-                    Self::emite(piezas, p[4], p[0], m, ramas);
+                    Self::emite(piezas, p[4], p[0], m, ramas, ctx);
                     pendiente = Some(m);
-                    Self::marca_rama(ramas, &mut cuenta_ramas);
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
                 }
-            } else if let Some(args) = Self::args(l, "GEO_TRANSLATE_NODE") {
+            } else if let Some(args) =
+                Self::args(l, "GEO_TRANSLATE_NODE").or_else(|| Self::args(l, "GEO_TRANSLATE"))
+            {
                 let p: Vec<&str> = args.split(',').map(str::trim).collect();
                 if p.len() >= 4 {
-                    Self::marca_rama(ramas, &mut cuenta_ramas);
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
                     pendiente = Some(Self::desplaza(
                         actual,
                         [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])],
                     ));
                 }
+            } else if let Some(args) = Self::args(l, "GEO_ROTATION_NODE_WITH_DL")
+                .or_else(|| Self::args(l, "GEO_ROTATE_WITH_DL"))
+            {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 5 {
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    let m = Self::traslada_y_rota_grados(
+                        actual,
+                        [0, 0, 0],
+                        [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])],
+                    );
+                    Self::emite(piezas, p[4], p[0], m, ramas, ctx);
+                    pendiente = Some(m);
+                }
+            } else if let Some(args) =
+                Self::args(l, "GEO_ROTATION_NODE").or_else(|| Self::args(l, "GEO_ROTATE"))
+            {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 4 {
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    pendiente = Some(Self::traslada_y_rota_grados(
+                        actual,
+                        [0, 0, 0],
+                        [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])],
+                    ));
+                }
+            } else if let Some(args) = Self::args(l, "GEO_ROTATE_Y_WITH_DL") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 3 {
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    let m =
+                        Self::traslada_y_rota_grados(actual, [0, 0, 0], [0, Self::num(p[1]), 0]);
+                    Self::emite(piezas, p[2], p[0], m, ramas, ctx);
+                    pendiente = Some(m);
+                }
+            } else if let Some(args) = Self::args(l, "GEO_ROTATE_Y") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 2 {
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    pendiente = Some(Self::traslada_y_rota_grados(
+                        actual,
+                        [0, 0, 0],
+                        [0, Self::num(p[1]), 0],
+                    ));
+                }
+            } else if let Some(args) = Self::args(l, "GEO_BILLBOARD_WITH_PARAMS_AND_DL") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 5 {
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    let mut m =
+                        Self::desplaza(actual, [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])]);
+                    m.billboard = true;
+                    Self::emite(piezas, p[4], p[0], m, ramas, ctx);
+                    pendiente = Some(m);
+                }
+            } else if let Some(args) = Self::args(l, "GEO_BILLBOARD_WITH_PARAMS") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 4 {
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    let mut m =
+                        Self::desplaza(actual, [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])]);
+                    m.billboard = true;
+                    pendiente = Some(m);
+                }
+            } else if Self::args(l, "GEO_BILLBOARD").is_some() {
+                Self::marca_rama_con_cursor(
+                    ramas,
+                    &mut cuenta_ramas,
+                    &mut cursores_switch,
+                    &mut ctx.cursor,
+                );
+                let mut m = actual;
+                m.billboard = true;
+                pendiente = Some(m);
             } else if let Some(args) = Self::args(l, "GEO_SCALE_WITH_DL") {
                 let p: Vec<&str> = args.split(',').map(str::trim).collect();
                 if p.len() >= 3 {
-                    Self::marca_rama(ramas, &mut cuenta_ramas);
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
                     let m = Self::escala(actual, Self::num32(p[1]));
-                    Self::emite(piezas, p[2], p[0], m, ramas);
+                    Self::emite(piezas, p[2], p[0], m, ramas, ctx);
                     pendiente = Some(m);
                 }
             } else if let Some(args) = Self::args(l, "GEO_SCALE") {
                 let p: Vec<&str> = args.split(',').map(str::trim).collect();
                 if p.len() >= 2 {
-                    Self::marca_rama(ramas, &mut cuenta_ramas);
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
                     pendiente = Some(Self::escala(actual, Self::num32(p[1])));
                 }
             } else if let Some(args) = Self::args(l, "GEO_DISPLAY_LIST") {
                 let p: Vec<&str> = args.split(',').map(str::trim).collect();
                 if p.len() >= 2 {
-                    Self::marca_rama(ramas, &mut cuenta_ramas);
-                    Self::emite(piezas, p[1], p[0], actual, ramas);
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    Self::emite(piezas, p[1], p[0], actual, ramas, ctx);
                 }
             } else if let Some(args) = Self::args(l, "GEO_BRANCH_AND_LINK") {
-                Self::marca_rama(ramas, &mut cuenta_ramas);
-                Self::recorre(args.trim(), layouts, pila, piezas, ramas, hondura + 1);
+                Self::marca_rama_con_cursor(
+                    ramas,
+                    &mut cuenta_ramas,
+                    &mut cursores_switch,
+                    &mut ctx.cursor,
+                );
+                Self::recorre(args.trim(), ctx, pila, piezas, ramas, hondura + 1);
             } else if let Some(args) = Self::args(l, "GEO_BRANCH") {
-                // (tipo, destino). Los 155 usos de la referencia son de tipo 1: inclusión en
-                // línea con retorno, que no cambia la profundidad del árbol.
-                //
-                // **Un `GEO_BRANCH` bajo un selector ES una alternativa, y hay que numerarlo.**
-                // Faltaba, y por eso las cuatro variantes de Mario —normal, invisible, metálico y
-                // metálico invisible, que son cuatro `GEO_BRANCH` seguidos bajo el selector del
-                // efecto de gorra— salían las cuatro con rama 0 y se dibujaban a la vez. Es la
-                // mayor parte de los 4 375 triángulos que costaba Mario frente a los ~750 de la
-                // referencia.
                 if let Some((_, destino)) = args.split_once(',') {
-                    Self::marca_rama(ramas, &mut cuenta_ramas);
-                    Self::recorre(destino.trim(), layouts, pila, piezas, ramas, hondura + 1);
+                    Self::marca_rama_con_cursor(
+                        ramas,
+                        &mut cuenta_ramas,
+                        &mut cursores_switch,
+                        &mut ctx.cursor,
+                    );
+                    Self::recorre(destino.trim(), ctx, pila, piezas, ramas, hondura + 1);
                 }
             }
-            // El resto no mueve geometría: ver la nota de cabecera.
         }
     }
 
-    /// Avanza el número de rama del selector abierto, si lo hay.
-    ///
-    /// Cada nodo directo dentro de un `GEO_SWITCH_CASE` es una alternativa distinta.
-    fn marca_rama(ramas: &mut [(String, u16)], cuenta: &mut [u16]) {
+    /// Avanza el número de rama del selector abierto y sincroniza el cursor de animación.
+    fn marca_rama_con_cursor<'a>(
+        ramas: &mut [(String, u16)],
+        cuenta: &mut [u16],
+        cursores_switch: &mut [Option<(Option<AnimCursor<'a>>, Option<AnimCursor<'a>>)>],
+        cursor: &mut Option<AnimCursor<'a>>,
+    ) {
         let (Some(actual), Some(n)) = (ramas.last_mut(), cuenta.last_mut()) else {
             return;
         };
-        // `u16::MAX` marca «este nivel no es un selector»: sus nodos no son alternativas.
-        // `RAMA_FIJA` marca «sí lo es, pero con el número ya puesto»: es el caso de
-        // `GEO_RENDER_RANGE`, donde todo lo que cuelga pertenece al mismo rango de distancia y
-        // renumerarlo por hijo repartiría un solo nivel de detalle entre varias ramas.
         if *n == u16::MAX || *n == RAMA_FIJA {
             return;
+        }
+        if let Some(Some((entrada, tras_cero))) = cursores_switch.last_mut() {
+            if *n == 1 {
+                *tras_cero = *cursor;
+            }
+            if *n >= 1 {
+                *cursor = *entrada;
+            }
         }
         actual.1 = *n;
         *n = n.saturating_add(1);
     }
 
-    /// Desplaza un marco por un offset local, aplicándole la escala vigente.
-    ///
-    /// **La escala del padre multiplica el desplazamiento del hijo.** Sin eso, un actor a un
-    /// cuarto de tamaño tendría las piezas bien de tamaño y mal de sitio, que se ve peor que
-    /// tenerlas todas grandes.
-    fn desplaza(m: Marco, local: [i16; 3]) -> Marco {
-        let e = |v: i16| (f32::from(v) * m.escala) as i16;
+    /// Compone una matriz local `local` delante del marco padre (`local * padre` en vector-fila).
+    fn compone(padre: Marco, local: Mat4) -> Marco {
         Marco {
-            offset: Self::suma(m.offset, [e(local[0]), e(local[1]), e(local[2])]),
-            escala: m.escala,
+            matriz: local.mul_affine(&padre.matriz),
+            escala: padre.escala,
+            billboard: padre.billboard,
         }
     }
 
-    /// Aplica una escala 16.16 sobre la vigente.
+    /// Desplaza un marco por un offset local, aplicándole la rotación y escala vigentes.
+    fn desplaza(m: Marco, local: [i16; 3]) -> Marco {
+        Self::compone(
+            m,
+            Mat4::from_translation(
+                f32::from(local[0]),
+                f32::from(local[1]),
+                f32::from(local[2]),
+            ),
+        )
+    }
+
+    /// Compone traslación y rotación en grados (`geo_layout.c:442`: `(deg << 15) / 180`, orden ZXY).
+    fn traslada_y_rota_grados(m: Marco, trans: [i16; 3], grados: [i16; 3]) -> Marco {
+        let a_s16 = |deg: i16| -> i16 { (((i32::from(deg)) << 15) / 180) as i16 };
+        let t = Vec3f::new(
+            f32::from(trans[0]),
+            f32::from(trans[1]),
+            f32::from(trans[2]),
+        );
+        let r = Vec3s::new(a_s16(grados[0]), a_s16(grados[1]), a_s16(grados[2]));
+        Self::compone(m, Mat4::rotate_zxy_and_translate(t, r))
+    }
+
+    /// Aplica una escala 16.16 sobre la vigente (`geo_process_scale`).
     fn escala(m: Marco, fijo: i32) -> Marco {
+        let factor = fijo as f32 / ESCALA_UNO;
         Marco {
-            offset: m.offset,
-            escala: m.escala * (fijo as f32 / ESCALA_UNO),
+            matriz: m.matriz.scale_vec3f(Vec3f::new(factor, factor, factor)),
+            escala: m.escala * factor,
+            billboard: m.billboard,
         }
+    }
+
+    /// Extrae la matriz de rotación unitaria 3×3 en punto fijo Q2.14 desde `m.matriz`.
+    fn extrae_rot_q14(m: Marco) -> [[i16; 3]; 3] {
+        if m.billboard || m.escala.abs() <= 1e-6 {
+            return ModelPart::IDENTIDAD_ROT_Q14;
+        }
+        let inv_s = 1.0 / m.escala;
+        let mut out = ModelPart::IDENTIDAD_ROT_Q14;
+        for (fila_out, fila_m) in out.iter_mut().zip(m.matriz.0.iter().take(3)) {
+            for (celda_out, &val) in fila_out.iter_mut().zip(fila_m.iter().take(3)) {
+                let unit = (val * inv_s).clamp(-1.99, 1.99);
+                *celda_out = (unit * f32::from(ModelPart::ROT_Q14_ONE)).round() as i16;
+            }
+        }
+        out
     }
 
     /// Anota una pieza, si de verdad tiene display list.
-    ///
-    /// Muchos `GEO_ANIMATED_PART` llevan `NULL`: son huesos que solo colocan a sus hijos.
-    fn emite(piezas: &mut Vec<Pieza>, dl: &str, capa: &str, m: Marco, ramas: &[(String, u16)]) {
+    fn emite(
+        piezas: &mut Vec<Pieza>,
+        dl: &str,
+        capa: &str,
+        m: Marco,
+        ramas: &[(String, u16)],
+        ctx: &mut ContextoRecorrido<'_, '_>,
+    ) {
         let dl = dl.trim();
-        if dl.is_empty() || dl == "NULL" || dl == "0" {
+        if dl.is_empty()
+            || dl == "NULL"
+            || dl == "0"
+            || matches!(
+                dl,
+                "mario_cap_wings"
+                    | "mario_cap_wings_transparent"
+                    | "mario_metal_cap_wings"
+                    | "mario_metal_cap_wings_transparent"
+                    | "mario_right_hand_cap_wings"
+            )
+        {
+            // En la referencia, `GEO_ASM(0, geo_mario_rotate_wing_cap_wings)` desactiva el nodo de
+            // las alas salvo cuando Mario lleva activa `MARIO_WING_CAP`.
             return;
+        }
+
+        let sat =
+            |v: f32| -> i16 { v.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16 };
+        let offset = [
+            sat(m.matriz.0[3][0]),
+            sat(m.matriz.0[3][1]),
+            sat(m.matriz.0[3][2]),
+        ];
+
+        let rama = ramas
+            .iter()
+            .find(|(_, n)| *n != 0)
+            .or_else(|| ramas.last())
+            .cloned();
+        let en_rama_activa = rama.as_ref().is_none_or(|(_, n)| *n == 0);
+
+        let luz_heredada = ctx.luz_rsp.clone();
+        if en_rama_activa {
+            if let Some(Some(nueva_luz)) = ctx.luces_finales.and_then(|mapa| mapa.get(dl)).cloned()
+            {
+                ctx.luz_rsp = Some(nueva_luz);
+            }
         }
 
         piezas.push(Pieza {
             display_list: dl.to_string(),
             capa: capa.trim().to_string(),
-            offset: m.offset,
+            offset,
             escala: m.escala,
-            // **La primera rama no-cero de toda la cadena, no la más interna.**
-            //
-            // Una pieza se dibuja cuando *cada* selector que la envuelve elige la rama en la que
-            // está. Guardando solo la más interna, un nodo profundo que cae en la rama 0 de su
-            // propio selector tapa el hecho de que un ancestro lo dejó fuera.
-            //
-            // Es exactamente lo que pasaba con Mario: sus tres niveles de detalle son ramas 0, 1
-            // y 2 de un `GEO_RENDER_RANGE`, pero dentro de cada uno hay otro selector —el del
-            // efecto de gorra— cuya rama 0 se guardaba y borraba la de arriba. Los tres cuerpos
-            // salían con rama 0 y se dibujaban a la vez: **4 375 triángulos donde la referencia
-            // pone unos 750**.
-            //
-            // Con un solo `u8` no se puede expresar «rama 0 de A y rama 2 de B»; lo que sí se
-            // puede, y es lo que el dibujo necesita saber, es si la pieza está en el camino por
-            // defecto. Si algún ancestro dice que no, se guarda ese número y quien dibuja la
-            // salta.
-            rama: ramas
-                .iter()
-                .find(|(_, n)| *n != 0)
-                .or_else(|| ramas.last())
-                .cloned(),
+            rot_q14: Self::extrae_rot_q14(m),
+            billboard: m.billboard,
+            luz_heredada,
+            rama,
         });
     }
 
@@ -448,8 +775,20 @@ impl GeoCompiler {
     fn args<'a>(linea: &'a str, nodo: &str) -> Option<&'a str> {
         let resto = linea.strip_prefix(nodo)?;
         let dentro = resto.trim_start().strip_prefix('(')?;
-        let fin = dentro.rfind(')')?;
-        Some(&dentro[..fin])
+        let mut nivel = 1_i32;
+        for (i, c) in dentro.char_indices() {
+            match c {
+                '(' => nivel += 1,
+                ')' => {
+                    nivel -= 1;
+                    if nivel == 0 {
+                        return Some(&dentro[..i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Un entero con signo, o cero si no lo es.
@@ -484,11 +823,14 @@ mod tests {
         let src = "\
 #define MODEL_NONE                        0x00
 #define MODEL_MARIO                       0x01        // mario_geo
+#define MODEL_LEVEL_GEOMETRY_16           0x16
 #define MODEL_GOOMBA                      0x54
+#define MODEL_CASTLE_GROUNDS_WARP_PIPE    MODEL_LEVEL_GEOMETRY_16 // warp_pipe_geo
 ";
         let ids = GeoCompiler::parse_model_ids(src);
         assert_eq!(ids.get("MODEL_MARIO"), Some(&1));
         assert_eq!(ids.get("MODEL_GOOMBA"), Some(&0x54));
+        assert_eq!(ids.get("MODEL_CASTLE_GROUNDS_WARP_PIPE"), Some(&0x16));
     }
 
     /// **Las cargas de modelo del script de nivel se leen, y `_FROM_DL` no se confunde.**
@@ -797,5 +1139,33 @@ const GeoLayout geo[] = {
         assert_eq!(p[0].rama, None, "antes del selector");
         assert!(p[1].rama.is_some(), "dentro");
         assert_eq!(p[2].rama, None, "y después de cerrarlo");
+    }
+
+    /// **Una rotación de 90° sobre Z levanta un hueso horizontal (+X) hacia la vertical (+Y),
+    /// y `GEO_BILLBOARD` solo marca a su propio subárbol.**
+    #[test]
+    fn la_rotacion_de_huesos_levanta_la_cadena_y_el_billboard_es_local() {
+        let src = "\
+const GeoLayout bicho_geo[] = {
+    GEO_ROTATION_NODE(0x00, 0, 0, 90),
+    GEO_OPEN_NODE(),
+        GEO_BILLBOARD(),
+        GEO_OPEN_NODE(),
+            GEO_DISPLAY_LIST(LAYER_ALPHA, esfera_cuerpo_dl),
+        GEO_CLOSE_NODE(),
+        GEO_TRANSLATE_NODE_WITH_DL(LAYER_OPAQUE, 100, 0, 0, cabeza_dl),
+    GEO_CLOSE_NODE(),
+    GEO_END(),
+};
+";
+        let p = GeoCompiler::aplana("bicho_geo", &layouts(src));
+        assert_eq!(p.len(), 2);
+        assert!(p[0].billboard, "el cuerpo bajo GEO_BILLBOARD es billboard");
+        assert!(!p[1].billboard, "la cabeza hermana NO hereda el billboard");
+        assert!(
+            p[1].offset[0].abs() <= 1 && (p[1].offset[1] - 100).abs() <= 1,
+            "rotar +90° en Z mueve +100 X a +100 Y: {:?}",
+            p[1].offset
+        );
     }
 }

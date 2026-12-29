@@ -172,7 +172,8 @@ impl Simulacion {
 
         self.mario.update_inputs(input, self.camera.yaw);
         self.mario.step(&grid);
-        self.camera.update(self.mario.pos, self.mario.face_angle.0);
+        self.camera
+            .update_with_collision(self.mario.pos, self.mario.face_angle.0, &grid);
         self.objects.step(&grid, self.mario.pos, &mut self.rng);
         self.objects
             .process_mario_interactions(&mut self.mario, &mut self.rng);
