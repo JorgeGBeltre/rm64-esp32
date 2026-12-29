@@ -787,6 +787,16 @@ impl<'a> SpatialCollisionGrid<'a> {
         pos: Vec3f,
         dinamica: bool,
     ) -> Option<FloorHit> {
+        Self::suelo_de_lista_con_modo(surfaces, lista, pos, dinamica, false)
+    }
+
+    fn suelo_de_lista_con_modo(
+        surfaces: &[Surface],
+        lista: impl Iterator<Item = usize>,
+        pos: Vec3f,
+        dinamica: bool,
+        para_camara: bool,
+    ) -> Option<FloorHit> {
         let x = trunca_coord(pos.x);
         let z = trunca_coord(pos.z);
         let y = pos.y;
@@ -804,7 +814,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             }
 
             // Las superficies de solo-cámara no colisionan con el jugador.
-            if surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
+            if !para_camara && surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
                 continue;
             }
 
@@ -837,6 +847,29 @@ impl<'a> SpatialCollisionGrid<'a> {
         None
     }
 
+    /// Consulta de suelo para la cámara (`gCheckingSurfaceCollisionsForCamera = TRUE`), incluyendo
+    /// superficies [`SurfaceType::CAMERA_BOUNDARY`].
+    #[must_use]
+    pub fn find_camera_floor(&self, pos: Vec3f) -> Option<FloorHit> {
+        let x = trunca_coord(pos.x);
+        let z = trunca_coord(pos.z);
+        if !dentro_del_mundo(x, z) {
+            return None;
+        }
+        Self::suelo_de_lista_con_modo(self.surfaces, self.suelos_en(x, z), pos, false, true)
+    }
+
+    /// Consulta de techo para la cámara (`gCheckingSurfaceCollisionsForCamera = TRUE`), incluyendo
+    /// superficies [`SurfaceType::CAMERA_BOUNDARY`].
+    #[must_use]
+    pub fn find_camera_ceil(&self, pos: Vec3f) -> Option<FloorHit> {
+        let x = trunca_coord(pos.x);
+        let z = trunca_coord(pos.z);
+        if !dentro_del_mundo(x, z) {
+            return None;
+        }
+        Self::techo_de_lista_con_modo(self.surfaces, self.techos_en(x, z), pos, false, true)
+    }
     /// Techo sobre una posición. Equivalente a `find_ceil` de la referencia.
     ///
     /// Mismo criterio de "el primero, no el más bajo" que [`SpatialCollisionGrid::find_floor`],
@@ -887,6 +920,16 @@ impl<'a> SpatialCollisionGrid<'a> {
         pos: Vec3f,
         dinamica: bool,
     ) -> Option<FloorHit> {
+        Self::techo_de_lista_con_modo(surfaces, lista, pos, dinamica, false)
+    }
+
+    fn techo_de_lista_con_modo(
+        surfaces: &[Surface],
+        lista: impl Iterator<Item = usize>,
+        pos: Vec3f,
+        dinamica: bool,
+        para_camara: bool,
+    ) -> Option<FloorHit> {
         let x = trunca_coord(pos.x);
         let z = trunca_coord(pos.z);
         let y = pos.y;
@@ -902,7 +945,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             if !surf.contains_xz_ceil(x, z) {
                 continue;
             }
-            if surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
+            if !para_camara && surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
                 continue;
             }
             if surf.normal.y == 0.0f32 {
@@ -946,6 +989,28 @@ impl<'a> SpatialCollisionGrid<'a> {
     /// registradas, así que la lógica que consulta "contra qué pared choqué" puede no verlas.
     #[must_use]
     pub fn find_wall_collisions(&self, pos: Vec3f, offset_y: f32, radius: f32) -> WallCollisions {
+        self.paredes_con_modo(pos, offset_y, radius, false)
+    }
+
+    /// Igual que [`SpatialCollisionGrid::find_wall_collisions`], incluyendo los muros marcados con
+    /// [`SurfaceType::CAMERA_BOUNDARY`] (`gCheckingSurfaceCollisionsForCamera = TRUE` en SM64).
+    #[must_use]
+    pub fn find_camera_wall_collisions(
+        &self,
+        pos: Vec3f,
+        offset_y: f32,
+        radius: f32,
+    ) -> WallCollisions {
+        self.paredes_con_modo(pos, offset_y, radius, true)
+    }
+
+    fn paredes_con_modo(
+        &self,
+        pos: Vec3f,
+        offset_y: f32,
+        radius: f32,
+        para_camara: bool,
+    ) -> WallCollisions {
         let radius = if radius > MAX_WALL_RADIUS {
             MAX_WALL_RADIUS
         } else {
@@ -974,20 +1039,12 @@ impl<'a> SpatialCollisionGrid<'a> {
             return out;
         }
 
-        // **Las paredes de los objetos primero, y no es indiferente.**
-        //
-        // La referencia recorre `gDynamicSurfacePartition` antes que la estática
-        // (`surface_collision.c:206-211`) y las dos vuelcan sobre el mismo `colData`, que solo
-        // guarda cuatro. O sea que si un objeto aporta cuatro paredes, **se lleva las cuatro
-        // plazas** y las del nivel empujan sin quedar registradas.
-        //
-        // Es el bug *Unreferenced Walls* del original mirado desde el otro lado, y decide contra
-        // qué pared cree Mario que ha chocado.
         if let Some(d) = self.dinamica {
             Self::paredes_de_lista(
                 d.superficies(),
                 d.paredes_en(cx, cz),
                 true,
+                para_camara,
                 (x, y, z),
                 radius,
                 &mut out,
@@ -998,6 +1055,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             self.surfaces,
             self.paredes_en(cx, cz),
             false,
+            para_camara,
             (x, y, z),
             radius,
             &mut out,
@@ -1016,6 +1074,7 @@ impl<'a> SpatialCollisionGrid<'a> {
         surfaces: &[Surface],
         lista: impl Iterator<Item = usize>,
         dinamica: bool,
+        para_camara: bool,
         sondeo: (f32, f32, f32),
         radius: f32,
         out: &mut WallCollisions,
@@ -1047,7 +1106,7 @@ impl<'a> SpatialCollisionGrid<'a> {
                 continue;
             }
 
-            if surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
+            if !para_camara && surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
                 continue;
             }
 

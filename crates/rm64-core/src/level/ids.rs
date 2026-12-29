@@ -279,4 +279,47 @@ impl LevelId {
     pub const fn is_playable(self) -> bool {
         self.folder().is_some()
     }
+
+    /// Par `(cenit_rgb565, horizonte_rgb565)` del cielo del nivel según `GEO_BACKGROUND` de SM64.
+    #[must_use]
+    pub const fn sky_gradient(self) -> (u16, u16) {
+        const fn rgb(r: u8, g: u8, b: u8) -> u16 {
+            (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+        }
+
+        match self {
+            // BACKGROUND_OCEAN_SKY / BELOW_CLOUDS / ABOVE_CLOUDS: azul cielo Mario 64 -> horizonte claro
+            Self::Bob
+            | Self::CastleGrounds
+            | Self::CastleCourtyard
+            | Self::Wf
+            | Self::Jrb
+            | Self::Thi
+            | Self::Ttm
+            | Self::Rr
+            | Self::Totwc
+            | Self::Wmotr
+            | Self::Ending => (rgb(0x2E, 0x7E, 0xEB), rgb(0x9C, 0xD8, 0xFF)),
+            // BACKGROUND_SNOW_MOUNTAINS: cielo alpino frío -> bruma nívea
+            Self::Ccm | Self::Sl => (rgb(0x52, 0x94, 0xE8), rgb(0xE2, 0xF0, 0xFF)),
+            // BACKGROUND_DESERT: azul cálido -> arena dorada en el horizonte
+            Self::Ssl => (rgb(0x4C, 0x9A, 0xE6), rgb(0xF0, 0xD4, 0x8E)),
+            // BACKGROUND_FLAMING_SKY: cielo volcánico rojizo -> resplandor ámbar de lava
+            Self::Lll | Self::Bitfs | Self::Bowser2 => {
+                (rgb(0x64, 0x16, 0x10), rgb(0xD8, 0x52, 0x18))
+            }
+            // BACKGROUND_HAUNTED: noche púrpura oscura
+            Self::Bbh => (rgb(0x14, 0x0E, 0x28), rgb(0x36, 0x24, 0x52)),
+            // BACKGROUND_GREEN_SKY /PURPLE_SKY (recorridos de Bowser)
+            Self::Bitdw | Self::Bowser1 => (rgb(0x12, 0x2A, 0x22), rgb(0x38, 0x6A, 0x4E)),
+            Self::Bits | Self::Bowser3 => (rgb(0x2A, 0x14, 0x44), rgb(0x6E, 0x3A, 0x8C)),
+            // BACKGROUND_UNDERWATER_CITY / niveles acuáticos cerrados
+            Self::Wdw | Self::Ddd | Self::Sa => (rgb(0x18, 0x4E, 0x8C), rgb(0x4E, 0x9E, 0xD4)),
+            // Interiores y cavernas
+            Self::CastleInside => (rgb(0x28, 0x24, 0x34), rgb(0x4A, 0x42, 0x58)),
+            Self::Hmc | Self::Cotmc | Self::Vcutm => (rgb(0x14, 0x18, 0x22), rgb(0x2E, 0x36, 0x44)),
+            Self::Ttc | Self::Pss => (rgb(0x1E, 0x1A, 0x2C), rgb(0x46, 0x3C, 0x5E)),
+            _ => (rgb(0x2E, 0x7E, 0xEB), rgb(0x9C, 0xD8, 0xFF)),
+        }
+    }
 }

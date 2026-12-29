@@ -75,17 +75,37 @@ pub trait AssetSource {
 /// layout sea idéntico en x86-64, aarch64 y Xtensa — condición para que el mismo
 /// blob sirva en las tres plataformas.
 #[repr(C, align(4))]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Vertex {
     /// Posición en el espacio del modelo.
     pub pos: [i16; 3],
     /// Coordenadas de textura.
     pub uv: [i16; 2],
-    /// Color/normal empaquetado, tal como lo usa el material resuelto.
+    /// Color RGBA ya modulado por albedo, o normal `[nx, ny, nz, a]` cuando `light != SIN_LUZ`.
     pub color: [u8; 4],
-    /// Relleno explícito hasta 16 bytes. No lo lee nadie; existe para que el
-    /// tamaño y la alineación sean los que el presupuesto y el zero-copy asumen.
-    pub _pad: [u8; 2],
+    /// Índice en la tabla de luces del blob, o [`Vertex::SIN_LUZ`] si `color` es RGBA directo.
+    ///
+    /// Ocupa los dos bytes que antes eran relleno explícito: conserva el tamaño exacto de
+    /// 16 bytes y alineación a 4 exigidos por ARCHITECTURE.md §6.1–§6.2, permitiendo que una
+    /// misma malla cambie de material/luz (`gsSPLight`, `gsSPTexture`) entre sub-partes sin
+    /// multiplicar las órdenes de dibujo ni tocar la SRAM.
+    pub light: u16,
+}
+
+impl Vertex {
+    /// Centinela de [`Vertex::light`] cuando el vértice no usa iluminación direccional.
+    pub const SIN_LUZ: u16 = u16::MAX;
+}
+
+impl Default for Vertex {
+    fn default() -> Self {
+        Self {
+            pos: [0, 0, 0],
+            uv: [0, 0],
+            color: [0, 0, 0, 0],
+            light: Self::SIN_LUZ,
+        }
+    }
 }
 
 const _: () = assert!(
@@ -144,6 +164,9 @@ pub mod mesh_flags {
     /// color del primer vértice y que parezca geometría acabada. De las 1.494 mallas del juego,
     /// **1.146 llevan textura**.
     pub const TEXTURED: u16 = 1 << 1;
+
+    /// La malla desactiva `G_CULL_BACK` y debe dibujarse por ambas caras.
+    pub const TWO_SIDED: u16 = 1 << 2;
 }
 
 /// Firma mágica del binario de assets: "RM64BLOB".
@@ -241,6 +264,48 @@ pub struct MeshHeader {
 /// Los modelos comunes —Mario, las monedas, las estrellas— se cargan desde `levels/scripts.c`,
 /// fuera de cualquier carpeta de nivel.
 pub const MODEL_LEVEL_GLOBAL: u8 = 0xFF;
+
+/// Espacio de tabla `(level, pose_id)` reservado en el blob para las poses esqueléticas de Mario.
+///
+/// Permite seleccionar en tiempo real la pose 3D de Mario según su animación activa leyendo
+/// directamente desde Flash XIP con cero coste de SRAM.
+pub const MARIO_POSE_LEVEL: u8 = 0xFE;
+
+/// Índices de pose precalculados bajo [`MARIO_POSE_LEVEL`] en la tabla de modelos del blob.
+pub mod mario_poses {
+    /// Reposo de pie (`IDLE_HEAD_LEFT` `0xC3`).
+    pub const IDLE: u8 = 0;
+    /// Primer fotograma del ciclo de caminar/trotar (`WALKING` `0x48`, 8 fases: `1..=8`).
+    pub const WALK_BASE: u8 = 1;
+    /// Número de fases equiespaciadas del ciclo de caminar.
+    pub const WALK_PHASES: u8 = 8;
+    /// Primer fotograma del ciclo de carrera (`RUNNING` `0x72`, 4 fases: `9..=12`).
+    pub const RUN_BASE: u8 = 9;
+    /// Número de fases equiespaciadas del ciclo de carrera.
+    pub const RUN_PHASES: u8 = 4;
+    /// Salto simple (`SINGLE_JUMP` `0x4D`).
+    pub const SINGLE_JUMP: u8 = 13;
+    /// Salto doble (`DOUBLE_JUMP_RISE` `0x4C`).
+    pub const DOUBLE_JUMP: u8 = 14;
+    /// Giro aéreo / aparición (`FORWARD_SPINNING` `0x6F`).
+    pub const FORWARD_SPIN: u8 = 15;
+    /// Caída libre (`GENERAL_FALL` `0x56`).
+    pub const GENERAL_FALL: u8 = 16;
+    /// Agachado (`CROUCHING` `0x98`).
+    pub const CROUCH: u8 = 17;
+    /// Zambullida (`DIVE` `0x88`).
+    pub const DIVE: u8 = 18;
+    /// Deslizamiento sentado/panza (`SLIDE` `0x91`).
+    pub const SLIDE: u8 = 19;
+    /// Derrape de frenada (`SKID_ON_GROUND` `0x0F`).
+    pub const SKID: u8 = 20;
+    /// Retroceso por golpe (`BACKWARD_KB` `0x7B`).
+    pub const BACKWARD_KB: u8 = 21;
+    /// Flotando en el agua (`WATER_IDLE` `0xB2`).
+    pub const WATER_IDLE: u8 = 22;
+    /// Celebración / saludo (`TAKE_CAP_OFF_THEN_ON` `0x37`).
+    pub const CELEBRATE: u8 = 23;
+}
 
 /// Un modelo del juego: dónde están sus piezas.
 ///
@@ -400,9 +465,9 @@ pub struct LightDef {
     pub _pad2: u8,
 }
 
-/// Una pieza de un modelo: una malla colocada en su sitio.
+/// Una pieza de un modelo: una malla colocada y orientada en su sitio.
 #[repr(C, align(4))]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ModelPart {
     /// La malla que la dibuja.
     pub mesh: u16,
@@ -419,13 +484,50 @@ pub struct ModelPart {
     /// todas produce z-fighting en los actores, donde son variantes de aspecto en la misma
     /// transformada.
     pub branch: u8,
-    /// Desplazamiento desde el origen del modelo, ya escalado.
+    /// Banderas geométricas de la pieza (p. ej. [`ModelPart::PART_BILLBOARD`]).
+    pub part_flags: u16,
+    /// Desplazamiento acumulado desde el origen del modelo, ya escalado.
     pub offset: [i16; 3],
+    /// Matriz de rotación ortonormal 3×3 acumulada de la cadena de huesos en Q2.14 (`16384` = 1.0).
+    ///
+    /// Representa sin bloqueo de cardán (gimbal lock) ni coste trigonométrico en tiempo de
+    /// ejecución cualquier composición de `GEO_ANIMATED_PART`, `GEO_TRANSLATE_ROTATE` y
+    /// `GEO_ROTATION_NODE`. Vive íntegra en Flash XIP (0 bytes de SRAM).
+    pub rot_q14: [[i16; 3]; 3],
 }
+
+const _: () = assert!(
+    core::mem::size_of::<ModelPart>() == 32 && core::mem::align_of::<ModelPart>() == 4,
+    "ModelPart debe medir 32 bytes sin relleno implícito para acceso zero-copy alineado a 4"
+);
 
 impl ModelPart {
     /// La pieza no está dentro de ningún selector: se dibuja siempre.
     pub const SIN_RAMA: u8 = 0xFF;
+    /// La pieza cuelga de un nodo `GEO_BILLBOARD` y debe encarar siempre a la cámara.
+    pub const PART_BILLBOARD: u16 = 1 << 0;
+    /// Unidad en punto fijo Q2.14 para [`ModelPart::rot_q14`].
+    pub const ROT_Q14_ONE: i16 = 16_384;
+    /// Matriz identidad 3×3 en punto fijo Q2.14.
+    pub const IDENTIDAD_ROT_Q14: [[i16; 3]; 3] = [
+        [Self::ROT_Q14_ONE, 0, 0],
+        [0, Self::ROT_Q14_ONE, 0],
+        [0, 0, Self::ROT_Q14_ONE],
+    ];
+}
+
+impl Default for ModelPart {
+    fn default() -> Self {
+        Self {
+            mesh: 0,
+            scale_q8: 256,
+            layer: 1,
+            branch: Self::SIN_RAMA,
+            part_flags: 0,
+            offset: [0, 0, 0],
+            rot_q14: Self::IDENTIDAD_ROT_Q14,
+        }
+    }
 }
 
 /// Acceso zero-copy al contenido del blob mapeado en memoria (XIP / mmap).

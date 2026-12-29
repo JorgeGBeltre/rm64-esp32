@@ -118,10 +118,10 @@ impl Rejilla {
 
                 // Un color por casilla, para que un fallo de orden se vea en una captura.
                 let color = ((f * self.divisiones + c) as u16).wrapping_mul(2731) | 0x0821;
-                // **El giro es el inverso del de `Escena`.** Aquí la cámara mira desde +Z al origen sin
-                // órbita, y con el orden natural los 32 triángulos salían descartados por cara
-                // trasera: 0 píxeles. Medido, no razonado.
-                r.draw_mesh(&vp, &verts, &[0, 2, 1, 0, 3, 2], color);
+                // Misma convención antihoraria (CCW) que `Escena` y SM64: con la cámara mirando
+                // desde +Z hacia el origen e Y de pantalla hacia abajo, el área proyectada de una
+                // cara frontal es negativa (`area < 0.0`).
+                r.draw_mesh(&vp, &verts, &[0, 1, 2, 0, 2, 3], color);
             }
         }
     }

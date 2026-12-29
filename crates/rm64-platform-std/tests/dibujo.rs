@@ -367,3 +367,230 @@ fn el_hud_2d_pinta_sobre_la_banda_superior_de_tiles() {
     let fondo_argb = a_argb(FONDO);
     assert!(p.pixeles().iter().any(|&c| c != fondo_argb));
 }
+
+/// **Bob-omb Battlefield renderiza a Mario erguido, suelo recortado, materiales SM64 y cielo azul
+/// con `set_backface_culling(true)` y cero triángulos perdidos.**
+#[test]
+fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
+    use rm64_assets::{mario_poses, MARIO_POSE_LEVEL};
+    use rm64_core::level::LevelId;
+    use rm64_platform_std::pantalla::Pantalla;
+
+    let Some(mut r) = runner_con_assets() else {
+        return;
+    };
+
+    // 1. Verificar que la pose esquelética de Mario en el blob está erguida en +Y (cabeza muy por
+    //    encima de los pies) y no tumbada a lo largo de +X.
+    let archive = r.assets.expect("hay blob");
+    let piezas_mario = archive
+        .model(MARIO_POSE_LEVEL, mario_poses::IDLE)
+        .expect("pose IDLE de Mario extraída en el blob");
+    let min_y = piezas_mario
+        .iter()
+        .filter(|p| p.branch == rm64_assets::ModelPart::SIN_RAMA || p.branch == 0)
+        .map(|p| p.offset[1])
+        .min()
+        .unwrap_or(0);
+    let max_y = piezas_mario
+        .iter()
+        .filter(|p| p.branch == rm64_assets::ModelPart::SIN_RAMA || p.branch == 0)
+        .map(|p| p.offset[1])
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_y - min_y >= 50,
+        "Mario debe estar erguido en +Y (min_y={min_y}, max_y={max_y})"
+    );
+
+    // 2. Simular la escena exacta de arranque de la placa ESP32-S3 (Bob área 1, nodo 0x0A,
+    //    backface culling y early-Z activos, cielo del nivel).
+    let (superficies, objetos, colocado) = r.entrar_y_colocar(LevelId::Bob, 1, 0x0A);
+    assert!(superficies > 1000 && objetos > 0 && colocado);
+
+    r.renderer.set_backface_culling(true);
+    r.renderer.set_early_z(true);
+    let (cielo_top, cielo_bot) = LevelId::Bob.sky_gradient();
+    r.renderer.set_sky_gradient(cielo_top, cielo_bot);
+
+    let mut lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+    for _ in 1..75 {
+        lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+    }
+    rm64_core::HudState::from_mario_y_partida(&r.sim.mario, r.save.file())
+        .emit_2d_elements(&mut lista.hud_2d);
+
+    r.renderer.begin_frame();
+    r.renderer.draw(&lista);
+    let mut pantalla = Pantalla::new();
+    pantalla.componer(&mut r.renderer);
+    let s = r.renderer.stats();
+
+    assert!(
+        archive.model(LevelId::Bob as u8, 0).is_none(),
+        "MODEL_NONE (0x00) nunca debe tener geometría asignada en la tabla de modelos"
+    );
+    assert_eq!(s.unresolved_cmds, 0);
+    assert_eq!(
+        s.dropped, 0,
+        "Bob área 1 debe caber en MAX_VISIBLE_TRIS sin huecos"
+    );
+    assert!(
+        !r.renderer.hay_uv(),
+        "sin atlas no debe activarse el damero UV"
+    );
+    assert!(
+        s.triangles > 400 && s.culled_backface > 100,
+        "el backface culling debe conservar el frente y descartar el reverso: {s:?}"
+    );
+
+    // La banda superior debe dejar ver cielo azul sobre el horizonte (no un bloque fantasma de
+    // `MODEL_NONE`), y la mitad inferior debe tener suelo de hierba/sendero recortado al near-plane.
+    let px = pantalla.pixeles();
+    let cielo_visible = px[..Pantalla::ancho() * 80]
+        .iter()
+        .filter(|&&argb| {
+            let r8 = (argb >> 16) & 0xFF;
+            let b8 = argb & 0xFF;
+            b8 > 180 && b8 > r8 + 60
+        })
+        .count();
+    assert!(
+        cielo_visible > 3_000,
+        "el cielo azul de Bob debe verse despejado en el arranque: {cielo_visible} px"
+    );
+    let mitad = px.len() / 2;
+    let verdes_o_tierra = px[mitad..]
+        .iter()
+        .filter(|&&argb| {
+            let r8 = (argb >> 16) & 0xFF;
+            let g8 = (argb >> 8) & 0xFF;
+            let b8 = argb & 0xFF;
+            (g8 > b8 + 20 && g8 > 60) || (r8 > b8 + 25 && g8 > 70)
+        })
+        .count();
+    assert!(
+        verdes_o_tierra > 5_000,
+        "el suelo de hierba/sendero frente a Mario debe cubrir la mitad inferior: {verdes_o_tierra} px"
+    );
+
+    if let Ok(dir) = std::env::var("RM64_SNAPSHOT_DIR") {
+        let base = std::path::Path::new(&dir);
+        let _ = std::fs::create_dir_all(base);
+        escribe_png_argb(
+            &base.join("bob_inicio.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // Avanzar 45 frames caminando hacia la pradera central + salto para verificar poses dinámicas.
+        let mut caminar = rm64_core::ControllerState::NEUTRAL;
+        caminar.stick_y = 80;
+        for f in 0..45 {
+            let mut inp = caminar;
+            if f == 34 {
+                inp.buttons |= rm64_core::buttons::A;
+            }
+            lista = r.step_frame(inp).clone();
+        }
+        rm64_core::HudState::from_mario_y_partida(&r.sim.mario, r.save.file())
+            .emit_2d_elements(&mut lista.hud_2d);
+        r.renderer.begin_frame();
+        r.renderer.draw(&lista);
+        pantalla.componer(&mut r.renderer);
+        escribe_png_argb(
+            &base.join("bob_accion.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // Y también capturar Castle Grounds área 1 para verificar los jardines y muros del castillo.
+        let mut rc = runner_con_assets().expect("hay blob");
+        rc.entrar_y_colocar(LevelId::CastleGrounds, 1, 0x0A);
+        rc.renderer.set_backface_culling(true);
+        rc.renderer.set_early_z(true);
+        let (ct, cb) = LevelId::CastleGrounds.sky_gradient();
+        rc.renderer.set_sky_gradient(ct, cb);
+        for _ in 0..60 {
+            lista = rc.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+        }
+        rm64_core::HudState::from_mario_y_partida(&rc.sim.mario, rc.save.file())
+            .emit_2d_elements(&mut lista.hud_2d);
+        rc.renderer.begin_frame();
+        rc.renderer.draw(&lista);
+        pantalla.componer(&mut rc.renderer);
+        escribe_png_argb(
+            &base.join("castle_grounds.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+    }
+}
+
+/// Codificador PNG RGB8 sin compresión (bloques DEFLATE almacenados) para inspección visual.
+fn escribe_png_argb(ruta: &std::path::Path, ancho: usize, alto: usize, argb: &[u32]) {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let ini = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let c = crc32(&out[ini..]);
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+
+    let mut crudo = Vec::with_capacity(alto * (1 + ancho * 3));
+    for y in 0..alto {
+        crudo.push(0); // Filtro None
+        for x in 0..ancho {
+            let p = argb[y * ancho + x];
+            crudo.push(((p >> 16) & 0xFF) as u8);
+            crudo.push(((p >> 8) & 0xFF) as u8);
+            crudo.push((p & 0xFF) as u8);
+        }
+    }
+
+    let mut zlib = vec![0x78, 0x01];
+    let trozos: Vec<&[u8]> = crudo.chunks(65_535).collect();
+    for (i, t) in trozos.iter().enumerate() {
+        let ultimo = u8::from(i + 1 == trozos.len());
+        zlib.push(ultimo);
+        let len = t.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(t);
+    }
+    let (mut s1, mut s2) = (1_u32, 0_u32);
+    for &b in &crudo {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(ancho as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(alto as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    let _ = std::fs::write(ruta, png);
+}

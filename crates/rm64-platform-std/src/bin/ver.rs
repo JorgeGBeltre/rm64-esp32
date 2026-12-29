@@ -88,6 +88,8 @@ fn main() -> ExitCode {
 
     // El ritmo lo marca la ventana: 30 Hz es el paso de simulación de ADR-010 y no se toca.
     ventana.set_target_fps(30);
+    runner.renderer.set_backface_culling(true);
+    runner.renderer.set_early_z(true);
 
     while ventana.is_open() && !ventana.is_key_down(Key::Escape) {
         let entrada = lee_teclado(&ventana);
@@ -95,6 +97,8 @@ fn main() -> ExitCode {
         let mut lista = runner.step_frame(entrada).clone();
         rm64_core::HudState::from_mario_y_partida(&runner.sim.mario, runner.save.file())
             .emit_2d_elements(&mut lista.hud_2d);
+        let (cielo_arriba, cielo_abajo) = runner.sim.level.level.sky_gradient();
+        runner.renderer.set_sky_gradient(cielo_arriba, cielo_abajo);
 
         // `begin_frame` + `draw` y NO `end_frame`: componer la pantalla ya rasteriza los doce
         // tiles, y llamar a los dos los rasterizaría dos veces por frame.

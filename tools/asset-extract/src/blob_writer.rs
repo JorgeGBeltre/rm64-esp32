@@ -195,7 +195,7 @@ mod tests {
             pos: [0, 0, 0],
             uv: [0, 0],
             color: [255, 255, 255, 255],
-            _pad: [0, 0],
+            light: Vertex::SIN_LUZ,
         }];
 
         let meshes = vec![MeshHeader {
@@ -242,7 +242,7 @@ mod tests {
             pos: [x, 0, 0],
             uv: [0, 0],
             color: [1, 2, 3, 255],
-            _pad: [0, 0],
+            light: Vertex::SIN_LUZ,
         };
 
         // Dos mallas seguidas, para que la segunda no empiece en cero y se compruebe el rebase.
@@ -333,6 +333,7 @@ mod tests {
             layer: 1,
             branch: ModelPart::SIN_RAMA,
             offset: [off, 0, 0],
+            ..ModelPart::default()
         };
         let parts = vec![parte(10, 0), parte(11, 5), parte(20, 0)];
 

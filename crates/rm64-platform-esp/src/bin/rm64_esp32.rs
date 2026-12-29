@@ -468,7 +468,6 @@ fn app_core_main() {
             let lcd_ref = unsafe { &mut *core::ptr::addr_of_mut!(LCD_DRIVER) };
 
             if let Some(lcd) = lcd_ref.as_mut() {
-                render_ref.set_clear_color(rm64_platform_esp::display::color565::BLACK);
                 render_ref.set_backface_culling(true);
                 render_ref.set_early_z(true);
 
@@ -484,6 +483,8 @@ fn app_core_main() {
                 // SAFETY: préstamo compartido. El núcleo 0 solo escribe `JUEGO` antes de publicar
                 // `FRAME_LISTO`, y esta lectura va después del `Acquire` sobre ese mismo dato.
                 if let Some(juego) = juego() {
+                    let (cielo_arriba, cielo_abajo) = juego.level.level.sky_gradient();
+                    render_ref.set_sky_gradient(cielo_arriba, cielo_abajo);
                     let t_geom = profiler::ccount();
                     // SAFETY: préstamo compartido de la lista. El núcleo 0 la escribe entera
                     // antes de publicar `FRAME_LISTO` con `Release`, y esta lectura va después
@@ -952,8 +953,8 @@ fn main() -> ! {
             let lista = unsafe { (*core::ptr::addr_of_mut!(LISTA)).assume_init_mut() };
             rm64_core::draw::FrameDrawListBuilder::build(
                 archivo.as_ref(),
-                NIVEL as u8,
-                AREA,
+                j.level.level as u8,
+                j.level.area_index,
                 &j.mario,
                 &j.objects,
                 lista,

@@ -9,6 +9,7 @@ dependencies = [
  "bytemuck",
  "rm64-assets",
  "rm64-core",
+ "rm64-math",
 ]
 
 [[package]]

@@ -63,6 +63,40 @@ impl TileBuffer {
         self.color.fill(clear_color);
     }
 
+    /// Limpia el buffer de color con un degradado vertical de cielo entre `top_rgb565` (fila 0 de
+    /// la pantalla lógica) y `bottom_rgb565` (fila `HEIGHT - 1`).
+    ///
+    /// Cuando ambos colores coinciden cae directamente a [`TileBuffer::clear_color`], conservando
+    /// cero sobrecoste y los checksums exactos de todos los bancos sintéticos.
+    pub fn clear_sky_gradient(&mut self, ty: usize, top_rgb565: u16, bottom_rgb565: u16) {
+        if top_rgb565 == bottom_rgb565 {
+            self.clear_color(top_rgb565);
+            return;
+        }
+
+        let r0 = u32::from((top_rgb565 >> 11) & 0x1F);
+        let g0 = u32::from((top_rgb565 >> 5) & 0x3F);
+        let b0 = u32::from(top_rgb565 & 0x1F);
+
+        let r1 = u32::from((bottom_rgb565 >> 11) & 0x1F);
+        let g1 = u32::from((bottom_rgb565 >> 5) & 0x3F);
+        let b1 = u32::from(bottom_rgb565 & 0x1F);
+
+        let max_y = (crate::geometry::HEIGHT.saturating_sub(1)).max(1) as u32;
+        let half = max_y / 2;
+
+        for fila in 0..TILE_HEIGHT {
+            let t = ((ty + fila) as u32).min(max_y);
+            let inv_t = max_y - t;
+            let r = ((r0 * inv_t + r1 * t + half) / max_y) as u16;
+            let g = ((g0 * inv_t + g1 * t + half) / max_y) as u16;
+            let b = ((b0 * inv_t + b1 * t + half) / max_y) as u16;
+            let color_fila = (r << 11) | (g << 5) | b;
+            let inicio = fila * TILE_WIDTH;
+            self.color[inicio..inicio + TILE_WIDTH].fill(color_fila);
+        }
+    }
+
     /// Limpia solo el Z-buffer a `u16::MAX`.
     pub fn clear_depth(&mut self) {
         self.depth.fill(u16::MAX);
