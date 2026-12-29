@@ -158,6 +158,86 @@ impl TileBuffer {
     }
 }
 
+/// Bytes que ocupa media unidad de tile ya expandida 2× en RGB565 big-endian (`12 800 B`).
+pub const MITAD_TILE_BYTES: usize =
+    (TILE_WIDTH * crate::geometry::UPSCALE) * ((TILE_HEIGHT / 2) * crate::geometry::UPSCALE) * 2;
+
+/// Ventana rectangular inclusiva (`[x0..=x1] × [y0..=y1]`) para comandos MIPI `CASET`/`RASET`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VentanaPanel {
+    /// Columna inicial inclusiva (`CASET` inicio).
+    pub x0: u16,
+    /// Fila inicial inclusiva (`RASET` inicio).
+    pub y0: u16,
+    /// Columna final inclusiva (`CASET` fin).
+    pub x1: u16,
+    /// Fila final inclusiva (`RASET` fin).
+    pub y1: u16,
+}
+
+/// Calcula la ventana nativa en retrato `320×480` (`xp = 319 - yl`, `yp = xl`) correspondiente
+/// a `mitad` (`0` o `1`) del `tile_idx` (`0..12`) tras escalar `240×160 -> 480×320` apaisado.
+#[must_use]
+pub const fn ventana_mitad_retrato_320x480(tile_idx: usize, mitad: usize) -> Option<VentanaPanel> {
+    if tile_idx >= crate::geometry::TILE_COUNT || mitad >= 2 {
+        return None;
+    }
+
+    let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
+    let filas_de_tiles = crate::geometry::HEIGHT / TILE_HEIGHT;
+    let ancho_2x = TILE_WIDTH * crate::geometry::UPSCALE; // 160 en xl -> alto del tile en yp
+    let alto_2x = TILE_HEIGHT * crate::geometry::UPSCALE; // 80 en yl -> ancho del tile en xp
+    let mitad_2x = ancho_2x / 2; // 80 filas de retrato por medio tile
+
+    let col = tile_idx % tiles_por_fila;
+    let fila = tile_idx / tiles_por_fila;
+
+    let x0 = ((filas_de_tiles - 1 - fila) * alto_2x) as u16;
+    let x1 = x0 + (alto_2x as u16 - 1);
+    let y0 = (col * ancho_2x + mitad * mitad_2x) as u16;
+    let y1 = y0 + (mitad_2x as u16 - 1);
+
+    Some(VentanaPanel { x0, y0, x1, y1 })
+}
+
+/// Expande 2× y rota 90° (`xp = 319 - yl`, `yp = xl`) la mitad horizontal `mitad` (`0` o `1`) de
+/// un tile `80×40` hacia un búfer DMA de `80×80` píxeles RGB565 big-endian (`12 800 B`) para un
+/// panel nativo en retrato `320×480` (`MADCTL = 0x00`).
+pub fn expande_mitad_retrato_320x480(
+    destino: &mut [u8],
+    src: &[u16; TILE_WIDTH * TILE_HEIGHT],
+    mitad: usize,
+) -> bool {
+    if mitad >= 2 || destino.len() < MITAD_TILE_BYTES {
+        return false;
+    }
+
+    let mitad_cols = TILE_WIDTH / 2; // 40 columnas de origen -> 80 filas de retrato
+    let fila_retrato_bytes = (TILE_HEIGHT * crate::geometry::UPSCALE) * 2; // 80 px * 2 B = 160 B
+    let sx_base = mitad * mitad_cols;
+
+    for kx in 0..mitad_cols {
+        let sx = sx_base + kx;
+        let base = kx * 2 * fila_retrato_bytes;
+
+        for ky in 0..TILE_HEIGHT {
+            let sy = (TILE_HEIGHT - 1) - ky;
+            let [alto, bajo] = src[sy * TILE_WIDTH + sx].to_be_bytes();
+            let o = base + ky * 4;
+            destino[o] = alto;
+            destino[o + 1] = bajo;
+            destino[o + 2] = alto;
+            destino[o + 3] = bajo;
+        }
+
+        // Duplicación 2× a lo largo de yp (equivalente al eje horizontal xl apaisado).
+        let (arriba, abajo) = destino.split_at_mut(base + fila_retrato_bytes);
+        abajo[..fila_retrato_bytes].copy_from_slice(&arriba[base..base + fila_retrato_bytes]);
+    }
+
+    true
+}
+
 /// Mezcla dos colores RGB565: `src·a + dst·(1-a)`, canal a canal.
 ///
 /// `alpha` va de 0 (todo el fondo) a 255 (todo el frente). El producto se hace en `u32` y se
@@ -296,5 +376,93 @@ mod tests {
         // Escribir píxel más lejano (z = 3000) -> Debe descartarse
         tile.draw_pixel(10, 10, 3000, 0x001F); // Azul
         assert_eq!(tile.color[10 * TILE_WIDTH + 10], 0x07E0);
+    }
+
+    #[test]
+    fn retrato_320x480_particiona_sin_huecos_ni_solapes_y_alinea_a_4() {
+        let mut cobertura = [[0u8; 320]; 480];
+        for tile_idx in 0..12 {
+            for mitad in 0..2 {
+                let v = ventana_mitad_retrato_320x480(tile_idx, mitad)
+                    .expect("los 12 tiles y sus 2 mitades deben producir ventana valida");
+                assert_eq!(v.x0 % 4, 0, "ST77922 dual-gate exige x0 multiplo de 4");
+                assert_eq!(
+                    (v.x1 - v.x0 + 1) % 4,
+                    0,
+                    "ST77922 dual-gate exige ancho multiplo de 4"
+                );
+                assert_eq!(v.x1 - v.x0 + 1, 80);
+                assert_eq!(v.y1 - v.y0 + 1, 80);
+                for fila in &mut cobertura[v.y0 as usize..=v.y1 as usize] {
+                    for celda in &mut fila[v.x0 as usize..=v.x1 as usize] {
+                        *celda += 1;
+                    }
+                }
+            }
+        }
+        for (yp, fila) in cobertura.iter().enumerate() {
+            for (xp, &veces) in fila.iter().enumerate() {
+                assert_eq!(
+                    veces, 1,
+                    "pixel retrato ({xp}, {yp}) cubierto {veces} veces"
+                );
+            }
+        }
+        assert!(ventana_mitad_retrato_320x480(12, 0).is_none());
+        assert!(ventana_mitad_retrato_320x480(0, 2).is_none());
+    }
+
+    #[test]
+    fn expande_mitad_retrato_320x480_preserva_orientacion_2x_y_big_endian() {
+        let mut gram = [[0u16; 320]; 480];
+        let mut buf = [0u8; MITAD_TILE_BYTES];
+
+        for tile_idx in 0..12 {
+            let mut src = [0u16; TILE_WIDTH * TILE_HEIGHT];
+            for sy in 0..TILE_HEIGHT {
+                for sx in 0..TILE_WIDTH {
+                    let gx = (tile_idx % 3) * TILE_WIDTH + sx;
+                    let gy = (tile_idx / 3) * TILE_HEIGHT + sy;
+                    src[sy * TILE_WIDTH + sx] = ((gx as u16) << 8) ^ (gy as u16) ^ 0xA500;
+                }
+            }
+
+            for mitad in 0..2 {
+                let v = ventana_mitad_retrato_320x480(tile_idx, mitad).unwrap();
+                assert!(expande_mitad_retrato_320x480(&mut buf, &src, mitad));
+
+                let mut offset = 0;
+                for fila in &mut gram[v.y0 as usize..=v.y1 as usize] {
+                    for celda in &mut fila[v.x0 as usize..=v.x1 as usize] {
+                        *celda = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
+                        offset += 2;
+                    }
+                }
+                assert_eq!(offset, MITAD_TILE_BYTES);
+            }
+        }
+
+        // Verifica los 153 600 píxeles lógicos apaisados (480×320) contra (xp = 319 - yl, yp = xl)
+        for yl in 0..320usize {
+            for xl in 0..480usize {
+                let gx = xl / 2;
+                let gy = yl / 2;
+                let esperado = ((gx as u16) << 8) ^ (gy as u16) ^ 0xA500;
+                let xp = 319 - yl;
+                let yp = xl;
+                assert_eq!(
+                    gram[yp][xp], esperado,
+                    "divergencia en apaisado ({xl}, {yl}) -> retrato ({xp}, {yp})"
+                );
+            }
+        }
+
+        let dummy = [0u16; TILE_WIDTH * TILE_HEIGHT];
+        assert!(!expande_mitad_retrato_320x480(&mut buf, &dummy, 2));
+        assert!(!expande_mitad_retrato_320x480(
+            &mut buf[..MITAD_TILE_BYTES - 1],
+            &dummy,
+            0
+        ));
     }
 }

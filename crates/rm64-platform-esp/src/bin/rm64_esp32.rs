@@ -13,8 +13,10 @@ use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
 
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
+use esp_hal::spi::master::Spi;
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::uart::{Config as UartConfig, Uart};
+use esp_hal::usb_serial_jtag::UsbSerialJtag;
 
 use rm64_platform_esp::profiler;
 use rm64_render::{Renderer, SoftwareRenderer, RENDERIZADOR_INICIAL};
@@ -235,8 +237,8 @@ const AREA: u8 = 1;
 /// El nodo de aparición: el que el propio juego usa para entrar.
 const NODO: u8 = 0x0A;
 
-/// Driver de pantalla ST7796S global, por LCD_CAM y DMA.
-static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDma<'static>> = None;
+/// Driver de pantalla ST77922 QSPI global (placa LCDwiki ES3C35P 3.5" 320×480), con GDMA.
+static mut LCD_DRIVER: Option<rm64_platform_esp::display::St77922QspiDma<'static>> = None;
 
 /// Descriptores y memoria del DMA del panel.
 ///
@@ -245,10 +247,11 @@ static mut LCD_DRIVER: Option<rm64_platform_esp::display::St7796sDma<'static>> =
 /// El DMA lee de aquí mientras la CPU sigue, así que la memoria tiene que sobrevivir a la
 /// función que lanza la transferencia. Y van declarados en el binario y no escondidos dentro
 /// del driver para que sus 25 600 bytes **se vean en el mapa de memoria**: es el precio de la
-/// expansión 2×, que LCD_CAM no sabe hacer.
+/// expansión 2× + rotación 90° a retrato `320×480`.
 static mut DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
-    rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2] =
-    [esp_hal::dma::DmaDescriptor::EMPTY; rm64_platform_esp::display::st7796s_dma::DESCRIPTORES * 2];
+    rm64_platform_esp::display::st77922_qspi::DESCRIPTORES * 2] =
+    [esp_hal::dma::DmaDescriptor::EMPTY;
+        rm64_platform_esp::display::st77922_qspi::DESCRIPTORES * 2];
 /// El búfer del DMA, alineado a cuatro y fuera de `dram_seg`.
 ///
 /// # Por qué el envoltorio de alineación
@@ -257,7 +260,7 @@ static mut DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
 /// lo estaba; en una sección propia esa casualidad desaparece. El GDMA quiere la dirección
 /// alineada a palabra y un búfer desalineado no da error: da píxeles corridos.
 #[repr(C, align(4))]
-struct BufferDma([u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES]);
+struct BufferDma([u8; rm64_platform_esp::display::st77922_qspi::BYTES_TOTALES]);
 
 /// Los 25 600 bytes del búfer, en `dram2_seg`.
 ///
@@ -276,7 +279,7 @@ struct BufferDma([u8; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES]);
 /// escribe el tile entero antes de mandarlo, así que nadie lee nada que no haya escrito.
 #[unsafe(link_section = ".dram2_uninit")]
 static mut DMA_BUFFER_ALINEADO: BufferDma =
-    BufferDma([0; rm64_platform_esp::display::st7796s_dma::BYTES_TOTALES]);
+    BufferDma([0; rm64_platform_esp::display::st77922_qspi::BYTES_TOTALES]);
 
 /// El número de frame que el núcleo 0 ha dejado listo para dibujar.
 ///
@@ -575,102 +578,151 @@ fn app_core_main() {
     }
 }
 
+/// Consola serie espejo sobre `UART0` (`GPIO43`/`GPIO44`) y `USB_SERIAL_JTAG` (USB-C nativo).
+///
+/// En la placa ES3C35P el conector USB-C va directo al periférico `USB_SERIAL_JTAG` del ESP32-S3
+/// (sin puente CH340 externo). La salida por USB usa escritura **no bloqueante** para que el juego
+/// corra a máxima velocidad aunque no haya ningún terminal abierto drenando el endpoint CDC.
+struct ConsolaSerie<'d> {
+    uart0: Uart<'d, esp_hal::Blocking>,
+    usb: UsbSerialJtag<'d, esp_hal::Blocking>,
+    usb_activo: bool,
+}
+
+impl ConsolaSerie<'_> {
+    /// Drena sin bloquear los bytes disponibles tanto de `UART0` como de `USB_SERIAL_JTAG`.
+    fn lee_no_bloqueante(&mut self, destino: &mut [u8]) -> usize {
+        let mut total = self.uart0.read_buffered(destino).unwrap_or(0);
+        while total < destino.len() {
+            if let Ok(b) = self.usb.read_byte() {
+                destino[total] = b;
+                total += 1;
+                self.usb_activo = true;
+            } else {
+                break;
+            }
+        }
+        total
+    }
+
+    /// Reactiva el intento de vaciado USB al inicio de cada bloque periódico de telemetría.
+    fn rearmar_usb(&mut self) {
+        self.usb_activo = true;
+    }
+}
+
+impl core::fmt::Write for ConsolaSerie<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        /// Espera máxima (~2 ms a 240 MHz = 2 tramas USB Full-Speed) para que el host drene un
+        /// paquete CDC de 64 B. Si expira, no hay monitor abierto y se desactiva `usb_activo` en
+        /// el resto de la ráfaga para no frenar el bucle de juego.
+        const TOPE_CICLOS_USB: u32 = 480_000;
+
+        let _ = self.uart0.write_str(s);
+        if !self.usb_activo {
+            return Ok(());
+        }
+
+        for &b in s.as_bytes() {
+            if self.usb.write_byte_nb(b).is_err() {
+                let _ = self.usb.flush_tx_nb();
+                let t0 = profiler::ccount();
+                loop {
+                    if self.usb.write_byte_nb(b).is_ok() {
+                        break;
+                    }
+                    if profiler::cycles_since(t0) > TOPE_CICLOS_USB {
+                        self.usb_activo = false;
+                        return Ok(());
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        let _ = self.usb.flush_tx_nb();
+        Ok(())
+    }
+}
+
 #[main]
 fn main() -> ! {
     // 1. Inicialización del chip a la frecuencia máxima (240 MHz) (ADR-018)
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    // 2. Inicialización de UART0 con pines explícitos GPIO43 (TX) y GPIO44 (RX).
-    //
-    // Igual que en `hello_dual_core`, `bench_placa`, `bench_dual` y `save_smoke`: sin enrutar
-    // explícitamente `GPIO44` como RX, `read_buffered` no recibe las teclas del monitor serie.
-    let mut uart0 = Uart::new(peripherals.UART0, UartConfig::default())
+    // 2. Consola dual: UART0 (GPIO43/GPIO44) + USB_SERIAL_JTAG nativo (conector USB-C de ES3C35P).
+    let uart0 = Uart::new(peripherals.UART0, UartConfig::default())
         .expect("la configuración por defecto de UART siempre es válida")
         .with_tx(peripherals.GPIO43)
         .with_rx(peripherals.GPIO44);
+    let usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
+    let mut uart0 = ConsolaSerie {
+        uart0,
+        usb,
+        usb_activo: true,
+    };
     let _ = writeln!(
         uart0,
         "\r\n=== RM64 ESP32-S3 Bare-Metal Runtime (Dual-Core ADR-017) ==="
     );
-    let _ = writeln!(uart0, "CPU Clock: 240 MHz | RAM: 512 KB Internal SRAM");
+    let _ = writeln!(
+        uart0,
+        "CPU Clock: 240 MHz | RAM: 512 KB Internal SRAM | Placa: ES3C35P (3.5\" 320x480)"
+    );
 
-    // 3. Inicialización del Driver LCD ST7796S
-    let _ = writeln!(uart0, "Inicializando ST7796S LCD Driver (8-bit i80)...");
+    // 3. Inicialización del Driver LCD ST77922 por Quad-SPI (SPI2 + GDMA)
+    let _ = writeln!(
+        uart0,
+        "Inicializando ST77922 LCD Driver (QSPI 40 MHz: CS=10, CLK=12, D0..D3=11/13/14/9, BL=41)..."
+    );
     let mut delay = esp_hal::delay::Delay::new();
 
-    // **El panel por LCD_CAM y DMA, no por GPIO a mano.**
-    //
-    // Los mismos pines: el periférico los enruta por la matriz de GPIO. Lo que cambia es quién
-    // los mueve — antes la CPU byte a byte, ahora el hardware con el DMA leyendo de un búfer.
-    //
-    // CS, RST y BL siguen siendo GPIO normales: LCD_CAM saca datos, WR y DC, y nada más.
-    let cs = esp_hal::gpio::Output::new(
-        peripherals.GPIO9,
-        esp_hal::gpio::Level::High,
-        esp_hal::gpio::OutputConfig::default(),
-    );
-    let rst = esp_hal::gpio::Output::new(
-        peripherals.GPIO12,
-        esp_hal::gpio::Level::High,
-        esp_hal::gpio::OutputConfig::default(),
-    );
+    // Retroiluminación en GPIO41 (activa en ALTO): arranca apagada hasta limpiar la GRAM.
     let bl = esp_hal::gpio::Output::new(
-        peripherals.GPIO14,
+        peripherals.GPIO41,
         esp_hal::gpio::Level::Low,
         esp_hal::gpio::OutputConfig::default(),
     );
 
-    let lcd_cam = esp_hal::lcd_cam::LcdCam::new(peripherals.LCD_CAM);
-    let i8080 = match esp_hal::lcd_cam::lcd::i8080::I8080::new(
-        lcd_cam.lcd,
-        peripherals.DMA_CH0,
-        rm64_platform_esp::display::St7796sDma::config(),
+    let spi = match Spi::new(
+        peripherals.SPI2,
+        rm64_platform_esp::display::St77922QspiDma::config(),
     ) {
         Ok(x) => x,
         Err(e) => {
-            let _ = writeln!(uart0, "FALLO: no se pudo configurar LCD_CAM: {e:?}");
+            let _ = writeln!(uart0, "FALLO: no se pudo configurar SPI2 QSPI: {e:?}");
             loop {
                 core::hint::spin_loop();
             }
         }
     };
 
-    let i8080 = i8080
-        .with_dc(peripherals.GPIO10)
-        .with_wrx(peripherals.GPIO11)
-        .with_data0(peripherals.GPIO4)
-        .with_data1(peripherals.GPIO5)
-        .with_data2(peripherals.GPIO6)
-        .with_data3(peripherals.GPIO7)
-        .with_data4(peripherals.GPIO15)
-        .with_data5(peripherals.GPIO16)
-        .with_data6(peripherals.GPIO17)
-        .with_data7(peripherals.GPIO18);
+    let spi_dma = spi
+        .with_sck(peripherals.GPIO12)
+        .with_cs(peripherals.GPIO10)
+        .with_sio0(peripherals.GPIO11)
+        .with_sio1(peripherals.GPIO13)
+        .with_sio2(peripherals.GPIO14)
+        .with_sio3(peripherals.GPIO9)
+        .with_dma(peripherals.DMA_CH0);
 
     // SAFETY: se toman una vez, aquí, y no los nombra nadie más.
     let descriptores = unsafe { &mut *core::ptr::addr_of_mut!(DMA_DESCRIPTORES) };
     let memoria = unsafe { &mut (*core::ptr::addr_of_mut!(DMA_BUFFER_ALINEADO)).0 };
 
-    let mut lcd_driver = match rm64_platform_esp::display::St7796sDma::new(
-        i8080,
-        cs,
-        rst,
-        bl,
-        descriptores,
-        memoria,
-    ) {
-        Ok(x) => x,
-        Err(e) => {
-            let _ = writeln!(uart0, "FALLO: el bufer de DMA no vale: {e:?}");
-            loop {
-                core::hint::spin_loop();
+    let mut lcd_driver =
+        match rm64_platform_esp::display::St77922QspiDma::new(spi_dma, bl, descriptores, memoria) {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = writeln!(uart0, "FALLO: el bufer de DMA no vale: {e:?}");
+                loop {
+                    core::hint::spin_loop();
+                }
             }
-        }
-    };
+        };
 
     lcd_driver.init(&mut delay);
-    let _ = writeln!(uart0, "ST7796S por LCD_CAM + DMA inicializado.");
+    let _ = writeln!(uart0, "ST77922 por SPI2 QSPI + GDMA inicializado.");
 
     unsafe {
         LCD_DRIVER = Some(lcd_driver);
@@ -860,14 +912,13 @@ fn main() -> ! {
 
         let input = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
-            // Lo que haya llegado por el puerto, sin bloquear. Si no hay nada, el mando decae
-            // solo por la retención.
-            if let Ok(n) = uart0.read_buffered(&mut buzon) {
-                for &b in &buzon[..n] {
-                    teclado.tecla(b);
-                    bytes_entrados += 1;
-                    ultimo_byte = b;
-                }
+            // Lo que haya llegado por UART0 o USB-Serial/JTAG, sin bloquear. Si no hay nada, el
+            // mando decae solo por la retención.
+            let n = uart0.lee_no_bloqueante(&mut buzon);
+            for &b in &buzon[..n] {
+                teclado.tecla(b);
+                bytes_entrados += 1;
+                ultimo_byte = b;
             }
             teclado.frame()
         };
@@ -965,6 +1016,7 @@ fn main() -> ! {
         //
         // El primer frame sale solo para decir «estoy vivo»; después, cada treinta.
         if frame_count == 1 || frame_count % 30 == 0 {
+            uart0.rearmar_usb();
             let _mario_c = profiler::get_subsystem_cycles(profiler::Subsystem::Mario);
             let _objects_c = profiler::get_subsystem_cycles(profiler::Subsystem::Objects);
 
