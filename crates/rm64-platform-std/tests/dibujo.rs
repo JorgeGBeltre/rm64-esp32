@@ -1088,7 +1088,8 @@ fn bobombs_opacos_360_grados_y_canones_completos_por_acto() {
     );
 }
 
-/// Codificador PNG RGB8 sin compresión (bloques DEFLATE almacenados) para inspección visual.
+/// Codificador PNG RGB8 sin pérdida con filtrado adaptativo por línea (`None/Sub/Up/Paeth`) y
+/// compresión LZ77 + Huffman fijo RFC 1951 (`BTYPE=01`), cero dependencias externas.
 fn escribe_png_argb(ruta: &std::path::Path, ancho: usize, alto: usize, argb: &[u32]) {
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFF_u32;
@@ -1114,27 +1115,207 @@ fn escribe_png_argb(ruta: &std::path::Path, ancho: usize, alto: usize, argb: &[u
         out.extend_from_slice(&c.to_be_bytes());
     }
 
-    let mut crudo = Vec::with_capacity(alto * (1 + ancho * 3));
-    for y in 0..alto {
-        crudo.push(0); // Filtro None
-        for x in 0..ancho {
-            let p = argb[y * ancho + x];
-            crudo.push(((p >> 16) & 0xFF) as u8);
-            crudo.push(((p >> 8) & 0xFF) as u8);
-            crudo.push((p & 0xFF) as u8);
+    fn paeth(a: u8, b: u8, c: u8) -> u8 {
+        let (ia, ib, ic) = (i32::from(a), i32::from(b), i32::from(c));
+        let p = ia + ib - ic;
+        let (pa, pb, pc) = ((p - ia).abs(), (p - ib).abs(), (p - ic).abs());
+        if pa <= pb && pa <= pc {
+            a
+        } else if pb <= pc {
+            b
+        } else {
+            c
         }
     }
 
-    let mut zlib = vec![0x78, 0x01];
-    let trozos: Vec<&[u8]> = crudo.chunks(65_535).collect();
-    for (i, t) in trozos.iter().enumerate() {
-        let ultimo = u8::from(i + 1 == trozos.len());
-        zlib.push(ultimo);
-        let len = t.len() as u16;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(t);
+    // 1. Filtrado adaptativo PNG por fila (`bpp = 3`), ideal para la expansión `2x` de `240x160 -> 480x320`.
+    let stride = ancho * 3;
+    let mut prev_row = vec![0_u8; stride];
+    let mut curr_row = vec![0_u8; stride];
+    let mut cand = vec![0_u8; stride];
+    let mut best_row = vec![0_u8; stride];
+    let mut crudo = Vec::with_capacity(alto * (1 + stride));
+
+    for y in 0..alto {
+        for x in 0..ancho {
+            let p = argb[y * ancho + x];
+            curr_row[x * 3] = ((p >> 16) & 0xFF) as u8;
+            curr_row[x * 3 + 1] = ((p >> 8) & 0xFF) as u8;
+            curr_row[x * 3 + 2] = (p & 0xFF) as u8;
+        }
+        let mut best_filter = 0_u8;
+        let mut best_score = u32::MAX;
+        for &flt in &[0_u8, 1, 2, 4] {
+            let mut score = 0_u32;
+            for i in 0..stride {
+                let a = if i >= 3 { curr_row[i - 3] } else { 0 };
+                let b = prev_row[i];
+                let c = if i >= 3 { prev_row[i - 3] } else { 0 };
+                let pred = match flt {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    _ => paeth(a, b, c),
+                };
+                let d = curr_row[i].wrapping_sub(pred);
+                cand[i] = d;
+                score += u32::from((d as i8).unsigned_abs());
+            }
+            if score < best_score {
+                best_score = score;
+                best_filter = flt;
+                best_row.copy_from_slice(&cand);
+            }
+        }
+        crudo.push(best_filter);
+        crudo.extend_from_slice(&best_row);
+        prev_row.copy_from_slice(&curr_row);
     }
+
+    // 2. Compresor DEFLATE RFC 1951 (`BFINAL=1, BTYPE=01` Huffman fijo + ventana LZ77 de 32 KiB).
+    struct BitWriter {
+        buf: Vec<u8>,
+        acc: u32,
+        bits: u8,
+    }
+    impl BitWriter {
+        fn push_lsb(&mut self, val: u32, n: u8) {
+            self.acc |= val << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.buf.push((self.acc & 0xFF) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn push_huff(&mut self, code: u32, n: u8) {
+            let mut rev = 0_u32;
+            for i in 0..n {
+                if (code >> (n - 1 - i)) & 1 != 0 {
+                    rev |= 1 << i;
+                }
+            }
+            self.push_lsb(rev, n);
+        }
+        fn push_lit_or_len(&mut self, sym: u16) {
+            match sym {
+                0..=143 => self.push_huff(0x30 + u32::from(sym), 8),
+                144..=255 => self.push_huff(0x190 + u32::from(sym - 144), 9),
+                256..=279 => self.push_huff(u32::from(sym - 256), 7),
+                _ => self.push_huff(0xC0 + u32::from(sym - 280), 8),
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.buf.push((self.acc & 0xFF) as u8);
+            }
+            self.buf
+        }
+    }
+
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let mut bw = BitWriter {
+        buf: vec![0x78, 0x9C],
+        acc: 0,
+        bits: 0,
+    };
+    bw.push_lsb(1, 1); // BFINAL = 1
+    bw.push_lsb(1, 2); // BTYPE  = 01 (Fixed Huffman)
+
+    let n = crudo.len();
+    let mut head = vec![usize::MAX; 8_192];
+    let mut prev = vec![usize::MAX; n];
+    let hash3 = |pos: usize| -> usize {
+        ((usize::from(crudo[pos]) << 10)
+            ^ (usize::from(crudo[pos + 1]) << 5)
+            ^ usize::from(crudo[pos + 2]))
+            & 8_191
+    };
+
+    let mut pos = 0_usize;
+    while pos < n {
+        let mut best_len = 0_usize;
+        let mut best_dist = 0_usize;
+        if pos + 3 <= n {
+            let h = hash3(pos);
+            let mut cur = head[h];
+            let mut steps = 0_usize;
+            while cur != usize::MAX && pos - cur <= 32_768 && steps < 48 {
+                let max_l = (n - pos).min(258);
+                if crudo[cur + best_len.min(max_l - 1)] == crudo[pos + best_len.min(max_l - 1)] {
+                    let mut l = 0_usize;
+                    while l < max_l && crudo[cur + l] == crudo[pos + l] {
+                        l += 1;
+                    }
+                    if l >= 3 && l > best_len {
+                        best_len = l;
+                        best_dist = pos - cur;
+                        if l == 258 {
+                            break;
+                        }
+                    }
+                }
+                cur = prev[cur];
+                steps += 1;
+            }
+            prev[pos] = head[h];
+            head[h] = pos;
+        }
+
+        if best_len >= 3 {
+            let mut li = 28_usize;
+            for k in 0..28 {
+                if (best_len as u16) < LEN_BASE[k + 1] {
+                    li = k;
+                    break;
+                }
+            }
+            bw.push_lit_or_len(257 + li as u16);
+            if LEN_EXTRA[li] > 0 {
+                bw.push_lsb(u32::from(best_len as u16 - LEN_BASE[li]), LEN_EXTRA[li]);
+            }
+            let mut di = 29_usize;
+            for k in 0..29 {
+                if (best_dist as u16) < DIST_BASE[k + 1] {
+                    di = k;
+                    break;
+                }
+            }
+            bw.push_huff(di as u32, 5);
+            if DIST_EXTRA[di] > 0 {
+                bw.push_lsb(u32::from(best_dist as u16 - DIST_BASE[di]), DIST_EXTRA[di]);
+            }
+            for adv in 1..best_len {
+                if pos + adv + 3 <= n {
+                    let h2 = hash3(pos + adv);
+                    prev[pos + adv] = head[h2];
+                    head[h2] = pos + adv;
+                }
+            }
+            pos += best_len;
+        } else {
+            bw.push_lit_or_len(u16::from(crudo[pos]));
+            pos += 1;
+        }
+    }
+    bw.push_lit_or_len(256); // EOB
+
+    let mut zlib = bw.finish();
     let (mut s1, mut s2) = (1_u32, 0_u32);
     for &b in &crudo {
         s1 = (s1 + u32::from(b)) % 65_521;
@@ -1150,5 +1331,11 @@ fn escribe_png_argb(ruta: &std::path::Path, ancho: usize, alto: usize, argb: &[u
     chunk(&mut png, b"IHDR", &ihdr);
     chunk(&mut png, b"IDAT", &zlib);
     chunk(&mut png, b"IEND", &[]);
+    assert!(
+        png.len() < crudo.len() / 2,
+        "el PNG comprimido ({} B) debe ser < 50% de los bytes crudos ({} B)",
+        png.len(),
+        crudo.len()
+    );
     let _ = std::fs::write(ruta, png);
 }

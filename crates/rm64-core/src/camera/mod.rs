@@ -119,6 +119,14 @@ pub struct Camera {
     wall_clamp_dist: f32,
     /// Fotogramas restantes de histéresis tras contacto con muro antes de volver a alejar la lente.
     wall_hold_frames: u8,
+    /// Desfase angular dinámico `sModeOffsetYaw` (`±60° = ±0x2AAA`) de `radial_camera_move` (`camera.c:949-1080`).
+    mode_offset_yaw: i16,
+    /// Velocidad de avance actual de Mario (`m->forwardVel`), usada por `AreaRadial` y `LakituRadial`.
+    mario_forward_vel: f32,
+    /// Si el jugador mantiene inclinado el stick analógico este fotograma.
+    mario_stick_nonzero: bool,
+    /// Elevación extra del modo `CAMERA_MODE_FREE_ROAM` (`+100 u` frente a `CAMERA_MODE_CLOSE`, `camera.c:2316`).
+    free_roam_extra_y: f32,
     /// Si el estado visual amortiguado ya fue alineado con el fotograma inicial del área.
     initialized: bool,
 }
@@ -147,6 +155,10 @@ impl Default for Camera {
             visual_pos_y: 195.0,
             wall_clamp_dist: 800.0,
             wall_hold_frames: 0,
+            mode_offset_yaw: 0,
+            mario_forward_vel: 0.0,
+            mario_stick_nonzero: false,
+            free_roam_extra_y: 100.0,
             initialized: false,
         }
     }
@@ -225,11 +237,29 @@ impl Camera {
         self.smooth_follow = true;
         self.manual_yaw = 0;
         self.manual_pitch = 0;
+        self.mode_offset_yaw = 0;
+        self.mario_forward_vel = mario.forward_vel;
+        self.mario_stick_nonzero = mario.stick_x != 0.0 || mario.stick_y != 0.0;
+        self.free_roam_extra_y = match (level, area) {
+            // `GEO_CAMERA(4, ...)` (`CAMERA_MODE_CLOSE`) o `GEO_CAMERA(13, ...)` (interior fijo/cerrado).
+            (crate::level::LevelId::Bbh, 1)
+            | (crate::level::LevelId::CastleInside, _)
+            | (crate::level::LevelId::Ddd, 2)
+            | (crate::level::LevelId::Sl, 2)
+            | (crate::level::LevelId::Ssl, 2 | 3) => 0.0,
+            _ => 100.0,
+        };
         self.wall_clamp_dist = self.distance;
         self.wall_hold_frames = 0;
         self.sync_submerged_mode(mario);
         self.initialized = false;
         self.update(mario.pos, mario.face_angle.0);
+    }
+
+    /// Registra la velocidad y actividad de stick de Mario previas a [`Self::update`].
+    pub fn set_mario_motion(&mut self, forward_vel: f32, stick_nonzero: bool) {
+        self.mario_forward_vel = forward_vel;
+        self.mario_stick_nonzero = stick_nonzero;
     }
 
     /// Conmuta automáticamente entre `WaterSurface`, `BehindMario` y el modo terrestre del área
@@ -419,7 +449,7 @@ impl Camera {
     pub fn update(&mut self, mario_pos: Vec3f, mario_face_yaw: Angle) {
         match self.mode {
             CameraMode::LakituRadial => {
-                // Enfoque a Mario con offset de altura
+                // Enfoque a Mario con offset de altura (`camera.c:2258`).
                 self.focus = mario_pos + Vec3f::new(0.0, 120.0, 0.0);
 
                 if !self.smooth_follow {
@@ -440,13 +470,60 @@ impl Camera {
                     return;
                 }
 
-                let goal_cam_yaw = mario_face_yaw
+                // `update_default_camera` (`CAMERA_MODE_FREE_ROAM` / `CAMERA_MODE_CLOSE`,
+                // `camera.c:2095-2375`): cuerda elástica desde la posición previa de Lakitu.
+                // Mientras Mario se desplaza (`forward_vel != 0`) y `xz_dist >= 250`, Lakitu NO
+                // fuerza el giro hacia `mario_face_yaw + 180°`, sino que pivota de forma natural
+                // por geometría; al detenerse, se alinea suavemente (`0xC0` en `FREE_ROAM`,
+                // `0x100` en `CLOSE`, `0x20` con stick inclinado).
+                let behind_yaw = mario_face_yaw
                     .0
                     .wrapping_add(self.manual_yaw)
                     .wrapping_add(HALF_TURN);
-                let goal_y = self.focus.y + 75.0;
+                let goal_y = self.focus.y + 5.0 + self.free_roam_extra_y;
+                if !self.initialized {
+                    let (_, dist, pos_y, _) =
+                        self.step_smooth(behind_yaw, 0x0240, 1, self.distance, goal_y, 0);
+                    self.pos = Vec3f::new(
+                        self.focus.x + dist * sins(behind_yaw),
+                        pos_y,
+                        self.focus.z + dist * coss(behind_yaw),
+                    );
+                    self.yaw = Angle(behind_yaw);
+                    return;
+                }
+
+                let tdx = self.pos.x - mario_pos.x;
+                let tdz = self.pos.z - mario_pos.z;
+                let xz_dist = libm::sqrtf(tdx * tdx + tdz * tdz);
+                let mut tether_yaw = if xz_dist > 1.0 {
+                    atan2s(tdz, tdx)
+                } else {
+                    self.visual_cam_yaw
+                };
+
+                let idle_rate: i32 = if self.mario_stick_nonzero {
+                    0x20
+                } else if self.free_roam_extra_y > 0.0 {
+                    0xC0
+                } else {
+                    0x100
+                };
+                let yaw_vel: i32 = if xz_dist < 250.0 {
+                    0x1000
+                } else if self.mario_forward_vel.abs() < 0.01 {
+                    idle_rate
+                } else {
+                    0
+                };
+                if yaw_vel != 0 {
+                    let d = behind_yaw.wrapping_sub(tether_yaw);
+                    let step = i32::from(d).clamp(-yaw_vel, yaw_vel) as i16;
+                    tether_yaw = tether_yaw.wrapping_add(step);
+                }
+
                 let (cam_yaw, dist, pos_y, _) =
-                    self.step_smooth(goal_cam_yaw, 0x0240, 8, self.distance, goal_y, 0);
+                    self.step_smooth(tether_yaw, 0x0600, 3, self.distance, goal_y, 0);
                 self.pos = Vec3f::new(
                     self.focus.x + dist * sins(cam_yaw),
                     pos_y,
@@ -455,7 +532,10 @@ impl Camera {
                 self.yaw = Angle(cam_yaw);
             }
             CameraMode::AreaRadial { center_x, center_z } => {
-                // `update_radial_camera` (`camera.c:902-920`): foco radial sobre `(center_x, center_z)`.
+                // `update_radial_camera` + `radial_camera_move` (`camera.c:902-1080`):
+                // foco radial sobre `(center_x, center_z)` con `baseDist = 1000` y desplazamiento
+                // dinámico `sModeOffsetYaw` de hasta `±60°` (`±0x2AAA`) para situarse tras Mario
+                // cuando rodea la montaña o la fortaleza (`CCM 1`, `WF 1`, `BoB 1`).
                 self.focus = mario_pos + Vec3f::new(0.0, 125.0, 0.0);
                 let dx = mario_pos.x - center_x;
                 let dz = mario_pos.z - center_z;
@@ -464,12 +544,30 @@ impl Camera {
                 } else {
                     self.visual_cam_yaw
                 };
-                let goal_cam_yaw = base_yaw.wrapping_add(self.manual_yaw);
-                let goal_dist = self.distance + 150.0;
-                let goal_y = self.focus.y + 115.0;
+                if self.smooth_follow && self.initialized {
+                    let prev_yaw = atan2s(self.pos.z - mario_pos.z, self.pos.x - mario_pos.x);
+                    let yaw_offset =
+                        i32::from(prev_yaw.wrapping_sub(base_yaw)).clamp(-0x2AAA, 0x2AAA) as i16;
+                    let rot_speed = ((self.mario_forward_vel.abs() / 32.0) * 128.0) as i32;
+                    if rot_speed > 0 {
+                        self.mode_offset_yaw = crate::mario::moving::approach_s32(
+                            i32::from(self.mode_offset_yaw),
+                            i32::from(yaw_offset),
+                            rot_speed,
+                            rot_speed,
+                        )
+                        .clamp(-0x2AAA, 0x2AAA)
+                            as i16;
+                    }
+                }
+                let goal_cam_yaw = base_yaw
+                    .wrapping_add(self.mode_offset_yaw)
+                    .wrapping_add(self.manual_yaw);
+                let goal_dist = 1_000.0 + (self.distance - 800.0);
+                let goal_y = self.focus.y + 150.0;
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) =
-                        self.step_smooth(goal_cam_yaw, 0x0380, 6, goal_dist, goal_y, 0);
+                        self.step_smooth(goal_cam_yaw, 0x0600, 1, goal_dist, goal_y, 0);
                     (cy, d, py)
                 } else {
                     (goal_cam_yaw, goal_dist, goal_y)
@@ -577,7 +675,8 @@ impl Camera {
                 self.yaw = Angle(cam_yaw);
             }
             CameraMode::BossFight { boss_pos } => {
-                // `update_boss_fight_camera` (`camera.c:1563-1605`): enfoca el punto medio entre
+                // `update_boss_fight_camera` (`camera.c:1563-1605`): rumbo fijo de `45°` (`0x2000`)
+                // más giro manual con botones C (`sModeOffsetYaw`), enfocando el punto medio entre
                 // Mario y Bowser (o el centro `(0, mario.y, 0)` de la arena).
                 let second = if boss_pos == Vec3f::ZERO {
                     Vec3f::new(0.0, mario_pos.y, 0.0)
@@ -586,32 +685,30 @@ impl Camera {
                 };
                 self.focus = Vec3f::new(
                     (mario_pos.x + second.x) * 0.5,
-                    (mario_pos.y + second.y) * 0.5 + 100.0,
+                    (mario_pos.y + second.y) * 0.5 + 125.0,
                     (mario_pos.z + second.z) * 0.5,
                 );
                 let dx = mario_pos.x - second.x;
+                let dy = mario_pos.y - second.y;
                 let dz = mario_pos.z - second.z;
-                let raw_dist = libm::sqrtf(dx * dx + dz * dz);
-                let goal_dist = (raw_dist * 1.6).clamp(800.0, 2400.0);
-                let base_yaw = if raw_dist > 40.0 {
-                    atan2s(dz, dx).wrapping_add(self.manual_yaw)
-                } else {
-                    self.manual_yaw.wrapping_add(0x2000)
-                };
-                let goal_y = mario_pos.y.max(second.y) + 300.0;
+                let raw_dist = libm::sqrtf(dx * dx + dy * dy + dz * dz);
+                let goal_dist = (raw_dist * 1.6).clamp(800.0, 5_000.0);
+                let base_yaw = 0x2000_i16.wrapping_add(self.manual_yaw);
+                let goal_y = second.y.min(mario_pos.y) + 300.0;
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) =
-                        self.step_smooth(base_yaw, 0x0400, 6, goal_dist, goal_y, 0);
+                        self.step_smooth(base_yaw, 0x0400, 4, goal_dist, goal_y, 0);
                     (cy, d, py)
                 } else {
                     (base_yaw, goal_dist, goal_y)
                 };
+                let horiz = dist * coss(0x1000);
                 self.pos = Vec3f::new(
-                    self.focus.x + dist * sins(cam_yaw),
+                    self.focus.x + horiz * sins(cam_yaw),
                     pos_y,
-                    self.focus.z + dist * coss(cam_yaw),
+                    self.focus.z + horiz * coss(cam_yaw),
                 );
-                self.yaw = Self::yaw_hacia_camara(self.focus, self.pos);
+                self.yaw = Angle(cam_yaw);
             }
             CameraMode::SpiralStairs { center_x, center_z } => {
                 self.focus = mario_pos + Vec3f::new(0.0, 110.0, 0.0);

@@ -364,43 +364,81 @@ fn pinta_tex_hud(
     let x_fin = dx1.min(tx1);
     let y_ini = dy0.max(ty0);
     let y_fin = dy1.min(ty1);
-
-    // Vía rápida `1:1` sin escalado cuando las dimensiones coinciden exactamente.
-    if sw == dw && sh == dh {
-        for py in y_ini..y_fin {
-            let row_off = ((py - dy0) as usize) * (sw as usize);
-            let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
-            for px in x_ini..x_fin {
-                let raw = texels[row_off + (px - dx0) as usize];
-                if raw != TRANSPARENT_TEXEL {
-                    tile.color[fila_tile + (px - tx0) as usize] = raw;
-                }
-            }
-        }
+    if x_ini >= x_fin || y_ini >= y_fin {
         return;
     }
 
-    // Paso en coma fija Q16.16: una sola división por eje fuera de los bucles en lugar de
-    // una división entera `QUOS` por cada píxel del medallón `POWER`, HUD y burbujas 3D.
     let step_u_q16 = (sw << 16) / dw;
     let step_v_q16 = (sh << 16) / dh;
-    let u0_q16 = (x_ini - dx0) * step_u_q16 + (step_u_q16 >> 1);
-    let mut v_q16 = (y_ini - dy0) * step_v_q16 + (step_v_q16 >> 1);
-    let max_u = (sw - 1) as usize;
-    let max_v = (sh - 1) as usize;
+    let u0_q16 = if sw == dw {
+        (x_ini - dx0) << 16
+    } else {
+        (x_ini - dx0) * step_u_q16 + (step_u_q16 >> 1)
+    };
+    let v0_q16 = if sh == dh {
+        (y_ini - dy0) << 16
+    } else {
+        (y_ini - dy0) * step_v_q16 + (step_v_q16 >> 1)
+    };
 
-    for py in y_ini..y_fin {
+    blit_tex_hud_iram(
+        &mut tile.color,
+        texels,
+        sw as usize,
+        sh as usize,
+        (x_ini - tx0) as usize,
+        (y_ini - ty0) as usize,
+        (x_fin - x_ini) as usize,
+        (y_fin - y_ini) as usize,
+        u0_q16,
+        v0_q16,
+        step_u_q16,
+        step_v_q16,
+    );
+}
+
+/// Bucle hoja 100 % entero en IRAM (`.rwtext` en Xtensa LX7) para blitting Q16.16 sin divisiones
+/// ni comprobaciones de límites por píxel de los iconos `RGBA16` del HUD, medallón `POWER` y burbujas.
+#[cfg_attr(
+    target_arch = "xtensa",
+    unsafe(link_section = ".rwtext"),
+    inline(never)
+)]
+#[allow(clippy::too_many_arguments)]
+fn blit_tex_hud_iram(
+    dst_tile: &mut [u16; TILE_WIDTH * TILE_HEIGHT],
+    texels: &[u16],
+    sw: usize,
+    sh: usize,
+    tile_x0: usize,
+    tile_y0: usize,
+    span_w: usize,
+    span_h: usize,
+    u0_q16: i32,
+    mut v_q16: i32,
+    step_u_q16: i32,
+    step_v_q16: i32,
+) {
+    let max_u = sw.saturating_sub(1);
+    let max_v = sh.saturating_sub(1);
+    for ry in 0..span_h {
         let v = ((v_q16.max(0) >> 16) as usize).min(max_v);
         v_q16 += step_v_q16;
-        let row_off = v * (sw as usize);
-        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        let src_base = v * sw;
+        let Some(src_row) = texels.get(src_base..src_base + sw) else {
+            continue;
+        };
+        let dst_base = (tile_y0 + ry) * TILE_WIDTH + tile_x0;
+        let Some(dst_span) = dst_tile.get_mut(dst_base..dst_base + span_w) else {
+            continue;
+        };
         let mut u_q16 = u0_q16;
-        for px in x_ini..x_fin {
+        for out_px in dst_span.iter_mut() {
             let u = ((u_q16.max(0) >> 16) as usize).min(max_u);
             u_q16 += step_u_q16;
-            let raw = texels[row_off + u];
+            let raw = src_row[u];
             if raw != TRANSPARENT_TEXEL {
-                tile.color[fila_tile + (px - tx0) as usize] = raw;
+                *out_px = raw;
             }
         }
     }

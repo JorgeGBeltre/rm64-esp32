@@ -48,14 +48,24 @@ pub mod ids {
     pub const WALL_KICK_AIR: u32 = 0x0300_0886;
     /// Salto lateral. `include/sm64.h:262`.
     pub const SIDE_FLIP: u32 = 0x0100_0887;
+    /// Salto largo. `include/sm64.h:263`.
+    pub const LONG_JUMP: u32 = 0x0300_0888;
     /// Zambullida. `include/sm64.h:265`.
     pub const DIVE: u32 = 0x0188_088A;
     /// Caída libre. `include/sm64.h:266`.
     pub const FREEFALL: u32 = 0x0100_088C;
+    /// Deslizarse sentado por el aire. `include/sm64.h:268`.
+    pub const BUTT_SLIDE_AIR: u32 = 0x0300_088E;
+    /// Voltereta hacia adelante tras deslizamiento. `include/sm64.h:280`.
+    pub const FORWARD_ROLLOUT: u32 = 0x0100_08A6;
+    /// Pegado a la pared en el aire antes de patada de pared. `include/sm64.h:281`.
+    pub const AIR_HIT_WALL: u32 = 0x0000_08A7;
     /// Golpe de suelo. `include/sm64.h:283`.
     pub const GROUND_POUND: u32 = 0x0080_08A9;
     /// Patada en el aire. `include/sm64.h:286`.
     pub const JUMP_KICK: u32 = 0x0180_08AC;
+    /// Voltereta hacia atrás tras deslizamiento. `include/sm64.h:287`.
+    pub const BACKWARD_ROLLOUT: u32 = 0x0100_08AD;
 
     /// Aterrizaje de salto simple. `include/sm64.h:243`.
     pub const JUMP_LAND: u32 = 0x0400_0470;
@@ -67,6 +77,8 @@ pub mod ids {
     pub const SIDE_FLIP_LAND: u32 = 0x0400_0473;
     /// Aterrizaje de salto triple. `include/sm64.h:251`.
     pub const TRIPLE_JUMP_LAND: u32 = 0x0400_0478;
+    /// Aterrizaje de salto largo. `include/sm64.h:252`.
+    pub const LONG_JUMP_LAND: u32 = 0x0000_0479;
     /// Aterrizaje de voltereta hacia atrás. `include/sm64.h:253`.
     pub const BACKFLIP_LAND: u32 = 0x0400_047A;
 }
@@ -201,10 +213,49 @@ pub const JUMP_ACTIONS: [JumpAction; 6] = [
     },
 ];
 
+/// Acciones de salto adicionales que comparten el despachador común aéreo (`WALL_KICK_AIR`,
+/// `LONG_JUMP` y `STEEP_JUMP`), separadas de [`JUMP_ACTIONS`] porque `WALL_KICK_AIR` y
+/// `STEEP_JUMP` reutilizan `JUMP_LAND` y `LONG_JUMP`/`STEEP_JUMP` no admiten `Z -> GROUND_POUND`.
+pub const EXTRA_JUMP_ACTIONS: [JumpAction; 3] = [
+    JumpAction {
+        id: ids::WALL_KICK_AIR,
+        land: ids::JUMP_LAND,
+        step_flags: air_step_flags::CHECK_LEDGE_GRAB | air_step_flags::CHECK_HANG,
+        b_button: BButton::KickOrDive,
+        z_ground_pound: true,
+        launch_vel_y: 62.0,
+        launch_speed_bonus: 0.0,
+        launch_forward_mul: 1.0,
+    },
+    JumpAction {
+        id: ids::LONG_JUMP,
+        land: ids::LONG_JUMP_LAND,
+        step_flags: air_step_flags::CHECK_LEDGE_GRAB,
+        b_button: BButton::Ignored,
+        z_ground_pound: false,
+        launch_vel_y: 30.0,
+        launch_speed_bonus: 0.0,
+        launch_forward_mul: 1.5,
+    },
+    JumpAction {
+        id: ids::STEEP_JUMP,
+        land: ids::JUMP_LAND,
+        step_flags: 0,
+        b_button: BButton::DiveOnly,
+        z_ground_pound: false,
+        launch_vel_y: 42.0,
+        launch_speed_bonus: 0.25,
+        launch_forward_mul: 1.0,
+    },
+];
+
 /// Busca la configuración de una acción por su identificador.
 #[must_use]
 pub fn jump_action(id: u32) -> Option<&'static JumpAction> {
-    JUMP_ACTIONS.iter().find(|a| a.id == id)
+    JUMP_ACTIONS
+        .iter()
+        .chain(EXTRA_JUMP_ACTIONS.iter())
+        .find(|a| a.id == id)
 }
 
 /// Botones relevantes para las transiciones de salto.

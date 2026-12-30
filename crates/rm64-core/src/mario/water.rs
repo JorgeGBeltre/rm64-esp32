@@ -1882,7 +1882,11 @@ mod tests {
             ..MarioState::default()
         };
         en_playa.set_action(ids::WATER_IDLE);
-        en_playa.update_inputs(&ControllerState::NEUTRAL, rm64_math::Angle(0));
+        let avanza = ControllerState {
+            stick_y: 64,
+            ..ControllerState::NEUTRAL
+        };
+        en_playa.update_inputs(&avanza, rm64_math::Angle(i16::MIN));
         en_playa.step(&grid_orilla);
         assert_eq!(
             en_playa.action,

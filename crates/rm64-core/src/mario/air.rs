@@ -114,6 +114,7 @@ fn check_ledge_grab(
     st.floor = Some(ledge.surface);
     st.floor_height = ledge.height;
     st.floor_normal_y = ledge.normal.y;
+    st.face_yaw = atan2s(normal.z, normal.x).wrapping_add(-0x8000_i32 as i16);
     true
 }
 
