@@ -222,6 +222,15 @@ impl Simulacion {
 
         self.mario.update_inputs(input, self.camera.yaw);
         self.mario.step(&grid);
+        if (self.mario.action & crate::mario::water::action_flags::SWIMMING) != 0 {
+            Self::aplicar_remolinos_del_area(
+                self.level.level,
+                self.level.area_index,
+                self.level.curr_act,
+                &mut self.mario,
+                &grid,
+            );
+        }
         if let Some(r) = self
             .mario
             .floor
@@ -360,9 +369,8 @@ impl Simulacion {
             if let Some((dest_nivel, dest_area, dest_nodo)) = pause.step_input(input) {
                 self.entrar_en_area(dest_nivel, dest_area, archivo);
                 self.colocar_a_mario(dest_nivel, dest_area, dest_nodo);
-                self.camera.mode = crate::camera::CameraMode::LakituRadial;
-                self.camera.manual_yaw = 0;
-                self.camera.update(self.mario.pos, self.mario.face_angle.0);
+                self.camera
+                    .snap_for_area(dest_nivel, dest_area, &self.mario);
                 if let Some(course) = dest_nivel.course().filter(|c| c.is_main_course()) {
                     let c_idx = (course as usize).saturating_sub(1);
                     let flags = save.file().course_stars.get(c_idx).copied().unwrap_or(0);
@@ -373,6 +381,9 @@ impl Simulacion {
                 ev.sfx = Some(crate::audio::SoundEffect::PowerUp);
             }
             if pause.paused {
+                if save.is_dirty() {
+                    ev.guardar_partida = true;
+                }
                 return ev;
             }
         }
@@ -438,13 +449,13 @@ impl Simulacion {
                 } else {
                     self.mario.set_action(crate::mario::actions::ACT_JUMP);
                 }
-                self.camera.mode = crate::camera::CameraMode::LakituRadial;
+                self.camera.mode = self.camera.area_default_mode;
                 ev.sfx = Some(crate::audio::SoundEffect::CannonFire);
             } else if input.just_pressed(crate::buttons::Z | crate::buttons::B) {
                 self.cannon_aim = None;
                 self.mario.visible = true;
                 self.mario.pos = cpos + Vec3f::new(0.0, 110.0, 0.0);
-                self.camera.mode = crate::camera::CameraMode::LakituRadial;
+                self.camera.mode = self.camera.area_default_mode;
             } else {
                 self.cannon_aim = Some((cpos, cyaw, cpitch));
             }
@@ -459,6 +470,7 @@ impl Simulacion {
         let nivel_prev = (self.level.level, self.level.area_index);
 
         // 2. Actualizar temporizadores de gorras especiales y cámara Lakitu antes del paso físico.
+        self.camera.smooth_follow = true;
         self.cap_state.update();
         self.mario.metal_cap = self.cap_state.is_metal_active();
         self.mario.wing_cap = self.cap_state.is_wing_active();
@@ -492,12 +504,7 @@ impl Simulacion {
             self.objects.step(&grid, self.mario.pos, &mut self.rng);
             self.frame += 1;
         } else {
-            if matches!(
-                self.camera.mode,
-                crate::camera::CameraMode::BehindMario { .. }
-            ) {
-                self.camera.mode = crate::camera::CameraMode::LakituRadial;
-            }
+            self.camera.sync_submerged_mode(&self.mario);
             // 3. Paso determinista del motor (sirve `pending_warp` al principio del frame).
             self.paso(input, save.file());
             if self.cap_state.is_wing_active()
@@ -533,7 +540,8 @@ impl Simulacion {
             } else {
                 self.objects = ObjectPool::VACIO;
             }
-            self.camera.manual_yaw = 0;
+            self.camera
+                .snap_for_area(self.level.level, self.level.area_index, &self.mario);
             ev.cambio_de_area = true;
         }
 
@@ -593,6 +601,7 @@ impl Simulacion {
             self.entrar_en_area(pl, pa, archivo);
             self.quests.reset_for_area(pl, pa, save.file());
             self.colocar_a_mario(pl, pa, pn);
+            self.camera.snap_for_area(pl, pa, &self.mario);
             ev.cambio_de_area = true;
         }
         if let Some(s) = quest_ev.sfx {
@@ -617,6 +626,7 @@ impl Simulacion {
             self.mario.pos.z += 410.0;
             self.camera.pos.y -= 205.0;
             self.camera.pos.z += 410.0;
+            self.camera.visual_pos_y -= 205.0;
             self.camera.focus.y -= 205.0;
             self.camera.focus.z += 410.0;
             ev.music_override = Some(crate::audio::MusicTrack::EndlessStairs);
@@ -738,8 +748,7 @@ impl Simulacion {
             {
                 self.entrar_en_area(dest_l, dest_a, archivo);
                 self.colocar_a_mario(dest_l, dest_a, dest_n);
-                self.camera.manual_yaw = 0;
-                self.camera.update(self.mario.pos, self.mario.face_angle.0);
+                self.camera.snap_for_area(dest_l, dest_a, &self.mario);
                 if let Some(course) = dest_l.course().filter(|c| c.is_main_course()) {
                     let c_idx = (course as usize).saturating_sub(1);
                     let flags = save.file().course_stars.get(c_idx).copied().unwrap_or(0);
@@ -763,16 +772,20 @@ impl Simulacion {
         }
 
         // 8. Sincronizar estrellas y récords de monedas con `SaveSession` y disparar SFX reactivos.
+        //    El récord de monedas marca `SaveSession` como sucia en RAM sin bloquear el fotograma
+        //    con escrituras en flash SPI NOR en pleno salto; se vuelca al pausar, cambiar de área,
+        //    activar interruptores o recoger estrellas.
         if self.mario.num_coins > prev_coins {
             if let Some(course) = self.level.level.course() {
                 if course.is_main_course() {
                     let c_idx = (course as usize).saturating_sub(1);
                     let coins = self.mario.num_coins.clamp(0, 255) as u8;
-                    if save.record_coin_score(c_idx, coins) {
-                        ev.guardar_partida = true;
-                    }
+                    let _ = save.record_coin_score(c_idx, coins);
                 }
             }
+        }
+        if (ev.cambio_de_area || ev.game_over) && save.is_dirty() {
+            ev.guardar_partida = true;
         }
         if self.mario.num_stars > prev_stars {
             if let Some(course) = self.level.level.course() {
@@ -876,5 +889,92 @@ impl Simulacion {
         self.mario.place_at_spawn(&punto, 0, &grid, |x, z| {
             rm64_assets::collision::find_water_level(carpeta, area, x, z)
         })
+    }
+
+    /// Aplica los 4 remolinos y chorros de agua (`WHIRLPOOL`) declarados por los scripts de nivel
+    /// de SM64 (`jrb/script.c:150`, `ddd/script.c:89,100,101`, `mario_actions_submerged.c:131-178`).
+    fn aplicar_remolinos_del_area(
+        level: crate::level::LevelId,
+        area_index: u8,
+        curr_act: u8,
+        mario: &mut MarioState,
+        grid: &crate::collision::SpatialCollisionGrid<'_>,
+    ) {
+        use crate::level::LevelId as L;
+
+        let mut sources: [(Vec3f, f32); 2] = [(Vec3f::ZERO, 0.0); 2];
+        let count = match (level, area_index) {
+            (L::Jrb, 1) if curr_act >= 4 => {
+                sources[0] = (Vec3f::new(4979.0, -5222.0, 2482.0), -30.0);
+                1
+            }
+            (L::Ddd, 1) => {
+                sources[0] = (Vec3f::new(-3174.0, -4915.0, 102.0), 20.0);
+                1
+            }
+            (L::Ddd, 2) => {
+                sources[0] = (Vec3f::new(3355.0, -3575.0, -515.0), -30.0);
+                if curr_act <= 1 {
+                    sources[1] = (Vec3f::new(3917.0, -2040.0, -6041.0), 50.0);
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => return,
+        };
+
+        let mut disp = Vec3f::ZERO;
+        for &(wpos, wstrength) in &sources[..count] {
+            let dx = wpos.x - mario.pos.x;
+            let dy = wpos.y - mario.pos.y;
+            let dz = wpos.z - mario.pos.z;
+            let lateral = libm::sqrtf(dx * dx + dz * dz);
+            let distance = libm::sqrtf(lateral * lateral + dy * dy);
+
+            let radius = if level == L::Ddd && area_index == 2 && wstrength >= 0.0 {
+                4000.0
+            } else {
+                2000.0
+            };
+            let strength = if wstrength >= 0.0 {
+                if (26.0..radius).contains(&distance) {
+                    wstrength * (1.0 - distance / radius)
+                } else {
+                    0.0
+                }
+            } else if distance < 2000.0 {
+                wstrength * (1.0 - distance / 2000.0)
+            } else {
+                0.0
+            };
+            if strength == 0.0 {
+                continue;
+            }
+
+            let pitch = rm64_math::atan2s(lateral, dy);
+            let swirl = ((8192.0 * 1000.0) / (distance + 1000.0)) as i16;
+            let yaw = rm64_math::atan2s(dz, dx).wrapping_sub(swirl);
+            disp.x += strength * rm64_math::coss(pitch) * rm64_math::sins(yaw);
+            disp.y += strength * rm64_math::sins(pitch);
+            disp.z += strength * rm64_math::coss(pitch) * rm64_math::coss(yaw);
+        }
+
+        if disp != Vec3f::ZERO {
+            let mut next = mario.pos + disp;
+            let surface_cap = mario.water_level - 80.0;
+            if next.y > surface_cap {
+                next.y = surface_cap;
+            }
+            let wall = grid.find_wall_collisions(next, 10.0, 110.0);
+            next.x = wall.pos.x;
+            next.z = wall.pos.z;
+            if let Some(f) = grid.find_floor(next) {
+                if next.y < f.height {
+                    next.y = f.height;
+                }
+            }
+            mario.pos = next;
+        }
     }
 }

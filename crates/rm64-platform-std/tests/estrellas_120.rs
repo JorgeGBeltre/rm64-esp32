@@ -413,6 +413,13 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
     let mut demos_vistas = Vec::new();
     let mut retornos_a_goddard = 0_usize;
     let mut en_demo_prev = false;
+    let mut jrb_brazadas = 0_usize;
+    let mut jrb_racha_brazada = 0_usize;
+    let mut jrb_racha_max = 0_usize;
+    let mut jrb_accion_prev = 0_u32;
+    let mut wf_frames_agua = 0_usize;
+    let mut cam_yaw_prev: Option<(u8, i16)> = None;
+    let mut max_salto_yaw_demo = 0_u16;
 
     for f in 0..16_000_u32 {
         let out = consola.step_and_build(
@@ -438,6 +445,34 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
             if !demos_vistas.contains(&demo_idx) {
                 demos_vistas.push(demo_idx);
             }
+            if let Some((prev_idx, prev_yaw)) = cam_yaw_prev {
+                if prev_idx == demo_idx {
+                    let dy = r.sim.camera.yaw.0.wrapping_sub(prev_yaw).unsigned_abs();
+                    max_salto_yaw_demo = max_salto_yaw_demo.max(dy);
+                }
+            }
+            cam_yaw_prev = Some((demo_idx, r.sim.camera.yaw.0));
+
+            if r.sim.level.level == rm64_core::level::LevelId::Jrb {
+                let act = r.sim.mario.action;
+                if act == rm64_core::mario::water::ids::BREASTSTROKE {
+                    if jrb_accion_prev != act {
+                        jrb_brazadas += 1;
+                        jrb_racha_brazada = 1;
+                    } else {
+                        jrb_racha_brazada += 1;
+                    }
+                    jrb_racha_max = jrb_racha_max.max(jrb_racha_brazada);
+                } else {
+                    jrb_racha_brazada = 0;
+                }
+                jrb_accion_prev = act;
+            } else if r.sim.level.level == rm64_core::level::LevelId::Wf
+                && (r.sim.mario.action & rm64_core::mario::actions::ACT_GROUP_MASK)
+                    == rm64_core::mario::actions::ACT_GROUP_SUBMERGED
+            {
+                wf_frames_agua += 1;
+            }
             let (top, bot) = r.sim.level.level.sky_gradient();
             r.renderer.set_sky_gradient(top, bot);
             r.renderer.set_skybox(
@@ -450,6 +485,8 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
             r.renderer
                 .draw_with_dynamic(&r.draw_list, consola.dynamic_mesh(r.assets.as_ref()));
             r.renderer.end_frame();
+        } else {
+            cam_yaw_prev = None;
         }
         if en_demo_prev && !en_demo {
             retornos_a_goddard += 1;
@@ -468,5 +505,17 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
     assert!(
         retornos_a_goddard >= 7,
         "todas las demos deben terminar y regresar a Goddard: retornos={retornos_a_goddard}"
+    );
+    assert!(
+        jrb_brazadas >= 10 && jrb_racha_max <= 16,
+        "la demo de Jolly Roger Bay debe encadenar múltiples brazadas cortas: brazadas={jrb_brazadas}, racha_max={jrb_racha_max}"
+    );
+    assert_eq!(
+        wf_frames_agua, 0,
+        "la demo de Whomp's Fortress con MARIO_POS + AreaRadial no debe caer al agua: wf_frames_agua={wf_frames_agua}"
+    );
+    assert!(
+        max_salto_yaw_demo < 0x1000,
+        "Lakitu no debe dar saltos bruscos de guiñada durante las demos: max_salto={max_salto_yaw_demo:#x}"
     );
 }

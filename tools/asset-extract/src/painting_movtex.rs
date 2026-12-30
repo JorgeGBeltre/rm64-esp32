@@ -297,7 +297,7 @@ fn compile_castle_grounds_waterfall(
                     bits: "16b".to_string(),
                     ancho: 32,
                     alto: 32,
-                    flags: 0,
+                    flags: tex_flags::DECAL,
                 }),
             });
         }
@@ -381,6 +381,12 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
                     continue;
                 }
                 let es_gas = box_type >= rm64_assets::collision::WATER_TYPE_LIMIT;
+                if es_gas && !(matches!(lvl, LevelId::Hmc) && box_type == 50) {
+                    // En SM64 solo `HMC` (`id = 50`) es una nube visible de gas tóxico; `HMC` `51`
+                    // es un duplicado a 3 u, `JRB` `51` es neblina opcional del Acto 1 (cubierta por
+                    // `atmosphere.rs`) y `SSL` `51..52` son disparadores ambientales de arena.
+                    continue;
+                }
                 let (box_tex, box_col, fmt_tex) = if es_gas {
                     ("texture_waterbox_mist", [0xD4, 0xDC, 0x58, 0x78], "IA")
                 } else {
@@ -416,7 +422,7 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
                             bits: "16b".to_string(),
                             ancho: 32,
                             alto: 32,
-                            flags: 0,
+                            flags: if es_gas { 0 } else { tex_flags::DECAL },
                         }),
                     });
                 }

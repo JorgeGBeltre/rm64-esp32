@@ -850,17 +850,48 @@ pub fn try_step_extended_submerged(
             Some(false)
         }
         c::ACT_WATER_PUNCH | c::ACT_WATER_THROW => {
+            if mario.action == c::ACT_WATER_PUNCH && mario.forward_vel < 7.0 {
+                mario.forward_vel += 1.0;
+            }
+            let buoyancy = water::get_buoyancy(
+                mario.action,
+                mario.water_level,
+                mario.pos.y,
+                mario.metal_cap,
+            );
+            let mut sw = mario.to_swim_state();
+            water::update_swimming_yaw(&mut sw, mario.stick_x);
+            water::update_swimming_pitch(&mut sw, mario.stick_y);
+            water::update_swimming_speed(&mut sw, mario.action, buoyancy, water::MIN_SWIM_SPEED);
+            mario.apply_swim_state(sw);
+            let mut ws = water::WaterStepState {
+                pos: mario.pos,
+                vel: mario.vel,
+                floor: mario.floor,
+                floor_height: mario.floor_height,
+            };
+            let _ = water::perform_water_step(&mut ws, grid, mario.water_level);
+            mario.pos = ws.pos;
+            mario.vel = ws.vel;
+            mario.floor = ws.floor;
+            mario.floor_height = ws.floor_height;
+
             mario.set_animation(if mario.action == c::ACT_WATER_THROW {
                 anim::WATER_THROW_OBJ
             } else {
                 anim::WATER_PICK_UP_OBJ
             });
             mario.action_timer = mario.action_timer.saturating_add(1);
-            if mario.action == c::ACT_WATER_THROW {
+            if mario.action == c::ACT_WATER_THROW && mario.action_timer >= 5 {
                 mario.held = None;
             }
             if mario.is_anim_at_end() || mario.action_timer >= 18 {
-                mario.set_action(water::ids::WATER_IDLE);
+                let next = if mario.action == c::ACT_WATER_PUNCH {
+                    water::ids::WATER_ACTION_END
+                } else {
+                    water::ids::WATER_IDLE
+                };
+                mario.set_action(next);
                 return Some(true);
             }
             Some(false)
@@ -882,6 +913,27 @@ pub fn try_step_extended_submerged(
             Some(false)
         }
         c::ACT_DROWNING => {
+            let buoyancy = water::get_buoyancy(
+                mario.action,
+                mario.water_level,
+                mario.pos.y,
+                mario.metal_cap,
+            );
+            let mut sw = mario.to_swim_state();
+            water::stationary_slow_down(&mut sw, buoyancy);
+            mario.apply_swim_state(sw);
+            let mut ws = water::WaterStepState {
+                pos: mario.pos,
+                vel: mario.vel,
+                floor: mario.floor,
+                floor_height: mario.floor_height,
+            };
+            let _ = water::perform_water_step(&mut ws, grid, mario.water_level);
+            mario.pos = ws.pos;
+            mario.vel = ws.vel;
+            mario.floor = ws.floor;
+            mario.floor_height = ws.floor_height;
+
             mario.action_timer = mario.action_timer.saturating_add(1);
             mario.set_animation(if mario.action_timer < 36 {
                 anim::DROWNING_PART1
@@ -895,6 +947,27 @@ pub fn try_step_extended_submerged(
             Some(false)
         }
         c::ACT_WATER_DEATH => {
+            let buoyancy = water::get_buoyancy(
+                mario.action,
+                mario.water_level,
+                mario.pos.y,
+                mario.metal_cap,
+            );
+            let mut sw = mario.to_swim_state();
+            water::stationary_slow_down(&mut sw, buoyancy);
+            mario.apply_swim_state(sw);
+            let mut ws = water::WaterStepState {
+                pos: mario.pos,
+                vel: mario.vel,
+                floor: mario.floor,
+                floor_height: mario.floor_height,
+            };
+            let _ = water::perform_water_step(&mut ws, grid, mario.water_level);
+            mario.pos = ws.pos;
+            mario.vel = ws.vel;
+            mario.floor = ws.floor;
+            mario.floor_height = ws.floor_height;
+
             mario.set_animation(anim::WATER_DYING);
             mario.action_timer = mario.action_timer.saturating_add(1);
             if mario.action_timer == 42 {
@@ -905,10 +978,36 @@ pub fn try_step_extended_submerged(
             Some(false)
         }
         c::ACT_BACKWARD_WATER_KB | c::ACT_FORWARD_WATER_KB | c::ACT_WATER_SHOCKED => {
+            let buoyancy = water::get_buoyancy(
+                mario.action,
+                mario.water_level,
+                mario.pos.y,
+                mario.metal_cap,
+            );
+            let mut sw = mario.to_swim_state();
+            water::stationary_slow_down(&mut sw, buoyancy);
+            mario.apply_swim_state(sw);
+            let mut ws = water::WaterStepState {
+                pos: mario.pos,
+                vel: mario.vel,
+                floor: mario.floor,
+                floor_height: mario.floor_height,
+            };
+            let _ = water::perform_water_step(&mut ws, grid, mario.water_level);
+            mario.pos = ws.pos;
+            mario.vel = ws.vel;
+            mario.floor = ws.floor;
+            mario.floor_height = ws.floor_height;
+
             mario.set_animation(anim::BACKWARDS_WATER_KB);
             mario.action_timer = mario.action_timer.saturating_add(1);
             if mario.action_timer >= 22 {
-                mario.set_action(water::ids::WATER_IDLE);
+                let next = if mario.health < 0x100 {
+                    c::ACT_WATER_DEATH
+                } else {
+                    water::ids::WATER_IDLE
+                };
+                mario.set_action(next);
                 return Some(true);
             }
             Some(false)

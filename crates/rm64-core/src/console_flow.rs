@@ -186,8 +186,7 @@ impl ConsolaN64 {
         sim.entrar_en_area(level, area, archive);
         sim.quests.reset_for_area(level, area, save_session.file());
         sim.colocar_a_mario(level, area, node);
-        sim.camera.manual_yaw = 0;
-        sim.camera.update(sim.mario.pos, sim.mario.face_angle.0);
+        sim.camera.snap_for_area(level, area, &sim.mario);
     }
 
     /// Devuelve la malla dinámica `(vertices, indices)` de la cabeza 3D de Mario cuando está en
@@ -244,6 +243,7 @@ impl ConsolaN64 {
                         self.intro
                             .poll_demo_frame(archive, input, !raw_touch_480x320.is_empty())
                     {
+                        sim.camera.sync_submerged_mode(&sim.mario);
                         sim.paso(&demo_in, &SaveFile::const_new());
                         if let Some(r) = sim
                             .mario
@@ -318,9 +318,17 @@ impl ConsolaN64 {
                         sim.cap_state = CapState::default();
                         sim.entrar_en_area(level, 1, archive);
                         sim.quests.reset_for_area(level, 1, &SaveFile::const_new());
-                        sim.colocar_a_mario(level, 1, 0x0A);
-                        sim.camera.manual_yaw = 0;
-                        sim.camera.update(sim.mario.pos, sim.mario.face_angle.0);
+                        // `init_level` (`level_update.c:1174-1182`): las demos arrancan en `MARIO_POS`
+                        // (`nodo 0x00`) y en `ACT_IDLE`, no cayendo 1.000 unidades desde `WARP_NODE_0A`.
+                        if !sim.colocar_a_mario(level, 1, 0x00) {
+                            sim.colocar_a_mario(level, 1, 0x0A);
+                        }
+                        if (sim.mario.action & crate::mario::actions::ACT_GROUP_MASK)
+                            != crate::mario::actions::ACT_GROUP_SUBMERGED
+                        {
+                            sim.mario.set_action(crate::mario::actions::ACT_IDLE);
+                        }
+                        sim.camera.snap_for_area(level, 1, &sim.mario);
                         FrameDrawListBuilder::build_full(
                             archive,
                             sim.level.level as u8,
@@ -397,8 +405,8 @@ impl ConsolaN64 {
                                 save_session.file(),
                             );
                             sim.colocar_a_mario(LevelId::CastleGrounds, 1, 0x04);
-                            sim.camera.manual_yaw = 0;
-                            sim.camera.update(sim.mario.pos, sim.mario.face_angle.0);
+                            sim.camera
+                                .snap_for_area(LevelId::CastleGrounds, 1, &sim.mario);
 
                             if !save_session.file().exists() {
                                 self.intro_cutscene.start();
@@ -441,8 +449,8 @@ impl ConsolaN64 {
                     out.save_op = ConsoleSaveOp::FlushActiveSlot;
                     sim.mario.visible = true;
                     sim.colocar_a_mario(LevelId::CastleGrounds, 1, 0x04);
-                    sim.camera.manual_yaw = 0;
-                    sim.camera.update(sim.mario.pos, sim.mario.face_angle.0);
+                    sim.camera
+                        .snap_for_area(LevelId::CastleGrounds, 1, &sim.mario);
                     self.mode = ConsoleMode::Gameplay;
                     out.music = Some(MusicTrack::for_level(LevelId::CastleGrounds));
                     self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
@@ -653,7 +661,7 @@ impl ConsolaN64 {
         hud.camera_badge = match sim.camera.mode {
             CameraMode::FirstPerson | CameraMode::InsideCannon { .. } => 3,
             CameraMode::Radial8Dir => 2,
-            CameraMode::LakituRadial => 1,
+            CameraMode::LakituRadial | CameraMode::AreaRadial { .. } => 1,
             _ => 0,
         };
         hud.emit_2d_elements(&mut list.hud_2d);

@@ -567,7 +567,7 @@ pub fn expande_mitad_retrato_320x480(
 /// divide por 255 con el truco de `(v * 257 + 257) >> 16`, que da el mismo resultado que dividir
 /// y no necesita división: en el Xtensa no hay divisor entero y una división de verdad costaría
 /// más que el resto del píxel junto.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub const fn mezcla_rgb565(src: u16, dst: u16, alpha: u8) -> u16 {
     let a = alpha as u32;
@@ -596,7 +596,7 @@ pub const fn mezcla_rgb565(src: u16, dst: u16, alpha: u8) -> u16 {
 /// que sea exacto y no aproximado: con `>> 8` en vez de dividir, un alfa de 255 no devuelve el
 /// color de origen sino uno un paso más oscuro, y una superficie opaca dibujada en la capa
 /// translúcida saldría gris.
-#[inline]
+#[inline(always)]
 const fn canal(s: u32, d: u32, a: u32, ia: u32) -> u32 {
     let v = s * a + d * ia;
     (v * 257 + 257) >> 16

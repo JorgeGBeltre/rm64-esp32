@@ -446,6 +446,9 @@ fn pintar_tramo_pot_rapido(
     if p.tramo == 0 || texels.len() < tex_len || fin > TILE_WIDTH * TILE_HEIGHT {
         return 0;
     }
+    if (p.flags & (POT_BLEND_SHADE | POT_MEZCLA)) != 0 {
+        return pintar_tramo_pot_general(tile, texels, p, step, row_op, row_mz);
+    }
 
     #[cfg(target_arch = "xtensa")]
     {
@@ -959,6 +962,231 @@ fn pintar_tramo_pot_general(
     let mut max_d = u32::from(tile.max_depth);
     let mut row_max_d = u32::from(*row_mz);
     let [mut z, mut u, mut v] = *step;
+
+    // Vía rápida especializada en `.rwtext` para agua translúcida repetida (`WRAP + POT_MEZCLA`,
+    // 100 % de la bahía de Jolly Roger Bay, Dire Dire Docks, foso del Castillo y Wet-Dry World):
+    // mezcla los 3 canales RGB565 en paralelo mediante SWAR de 32 bits (`0x07E0_F81F`, 2 `mull` en
+    // lugar de 9), sin saltos por `CLAMP`/`MIRROR`/`BLEND_SHADE` ni escrituras al Z-buffer.
+    if mezcla && !clamp_s && !clamp_t && !mirror_s && !mirror_t && !blend_shade {
+        const SWAR_MASK: u32 = 0x07E0_F81F;
+        let a5 = (u32::from(p.tri_alpha) * 32 + 127) / 255;
+        if a5 == 0 {
+            let n = p.tramo as i32;
+            *step = [
+                z.wrapping_add(p.dz_q15.wrapping_mul(n)),
+                u.wrapping_add(p.du_q16.wrapping_mul(n)),
+                v.wrapping_add(p.dv_q16.wrapping_mul(n)),
+            ];
+            return 0;
+        }
+        let ia5 = 32 - a5;
+        let cr = c_tri >> 11;
+        let cg = (c_tri >> 5) & 0x3F;
+        let cb = c_tri & 0x1F;
+        let d_ptr = depth_span.as_ptr();
+        let c_ptr = color_span.as_mut_ptr();
+        let dz = p.dz_q15;
+        let du = p.du_q16;
+        let dv = p.dv_q16;
+
+        if directo {
+            #[cfg(target_arch = "xtensa")]
+            {
+                let z_end64 =
+                    i64::from(z) + i64::from(dz) * i64::from(p.tramo.saturating_sub(1) as u32);
+                if z >= 0 && (0..=0x7FFF_0000).contains(&z_end64) && p.tramo <= 0x0FFF {
+                    let mut cnt_cfg: u32 = (a5 << 12)
+                        | (((mask_w as u32) & 0x3F) << 18)
+                        | (((mask_h as u32) & 0x3F) << 24);
+                    // SAFETY:
+                    // - `p.inicio + p.tramo <= 3200`, `offset_of!(depth) - offset_of!(color) == 6400`.
+                    // - `(ty << w_log2) | tx < tex_len <= texels.len()`.
+                    unsafe {
+                        let p_d_init = tile.depth.as_mut_ptr().add(p.inicio);
+                        core::arch::asm!(
+                            "ssl     {t1}",
+                            "loopnez {t0}, 9f",
+                            "    l16ui   {t0}, {p_d}, 0",
+                            "    extui   {t1}, {z}, 15, 16",
+                            "    bltu    {t0}, {t1}, 8f",
+                            "    srai    {t1}, {v}, 16",
+                            "    extui   {t2}, {cfg}, 24, 6",
+                            "    and     {t1}, {t1}, {t2}",
+                            "    sll     {t1}, {t1}",
+                            "    srai    {t2}, {u}, 16",
+                            "    extui   {t0}, {cfg}, 18, 6",
+                            "    and     {t2}, {t2}, {t0}",
+                            "    or      {t1}, {t1}, {t2}",
+                            "    addx2   {t1}, {t1}, {tex}",
+                            "    l16ui   {t2}, {t1}, 0",
+                            "    beqi    {t2}, 32, 8f",
+                            "    slli    {t1}, {t2}, 16",
+                            "    or      {t2}, {t2}, {t1}",
+                            "    and     {t2}, {t2}, {swar}",
+                            "    extui   {t1}, {cfg}, 12, 6",
+                            "    mull    {t2}, {t2}, {t1}",
+                            "    addmi   {t0}, {p_d}, -6400",
+                            "    l16ui   {t0}, {t0}, 0",
+                            "    slli    {t1}, {t0}, 16",
+                            "    or      {t0}, {t0}, {t1}",
+                            "    and     {t0}, {t0}, {swar}",
+                            "    extui   {t1}, {cfg}, 12, 6",
+                            "    neg     {t1}, {t1}",
+                            "    addi    {t1}, {t1}, 32",
+                            "    mull    {t0}, {t0}, {t1}",
+                            "    add.n   {t2}, {t2}, {t0}",
+                            "    srli    {t2}, {t2}, 5",
+                            "    and     {t2}, {t2}, {swar}",
+                            "    extui   {t1}, {t2}, 16, 16",
+                            "    or      {t2}, {t2}, {t1}",
+                            "    addmi   {t0}, {p_d}, -6400",
+                            "    s16i    {t2}, {t0}, 0",
+                            "    addi.n  {cfg}, {cfg}, 1",
+                            "8:",
+                            "    add.n   {z}, {z}, {dz}",
+                            "    add.n   {u}, {u}, {du}",
+                            "    add.n   {v}, {v}, {dv}",
+                            "    addi.n  {p_d}, {p_d}, 2",
+                            "9:",
+                            p_d = inout(reg) p_d_init => _,
+                            tex = in(reg) tex_ptr,
+                            z = inout(reg) z,
+                            dz = in(reg) dz,
+                            u = inout(reg) u,
+                            du = in(reg) du,
+                            v = inout(reg) v,
+                            dv = in(reg) dv,
+                            cfg = inout(reg) cnt_cfg,
+                            swar = in(reg) SWAR_MASK,
+                            t0 = inout(reg) p.tramo => _,
+                            t1 = inout(reg) w_log2 => _,
+                            t2 = out(reg) _,
+                            options(nostack),
+                        );
+                    }
+                    *step = [z, u, v];
+                    return cnt_cfg & 0x0FFF;
+                }
+            }
+            for i in 0..p.tramo {
+                let d_u32 = (z.max(0) as u32) >> 15;
+                z = z.wrapping_add(dz);
+                let ux = u;
+                let vx = v;
+                u = u.wrapping_add(du);
+                v = v.wrapping_add(dv);
+
+                // SAFETY: `i < p.tramo == depth_span.len() == color_span.len()`.
+                if d_u32 > u32::from(unsafe { *d_ptr.add(i) }) {
+                    continue;
+                }
+                let idx =
+                    ((((vx >> 16) & mask_h) as usize) << w_log2) | (((ux >> 16) & mask_w) as usize);
+                // SAFETY: `idx < tex_len <= texels.len()`.
+                let texel = unsafe { *tex_ptr.add(idx) };
+                if texel == TRANSPARENT_TEXEL {
+                    continue;
+                }
+                let s = u32::from(texel);
+                let s32 = (s | (s << 16)) & SWAR_MASK;
+                // SAFETY: `i < color_span.len()`.
+                let dst_slot = unsafe { &mut *c_ptr.add(i) };
+                let d = u32::from(*dst_slot);
+                let d32 = (d | (d << 16)) & SWAR_MASK;
+                let mix =
+                    ((d32.wrapping_mul(ia5).wrapping_add(s32.wrapping_mul(a5))) >> 5) & SWAR_MASK;
+                *dst_slot = (mix | (mix >> 16)) as u16;
+                counts = counts.wrapping_add(1);
+            }
+        } else {
+            for i in 0..p.tramo {
+                let d_u32 = (z.max(0) as u32) >> 15;
+                z = z.wrapping_add(dz);
+                let ux = u;
+                let vx = v;
+                u = u.wrapping_add(du);
+                v = v.wrapping_add(dv);
+
+                // SAFETY: `i < p.tramo == depth_span.len() == color_span.len()`.
+                if d_u32 > u32::from(unsafe { *d_ptr.add(i) }) {
+                    continue;
+                }
+                let idx =
+                    ((((vx >> 16) & mask_h) as usize) << w_log2) | (((ux >> 16) & mask_w) as usize);
+                // SAFETY: `idx < tex_len <= texels.len()`.
+                let texel = unsafe { *tex_ptr.add(idx) };
+                if texel == TRANSPARENT_TEXEL {
+                    continue;
+                }
+                let t = u32::from(texel);
+                let r = ((cr * (t >> 11)) >> 5) << 11;
+                let g = ((cg * ((t >> 5) & 0x3F)) >> 6) << 5;
+                let b = (cb * (t & 0x1F)) >> 5;
+                let s = r | g | b;
+                let s32 = (s | (s << 16)) & SWAR_MASK;
+                // SAFETY: `i < color_span.len()`.
+                let dst_slot = unsafe { &mut *c_ptr.add(i) };
+                let d = u32::from(*dst_slot);
+                let d32 = (d | (d << 16)) & SWAR_MASK;
+                let mix =
+                    ((d32.wrapping_mul(ia5).wrapping_add(s32.wrapping_mul(a5))) >> 5) & SWAR_MASK;
+                *dst_slot = (mix | (mix >> 16)) as u16;
+                counts = counts.wrapping_add(1);
+            }
+        }
+        *step = [z, u, v];
+        return counts;
+    }
+
+    // Vía rápida especializada en `.rwtext` para muros opacos `WRAP + POT_BLEND_SHADE`
+    // (35 % de los píxeles de Big Boo's Haunt e interiores del Castillo).
+    if !mezcla && blend_shade && !clamp_s && !clamp_t && !mirror_s && !mirror_t {
+        for (d_slot, c_slot) in depth_span.iter_mut().zip(color_span.iter_mut()) {
+            let d_u32 = (z.max(0) as u32) >> 15;
+            z = z.wrapping_add(p.dz_q15);
+            let ux = u;
+            let vx = v;
+            u = u.wrapping_add(p.du_q16);
+            v = v.wrapping_add(p.dv_q16);
+
+            let prev_d = u32::from(*d_slot);
+            if d_u32 > prev_d {
+                continue;
+            }
+            let tx_i = ((ux >> 16) & mask_w) as usize;
+            let ty_i = ((vx >> 16) & mask_h) as usize;
+            // SAFETY: `tx_i <= mask_w` y `ty_i <= mask_h`, luego `(ty_i << w_log2) | tx_i < tex_len`.
+            let texel = unsafe { *tex_ptr.add((ty_i << w_log2) | tx_i) };
+            let color_px = if texel == TRANSPARENT_TEXEL {
+                p.tri_color
+            } else if directo {
+                texel
+            } else {
+                let t = u32::from(texel);
+                let r = (((c_tri >> 11) * (t >> 11)) >> 5) << 11;
+                let g = ((((c_tri >> 5) & 0x3F) * ((t >> 5) & 0x3F)) >> 6) << 5;
+                let b = ((c_tri & 0x1F) * (t & 0x1F)) >> 5;
+                (r | g | b) as u16
+            };
+            if prev_d == 0xFFFF {
+                counts = counts.wrapping_add(0x0001_0000);
+            }
+            *d_slot = d_u32 as u16;
+            *c_slot = color_px;
+            max_d = max_d.max(d_u32);
+            row_max_d = row_max_d.max(d_u32);
+            counts = counts.wrapping_add(1);
+        }
+        let new_op = (counts >> 16) as u16;
+        if new_op > 0 {
+            tile.opaque_pixels = tile.opaque_pixels.saturating_add(new_op);
+            *row_op = row_op.saturating_add(new_op as u8);
+        }
+        tile.max_depth = max_d as u16;
+        *row_mz = row_max_d as u16;
+        *step = [z, u, v];
+        return counts & 0xFFFF;
+    }
 
     for (d_slot, c_slot) in depth_span.iter_mut().zip(color_span.iter_mut()) {
         let d_u32 = (z.max(0) as u32) >> 15;
@@ -1993,11 +2221,7 @@ pub fn rasterize_con_texturas_tmem<const CORTE: u8>(
                     }
                     let w_log2 = (w.max(1) as u32).trailing_zeros() as u8;
                     let h_log2 = (h.max(1) as u32).trailing_zeros() as u8;
-                    let pot_rapido = pot_w
-                        && pot_h
-                        && w <= 64
-                        && h <= 64
-                        && (pot_flags & (POT_BLEND_SHADE | POT_MEZCLA)) == 0;
+                    let pot_rapido = pot_w && pot_h && w <= 64 && h <= 64;
 
                     // Vía rápida 100 % entera para triángulos POT texturados afines (`> 80 %` de
                     // los triángulos del mundo: árboles, actores, muros, montañas, Mario): cero
@@ -3211,5 +3435,108 @@ mod tests {
             "quad 16×16 texturado completo"
         );
         assert_eq!(cuenta(&tile, 0xF800), 256);
+    }
+
+    #[test]
+    fn via_rapida_pot_mezcla_agua_y_blend_shade_conservan_color_y_profundidad() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0xF800); // Fondo rojo puro.
+        let mut row_op = [0_u8; TILE_HEIGHT];
+        let mut row_mz = [0_u16; TILE_HEIGHT];
+        let mut tmem = crate::software::TmemCache::const_new();
+
+        // Textura 8×8 con mitad azul (`0x001F`) y mitad `TRANSPARENT_TEXEL` (`0x0020`).
+        let mut tex_bytes = [0_u8; 8 * 8 * 2];
+        for idx in 0..64_usize {
+            let col = if idx < 32 {
+                0x001F_u16
+            } else {
+                rm64_assets::TRANSPARENT_TEXEL
+            };
+            let [b0, b1] = col.to_le_bytes();
+            tex_bytes[idx * 2] = b0;
+            tex_bytes[idx * 2 + 1] = b1;
+        }
+        let atlas = rm64_assets::TextureAtlas::new(&tex_bytes);
+
+        // 1. Muro opaco `BLEND_SHADE` a Z = 400: sustituye `TRANSPARENT_TEXEL` por `tri.color` (`0x07E0`).
+        let defs_wall = [rm64_assets::TextureDef {
+            offset: 0,
+            width: 8,
+            height: 8,
+            flags: rm64_assets::tex_flags::BLEND_SHADE | rm64_assets::tex_flags::DECAL,
+            _pad: 0,
+        }];
+        let uv = crate::binning::pack_tri_uv([[0, 0], [8 * 32, 0], [0, 8 * 32]], 0);
+        let wall = tri(
+            [10.0, 10.0, 400.0],
+            [26.0, 10.0, 400.0],
+            [10.0, 26.0, 400.0],
+            0x07E0,
+        );
+        let st_wall = rasterize_con_texturas_tmem::<{ corte::TODO }>(
+            &mut tile,
+            &wall,
+            0,
+            0,
+            Some(&atlas),
+            Some(&defs_wall),
+            Some(&uv),
+            &mut row_op,
+            &mut row_mz,
+            Some(&mut tmem),
+        );
+        assert!(st_wall.written > 0);
+        assert!(
+            cuenta(&tile, 0x07E0) > 0,
+            "BLEND_SHADE debe rellenar TRANSPARENT_TEXEL con el color sombreado del vértice"
+        );
+
+        // 2. Agua translúcida `POT_MEZCLA` (`Layer::Transparent`, `alpha = 128`) delante a Z = 200:
+        //    mezcla color sobre el muro opaco sin sobrescribir `tile.depth`.
+        let defs_both = [
+            defs_wall[0],
+            rm64_assets::TextureDef {
+                offset: 0,
+                width: 8,
+                height: 8,
+                flags: rm64_assets::tex_flags::DECAL,
+                _pad: 0,
+            },
+        ];
+        let uv_water = crate::binning::pack_tri_uv([[0, 0], [8 * 32, 0], [0, 8 * 32]], 1);
+        let water = ScreenTriangle::nuevo(
+            [10.0, 10.0, 200.0],
+            [26.0, 10.0, 200.0],
+            [10.0, 26.0, 200.0],
+            0xFFFF,
+            128,
+            rm64_assets::Layer::Transparent as u8,
+        );
+        let depth_antes = tile.depth[11 * TILE_WIDTH + 11];
+        let color_antes = tile.color[11 * TILE_WIDTH + 11];
+        let st_water = rasterize_con_texturas_tmem::<{ corte::TODO }>(
+            &mut tile,
+            &water,
+            0,
+            0,
+            Some(&atlas),
+            Some(&defs_both),
+            Some(&uv_water),
+            &mut row_op,
+            &mut row_mz,
+            Some(&mut tmem),
+        );
+        assert!(st_water.written > 0);
+        assert_eq!(
+            tile.depth[11 * TILE_WIDTH + 11],
+            depth_antes,
+            "el agua translúcida no debe sobrescribir el Z-buffer opaco"
+        );
+        assert_eq!(
+            tile.color[11 * TILE_WIDTH + 11],
+            crate::tile::mezcla_rgb565(0x001F, color_antes, 128),
+            "el agua translúcida por vía rápida POT debe mezclar RGB565 de forma exacta"
+        );
     }
 }
