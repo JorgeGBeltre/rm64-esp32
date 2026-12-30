@@ -90,11 +90,9 @@ pub struct HostRunner {
     /// Lista de comandos de dibujo.
     pub draw_list: DrawList,
     /// El blob de geometría, si se ha cargado.
-    ///
-    /// `None` es el estado normal mientras nadie lo pida: sin él la lista de dibujo sale vacía
-    /// y el juego simula igual. Los golden traces no lo tocan, así que cargarlo no puede
-    /// cambiar la simulación.
     pub assets: Option<rm64_assets::AssetArchive<'static>>,
+    /// Si `step_frame` actualiza automáticamente el cielo/skybox del nivel cargado con `entrar_en_area`.
+    usar_cielo_nivel: bool,
     /// Renderizador por software.
     pub renderer: SoftwareRenderer,
 }
@@ -126,6 +124,7 @@ impl Default for HostRunner {
             quit_requested: false,
             draw_list: DrawList::new(),
             assets: None,
+            usar_cielo_nivel: false,
             renderer: SoftwareRenderer::new(),
         }
     }
@@ -208,6 +207,7 @@ impl HostRunner {
 
         // Y lo que el área sabe y Mario no: si resbala y si es el castillo.
         self.sim.level.inform_mario(&mut self.sim.mario);
+        self.usar_cielo_nivel = true;
 
         (superficies, self.poblar_area())
     }
@@ -269,12 +269,13 @@ impl HostRunner {
             if self
                 .sim
                 .objects
-                .spawn_del_nivel(
+                .spawn_del_nivel_con_param(
                     pos,
                     rm64_core::objects::BehaviorType::from_u8(s.behavior),
                     s.model,
                     s.yaw,
                     s.bhv,
+                    s.param,
                 )
                 .is_some()
             {
@@ -524,6 +525,18 @@ impl HostRunner {
         // hecho no se puede sacar. Ver `SoftwareRenderer::set_view_and_projection`.
         self.renderer
             .set_view_and_projection(self.sim.camera.view_matrix(), proyeccion);
+        if self.usar_cielo_nivel {
+            let (cielo_sup, cielo_inf) = self.sim.level.level.sky_gradient();
+            self.renderer.set_sky_gradient(cielo_sup, cielo_inf);
+            self.renderer.set_skybox(
+                self.sim
+                    .level
+                    .level
+                    .skybox_for_area(self.sim.level.area_index),
+                self.sim.camera.yaw.0,
+                self.sim.camera.sky_pitch(),
+            );
+        }
 
         // 5. Renderizar Frame (Software Tile Renderer M5)
         self.renderer.begin_frame();

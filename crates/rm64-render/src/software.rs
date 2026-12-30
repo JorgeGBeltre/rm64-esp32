@@ -27,10 +27,22 @@ use rm64_math::{Mat4, Vec3f, Viewport};
 /// Van juntos porque son cuatro banderas que viajan siempre a la vez; sueltos serían cuatro
 /// parámetros más en una firma que ya tiene seis, y dos de ellos `bool`, que es la clase de firma
 /// en la que un día se cruzan dos argumentos sin que el compilador diga nada.
+/// Escala aplicada a `Viewport::to_screen(...).z` (`0..1022`) en [`SoftwareRenderer::draw_mesh_recortada`]
+/// para aprovechar 15 bits del Z-buffer (`0..32704`) y eliminar Z-fighting a media/larga distancia.
+const ESCALA_Z_RECORTADA: f32 = 32.0;
+
+/// Sesgo hacia cámara para calcomanías coplanares (`Layer::OpaqueDecal` / `TransparentDecal`).
+const SESGO_Z_DECAL: f32 = 12.0;
+
+/// Centinela de [`SoftwareRenderer::skybox_id`] cuando se usa color plano o degradado vertical.
+const SIN_SKYBOX: u8 = 0xFF;
+
 #[derive(Clone, Copy)]
 struct Ajustes {
     clear_color: u16,
     sky_bottom: u16,
+    sky_yaw: i16,
+    sky_pitch: i16,
     early_z: bool,
     hay_uv: bool,
     hay_translucido: bool,
@@ -92,6 +104,8 @@ fn rasteriza_tile<const CORTE: u8>(
     triangles: &[ScreenTriangle],
     uvs: &[crate::binning::TriUv],
     atlas: Option<rm64_assets::TextureAtlas<'_>>,
+    tex_defs: Option<&[rm64_assets::TextureDef]>,
+    skybox: Option<&[u16]>,
     hud: Option<&rm64_assets::Hud2DList>,
     ajustes: Ajustes,
 ) -> raster::RasterStats {
@@ -100,7 +114,11 @@ fn rasteriza_tile<const CORTE: u8>(
     let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
 
     let n = binning.tile_len(tile_idx);
-    tile.clear_sky_gradient(ty, ajustes.clear_color, ajustes.sky_bottom);
+    if let Some(pano) = skybox {
+        tile.clear_skybox(tx, ty, pano, ajustes.sky_yaw, ajustes.sky_pitch);
+    } else {
+        tile.clear_sky_gradient(ty, ajustes.clear_color, ajustes.sky_bottom);
+    }
 
     if n > 0 {
         tile.clear_depth();
@@ -139,12 +157,13 @@ fn rasteriza_tile<const CORTE: u8>(
             // doce bytes por triángulo y por tile para descubrir que están a cero, que es
             // exactamente el coste que se quitó de `ScreenTriangle`.
             let uv = ajustes.hay_uv.then(|| &uvs[idx as usize]);
-            cuentas.add(raster::rasterize_atlas::<CORTE>(
+            cuentas.add(raster::rasterize_con_texturas::<CORTE>(
                 tile,
                 &tri,
                 tx,
                 ty,
                 atlas.as_ref(),
+                tex_defs,
                 uv,
             ));
         }
@@ -189,6 +208,12 @@ pub struct SoftwareRenderer {
     clear_color: u16,
     /// Color de horizonte inferior del cielo (igual a `clear_color` cuando no hay degradado).
     sky_bottom: u16,
+    /// Rumbo horizontal de la cámara para proyectar el skybox panorámico.
+    sky_yaw: i16,
+    /// Inclinación vertical de la cámara para proyectar el skybox panorámico.
+    sky_pitch: i16,
+    /// Índice `0..10` del skybox activo en el blob, o [`SIN_SKYBOX`].
+    skybox_id: u8,
     /// A qué trozo de pantalla se proyecta.
     viewport: Viewport,
     /// La cadena vista × proyección del frame.
@@ -381,6 +406,9 @@ impl SoftwareRenderer {
             triangle_count: 0,
             clear_color: 0x0000,
             sky_bottom: 0x0000,
+            sky_yaw: 0,
+            sky_pitch: 0,
+            skybox_id: SIN_SKYBOX,
             // El viewport de rasterizado son 240×160, no los 320×240 de la consola: se
             // rasteriza pequeño y se escala 2× entero al panel (ADR-007, ADR-016).
             viewport: Viewport::centrado(
@@ -412,17 +440,27 @@ impl SoftwareRenderer {
         self.enable_early_z = enable;
     }
 
-    /// Establece un color de fondo uniforme para limpiar los tiles (desactivando degradado).
+    /// Establece un color de fondo uniforme para limpiar los tiles (desactivando degradado y skybox).
     pub fn set_clear_color(&mut self, color: u16) {
         self.clear_color = color;
         self.sky_bottom = color;
+        self.skybox_id = SIN_SKYBOX;
     }
 
     /// Establece un degradado vertical de cielo entre `top_rgb565` (cenit) y `bottom_rgb565`
-    /// (horizonte) al limpiar cada tile.
+    /// (horizonte) al limpiar cada tile (usado como respaldo cuando no hay skybox activo).
     pub fn set_sky_gradient(&mut self, top_rgb565: u16, bottom_rgb565: u16) {
         self.clear_color = top_rgb565;
         self.sky_bottom = bottom_rgb565;
+        self.skybox_id = SIN_SKYBOX;
+    }
+
+    /// Selecciona un skybox panorámico `0..10` del blob junto con la orientación de cámara.
+    /// Si el blob no incluye skyboxes (p. ej. en CI sin ROM), conserva automáticamente el degradado.
+    pub fn set_skybox(&mut self, skybox_id: Option<u8>, cam_yaw: i16, cam_pitch: i16) {
+        self.skybox_id = skybox_id.unwrap_or(SIN_SKYBOX);
+        self.sky_yaw = cam_yaw;
+        self.sky_pitch = cam_pitch;
     }
 
     /// Dónde se proyecta.
@@ -591,6 +629,36 @@ impl SoftwareRenderer {
         doble_cara: bool,
         usar_uv: bool,
     ) {
+        self.draw_mesh_recortada_tex(
+            mvp, verts, indices, color, alpha, layer, doble_cara, usar_uv, None,
+        );
+    }
+
+    /// Igual que [`SoftwareRenderer::draw_mesh_recortada`], empaquetando el descriptor `tex_id`
+    /// del atlas ROM en [`crate::binning::TriUv`] y escalando la profundidad a 15 bits.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_mesh_recortada_tex(
+        &mut self,
+        mvp: &Mat4,
+        verts: &[Vertex],
+        indices: &[u16],
+        color: u16,
+        alpha: u8,
+        layer: rm64_assets::Layer,
+        doble_cara: bool,
+        usar_uv: bool,
+        tex_id: Option<u16>,
+    ) {
+        let sesgo_z = if matches!(
+            layer,
+            rm64_assets::Layer::OpaqueDecal | rm64_assets::Layer::TransparentDecal
+        ) {
+            SESGO_Z_DECAL
+        } else {
+            0.0
+        };
+        let z_precisa = |z_scr: f32| (z_scr * ESCALA_Z_RECORTADA - sesgo_z).max(0.0);
+
         for tri in indices.as_chunks::<3>().0 {
             let (Some(a), Some(b), Some(c)) = (
                 verts.get(tri[0] as usize),
@@ -651,6 +719,7 @@ impl SoftwareRenderer {
                 self.stats.clipped_near += 1;
                 continue;
             };
+            let z0 = z_precisa(p0.z);
 
             for k in 1..(n_verts - 1) {
                 let (Some(p1), Some(p2)) = (
@@ -669,17 +738,37 @@ impl SoftwareRenderer {
                     }
                 }
 
+                // Descarte de frustum 2D ANTES de consumir ranuras en `MAX_VISIBLE_TRIS`:
+                // un triángulo 100 % fuera de la ventana `240×160` no toca ningún tile y no debe
+                // desplazar a la geometría visible que sí está en pantalla.
+                let min_x = p0.x.min(p1.x).min(p2.x);
+                let max_x = p0.x.max(p1.x).max(p2.x);
+                let min_y = p0.y.min(p1.y).min(p2.y);
+                let max_y = p0.y.max(p1.y).max(p2.y);
+                if max_x < 0.0
+                    || min_x >= crate::geometry::WIDTH as f32
+                    || max_y < 0.0
+                    || min_y >= crate::geometry::HEIGHT as f32
+                {
+                    self.stats.culled_frustum += 1;
+                    continue;
+                }
+
                 let uv = if usar_uv {
-                    [poli[0].uv, poli[k].uv, poli[k + 1].uv]
+                    let crudas = [poli[0].uv, poli[k].uv, poli[k + 1].uv];
+                    match tex_id {
+                        Some(id) => crate::binning::pack_tri_uv(crudas, id),
+                        None => crudas,
+                    }
                 } else {
                     crate::binning::SIN_UV
                 };
 
                 self.push_triangle_con_uv(
                     ScreenTriangle {
-                        v0: [p0.x, p0.y, p0.z],
-                        v1: [p1.x, p1.y, p1.z],
-                        v2: [p2.x, p2.y, p2.z],
+                        v0: [p0.x, p0.y, z0],
+                        v1: [p1.x, p1.y, z_precisa(p1.z)],
+                        v2: [p2.x, p2.y, z_precisa(p2.z)],
                         color,
                         alpha,
                         layer: layer as u8,
@@ -690,8 +779,8 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Dibuja una malla resolviendo iluminación direccional por vértice (`Vertex::light`) o color
-    /// RGBA pre-modulado.
+    /// Dibuja una malla resolviendo iluminación direccional por vértice (`Vertex::light`), textura
+    /// real del atlas ROM (`vertex_tex`) o color RGBA pre-modulado.
     #[allow(clippy::too_many_arguments)]
     fn draw_mesh_coloreada(
         &mut self,
@@ -700,6 +789,7 @@ impl SoftwareRenderer {
         mvp: &Mat4,
         verts: &[Vertex],
         indices: &[u16],
+        vertex_tex: Option<&[u16]>,
         mat: Material,
     ) {
         let Material {
@@ -710,8 +800,6 @@ impl SoftwareRenderer {
             layer,
         } = mat;
 
-        // Caché local de la última luz transformada al espacio del modelo para no repetir
-        // `direccion_en_modelo` en triángulos consecutivos que comparten el mismo `Lights1`.
         let mut cache_luz: Option<(u16, rm64_assets::LightDef, [f32; 3])> = None;
 
         for tri in indices.as_chunks::<3>().0 {
@@ -728,7 +816,6 @@ impl SoftwareRenderer {
                     (GRIS_SIN_LUCES, 255)
                 }
             } else if normales && archive.header().lights_count == 0 {
-                // Respaldo exclusivo para blobs sintéticos de prueba sin luces por vértice.
                 if let Some((def, dir)) = luz_malla {
                     (ilumina(&def, dir, v.color), 255)
                 } else {
@@ -738,7 +825,22 @@ impl SoftwareRenderer {
                 (rgb565(v.color), v.color[3])
             };
 
-            self.draw_mesh_recortada(mvp, verts, tri, color, alpha, layer, doble_cara, usar_uv);
+            let tex_id = if usar_uv {
+                match vertex_tex {
+                    Some(vt) => vt
+                        .get(tri[0] as usize)
+                        .copied()
+                        .filter(|&id| id != rm64_assets::TextureDef::SIN_TEXTURA),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let tri_usa_uv = usar_uv && (vertex_tex.is_none() || tex_id.is_some());
+
+            self.draw_mesh_recortada_tex(
+                mvp, verts, tri, color, alpha, layer, doble_cara, tri_usa_uv, tex_id,
+            );
         }
     }
 
@@ -800,40 +902,35 @@ impl SoftwareRenderer {
             self.orden[i] = i as u16;
         }
 
-        // Lo opaco primero y por profundidad; lo translúcido después y sin tocar su orden.
+        // Tres bandas: 0 = opaco puro (de delante hacia atrás para poblar Z y Early-Z),
+        // 1 = recortes alfa / calcomanías opacas (`OpaqueDecal`, `Alpha`) que descartan píxeles
+        // transparentes, 2 = translúcidos mezclados en orden de llegada.
         let claves = &self.claves;
-        let opaco = |i: u16| !raster::capa_mezcla(list.cmds()[i as usize].layer as u8);
+        let banda = |i: u16| -> u8 {
+            let capa = list.cmds()[i as usize].layer;
+            if raster::capa_mezcla(capa as u8) {
+                2
+            } else if matches!(
+                capa,
+                rm64_assets::Layer::OpaqueDecal | rm64_assets::Layer::Alpha
+            ) {
+                1
+            } else {
+                0
+            }
+        };
 
         self.orden[..n].sort_unstable_by(|&a, &b| {
-            match (opaco(a), opaco(b)) {
-                (true, false) => core::cmp::Ordering::Less,
-                (false, true) => core::cmp::Ordering::Greater,
-                // Entre translúcidos se conserva el orden de llegada.
-                (false, false) => a.cmp(&b),
-                (true, true) => {
-                    // **MAYOR Z de cámara es más cerca, y esto estuvo al revés.**
-                    //
-                    // `Mat4::look_at` normaliza la dirección de mirada con `-1/longitud`
-                    // (`mat.rs:253`), así que el eje Z de la cámara apunta **hacia atrás**: un
-                    // punto delante tiene Z negativa, y cuanto más cerca, menos negativa.
-                    //
-                    // Ordenando de menor a mayor se dibujaba de atrás hacia delante, que es
-                    // justo lo contrario de lo que esta función dice hacer — y lo peor posible,
-                    // porque maximiza el sobredibujado y deja al rechazo temprano por Z sin nada
-                    // que rechazar.
-                    //
-                    // No lo cazó ninguna medición porque el bench dibuja con `draw_mesh` y no
-                    // pasa por aquí. Lo cazó comprobar, sobre la escena del bench y con early-Z
-                    // activado, que ordenar «hacia delante» daba **exactamente** los mismos
-                    // píxeles cubiertos que no ordenar: 16 577 251, ni uno menos. Cero rechazos.
-                    //
-                    // `total_cmp` porque un `NaN` en la clave —una transformada degenerada—
-                    // dejaría el orden indefinido con `partial_cmp`.
-                    claves[b as usize]
-                        .total_cmp(&claves[a as usize])
-                        .then(a.cmp(&b))
-                }
+            let (ba, bb) = (banda(a), banda(b));
+            if ba != bb {
+                return ba.cmp(&bb);
             }
+            if ba == 2 {
+                return a.cmp(&b);
+            }
+            claves[b as usize]
+                .total_cmp(&claves[a as usize])
+                .then(a.cmp(&b))
         });
 
         n
@@ -994,6 +1091,8 @@ impl SoftwareRenderer {
         // llamada chocaría con el búfer.
         let ajustes = self.ajustes();
         let atlas = self.atlas_activo();
+        let tex_defs = self.tex_defs_activos();
+        let skybox = self.skybox_activo();
         let hud = self.hay_hud.then_some(&self.hud_2d);
         let cuentas = rasteriza_tile::<CORTE>(
             &mut self.tile_buffer,
@@ -1002,6 +1101,8 @@ impl SoftwareRenderer {
             &self.triangles,
             &self.uvs,
             atlas,
+            tex_defs,
+            skybox,
             hud,
             ajustes,
         );
@@ -1041,6 +1142,8 @@ impl SoftwareRenderer {
             &self.triangles,
             &self.uvs,
             self.atlas_activo(),
+            self.tex_defs_activos(),
+            self.skybox_activo(),
             self.hay_hud.then_some(&self.hud_2d),
             self.ajustes(),
         )
@@ -1060,11 +1163,27 @@ impl SoftwareRenderer {
         }
     }
 
+    /// Devuelve la tabla de descriptores `TextureDef` cuando el blob trae texturas reales de la ROM.
+    fn tex_defs_activos(&self) -> Option<&'static [rm64_assets::TextureDef]> {
+        let defs = self.assets?.tex_defs()?;
+        (!defs.is_empty()).then_some(defs)
+    }
+
+    /// Devuelve el slice `128×128` RGB565 del skybox activo si existe en el blob.
+    fn skybox_activo(&self) -> Option<&'static [u16]> {
+        if self.skybox_id == SIN_SKYBOX {
+            return None;
+        }
+        self.assets?.skybox(self.skybox_id)
+    }
+
     /// Lo que el rasterizado necesita saber del frame y no está en los arrays.
     const fn ajustes(&self) -> Ajustes {
         Ajustes {
             clear_color: self.clear_color,
             sky_bottom: self.sky_bottom,
+            sky_yaw: self.sky_yaw,
+            sky_pitch: self.sky_pitch,
             early_z: self.enable_early_z,
             hay_uv: self.hay_uv,
             hay_translucido: self.hay_translucido,
@@ -1172,16 +1291,18 @@ impl Renderer for SoftwareRenderer {
             if texturada {
                 self.stats.textured_meshes += 1;
             }
+            let vertex_tex = archive.mesh_vertex_textures(cmd.mesh);
             self.draw_mesh_coloreada(
                 archive,
                 &modelo,
                 &mvp,
                 verts,
                 indices,
+                vertex_tex,
                 Material {
                     normales,
                     doble_cara,
-                    usar_uv: tiene_atlas && texturada,
+                    usar_uv: tiene_atlas && (texturada || vertex_tex.is_some()),
                     luz_malla,
                     layer: cmd.layer,
                 },

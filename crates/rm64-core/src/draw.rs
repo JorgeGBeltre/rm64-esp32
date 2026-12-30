@@ -70,9 +70,30 @@ impl FrameDrawListBuilder {
             Self::push_mario(archive, nivel, mario, target_list);
         }
 
+        let poblamiento_alto = objects.active_count() > 24;
         for obj in objects.active_objects() {
             if obj.model == MODEL_NONE {
                 continue;
+            }
+            // En áreas densas, replicamos `oDrawingDistance = 4000..5000` (`spawn_object.c:273` /
+            // `rendering_graph_node.c:756`) para actores pequeños, manteniendo hitos de nivel,
+            // árboles, puertas y estrellas (`0x03..=0x2B` o `Door`/`Star`) visibles a 20 000 u.
+            if poblamiento_alto {
+                let es_hito = (0x03..=0x2B).contains(&obj.model)
+                    || matches!(
+                        obj.behavior,
+                        crate::objects::BehaviorType::Door
+                            | crate::objects::BehaviorType::Star
+                            | crate::objects::BehaviorType::MovingPlatform
+                    );
+                if !es_hito {
+                    let dx = obj.pos.x - mario.pos.x;
+                    let dy = obj.pos.y - mario.pos.y;
+                    let dz = obj.pos.z - mario.pos.z;
+                    if dx * dx + dy * dy + dz * dz > 5_000.0 * 5_000.0 {
+                        continue;
+                    }
+                }
             }
             // El comportamiento compilado sabe si su modelo mira siempre a la cámara (`BILLBOARD`
             // en `data/behavior_data.c`, 233 comportamientos del mundo y no solo los 7 de

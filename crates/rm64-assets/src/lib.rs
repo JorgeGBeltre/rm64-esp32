@@ -227,7 +227,79 @@ pub struct BlobHeader {
     pub lights_offset: u32,
     /// Cuántas luces distintas hay.
     pub lights_count: u32,
+    /// Offset de la tabla de descriptores [`TextureDef`] en el blob.
+    pub tex_defs_offset: u32,
+    /// Cuántos descriptores de textura hay en [`BlobHeader::tex_defs_offset`].
+    pub tex_defs_count: u32,
+    /// Offset del array `u16` paralelo a `vertices` con el índice [`TextureDef`] por vértice.
+    pub vertex_tex_offset: u32,
+    /// Cuántos elementos `u16` hay en [`BlobHeader::vertex_tex_offset`].
+    pub vertex_tex_count: u32,
+    /// Offset del bloque de skyboxes panorámicos RGB565 (`128×128` por skybox).
+    pub skyboxes_offset: u32,
+    /// Cuántos skyboxes panorámicos contiene el blob (`0` o `10`).
+    pub skyboxes_count: u32,
 }
+
+/// Téxel centinela RGB565 que codifica transparencia de recorte (*alpha cutout*).
+///
+/// Usa `G6 == 1` (`0x0020`, `R=0, G=1, B=0`), un valor inalcanzable al expandir los 5 bits de
+/// verde de una textura opaca `RGBA16` de N64 (`(g5 << 1) | (g5 >> 4)` salta de `0` a `2`), lo que
+/// permite almacenar téxeles opacos en RGB565 nativo sin desplazamientos por píxel y descartar
+/// téxeles transparentes con una sola comparación entera.
+pub const TRANSPARENT_TEXEL: u16 = 0x0020;
+
+/// Dimensión lateral en píxeles de cada skybox panorámico reconstruido en el blob (`128×128`).
+pub const SKYBOX_DIM: usize = 128;
+
+/// Número de píxeles RGB565 por skybox panorámico (`16 384` téxeles = `32 KiB`).
+pub const SKYBOX_PIXELS: usize = SKYBOX_DIM * SKYBOX_DIM;
+
+/// Banderas de muestreo y combinación de [`TextureDef::flags`].
+pub mod tex_flags {
+    /// Fija la coordenada S (U) a `[0, width - 1]` (`G_TX_CLAMP`).
+    pub const CLAMP_S: u16 = 1 << 0;
+    /// Fija la coordenada T (V) a `[0, height - 1]` (`G_TX_CLAMP`).
+    pub const CLAMP_T: u16 = 1 << 1;
+    /// Espeja la coordenada S (U) en repeticiones impares (`G_TX_MIRROR`).
+    pub const MIRROR_S: u16 = 1 << 2;
+    /// Espeja la coordenada T (V) en repeticiones impares (`G_TX_MIRROR`).
+    pub const MIRROR_T: u16 = 1 << 3;
+    /// El téxel reemplaza al color sombreado sin modular (`G_CC_DECALRGB` / `G_CC_DECALRGBA`).
+    pub const DECAL: u16 = 1 << 4;
+    /// Mezcla por alfa sobre color sombreado (`G_CC_BLENDRGBA` / `G_CC_BLENDRGBFADEA`): donde el
+    /// téxel es opaco se dibuja `TEXEL0` puro (ojos, bigote, emblema `'M'`, botones amarillos) y
+    /// donde es transparente se conserva el color iluminado del vértice (`SHADE`).
+    pub const BLEND_SHADE: u16 = 1 << 5;
+}
+
+/// Descriptor de una textura individual dentro del [`TextureAtlas`] en Flash XIP (`12 B`).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct TextureDef {
+    /// Desplazamiento en bytes desde el inicio de la sección `textures` del blob.
+    pub offset: u32,
+    /// Anchura en téxeles (potencia de dos en N64: 8, 16, 32, 64).
+    pub width: u16,
+    /// Altura en téxeles (potencia de dos en N64: 8, 16, 32, 64).
+    pub height: u16,
+    /// Banderas de direccionamiento y combinación ([`tex_flags`]).
+    pub flags: u16,
+    /// Relleno explícito para alineación a 4 bytes.
+    pub _pad: u16,
+}
+
+impl TextureDef {
+    /// Centinela de vértice sin textura asignada en la sección `vertex_tex`.
+    pub const SIN_TEXTURA: u16 = u16::MAX;
+    /// Centinela de 12 bits para un triángulo sin textura empaquetado en `TriUv`.
+    pub const PACKED_SIN_TEXTURA: u16 = 0x0FFF;
+}
+
+const _: () = assert!(
+    core::mem::size_of::<TextureDef>() == 12 && core::mem::align_of::<TextureDef>() == 4,
+    "TextureDef debe medir 12 bytes y alinearse a 4 para acceso zero-copy en XIP Flash"
+);
 
 /// Cabecera de una malla en el blob.
 #[repr(C, align(4))]
@@ -743,6 +815,63 @@ impl<'a> AssetArchive<'a> {
         )
     }
 
+    /// Tabla zero-copy de descriptores [`TextureDef`] del blob.
+    #[must_use]
+    pub fn tex_defs(&self) -> Option<&'a [TextureDef]> {
+        if self.header.tex_defs_count == 0 {
+            return None;
+        }
+        let len =
+            (self.header.tex_defs_count as usize).checked_mul(core::mem::size_of::<TextureDef>())?;
+        self.seccion(self.header.tex_defs_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Obtiene un descriptor [`TextureDef`] por su índice.
+    #[must_use]
+    pub fn tex_def(&self, id: u16) -> Option<&'a TextureDef> {
+        if id == TextureDef::SIN_TEXTURA || id == TextureDef::PACKED_SIN_TEXTURA {
+            return None;
+        }
+        self.tex_defs()?.get(id as usize)
+    }
+
+    /// Slice zero-copy `u16` paralelo a `vertices` con el índice [`TextureDef`] de cada vértice.
+    #[must_use]
+    pub fn vertex_textures(&self) -> Option<&'a [u16]> {
+        if self.header.vertex_tex_count == 0 {
+            return None;
+        }
+        let len = (self.header.vertex_tex_count as usize).checked_mul(2)?;
+        self.seccion(self.header.vertex_tex_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Índices [`TextureDef`] de los vértices de una malla concreta, si el blob los incluye.
+    #[must_use]
+    pub fn mesh_vertex_textures(&self, m: MeshRef) -> Option<&'a [u16]> {
+        let cab = self.meshes()?.get(m.0 as usize)?;
+        let vt = self.vertex_textures()?;
+        let vs = cab.vertex_start as usize;
+        let ve = vs.checked_add(cab.vertex_count as usize)?;
+        vt.get(vs..ve)
+    }
+
+    /// Devuelve el panorama RGB565 `128×128` (`SKYBOX_PIXELS`) de uno de los 10 fondos de SM64.
+    #[must_use]
+    pub fn skybox(&self, id: u8) -> Option<&'a [u16]> {
+        let idx = id as usize;
+        if idx >= self.header.skyboxes_count as usize {
+            return None;
+        }
+        let bytes_por_sky = SKYBOX_PIXELS * 2;
+        let total = (self.header.skyboxes_count as usize).checked_mul(bytes_por_sky)?;
+        let todo = self.seccion(self.header.skyboxes_offset, total)?;
+        let ini = idx.checked_mul(bytes_por_sky)?;
+        let fin = ini.checked_add(bytes_por_sky)?;
+        bytemuck::try_cast_slice(todo.get(ini..fin)?).ok()
+    }
+
     /// Un trozo del blob, comprobando que cabe.
     fn seccion(&self, offset: u32, len: usize) -> Option<&'a [u8]> {
         let start = offset as usize;
@@ -768,6 +897,19 @@ impl<'a> TextureAtlas<'a> {
     #[must_use]
     pub const fn data(&self) -> &'a [u8] {
         self.data
+    }
+
+    /// Devuelve el slice zero-copy de téxeles RGB565 (`&[u16]`) de un [`TextureDef`] validado.
+    #[must_use]
+    pub fn texels(&self, def: &TextureDef) -> Option<&'a [u16]> {
+        let px = (def.width as usize).checked_mul(def.height as usize)?;
+        if px == 0 {
+            return None;
+        }
+        let bytes = px.checked_mul(2)?;
+        let ini = def.offset as usize;
+        let fin = ini.checked_add(bytes)?;
+        bytemuck::try_cast_slice(self.data.get(ini..fin)?).ok()
     }
 
     /// Muestrea un téxel RGB565 desde un offset de textura de dimensiones `width x height`.
@@ -946,12 +1088,15 @@ pub enum DrawElement2D {
 #[derive(Clone, Copy, Debug)]
 pub struct Hud2DList {
     /// Búfer estático de elementos 2D.
-    pub elements: [DrawElement2D; 32],
+    pub elements: [DrawElement2D; Self::CAPACITY],
     /// Cantidad de elementos activos.
     pub len: usize,
 }
 
 impl Hud2DList {
+    /// Capacidad máxima de elementos 2D por frame (HUD superior + menú de pausa/cursos).
+    pub const CAPACITY: usize = 96;
+
     /// Crea una lista 2D vacía.
     #[must_use]
     pub const fn new() -> Self {
@@ -960,7 +1105,7 @@ impl Hud2DList {
                 x: 0,
                 y: 0,
                 sprite_id: 0,
-            }; 32],
+            }; Self::CAPACITY],
             len: 0,
         }
     }
@@ -1285,7 +1430,7 @@ mod tests {
             ..BlobHeader::default()
         };
 
-        let mut buffer = [0u8; 128];
+        let mut buffer = [0u8; 160];
         let header_bytes = bytemuck::bytes_of(&header);
         buffer[..header_bytes.len()].copy_from_slice(header_bytes);
 

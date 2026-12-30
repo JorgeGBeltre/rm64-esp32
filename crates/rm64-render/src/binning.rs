@@ -43,6 +43,54 @@ pub type TriUv = [[i16; 2]; 3];
 /// Un triángulo sin textura: las tres coordenadas a cero.
 pub const SIN_UV: TriUv = [[0, 0], [0, 0], [0, 0]];
 
+/// Empaqueta tres coordenadas UV de N64 en formato S10.5 (`32` unidades = `1` téxel) junto con el
+/// índice `tex_id` (`0..4094`) dentro de los `12` bytes existentes de [`TriUv`] (`0 B` extra en SRAM).
+///
+/// Conserva el rango completo `i16` (`[-32768, 32767]` -> `±1024` téxeles con precisión de `1/8`
+/// de téxel en los 14 bits altos `tc & !3`) y reparte `(tex_id + 1)` (12 bits, `1..=4095`,
+/// reservando `0` para [`SIN_UV`]) en los 2 bits bajos de las seis coordenadas.
+#[inline]
+#[must_use]
+pub fn pack_tri_uv(uv_s10_5: [[i16; 2]; 3], tex_id: u16) -> TriUv {
+    if tex_id >= rm64_assets::TextureDef::PACKED_SIN_TEXTURA {
+        return SIN_UV;
+    }
+    let id = (tex_id + 1) & 0x0FFF;
+    let pack = |tc: i16, shift: u32| -> i16 { (tc & !3) | (((id >> shift) & 0x03) as i16) };
+    [
+        [pack(uv_s10_5[0][0], 0), pack(uv_s10_5[0][1], 2)],
+        [pack(uv_s10_5[1][0], 4), pack(uv_s10_5[1][1], 6)],
+        [pack(uv_s10_5[2][0], 8), pack(uv_s10_5[2][1], 10)],
+    ]
+}
+
+/// Desempaqueta un [`TriUv`] codificado con [`pack_tri_uv`], devolviendo las coordenadas en
+/// unidades de téxel (`f32`) y el `tex_id` original (`None` si es [`SIN_UV`]).
+#[inline]
+#[must_use]
+pub fn unpack_tri_uv(uv: &TriUv) -> ([[f32; 2]; 3], Option<u16>) {
+    let bits = |v: i16, shift: u32| -> u16 { ((v as u16) & 0x03) << shift };
+    let raw_id = bits(uv[0][0], 0)
+        | bits(uv[0][1], 2)
+        | bits(uv[1][0], 4)
+        | bits(uv[1][1], 6)
+        | bits(uv[2][0], 8)
+        | bits(uv[2][1], 10);
+    if raw_id == 0 {
+        return ([[0.0; 2]; 3], None);
+    }
+    const INV_32: f32 = 1.0 / 32.0;
+    let a_texel = |v: i16| -> f32 { f32::from(v & !3) * INV_32 };
+    (
+        [
+            [a_texel(uv[0][0]), a_texel(uv[0][1])],
+            [a_texel(uv[1][0]), a_texel(uv[1][1])],
+            [a_texel(uv[2][0]), a_texel(uv[2][1])],
+        ],
+        Some(raw_id - 1),
+    )
+}
+
 impl ScreenTriangle {
     /// Crea un triángulo de pantalla.
     #[must_use]
@@ -216,5 +264,23 @@ mod tests {
         // El triángulo cae entero dentro del Tile 0 (0..80, 0..40)
         assert_eq!(binning.get_tile_triangles(0), &[0]);
         assert_eq!(binning.get_tile_triangles(1), &[]);
+    }
+
+    #[test]
+    fn pack_y_unpack_tri_uv_conservan_tex_id_y_rango_completo_s10_5() {
+        let orig = [[-16384, 992], [0, -2048], [32760, 512]];
+        let packed = pack_tri_uv(orig, 546);
+        assert_ne!(packed, SIN_UV);
+        let (uv, id) = unpack_tri_uv(&packed);
+        assert_eq!(id, Some(546));
+        assert!((uv[0][0] - (-512.0)).abs() < 0.01);
+        assert!((uv[0][1] - 31.0).abs() < 0.01);
+        assert!((uv[1][1] - (-64.0)).abs() < 0.01);
+        assert!((uv[2][0] - 1023.75).abs() < 0.01);
+
+        // Incluso UV todas cero con `tex_id == 0` se distingue de `SIN_UV`.
+        let cero = pack_tri_uv([[0, 0]; 3], 0);
+        assert_ne!(cero, SIN_UV);
+        assert_eq!(unpack_tri_uv(&cero).1, Some(0));
     }
 }

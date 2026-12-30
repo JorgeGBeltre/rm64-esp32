@@ -98,6 +98,18 @@ pub fn color_de_superficie(tipo: u8) -> u16 {
     }
 }
 
+/// Eventos observados al final de [`Simulacion::paso_interactivo`] para que la plataforma dispare
+/// efectos de sonido, actualice la pista musical o vuelque la partida a Flash/disco.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventosFrame {
+    /// Sonido puntual a reproducir en este frame.
+    pub sfx: Option<crate::audio::SoundEffect>,
+    /// Si el nivel o área activa cambió (actualizar pista musical y telemetría).
+    pub cambio_de_area: bool,
+    /// Si Mario pidió persistir la partida en memoria no volátil.
+    pub guardar_partida: bool,
+}
+
 impl Default for Simulacion {
     fn default() -> Self {
         Self::new()
@@ -219,12 +231,13 @@ impl Simulacion {
     /// Mete en el mundo los objetos que el nivel declara para un área.
     ///
     /// Cada llamada instancia los objetos otra vez; llamarla dos veces duplica el mundo.
-    fn poblar_area(
+    pub fn poblar_area(
         &mut self,
         archivo: &rm64_assets::AssetArchive<'static>,
         nivel: u8,
         area: u8,
     ) -> usize {
+        self.objects = ObjectPool::VACIO;
         let mut n = 0;
         for s in archivo.spawns_de(nivel, area) {
             let pos = Vec3f::new(
@@ -234,12 +247,13 @@ impl Simulacion {
             );
             if self
                 .objects
-                .spawn_del_nivel(
+                .spawn_del_nivel_con_param(
                     pos,
                     crate::objects::BehaviorType::from_u8(s.behavior),
                     s.model,
                     s.yaw,
                     s.bhv,
+                    s.param,
                 )
                 .is_some()
             {
@@ -247,6 +261,173 @@ impl Simulacion {
             }
         }
         n
+    }
+
+    /// Avanza un frame completo de partida interactiva (`no_std`, compartido por ESP32-S3 y PC):
+    /// menú de pausa y selector de cursos, puertas/warps/cuadros/tuberías con recarga automática
+    /// de objetos del área, pantalla de estrella recolectada, cierre de diálogos, cámara C y
+    /// detección de efectos de sonido y persistencia.
+    pub fn paso_interactivo(
+        &mut self,
+        input: &ControllerState,
+        save: &mut crate::save::SaveSession,
+        pause: &mut crate::menu::PauseMenu,
+        course_complete: &mut Option<crate::level::course_complete::CourseCompleteScreen>,
+        dialog_timer: &mut u16,
+        archivo: Option<&rm64_assets::AssetArchive<'static>>,
+    ) -> EventosFrame {
+        let mut ev = EventosFrame::default();
+
+        // 1. Pausa in-game y selector directo de cursos (`START`).
+        if pause.paused || input.just_pressed(crate::buttons::START) {
+            if let Some((dest_nivel, dest_area, dest_nodo)) = pause.step_input(input) {
+                self.entrar_en_area(dest_nivel, dest_area, archivo);
+                self.colocar_a_mario(dest_nivel, dest_area, dest_nodo);
+                self.camera.manual_yaw = 0;
+                self.camera.update(self.mario.pos, self.mario.face_angle.0);
+                ev.cambio_de_area = true;
+                ev.sfx = Some(crate::audio::SoundEffect::PowerUp);
+            }
+            if pause.paused {
+                return ev;
+            }
+        }
+
+        let prev_coins = self.mario.num_coins;
+        let prev_stars = self.mario.num_stars;
+        let prev_health = self.mario.health;
+        let prev_action = self.mario.action;
+        let nivel_prev = (self.level.level, self.level.area_index);
+
+        // 2. Controles C de cámara Lakitu antes del paso físico.
+        self.camera.apply_c_buttons(input);
+
+        // 3. Paso determinista del motor (sirve `pending_warp` al principio del frame).
+        self.paso(input, save.file());
+
+        // Si `serve_warp` acaba de cambiar de nivel o área (p. ej. puertas del Castillo, salida
+        // con Estrella o muerte), repoblamos los objetos del área nueva.
+        if (self.level.level, self.level.area_index) != nivel_prev {
+            if let Some(a) = archivo {
+                self.poblar_area(a, self.level.level as u8, self.level.area_index);
+            } else {
+                self.objects = ObjectPool::VACIO;
+            }
+            self.camera.manual_yaw = 0;
+            ev.cambio_de_area = true;
+        }
+
+        // 4. Pantalla de curso completado tras recoger una estrella.
+        if self.mario.action == crate::mario::cutscene::exits::ACT_EXIT_LAND_SAVE_DIALOG
+            && course_complete.is_none()
+        {
+            *course_complete = Some(crate::level::course_complete::CourseCompleteScreen::new());
+            self.mario.save_option = crate::level::menu::MenuOption::None;
+        }
+        if let Some(pantalla) = course_complete.as_mut() {
+            let confirmar = input.buttons
+                & (crate::buttons::A | crate::buttons::START | crate::buttons::B)
+                != 0;
+            let salida = pantalla.step(
+                i32::from(self.mario.num_coins),
+                i16::from(input.stick_y),
+                confirmar,
+            );
+            self.mario.num_lives = self
+                .mario
+                .num_lives
+                .saturating_add(salida.lives_gained as i8);
+            if salida.chosen != crate::level::menu::MenuOption::None {
+                self.mario.save_option = salida.chosen;
+                *course_complete = None;
+            }
+        }
+
+        // 5. Drenar `mario.requests` (apertura de puertas, banderas de estrellas/llaves, warps).
+        let pedidos = self.mario.requests.take();
+        if let Some(bandera) = pedidos.door_open {
+            self.objects.request_door_open(bandera);
+        }
+        save.apply_flags(pedidos.set_flags, pedidos.clear_flags);
+        if let Some(peticion) = pedidos.save {
+            ev.guardar_partida |= peticion.write;
+        }
+        if pedidos.warp.is_some() {
+            self.level.pending_warp = pedidos.warp;
+        }
+        self.objects.refresh_used_door(&mut self.mario);
+
+        // 6. Cierre de diálogos automáticos (bienvenida al Castillo o puertas bloqueadas) al
+        //    pulsar A/B o tras 75 frames (2.5 s) para que Mario nunca quede bloqueado sin UI modal.
+        if self.mario.dialog_id != crate::dialog::DIALOG_NONE {
+            *dialog_timer = dialog_timer.saturating_add(1);
+            if input.just_pressed(crate::buttons::A | crate::buttons::B) || *dialog_timer >= 75 {
+                self.mario.dialog_id = crate::dialog::DIALOG_NONE;
+                *dialog_timer = 0;
+            }
+        } else {
+            *dialog_timer = 0;
+        }
+
+        // 7. Entrar en los cuadros del Castillo (`SURFACE_PAINTING_WARP_D3..FC` / `0xFD`) o en
+        //    tuberías y puntos de warp (`bhvWarpPipe`, `bhvWarp`, `bhvFadingWarp`).
+        if self.level.pending_warp.is_none() && !self.mario.warp.is_pending() {
+            let surf_cuadro = self
+                .mario
+                .wall
+                .and_then(|s| self.level_surfaces.surface_type_raw(s))
+                .filter(|t| (0xD3..=0xFD).contains(t))
+                .or_else(|| {
+                    self.mario
+                        .floor
+                        .and_then(|s| self.level_surfaces.surface_type_raw(s))
+                        .filter(|t| (0xD3..=0xFD).contains(t))
+                });
+
+            if let Some((dest_l, dest_a, dest_n)) =
+                surf_cuadro.and_then(|t| self.level.resolve_painting_surface(t))
+            {
+                self.entrar_en_area(dest_l, dest_a, archivo);
+                self.colocar_a_mario(dest_l, dest_a, dest_n);
+                self.camera.manual_yaw = 0;
+                self.camera.update(self.mario.pos, self.mario.face_angle.0);
+                ev.cambio_de_area = true;
+                ev.sfx = Some(crate::audio::SoundEffect::PowerUp);
+            } else if let Some(node_id) = self.objects.find_touched_warp_node(&self.mario) {
+                let mut w = crate::level::warp::DelayedWarp::default();
+                w.trigger(crate::level::warp::WarpOp::Teleport, self.mario.num_lives);
+                w.node = crate::level::warp::WarpNode::Id(node_id);
+                if let Some(dest) = self.level.resolve_warp(&w) {
+                    if !(dest.level == self.level.level as u8 && dest.area == self.level.area_index)
+                    {
+                        self.level.pending_warp = Some(w);
+                        ev.sfx = Some(crate::audio::SoundEffect::PowerUp);
+                    }
+                }
+            }
+        }
+
+        // 8. Sincronizar estrellas recolectadas con `SaveSession` y disparar SFX reactivos.
+        if self.mario.num_stars > prev_stars {
+            if let Some(course) = self.level.level.course() {
+                let star_idx = (self.mario.num_stars - 1).clamp(0, 6) as usize;
+                save.collect_star(course as usize, star_idx);
+            }
+            ev.guardar_partida = true;
+            ev.sfx = Some(crate::audio::SoundEffect::Star);
+        } else if self.mario.num_coins > prev_coins {
+            ev.sfx = Some(crate::audio::SoundEffect::Coin);
+        } else if self.mario.health + 0x80 < prev_health {
+            ev.sfx = Some(crate::audio::SoundEffect::MarioDamage);
+        } else if self.mario.action != prev_action
+            && (self.mario.action & crate::mario::actions::ACT_GROUP_MASK)
+                == crate::mario::actions::ACT_GROUP_AIRBORNE
+            && self.mario.vel.y > 18.0
+        {
+            ev.sfx = Some(crate::audio::SoundEffect::MarioJump);
+        }
+
+        ev
     }
 
     /// Dibuja la geometría de colisión del área activa.

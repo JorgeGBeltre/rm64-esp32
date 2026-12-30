@@ -435,9 +435,10 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
         s.dropped, 0,
         "Bob área 1 debe caber en MAX_VISIBLE_TRIS sin huecos"
     );
-    assert!(
-        !r.renderer.hay_uv(),
-        "sin atlas no debe activarse el damero UV"
+    assert_eq!(
+        r.renderer.hay_uv(),
+        archive.header().textures_size > 0,
+        "hay_uv debe activarse si y solo si el blob incluye atlas real de texturas"
     );
     assert!(
         s.triangles > 400 && s.culled_backface > 100,
@@ -506,23 +507,39 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
             pantalla.pixeles(),
         );
 
-        // Y también capturar Castle Grounds área 1 para verificar los jardines y muros del castillo.
-        let mut rc = runner_con_assets().expect("hay blob");
-        rc.entrar_y_colocar(LevelId::CastleGrounds, 1, 0x0A);
-        rc.renderer.set_backface_culling(true);
-        rc.renderer.set_early_z(true);
-        let (ct, cb) = LevelId::CastleGrounds.sky_gradient();
-        rc.renderer.set_sky_gradient(ct, cb);
-        for _ in 0..60 {
-            lista = rc.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+        // Reutilizamos `r` para no apilar tres `HostRunner` (~330 KiB c/u) en el hilo de test de Windows.
+        // Nodo 0x03 en Castle Grounds: puente principal mirando directo a la puerta del Castillo y la vidriera de Peach.
+        r.sim.objects = rm64_core::ObjectPool::VACIO;
+        r.entrar_y_colocar(LevelId::CastleGrounds, 1, 0x03);
+        for _ in 0..30 {
+            lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
         }
-        rm64_core::HudState::from_mario_y_partida(&rc.sim.mario, rc.save.file())
+        rm64_core::HudState::from_mario_y_partida(&r.sim.mario, r.save.file())
             .emit_2d_elements(&mut lista.hud_2d);
-        rc.renderer.begin_frame();
-        rc.renderer.draw(&lista);
-        pantalla.componer(&mut rc.renderer);
+        r.renderer.begin_frame();
+        r.renderer.draw(&lista);
+        pantalla.componer(&mut r.renderer);
         escribe_png_argb(
             &base.join("castle_grounds.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // Vestíbulo del Castillo mirando hacia la escalinata central y puertas de estrella (-Z).
+        r.sim.objects = rm64_core::ObjectPool::VACIO;
+        r.entrar_y_colocar(LevelId::CastleInside, 1, 0x00);
+        r.sim.mario.face_angle.0 = rm64_math::Angle(-0x8000_i32 as i16);
+        for _ in 0..20 {
+            lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+        }
+        rm64_core::HudState::from_mario_y_partida(&r.sim.mario, r.save.file())
+            .emit_2d_elements(&mut lista.hud_2d);
+        r.renderer.begin_frame();
+        r.renderer.draw(&lista);
+        pantalla.componer(&mut r.renderer);
+        escribe_png_argb(
+            &base.join("castle_inside.png"),
             Pantalla::ancho(),
             Pantalla::alto(),
             pantalla.pixeles(),

@@ -237,6 +237,54 @@ pub fn rasterize_atlas<const CORTE: u8>(
     atlas: Option<&rm64_assets::TextureAtlas>,
     uv: Option<&crate::binning::TriUv>,
 ) -> RasterStats {
+    rasterize_con_texturas::<CORTE>(tile, tri, tile_x, tile_y, atlas, None, uv)
+}
+
+/// Tabla de recíprocos `round(32768 / n)` para interpolación afín Q16.16 en tramos de cola `1..16`
+/// sin invocar `__divsi3` en el Xtensa LX7.
+const RECIP_TRAMO_Q15: [i32; 17] = [
+    0, 32768, 16384, 10923, 8192, 6554, 5461, 4681, 4096, 3641, 3277, 2979, 2731, 2521, 2341, 2185,
+    2048,
+];
+
+/// Resuelve una coordenada Q16.16 a índice de téxel aplicando `CLAMP`, `MIRROR` o `WRAP`.
+#[inline(always)]
+fn direcciona_texel(
+    q16: i32,
+    dim: i32,
+    mask: i32,
+    mask2: i32,
+    es_pot2: bool,
+    clamp: bool,
+    mirror: bool,
+) -> usize {
+    let t = q16 >> 16;
+    if clamp {
+        t.clamp(0, dim - 1) as usize
+    } else if es_pot2 {
+        if mirror {
+            let m = t & mask2;
+            (if m >= dim { mask2 - m } else { m }) as usize
+        } else {
+            (t & mask) as usize
+        }
+    } else {
+        t.rem_euclid(dim) as usize
+    }
+}
+
+/// Rasteriza un triángulo soportando descriptores [`rm64_assets::TextureDef`] reales de N64
+/// (perspectiva exacta por tramos afines de 16 píxeles, recortes alfa, `DECAL` y `BLEND_SHADE`).
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_con_texturas<const CORTE: u8>(
+    tile: &mut TileBuffer,
+    tri: &ScreenTriangle,
+    tile_x: usize,
+    tile_y: usize,
+    atlas: Option<&rm64_assets::TextureAtlas>,
+    tex_defs: Option<&[rm64_assets::TextureDef]>,
+    uv: Option<&crate::binning::TriUv>,
+) -> RasterStats {
     // Si este triángulo se mezcla en vez de escribir. Ver `TileBuffer::blend_pixel_contado`.
     let mezcla = rm64_assets::Layer::COUNT > 0 && capa_mezcla(tri.layer);
 
@@ -250,11 +298,34 @@ pub fn rasterize_atlas<const CORTE: u8>(
     let (mut x2, mut y2, mut z2) = (tri.v2[0] - ox, tri.v2[1] - oy, tri.v2[2]);
 
     // Solo se copian si de verdad hay textura. Un frame sin ninguna ni las mira.
-    let mut uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
+    // Desempaquetamos `tex_id` ANTES de `if area < 0.0` para que `swap(1, 2)` reordene solo las
+    // coordenadas de los vértices 1 y 2 sin mezclar los bits del identificador de textura.
+    let raw_uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
+    let (mut uv_f32, tex_id_opt) = if tex_defs.is_some() && uv.is_some() {
+        crate::binning::unpack_tri_uv(&raw_uvs)
+    } else {
+        (
+            [
+                [f32::from(raw_uvs[0][0]), f32::from(raw_uvs[0][1])],
+                [f32::from(raw_uvs[1][0]), f32::from(raw_uvs[1][1])],
+                [f32::from(raw_uvs[2][0]), f32::from(raw_uvs[2][1])],
+            ],
+            None,
+        )
+    };
 
     if CORTE == corte::ENTRADA {
         return corta(
-            x0 + y0 + z0 + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(mezcla) + f32::from(uvs[0][0]),
+            x0 + y0
+                + z0
+                + x1
+                + y1
+                + z1
+                + x2
+                + y2
+                + z2
+                + f32::from(mezcla)
+                + f32::from(raw_uvs[0][0]),
         );
     }
 
@@ -267,28 +338,17 @@ pub fn rasterize_atlas<const CORTE: u8>(
         return RasterStats::default();
     }
 
-    // **Se rasterizan los dos sentidos de giro.** Descartar uno es el descarte de caras
-    // traseras, y esa decisión no se puede tomar todavía: depende de la convención de giro de
-    // las mallas, que llegará con el blob de assets. Hacerlo aquí a ciegas dejaría medio mundo
-    // invisible, que es un fallo mucho más caro de diagnosticar que dibujar de más.
+    // **Se rasterizan los dos sentidos de giro.**
     if area < 0.0 {
         core::mem::swap(&mut x1, &mut x2);
         core::mem::swap(&mut y1, &mut y2);
         core::mem::swap(&mut z1, &mut z2);
-        // **Las UV se reordenan con sus vértices.**
-        //
-        // Antes esto intercambiaba dos variables `_uv1`/`_uv2` que no leía nadie: el bloque de
-        // interpolación de más abajo tiraba de `tri.uv0/1/2` directamente. O sea que un triángulo
-        // con el giro invertido habría muestreado la textura con las coordenadas cruzadas.
-        //
-        // No se veía porque no hay ni una textura en el árbol —falta la ROM base— así que el
-        // bloque nunca se ejecuta. Es un fallo dormido, y se arregla ahora que se toca.
-        uvs.swap(1, 2);
+        uv_f32.swap(1, 2);
         area = -area;
     }
 
     if CORTE == corte::AREA {
-        return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(uvs[0][0]));
+        return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(raw_uvs[0][0]));
     }
 
     // Caja envolvente, acotada al tile. `max(0)` antes del cast: un `f32` negativo convertido a
@@ -385,23 +445,42 @@ pub fn rasterize_atlas<const CORTE: u8>(
     let inv20 = si_no_cero(a20);
     let inv01 = si_no_cero(a01);
 
-    // `uv.is_some()` primero: cuando el frame no trae texturas —hoy, siempre— esto se resuelve
-    // sin mirar las coordenadas.
-    let tiene_uv = uv.is_some() && uvs != crate::binning::SIN_UV;
+    // Descriptor `TextureDef` resuelto una vez por triángulo cuando el blob trae atlas real.
+    let tex_n64 = match (atlas, tex_defs, tex_id_opt) {
+        (Some(a), Some(defs), Some(id)) => defs
+            .get(id as usize)
+            .and_then(|d| a.texels(d).map(|px| (*d, px))),
+        _ => None,
+    };
+
+    // `uv.is_some()` primero: cuando el frame no trae texturas esto se resuelve sin coste.
+    let tiene_uv = uv.is_some()
+        && raw_uvs != crate::binning::SIN_UV
+        && (tex_defs.is_none() || tex_n64.is_some());
     let (uz0, uz1, uz2, vz0, vz1, vz2, iz0, iz1, iz2, d_uz, d_vz, d_iz) = if tiene_uv {
-        let inv_z0 = if z0 != 0.0 { 1.0 / z0 } else { 1.0 };
-        let inv_z1 = if z1 != 0.0 { 1.0 / z1 } else { 1.0 };
-        let inv_z2 = if z2 != 0.0 { 1.0 / z2 } else { 1.0 };
+        // Con `tex_defs` activos (`draw_mesh_recortada`), `z` va escalada a `0..32704` y
+        // `n / c_w = 1 - ((f - n) / f) * z_norm` (`n = 100, f = 12800 -> 127/128 = 0.9921875`) es
+        // algebraicamente exacto sin una sola división en el setup del triángulo.
+        let (inv_z0, inv_z1, inv_z2) = if tex_n64.is_some() {
+            const INV_Z_MAX: f32 = 1.0 / 32_704.0;
+            // `n = 100.0, f = 20000.0` -> `(f - n) / f = 0.995`.
+            let peso = |z: f32| (1.0 - 0.995 * (z * INV_Z_MAX).clamp(0.0, 1.0)).max(1e-4);
+            (peso(z0), peso(z1), peso(z2))
+        } else {
+            (
+                if z0 != 0.0 { 1.0 / z0 } else { 1.0 },
+                if z1 != 0.0 { 1.0 / z1 } else { 1.0 },
+                if z2 != 0.0 { 1.0 / z2 } else { 1.0 },
+            )
+        };
 
-        // Las UV ya reordenadas, no las de `tri`: si el triángulo se dio la vuelta arriba, sus
-        // coordenadas se dieron la vuelta con él.
-        let u0 = f32::from(uvs[0][0]) * inv_z0 * inv_area;
-        let u1 = f32::from(uvs[1][0]) * inv_z1 * inv_area;
-        let u2 = f32::from(uvs[2][0]) * inv_z2 * inv_area;
+        let u0 = uv_f32[0][0] * inv_z0 * inv_area;
+        let u1 = uv_f32[1][0] * inv_z1 * inv_area;
+        let u2 = uv_f32[2][0] * inv_z2 * inv_area;
 
-        let v0 = f32::from(uvs[0][1]) * inv_z0 * inv_area;
-        let v1 = f32::from(uvs[1][1]) * inv_z1 * inv_area;
-        let v2 = f32::from(uvs[2][1]) * inv_z2 * inv_area;
+        let v0 = uv_f32[0][1] * inv_z0 * inv_area;
+        let v1 = uv_f32[1][1] * inv_z1 * inv_area;
+        let v2 = uv_f32[2][1] * inv_z2 * inv_area;
 
         let i0 = inv_z0 * inv_area;
         let i1 = inv_z1 * inv_area;
@@ -417,6 +496,42 @@ pub fn rasterize_atlas<const CORTE: u8>(
     };
 
     let ancho = max_x - min_x;
+    let dz_q15 = ((a12 * za + a20 * zb + a01 * zc) * 32_768.0).clamp(-1.0e9, 1.0e9) as i32;
+    let tex_n64_prep = tex_n64.map(|(def, texels)| {
+        use rm64_assets::tex_flags;
+        let w = i32::from(def.width);
+        let h = i32::from(def.height);
+        let pot_w = (w & (w - 1)) == 0;
+        let pot_h = (h & (h - 1)) == 0;
+        let clamp_s = (def.flags & tex_flags::CLAMP_S) != 0;
+        let clamp_t = (def.flags & tex_flags::CLAMP_T) != 0;
+        let mirror_s = (def.flags & tex_flags::MIRROR_S) != 0;
+        let mirror_t = (def.flags & tex_flags::MIRROR_T) != 0;
+        let decal = (def.flags & tex_flags::DECAL) != 0;
+        let blend_shade = (def.flags & tex_flags::BLEND_SHADE) != 0;
+        let sin_modular = decal || blend_shade;
+        let rapido_wrap_opaco =
+            !mezcla && pot_w && pot_h && !clamp_s && !clamp_t && !mirror_s && !mirror_t;
+        (
+            texels,
+            w,
+            h,
+            def.width as usize,
+            pot_w,
+            pot_h,
+            w - 1,
+            (w * 2) - 1,
+            h - 1,
+            (h * 2) - 1,
+            clamp_s,
+            clamp_t,
+            mirror_s,
+            mirror_t,
+            blend_shade,
+            sin_modular,
+            rapido_wrap_opaco,
+        )
+    });
 
     // Solo lo toca el corte de líneas; en el resto es código muerto que el monomorfizado borra.
     let mut resumen = 0.0_f32;
@@ -485,7 +600,143 @@ pub fn rasterize_atlas<const CORTE: u8>(
             //
             // El precio es un bucle duplicado. Sale a cuenta: uno de los dos no se ejecuta nunca
             // mientras no haya texturas, y cuando las haya el otro no pagará por ellas.
-            if tiene_uv {
+            if let Some((
+                texels,
+                w,
+                h,
+                w_usize,
+                pot_w,
+                pot_h,
+                mask_w,
+                mask_2w,
+                mask_h,
+                mask_2h,
+                clamp_s,
+                clamp_t,
+                mirror_s,
+                mirror_t,
+                blend_shade,
+                sin_modular,
+                rapido_wrap_opaco,
+            )) = tex_n64_prep
+            {
+                use rm64_assets::TRANSPARENT_TEXEL;
+
+                let mut uz = w12 * uz0 + w20 * uz1 + w01 * uz2;
+                let mut vz = w12 * vz0 + w20 * vz1 + w01 * vz2;
+                let mut iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
+                let z0_span = (w12 * za + w20 * zb + w01 * zc).clamp(0.0, 65_535.0);
+                let mut z_q15 = (z0_span * 32_768.0) as i32;
+
+                let inv0 = 1.0 / iz.max(1e-6);
+                let mut u_q16 = (uz * inv0 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
+                let mut v_q16 = (vz * inv0 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
+
+                let mut px = min_x + lo;
+                let px_fin = min_x + hi;
+                while px < px_fin {
+                    let tramo = (px_fin - px).min(16);
+                    let f_tramo = tramo as f32;
+                    let uz_sig = uz + d_uz * f_tramo;
+                    let vz_sig = vz + d_vz * f_tramo;
+                    let iz_sig = iz + d_iz * f_tramo;
+                    let inv1 = 1.0 / iz_sig.max(1e-6);
+                    let u_fin = (uz_sig * inv1 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
+                    let v_fin = (vz_sig * inv1 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
+
+                    let (du_q16, dv_q16) = if tramo == 16 {
+                        ((u_fin - u_q16) >> 4, (v_fin - v_q16) >> 4)
+                    } else {
+                        let r = i64::from(RECIP_TRAMO_Q15[tramo]);
+                        (
+                            ((i64::from(u_fin - u_q16) * r) >> 15) as i32,
+                            ((i64::from(v_fin - v_q16) * r) >> 15) as i32,
+                        )
+                    };
+
+                    let mut u_act = u_q16;
+                    let mut v_act = v_q16;
+                    if rapido_wrap_opaco {
+                        // Ruta rápida sin divisiones ni FPU por píxel: test Z temprano en SRAM
+                        // antes de tocar XIP Flash (`texels`) y direccionamiento por máscara POT.
+                        for x in px..(px + tramo) {
+                            let pixel_idx = row_offset + x;
+                            let d = (z_q15.clamp(0, 0x7FFF_FFFF) >> 15) as u16;
+                            z_q15 = z_q15.wrapping_add(dz_q15);
+                            let ux = u_act;
+                            let vx = v_act;
+                            u_act = u_act.wrapping_add(du_q16);
+                            v_act = v_act.wrapping_add(dv_q16);
+
+                            if d > tile.depth[pixel_idx] {
+                                continue;
+                            }
+
+                            let tx_i = ((ux >> 16) & mask_w) as usize;
+                            let ty_i = ((vx >> 16) & mask_h) as usize;
+                            let texel = texels[ty_i * w_usize + tx_i];
+                            let color_pixel = if texel == TRANSPARENT_TEXEL {
+                                if blend_shade {
+                                    tri.color
+                                } else {
+                                    continue;
+                                }
+                            } else if sin_modular {
+                                texel
+                            } else {
+                                modulate_color(tri.color, texel)
+                            };
+                            written +=
+                                u32::from(tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel));
+                        }
+                    } else {
+                        for x in px..(px + tramo) {
+                            let pixel_idx = row_offset + x;
+                            let d = (z_q15.clamp(0, 0x7FFF_FFFF) >> 15) as u16;
+                            z_q15 = z_q15.wrapping_add(dz_q15);
+                            let ux = u_act;
+                            let vx = v_act;
+                            u_act = u_act.wrapping_add(du_q16);
+                            v_act = v_act.wrapping_add(dv_q16);
+
+                            if d > tile.depth[pixel_idx] {
+                                continue;
+                            }
+
+                            let tx_i =
+                                direcciona_texel(ux, w, mask_w, mask_2w, pot_w, clamp_s, mirror_s);
+                            let ty_i =
+                                direcciona_texel(vx, h, mask_h, mask_2h, pot_h, clamp_t, mirror_t);
+                            let texel = texels[ty_i * w_usize + tx_i];
+                            let color_pixel = if texel == TRANSPARENT_TEXEL {
+                                if blend_shade {
+                                    tri.color
+                                } else {
+                                    continue;
+                                }
+                            } else if sin_modular {
+                                texel
+                            } else {
+                                modulate_color(tri.color, texel)
+                            };
+
+                            let escrito = if mezcla {
+                                tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
+                            } else {
+                                tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
+                            };
+                            written += u32::from(escrito);
+                        }
+                    }
+
+                    uz = uz_sig;
+                    vz = vz_sig;
+                    iz = iz_sig;
+                    u_q16 = u_fin;
+                    v_q16 = v_fin;
+                    px += tramo;
+                }
+            } else if tiene_uv {
                 let mut uz = w12 * uz0 + w20 * uz1 + w01 * uz2;
                 let mut vz = w12 * vz0 + w20 * vz1 + w01 * vz2;
                 let mut iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
@@ -505,11 +756,6 @@ pub fn rasterize_atlas<const CORTE: u8>(
                     iz += d_iz;
                     let color_pixel = modulate_color(tri.color, texel);
 
-                    // **Aquí sí se deja el `if mezcla` dentro.** No por descuido: este bucle no
-                    // lo ejecuta nadie mientras no haya texturas —falta la ROM base—, así que
-                    // partirlo en dos añadiría veinte líneas duplicadas que ninguna prueba
-                    // recorre y ninguna medición respalda. Cuando las texturas lleguen se mide
-                    // y se decide, como se ha hecho con el otro.
                     let escrito = if mezcla {
                         tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
                     } else {

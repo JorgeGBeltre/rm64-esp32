@@ -2,9 +2,11 @@
 
 pub mod joystick;
 pub mod shift_register;
+pub mod touch_st77922;
 
 pub use joystick::map_adc_to_n64_stick;
 pub use shift_register::{buttons, ShiftRegisterState};
+pub use touch_st77922::{TouchSt77922, TOUCH_I2C_ADDR};
 
 use rm64_core::mando_hw::{HardwareMando, N64WireButtons};
 use rm64_core::ControllerState;

@@ -1584,6 +1584,11 @@ impl MarioState {
                 self.warp
                     .trigger(crate::level::warp::WarpOp::WarpDoor, self.num_lives);
                 self.warp.arg = self.action_arg;
+                if matches!(self.warp.node, crate::level::warp::WarpNode::None) {
+                    if let Some(puerta) = self.used_door {
+                        self.warp.node = crate::level::warp::WarpNode::Id(puerta.param & 0x3F);
+                    }
+                }
             }
         } else if self.is_anim_at_end() {
             // **El bit de empujar da media vuelta aquí también.** Cruzando una puerta normal

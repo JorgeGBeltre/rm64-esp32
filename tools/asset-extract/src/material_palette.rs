@@ -231,6 +231,15 @@ impl MaterialPalette {
         }
     }
 
+    /// Devuelve la ruta `#include` en minúsculas asociada a un símbolo C de `Texture[]`.
+    #[must_use]
+    pub fn ruta_include(&self, simbolo: &str) -> Option<&str> {
+        self.rutas_textura
+            .get(simbolo)
+            .or_else(|| self.rutas_textura.get(&simbolo.to_ascii_lowercase()))
+            .map(String::as_str)
+    }
+
     /// Resuelve el albedo RGB `[u8; 3]` de un triángulo texturado.
     #[must_use]
     pub fn albedo_triangulo(
@@ -678,6 +687,7 @@ ALIGNED8 static const Texture tree_seg3_texture_0302DE28[] = {
             bits: "16b".to_string(),
             ancho: 32,
             alto: 32,
+            flags: 0,
         };
         let c_boton = pal.albedo_triangulo(&boton, None, 1, [[0, 0, 0]; 3]);
         assert!(
@@ -691,6 +701,7 @@ ALIGNED8 static const Texture tree_seg3_texture_0302DE28[] = {
             bits: "16b".to_string(),
             ancho: 32,
             alto: 64,
+            flags: 0,
         };
         let c_arbol = pal.albedo_triangulo(&arbol, None, 1, [[0, 0, 0]; 3]);
         assert!(
