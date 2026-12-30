@@ -476,49 +476,156 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
     );
 
     if let Ok(dir) = std::env::var("RM64_SNAPSHOT_DIR") {
+        use rm64_core::console_flow::ConsolaN64;
+
         let base = std::path::Path::new(&dir);
         let _ = std::fs::create_dir_all(base);
-        escribe_png_argb(
-            &base.join("bob_inicio.png"),
-            Pantalla::ancho(),
-            Pantalla::alto(),
-            pantalla.pixeles(),
-        );
 
-        // Avanzar 45 frames caminando hacia la pradera central + salto para verificar poses dinámicas.
-        let mut caminar = rm64_core::ControllerState::NEUTRAL;
-        caminar.stick_y = 80;
-        for f in 0..45 {
-            let mut inp = caminar;
-            if f == 34 {
-                inp.buttons |= rm64_core::buttons::A;
-            }
-            lista = r.step_frame(inp).clone();
+        let render_consola = |runner: &mut HostRunner,
+                              consola: &ConsolaN64,
+                              step_out: rm64_core::console_flow::ConsoleStepOutput,
+                              pant: &mut Pantalla| {
+            let (top, bot) = runner.sim.level.level.sky_gradient();
+            runner.renderer.set_sky_gradient(top, bot);
+            runner.renderer.set_skybox(
+                runner
+                    .sim
+                    .level
+                    .level
+                    .skybox_for_area(runner.sim.level.area_index),
+                runner.sim.camera.yaw.0,
+                runner.sim.camera.sky_pitch(),
+            );
+            let uvs = ((runner.sim.frame.wrapping_mul(2)) & 0x7FF) as i16;
+            runner.renderer.set_uv_scroll(uvs, uvs);
+            runner
+                .renderer
+                .set_view_and_projection(step_out.view, step_out.proj);
+            runner.renderer.begin_frame();
+            let dm = consola.dynamic_mesh(runner.assets.as_ref());
+            runner.renderer.draw_with_dynamic(&runner.draw_list, dm);
+            pant.componer(&mut runner.renderer);
+        };
+
+        let mut consola = Box::new(ConsolaN64::const_new());
+        let mut mem = rm64_core::ControllerState::memoria();
+
+        // 0. Logo 3D inicial de Super Mario 64 (`SplashLogo`, fotograma 36).
+        let mut last_out = consola.step_and_build(
+            &mut r.sim,
+            &mut r.save,
+            r.assets.as_ref(),
+            &mem.siguiente(0, 0, 0),
+            &[],
+            None,
+            &mut r.draw_list,
+        );
+        for _ in 1..36 {
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
         }
-        rm64_core::HudState::from_mario_y_partida(&r.sim.mario, r.save.file())
-            .emit_2d_elements(&mut lista.hud_2d);
-        r.renderer.begin_frame();
-        r.renderer.draw(&lista);
-        pantalla.componer(&mut r.renderer);
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
         escribe_png_argb(
-            &base.join("bob_accion.png"),
+            &base.join("splash_logo_3d.png"),
             Pantalla::ancho(),
             Pantalla::alto(),
             pantalla.pixeles(),
         );
 
-        // Reutilizamos `r` para no apilar tres `HostRunner` (~330 KiB c/u) en el hilo de test de Windows.
-        // Nodo 0x03 en Castle Grounds: puente principal mirando directo a la puerta del Castillo y la vidriera de Peach.
+        // 1. Portada 3D: cabeza elástica de Goddard sobre mosaico "SUPER MARIO 64".
+        for _ in 36..140 {
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
+        escribe_png_argb(
+            &base.join("title_goddard_3d.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // 2. Sala 3D de File Select (`MARIO A..D`, `SCORE`, `COPY`, `ERASE`, `SOUND`, guante 3D).
+        let press_start = mem.siguiente(0, 0, rm64_core::buttons::START);
+        last_out = consola.step_and_build(
+            &mut r.sim,
+            &mut r.save,
+            r.assets.as_ref(),
+            &press_start,
+            &[],
+            None,
+            &mut r.draw_list,
+        );
+        for _ in 0..24 {
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
+        escribe_png_argb(
+            &base.join("file_select_3d.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // 3. Exterior del Castillo de Peach (`CastleGrounds`) con Mario corriendo en zancada (`0x72`),
+        //    skybox panorámico, cascada animada y vidriera de Peach.
         r.sim.objects = rm64_core::ObjectPool::VACIO;
-        r.entrar_y_colocar(LevelId::CastleGrounds, 1, 0x03);
-        for _ in 0..30 {
-            lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+        r.entrar_y_colocar(LevelId::CastleGrounds, 1, 0x04);
+        consola.jump_to_gameplay(
+            &mut r.sim,
+            &r.save,
+            LevelId::CastleGrounds,
+            1,
+            0x04,
+            r.assets.as_ref(),
+        );
+        for _ in 0..35 {
+            let inp = mem.siguiente(0, 0, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
         }
-        rm64_core::HudState::from_mario_y_partida(&r.sim.mario, r.save.file())
-            .emit_2d_elements(&mut lista.hud_2d);
-        r.renderer.begin_frame();
-        r.renderer.draw(&lista);
-        pantalla.componer(&mut r.renderer);
+        for _ in 0..68 {
+            let inp = mem.siguiente(0, 80, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
         escribe_png_argb(
             &base.join("castle_grounds.png"),
             Pantalla::ancho(),
@@ -526,20 +633,77 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
             pantalla.pixeles(),
         );
 
-        // Vestíbulo del Castillo mirando hacia la escalinata central y puertas de estrella (-Z).
+        // 4. Bob-omb Battlefield (`Course 1`) con skybox, montaña, puente, actores y Mario en carrera.
+        r.sim.objects = rm64_core::ObjectPool::VACIO;
+        r.entrar_y_colocar(LevelId::Bob, 1, 0x0A);
+        consola.jump_to_gameplay(
+            &mut r.sim,
+            &r.save,
+            LevelId::Bob,
+            1,
+            0x0A,
+            r.assets.as_ref(),
+        );
+        for _ in 0..45 {
+            let inp = mem.siguiente(0, 0, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        for f in 0..46 {
+            let btn = if f == 36 { rm64_core::buttons::A } else { 0 };
+            let inp = mem.siguiente(18, 80, btn);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
+        escribe_png_argb(
+            &base.join("bob_omb_battlefield.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // 5. Vestíbulo principal del Castillo de Peach (`CastleInside`) con alfombra del Sol y puertas de estrella.
         r.sim.objects = rm64_core::ObjectPool::VACIO;
         r.entrar_y_colocar(LevelId::CastleInside, 1, 0x00);
+        consola.jump_to_gameplay(
+            &mut r.sim,
+            &r.save,
+            LevelId::CastleInside,
+            1,
+            0x00,
+            r.assets.as_ref(),
+        );
         r.sim.mario.face_angle.0 = rm64_math::Angle(-0x8000_i32 as i16);
-        for _ in 0..20 {
-            lista = r.step_frame(rm64_core::ControllerState::NEUTRAL).clone();
+        for _ in 0..24 {
+            let inp = mem.siguiente(0, 0, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
         }
-        rm64_core::HudState::from_mario_y_partida(&r.sim.mario, r.save.file())
-            .emit_2d_elements(&mut lista.hud_2d);
-        r.renderer.begin_frame();
-        r.renderer.draw(&lista);
-        pantalla.componer(&mut r.renderer);
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
         escribe_png_argb(
-            &base.join("castle_inside.png"),
+            &base.join("castle_inside_lobby.png"),
             Pantalla::ancho(),
             Pantalla::alto(),
             pantalla.pixeles(),

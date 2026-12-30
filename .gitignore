@@ -34,8 +34,8 @@ Cargo.lock.bak
 # ---------------------------------------------------------------------------
 .idea/
 .vscode/
-docs/
-docs/superpowers/
+docs/info
+
 # NOTA: `docs/` NO se ignora. Contiene OPEN-QUESTIONS.md y CAMERA-PARTITION.md,
 # que son el registro de decisiones del proyecto. En un proyecto cuya disciplina es
 # "mide, no asumas", excluir ese registro del control de versiones es lo contrario
