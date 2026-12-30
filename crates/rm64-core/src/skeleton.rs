@@ -286,6 +286,7 @@ pub fn try_push_actor_realtime_ov(
     if obj.model <= 0x01 {
         return None;
     }
+    let tiene_estatico_nivel = archive.model_exact(nivel, obj.model).is_some();
     let skel = if let Some(skels) = ov.skeletons {
         let mut exact = None;
         let mut global_hit = None;
@@ -295,16 +296,18 @@ pub fn try_push_actor_realtime_ov(
                     exact = Some(s);
                     break;
                 }
-                if s.level == MODEL_LEVEL_GLOBAL {
+                if !tiene_estatico_nivel && s.level == MODEL_LEVEL_GLOBAL {
                     global_hit = Some(s);
                 }
             }
         }
         exact.or(global_hit)
     } else {
-        archive
-            .skeleton_model(nivel, obj.model)
-            .or_else(|| archive.skeleton_model(MODEL_LEVEL_GLOBAL, obj.model))
+        archive.skeleton_model(nivel, obj.model).or_else(|| {
+            (!tiene_estatico_nivel)
+                .then(|| archive.skeleton_model(MODEL_LEVEL_GLOBAL, obj.model))
+                .flatten()
+        })
     }?;
     if skel.anim_count == 0 {
         return None;

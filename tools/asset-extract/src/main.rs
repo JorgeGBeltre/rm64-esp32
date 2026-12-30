@@ -714,9 +714,15 @@ fn recoge_modelos(
 
     let mut cargas = Vec::new();
     let mut cargas_dl = Vec::new();
+    let bancos_globales = parse_bancos_scripts_c(
+        &decomp.join("levels/scripts.c"),
+        &mut cargas,
+        &mut cargas_dl,
+    );
     recoge_cargas(
         &decomp.join("levels"),
         MODEL_LEVEL_GLOBAL,
+        &bancos_globales,
         &mut cargas,
         &mut cargas_dl,
     );
@@ -1052,10 +1058,59 @@ fn recoge_layouts(
     }
 }
 
-/// Junta los `LOAD_MODEL_FROM_GEO` y `LOAD_MODEL_FROM_DL`, anotando de qué nivel es cada uno.
+type BancoModelosScript = (Vec<(String, String)>, Vec<(String, String, String)>);
+
+/// Separa `levels/scripts.c` en cargas verdaderamente globales (`level_main_scripts_entry` y
+/// `script_func_global_1` = `group0` + `common0/1`) frente a los bancos segmentados por grupo
+/// (`script_func_global_2..18`), que comparten los IDs `0x54..0x6B` y deben asociarse únicamente
+/// a los niveles cuyo `script.c` invoca `JUMP_LINK(script_func_global_N)`.
+fn parse_bancos_scripts_c(
+    scripts_c: &Path,
+    fuera: &mut Vec<(String, String, u8)>,
+    fuera_dl: &mut Vec<(String, String, String, u8)>,
+) -> std::collections::HashMap<String, BancoModelosScript> {
+    let mut bancos = std::collections::HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(scripts_c) else {
+        return bancos;
+    };
+    let limpio = sin_comentarios(&raw);
+    for trozo in limpio.split("const LevelScript ") {
+        let Some(corchete) = trozo.find('[') else {
+            continue;
+        };
+        let nombre = trozo[..corchete].trim();
+        let Some(abre) = trozo.find('{') else {
+            continue;
+        };
+        let resto = &trozo[abre + 1..];
+        let Some(cierra) = resto.find("};") else {
+            continue;
+        };
+        let cuerpo = &resto[..cierra];
+        let geos = GeoCompiler::parse_model_loads(cuerpo);
+        let dls = GeoCompiler::parse_direct_dl_loads(cuerpo);
+        if geos.is_empty() && dls.is_empty() {
+            continue;
+        }
+        if nombre == "level_main_scripts_entry" || nombre == "script_func_global_1" {
+            fuera.extend(geos.into_iter().map(|(m, g)| (m, g, MODEL_LEVEL_GLOBAL)));
+            fuera_dl.extend(
+                dls.into_iter()
+                    .map(|(m, dl, c)| (m, dl, c, MODEL_LEVEL_GLOBAL)),
+            );
+        } else if nombre.starts_with("script_func_global_") {
+            bancos.insert(nombre.to_string(), (geos, dls));
+        }
+    }
+    bancos
+}
+
+/// Junta los `LOAD_MODEL_FROM_GEO` y `LOAD_MODEL_FROM_DL`, anotando de qué nivel es cada uno
+/// y expandiendo los `JUMP_LINK(script_func_global_N)` de cada `levels/<curso>/script.c`.
 fn recoge_cargas(
     dir: &Path,
     nivel: u8,
+    bancos: &std::collections::HashMap<String, BancoModelosScript>,
     fuera: &mut Vec<(String, String, u8)>,
     fuera_dl: &mut Vec<(String, String, String, u8)>,
 ) {
@@ -1082,12 +1137,34 @@ fn recoge_cargas(
             } else {
                 nivel
             };
-            recoge_cargas(&path, hijo, fuera, fuera_dl);
+            recoge_cargas(&path, hijo, bancos, fuera, fuera_dl);
+            continue;
+        }
+        if nivel == MODEL_LEVEL_GLOBAL
+            && path.file_name().and_then(|n| n.to_str()) == Some("scripts.c")
+        {
             continue;
         }
         let Ok(contenido) = std::fs::read_to_string(&path) else {
             continue;
         };
+        if nivel != MODEL_LEVEL_GLOBAL && contenido.contains("script_func_global_") {
+            let limpio = sin_comentarios(&contenido);
+            let mut rest = limpio.as_str();
+            while let Some(pos) = rest.find("JUMP_LINK(") {
+                let tras = &rest[pos + "JUMP_LINK(".len()..];
+                if let Some(fin) = tras.find(')') {
+                    let sym = tras[..fin].trim();
+                    if let Some((geos, dls)) = bancos.get(sym) {
+                        fuera.extend(geos.iter().cloned().map(|(m, g)| (m, g, nivel)));
+                        fuera_dl.extend(dls.iter().cloned().map(|(m, dl, c)| (m, dl, c, nivel)));
+                    }
+                    rest = &tras[fin + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
         if contenido.contains("LOAD_MODEL_FROM_GEO(") {
             fuera.extend(
                 GeoCompiler::parse_model_loads(&contenido)
