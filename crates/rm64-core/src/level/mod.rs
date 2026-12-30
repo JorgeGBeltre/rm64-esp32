@@ -314,6 +314,21 @@ impl ActiveLevel {
         Some(destino)
     }
 
+    /// Resuelve un tipo de superficie `SURFACE_PAINTING_WARP_D3..FC` o `SURFACE_WOBBLING_WARP`
+    /// (`0xD3..=0xFD`) contra `PAINTING_WARP_NODES` (`level_update.c:get_painting_warp_node`).
+    #[must_use]
+    pub fn resolve_painting_surface(&self, raw_surface_type: u8) -> Option<(LevelId, u8, u8)> {
+        if !(0xD3..=0xFD).contains(&raw_surface_type) {
+            return None;
+        }
+        let warp_id = raw_surface_type - 0xD3;
+        let nodo =
+            rm64_assets::warps::painting_warp_node(self.level as u8, self.area_index, warp_id)?;
+        let dest_level = LevelId::from_u8(nodo.dest_level)?;
+        dest_level.folder()?;
+        Some((dest_level, nodo.dest_area, nodo.dest_node))
+    }
+
     /// Le cuenta a Mario lo que el nivel sabe y él no.
     ///
     /// # Un solo sitio que las escribe

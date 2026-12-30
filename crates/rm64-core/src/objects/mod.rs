@@ -485,10 +485,18 @@ impl ObjectPool {
 
             tocando_alguna = true;
 
+            let param_interaccion = if kind == door::DoorKind::Warp
+                && obj.bhv != rm64_assets::Spawn::SIN_COMPORTAMIENTO
+            {
+                (obj.behavior_param >> 6) & 0x03
+            } else {
+                obj.behavior_param
+            };
+
             let info = door_interact::DoorInfo {
                 pos: (obj.pos.x, obj.pos.y, obj.pos.z),
                 yaw: obj.move_yaw,
-                param: obj.behavior_param,
+                param: param_interaccion,
                 star_door: kind == door::DoorKind::Star,
                 warp: kind == door::DoorKind::Warp,
             };
@@ -615,25 +623,63 @@ impl ObjectPool {
         yaw: i16,
         bhv: u16,
     ) -> Option<ObjectId> {
+        self.spawn_del_nivel_con_param(pos, behavior, model, yaw, bhv, 0)
+    }
+
+    /// Igual que [`ObjectPool::spawn_del_nivel`], propagando además `param` (`BPARAM1`/`BPARAM2`)
+    /// para puertas de estrella, puertas de warp entre áreas/castillo, tuberías y tamaños de Goomba.
+    pub fn spawn_del_nivel_con_param(
+        &mut self,
+        pos: Vec3f,
+        behavior: BehaviorType,
+        model: u8,
+        yaw: i16,
+        bhv: u16,
+        param: u8,
+    ) -> Option<ObjectId> {
         let id = self.spawn(pos, behavior)?;
         let obj = self.objects.get_mut(id.0 as usize)?;
 
         obj.model = model;
         obj.move_yaw = yaw;
-        // El nivel declara un solo ángulo —el `ry` del macro `OBJECT`— y la referencia lo pone
-        // en los dos rumbos. Ver `GameObject::face_angle`.
         obj.face_angle.y = yaw;
         obj.home = pos;
         obj.bhv = bhv;
+        obj.behavior_param = param;
 
-        // La física se COPIA, al revés que el resto del comportamiento: el paso la modifica
-        // —un objeto que toca el suelo pierde velocidad— y no se puede escribir en una tabla
-        // `'static`. Los cinco valores son `(gravedad, rebote, resistencia, rozamiento,
-        // flotabilidad)`; el paso de hoy usa los dos que sabe usar.
-        //
-        // El signo de la gravedad **no se toca**: viene como lo escribe la referencia, y allí
-        // depende del motor que use el comportamiento — el paso simple la suma y el completo la
-        // resta (ver `step.rs`). Normalizarlo aquí rompería la mitad de los objetos.
+        let nombre_bhv = rm64_assets::behaviors::BEHAVIORS
+            .get(bhv as usize)
+            .map(|(n, _)| *n);
+
+        match behavior {
+            BehaviorType::Door => {
+                let kind = match nombre_bhv {
+                    Some("bhvDoorWarp") => door::DoorKind::Warp,
+                    Some("bhvStarDoor") => door::DoorKind::Star,
+                    _ => door::DoorKind::Normal,
+                };
+                obj.state = ObjectState::Door {
+                    kind,
+                    state: door::DoorState::default(),
+                };
+            }
+            BehaviorType::Goomba => {
+                let size = match param & 0x03 {
+                    1 => enemies::GoombaSize::Huge,
+                    2 => enemies::GoombaSize::Tiny,
+                    _ => enemies::GoombaSize::Regular,
+                };
+                obj.state = ObjectState::Goomba {
+                    size,
+                    act: enemies::GoombaAct::Walk,
+                    target_yaw: yaw,
+                    relative_speed: 4.0 / 3.0,
+                    walk_timer: 0,
+                };
+            }
+            _ => {}
+        }
+
         if let Some((gravedad, _rebote, _resistencia, rozamiento, _flotabilidad)) =
             obj.comportamiento().and_then(|b| b.physics)
         {
@@ -642,6 +688,35 @@ impl ObjectPool {
         }
 
         Some(id)
+    }
+
+    /// Comprueba si Mario ha entrado en el volumen de una tubería o punto de teletransporte
+    /// (`bhvWarpPipe`, `bhvWarp`, `bhvFadingWarp`), devolviendo el `WARP_NODE_*` de destino.
+    #[must_use]
+    pub fn find_touched_warp_node(&self, mario: &crate::mario::MarioState) -> Option<u8> {
+        for obj in &self.objects {
+            if !obj.active {
+                continue;
+            }
+            let Some(nombre) = rm64_assets::behaviors::BEHAVIORS
+                .get(obj.bhv as usize)
+                .map(|(n, _)| *n)
+            else {
+                continue;
+            };
+            let radio = match nombre {
+                "bhvWarpPipe" => 75.0,
+                "bhvWarp" | "bhvFadingWarp" => 95.0,
+                _ => continue,
+            };
+            let dx = mario.pos.x - obj.pos.x;
+            let dz = mario.pos.z - obj.pos.z;
+            let dy = (mario.pos.y - obj.pos.y).abs();
+            if dx * dx + dz * dz <= radio * radio && dy <= 160.0 {
+                return Some(obj.behavior_param);
+            }
+        }
+        None
     }
 
     /// Spawnea un objeto en el pool y devuelve su ID.

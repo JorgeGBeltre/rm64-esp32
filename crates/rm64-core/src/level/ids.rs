@@ -280,6 +280,40 @@ impl LevelId {
         self.folder().is_some()
     }
 
+    /// Índice `0..10` en la sección `skyboxes` del blob según `GEO_BACKGROUND` de SM64,
+    /// devolviendo `None` en interiores, cavernas, toboganes cerrados y niveles subacuáticos.
+    #[must_use]
+    pub const fn skybox_for_area(self, area: u8) -> Option<u8> {
+        if (matches!(self, Self::Ccm | Self::Lll | Self::Ssl | Self::Ttm) && area >= 2)
+            || (matches!(self, Self::Thi) && area == 3)
+        {
+            return None;
+        }
+        Some(match self {
+            // 0: water (BACKGROUND_OCEAN_SKY)
+            Self::Bob | Self::CastleGrounds | Self::Jrb | Self::Thi | Self::Ending => 0,
+            // 1: bitfs (BACKGROUND_FLAMING_SKY)
+            Self::Lll | Self::Bitfs | Self::Bowser2 => 1,
+            // 2: wdw (BACKGROUND_UNDERWATER_CITY)
+            Self::Wdw => 2,
+            // 3: cloud_floor (BACKGROUND_BELOW_CLOUDS)
+            Self::Wf | Self::Ttm | Self::Totwc => 3,
+            // 4: ccm (BACKGROUND_SNOW_MOUNTAINS)
+            Self::Ccm | Self::Sl => 4,
+            // 5: ssl (BACKGROUND_DESERT)
+            Self::Ssl => 5,
+            // 6: bbh (BACKGROUND_HAUNTED)
+            Self::Bbh | Self::CastleCourtyard => 6,
+            // 7: bidw (BACKGROUND_GREEN_SKY)
+            Self::Bitdw | Self::Bowser1 => 7,
+            // 8: clouds (BACKGROUND_ABOVE_CLOUDS)
+            Self::Rr | Self::Wmotr => 8,
+            // 9: bits (BACKGROUND_PURPLE_SKY)
+            Self::Bits | Self::Bowser3 => 9,
+            _ => return None,
+        })
+    }
+
     /// Par `(cenit_rgb565, horizonte_rgb565)` del cielo del nivel según `GEO_BACKGROUND` de SM64.
     #[must_use]
     pub const fn sky_gradient(self) -> (u16, u16) {

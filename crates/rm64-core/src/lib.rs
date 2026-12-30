@@ -51,6 +51,7 @@ pub mod simulacion;
 pub mod star;
 pub mod state_machine;
 pub mod teclas;
+pub mod touch;
 pub mod trace;
 
 pub use audio::{AudioEngine, AudioSample, MusicTrack, SoundEffect};

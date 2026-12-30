@@ -18,6 +18,7 @@ mod geo_compiler;
 mod level_compiler;
 mod material_palette;
 mod mesh_compiler;
+mod rom_textures;
 mod spawn_compiler;
 
 use anim_compiler::AnimCursor;
@@ -28,8 +29,8 @@ use level_compiler::LevelCompiler;
 use material_palette::{modula_rgb, MaterialPalette};
 use mesh_compiler::MeshCompiler;
 use rm64_assets::{
-    mario_poses, AreaHeader, LightDef, MeshHeader, ModelHeader, ModelPart, Spawn, Vertex,
-    MARIO_POSE_LEVEL, MODEL_LEVEL_GLOBAL,
+    mario_poses, AreaHeader, LightDef, MeshHeader, ModelHeader, ModelPart, Spawn, TextureDef,
+    Vertex, MARIO_POSE_LEVEL, MODEL_LEVEL_GLOBAL, SKYBOX_PIXELS,
 };
 use std::path::{Path, PathBuf};
 
@@ -122,15 +123,31 @@ fn main() {
     let areas_crudas = recoge_areas(decomp_path, &geo.luces_finales);
     let (tabla, piezas, tabla_areas) = tabla_de_modelos(&modelos, &areas_crudas, &mut geo);
 
-    // Resolvemos albedos y luces por vértice DESPUÉS de especializar las mallas con luz heredada
-    // (p. ej. antebrazos rojos y espinillas/torso azules de Mario).
+    // Resolvemos albedos, texturas ROM (si hay `.z64` disponible) y luces por vértice DESPUÉS de
+    // especializar las mallas con luz heredada.
+    let rom_cli = ruta_rom_cli();
+    let mut rom_builder =
+        rom_textures::RomTextureBuilder::discover_rom_path(decomp_path, rom_cli.as_deref())
+            .and_then(|ruta| {
+                println!("  [M11] ROM N64 detectada: {}", ruta.display());
+                rom_textures::RomTextureBuilder::load(decomp_path, &ruta)
+            });
+    if rom_builder.is_none() {
+        println!("  [M11] Sin ROM N64 externa: usando paleta cromática determinista de respaldo.");
+    }
+
     let paleta = MaterialPalette::from_decomp(decomp_path);
-    let (luces, luces_sin_resolver) = geo.resuelve_materiales(&paleta);
+    let (luces, vertex_tex, luces_sin_resolver) =
+        geo.resuelve_materiales(&paleta, rom_builder.as_mut());
     {
         let con_luz = geo
             .vertices
             .iter()
             .filter(|v| v.light != Vertex::SIN_LUZ)
+            .count();
+        let con_tex_real = vertex_tex
+            .iter()
+            .filter(|&&t| t != TextureDef::SIN_TEXTURA)
             .count();
         println!(
             "  [M11] Materiales: {} luces moduladas en tabla; {} de {} vértices con iluminación direccional ({} mallas sin símbolo).",
@@ -139,6 +156,15 @@ fn main() {
             geo.vertices.len(),
             luces_sin_resolver
         );
+        if let Some(ref rb) = rom_builder {
+            println!(
+                "  [M11] Atlas ROM: {} descriptores TextureDef ({} KiB RGB565), {} vértices texturizados y {} skyboxes 128×128.",
+                rb.tex_defs.len(),
+                rb.atlas_bytes.len() / 1024,
+                con_tex_real,
+                rb.skyboxes.len() / SKYBOX_PIXELS
+            );
+        }
     }
 
     println!(
@@ -158,17 +184,22 @@ fn main() {
         piezas.len()
     );
 
-    // Y quién aparece en cada área.
+    // Y quién aparece en cada área (scripts + SPECIAL_OBJECT + MACRO_OBJECT verificados).
     let spawns = recoge_spawns(decomp_path, &ids_de_modelo(decomp_path));
     println!("  [M14] Apariciones de objeto: {}.", spawns.len());
     informe_comportamientos(&spawns);
 
-    // **La colisión no va en este blob.** La extrae `rm64-assets/build.rs` a `collision.bin`, y
-    // tener dos extractores de lo mismo era peor que tener uno: `col_compiler.rs` contaba 44.010
-    // triángulos, los guardaba en `f32` —que rompe la aritmética entera que exige el test
-    // punto-en-triángulo—, distinguía cuatro tipos de superficie donde el otro distinguía nueve,
-    // y al final escribía una lista vacía. Se ha borrado. La sección se conserva porque el
-    // formato del blob es posicional.
+    let (atlas_bytes, tex_defs, skyboxes): (&[u8], &[TextureDef], &[u16]) = match rom_builder {
+        Some(ref rb) => (&rb.atlas_bytes, &rb.tex_defs, &rb.skyboxes),
+        None => (&[], &[], &[]),
+    };
+    let slice_vertex_tex: &[u16] = if tex_defs.is_empty() {
+        &[]
+    } else {
+        &vertex_tex
+    };
+
+    // **La colisión no va en este blob.** La extrae `rm64-assets/build.rs` a `collision.bin`.
     match BlobWriter::write_archive(
         &out_bin,
         &geo.vertices,
@@ -179,6 +210,10 @@ fn main() {
         &tabla_areas,
         &spawns,
         &luces,
+        atlas_bytes,
+        tex_defs,
+        slice_vertex_tex,
+        skyboxes,
     ) {
         Ok(()) => {
             let bytes = std::fs::metadata(&out_bin).map(|m| m.len()).unwrap_or(0);
@@ -202,6 +237,15 @@ fn salida() -> PathBuf {
         .position(|a| a == "--out")
         .and_then(|i| args.get(i + 1))
         .map_or_else(|| PathBuf::from("target/assets.bin"), PathBuf::from)
+}
+
+/// Ruta opcional a una ROM `.z64`/`.v64`/`.n64` pasada por `--rom <ruta>`.
+fn ruta_rom_cli() -> Option<PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == "--rom")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
 }
 
 /// La geometría de todo el juego, acumulada.
@@ -907,9 +951,13 @@ fn tabla_de_modelos(
 }
 
 impl Geometria {
-    /// Resuelve para cada vértice del juego su iluminación direccional modulada por albedo
-    /// (`Vertex::light`) o su color RGBA horneado modulado por albedo (`Vertex::SIN_LUZ`).
-    fn resuelve_materiales(&mut self, paleta: &MaterialPalette) -> (Vec<LightDef>, usize) {
+    /// Resuelve para cada vértice del juego su iluminación direccional, su descriptor `TextureDef`
+    /// real de la ROM (si está disponible) o su color/albedo cromático de respaldo.
+    fn resuelve_materiales(
+        &mut self,
+        paleta: &MaterialPalette,
+        mut rom: Option<&mut rom_textures::RomTextureBuilder>,
+    ) -> (Vec<LightDef>, Vec<u16>, usize) {
         const LUZ_SOL_POR_DEFECTO: LightDef = LightDef {
             ambient: [0x66, 0x66, 0x66],
             _pad0: 0,
@@ -1009,8 +1057,27 @@ impl Geometria {
             }
         }
 
-        // 1. Calculamos el albedo por vértice a partir de su triángulo 3D y textura activa.
+        // 1. Vinculamos cada vértice a su textura real en el atlas ROM (si existe) o calculamos
+        //    su albedo determinista de respaldo a partir del triángulo 3D.
         let mut albedos: Vec<Option<[u8; 3]>> = vec![None; self.vertices.len()];
+        let mut vertex_tex: Vec<u16> = vec![TextureDef::SIN_TEXTURA; self.vertices.len()];
+
+        for (vi, meta) in self.meta_vertices.iter().enumerate() {
+            let Some(tex) = meta.textura.as_ref() else {
+                continue;
+            };
+            if let Some(rb) = rom.as_deref_mut() {
+                if let Some(ruta_inc) = paleta.ruta_include(&tex.simbolo) {
+                    if let Some(tex_id) = rb.resolve_texture(ruta_inc, tex.flags) {
+                        vertex_tex[vi] = tex_id;
+                        // El téxel RGB565 ya contiene el albedo real; la luz/vértice aporta solo
+                        // el sombreado (`SHADE`), como en el combinador del RDP de N64.
+                        albedos[vi] = Some([255, 255, 255]);
+                    }
+                }
+            }
+        }
+
         for (idx_malla, cab) in self.meshes.iter().enumerate() {
             let (ref carpeta_opt, area_hint) = self.origen_de_malla[idx_malla];
             let carpeta = carpeta_opt.as_deref();
@@ -1069,9 +1136,10 @@ impl Geometria {
                     .is_some_and(|t| t.formato == "IA" && v.color[3] < 0xF8);
                 if es_sombra_ia {
                     // Las sombras proyectadas (`LAYER_TRANSPARENT_DECAL` con textura `G_IM_FMT_IA`
-                    // y alfa < 255) llevan color de vértice blanco `{0xff, 0xff, 0xff, 0xb4}`
-                    // porque la silueta oscura estaba en el canal intensidad de la textura.
-                    v.color = [0x14, 0x1A, 0x14, (v.color[3] / 2).max(72)];
+                    // y alfa < 255) llevan color de vértice blanco `{0xff, 0xff, 0xff, 0xb4}`:
+                    // teñirlo de gris oscuro permite tanto que la textura circular `IA16` recorte
+                    // sus esquinas como que el modo sin ROM siga viéndose oscuro.
+                    v.color = [0x14, 0x1A, 0x14, (v.color[3] / 2).max(88)];
                 } else {
                     let rgb = modula_rgb([v.color[0], v.color[1], v.color[2]], albedo);
                     v.color = [rgb[0], rgb[1], rgb[2], v.color[3]];
@@ -1080,7 +1148,7 @@ impl Geometria {
             }
         }
 
-        (tabla, sin_resolver)
+        (tabla, vertex_tex, sin_resolver)
     }
 }
 
@@ -1357,19 +1425,101 @@ fn comportamiento_a_numero(nombre: &str) -> u8 {
     // El orden es el de `BehaviorType`: Static, Coin, Star, Goomba, Bobomb, MovingPlatform,
     // Door. Los números no se pueden reasignar sin tocar el motor.
     match nombre {
-        "bhvYellowCoin" | "bhvCoinFormation" | "bhvSingleCoinGetsSpawned" => 1,
+        "bhvYellowCoin"
+        | "bhvOneCoin"
+        | "bhvRedCoin"
+        | "bhvCoinFormation"
+        | "bhvSingleCoinGetsSpawned" => 1,
         "bhvStar" | "bhvStarSpawnCoordinates" | "bhvHiddenRedCoinStar" => 2,
         "bhvGoomba" | "bhvGoombaTripletSpawner" => 3,
         "bhvBobomb" | "bhvBobombBuddy" => 4,
-        "bhvDoor" | "bhvStarDoor" => 6,
+        "bhvDoor" | "bhvStarDoor" | "bhvDoorWarp" => 6,
         _ => 0,
     }
 }
 
-/// Recorre los scripts de nivel juntando las apariciones de objeto.
+/// Recorre los scripts, colisiones (`SPECIAL_OBJECT*`) y macros (`MACRO_OBJECT*`) de cada nivel.
 fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) -> Vec<Spawn> {
     let mut fuera = Vec::new();
-    junta_spawns(&decomp.join("levels"), MODEL_LEVEL_GLOBAL, ids, &mut fuera);
+    let levels_root = decomp.join("levels");
+    let Ok(entries) = std::fs::read_dir(&levels_root) else {
+        return fuera;
+    };
+
+    for entry in entries.flatten() {
+        let dir_nivel = entry.path();
+        if !dir_nivel.is_dir() {
+            continue;
+        }
+        let Some(nivel) = dir_nivel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(nivel_por_carpeta)
+            .filter(|&id| id != MODEL_LEVEL_GLOBAL)
+        else {
+            continue;
+        };
+
+        let mut scripts_area: std::collections::BTreeMap<u8, Vec<spawn_compiler::Spawn>> =
+            std::collections::BTreeMap::new();
+        let mut links_area: Vec<spawn_compiler::AreaLinks> = Vec::new();
+        let mut specials_por_simbolo: std::collections::HashMap<
+            String,
+            Vec<spawn_compiler::Spawn>,
+        > = std::collections::HashMap::new();
+        let mut macros_por_simbolo: std::collections::HashMap<String, Vec<spawn_compiler::Spawn>> =
+            std::collections::HashMap::new();
+
+        escanea_ficheros_nivel(
+            &dir_nivel,
+            &mut scripts_area,
+            &mut links_area,
+            &mut specials_por_simbolo,
+            &mut macros_por_simbolo,
+        );
+
+        for link in links_area {
+            let lista = scripts_area.entry(link.area).or_default();
+            if let Some(ref sym) = link.terrain {
+                if let Some(sp) = specials_por_simbolo.get(sym) {
+                    lista.extend(sp.iter().cloned());
+                }
+            }
+            if let Some(ref sym) = link.macro_objs {
+                if let Some(mc) = macros_por_simbolo.get(sym) {
+                    lista.extend(mc.iter().cloned());
+                }
+            }
+        }
+
+        // Respetar siempre `MAX_OBJECTS` (dejando margen para botín dinámico en partida) y exigir
+        // comportamiento resuelto en `BEHAVIORS`.
+        const TOPE_POR_AREA: usize = 224;
+        for (area, objetos) in scripts_area {
+            let mut emitidos = 0_usize;
+            for o in objetos {
+                if emitidos >= TOPE_POR_AREA {
+                    break;
+                }
+                let bhv = indice_de_comportamiento(&o.comportamiento);
+                if bhv == Spawn::SIN_COMPORTAMIENTO {
+                    continue;
+                }
+                fuera.push(Spawn {
+                    level: nivel,
+                    area,
+                    model: ids.get(&o.modelo).copied().unwrap_or(0) as u8,
+                    behavior: comportamiento_a_numero(&o.comportamiento),
+                    pos: o.pos,
+                    yaw: o.yaw_s16,
+                    param: o.param,
+                    acts: o.actos,
+                    bhv,
+                });
+                emitidos += 1;
+            }
+        }
+    }
 
     // Ordenada por (nivel, área) para que dos ejecuciones den el mismo blob y para que quien
     // filtre por área recorra posiciones contiguas.
@@ -1377,12 +1527,13 @@ fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) ->
     fuera
 }
 
-/// La parte recursiva.
-fn junta_spawns(
+/// Recorre recursivamente una carpeta de nivel recolectando scripts, `SPECIAL_OBJECT` y `MACRO_OBJECT`.
+fn escanea_ficheros_nivel(
     dir: &Path,
-    nivel: u8,
-    ids: &std::collections::HashMap<String, u16>,
-    fuera: &mut Vec<Spawn>,
+    scripts_area: &mut std::collections::BTreeMap<u8, Vec<spawn_compiler::Spawn>>,
+    links_area: &mut Vec<spawn_compiler::AreaLinks>,
+    specials_por_simbolo: &mut std::collections::HashMap<String, Vec<spawn_compiler::Spawn>>,
+    macros_por_simbolo: &mut std::collections::HashMap<String, Vec<spawn_compiler::Spawn>>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1391,42 +1542,35 @@ fn junta_spawns(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            let hijo = if nivel == MODEL_LEVEL_GLOBAL {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .map_or(MODEL_LEVEL_GLOBAL, nivel_por_carpeta)
-            } else {
-                nivel
-            };
-            junta_spawns(&path, hijo, ids, fuera);
+            escanea_ficheros_nivel(
+                &path,
+                scripts_area,
+                links_area,
+                specials_por_simbolo,
+                macros_por_simbolo,
+            );
             continue;
         }
 
-        // Un objeto sin nivel conocido no se puede colocar en ninguna parte.
-        if nivel == MODEL_LEVEL_GLOBAL {
-            continue;
-        }
         let Ok(contenido) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if !contenido.contains("OBJECT(") && !contenido.contains("OBJECT_WITH_ACTS(") {
-            continue;
-        }
 
-        for (area, objetos) in spawn_compiler::SpawnCompiler::parse_content(&contenido) {
-            for o in objetos {
-                fuera.push(Spawn {
-                    level: nivel,
-                    area,
-                    model: ids.get(&o.modelo).copied().unwrap_or(0) as u8,
-                    behavior: comportamiento_a_numero(&o.comportamiento),
-                    pos: o.pos,
-                    yaw: o.yaw,
-                    param: 0,
-                    acts: o.actos,
-                    bhv: indice_de_comportamiento(&o.comportamiento),
-                });
+        if contenido.contains("AREA(") {
+            for (area, objetos) in spawn_compiler::SpawnCompiler::parse_content(&contenido) {
+                scripts_area.entry(area).or_default().extend(objetos);
             }
+            links_area.extend(spawn_compiler::SpawnCompiler::parse_area_links(&contenido));
+        }
+        if contenido.contains("SPECIAL_OBJECT") {
+            specials_por_simbolo.extend(spawn_compiler::SpawnCompiler::parse_special_arrays(
+                &contenido,
+            ));
+        }
+        if contenido.contains("MACRO_OBJECT") {
+            macros_por_simbolo.extend(spawn_compiler::SpawnCompiler::parse_macro_arrays(
+                &contenido,
+            ));
         }
     }
 }

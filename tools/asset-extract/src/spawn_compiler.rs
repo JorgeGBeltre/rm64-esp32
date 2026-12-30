@@ -20,22 +20,35 @@
 
 use std::collections::HashMap;
 
-/// Un objeto declarado en el script de un nivel.
+/// Un objeto declarado en el script de un nivel, en su colisión (`SPECIAL_OBJECT*`) o en sus
+/// macros (`MACRO_OBJECT*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spawn {
     /// El `MODEL_*` con el que se dibuja.
     pub modelo: String,
     /// Dónde aparece.
     pub pos: [i16; 3],
-    /// Su giro alrededor del eje vertical.
+    /// Su giro alrededor del eje vertical en grados (`OBJECT` / `MACRO_OBJECT`).
     ///
     /// Del `/*angle*/ rx, ry, rz` de la referencia se conserva **solo `ry`**: los otros dos son
     /// cero en la práctica totalidad de los objetos, y el motor no tiene dónde ponerlos.
     pub yaw: i16,
+    /// Su giro vertical convertido al ángulo binario `s16` de N64 (`0x4000` = 90°, `-32768` = 180°).
+    pub yaw_s16: i16,
     /// El nombre de su comportamiento, tal como lo escribe la referencia.
     pub comportamiento: String,
+    /// Parámetro compacto de comportamiento (`BPARAM1`/`BPARAM2`, nodo de warp o estrellas).
+    pub param: u8,
     /// En qué actos aparece. Cero significa «en todos».
     pub actos: u8,
+}
+
+/// Vínculos `TERRAIN` y `MACRO_OBJECTS` declarados por un bloque `AREA(idx, ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AreaLinks {
+    pub area: u8,
+    pub terrain: Option<String>,
+    pub macro_objs: Option<String>,
 }
 
 /// Compilador de spawns de nivel.
@@ -150,12 +163,17 @@ impl SpawnCompiler {
         }
 
         let num = |s: &str| s.parse::<i32>().unwrap_or(0) as i16;
+        let yaw_deg = num(p[5]);
+        let bhv = p[8].to_string();
+        let param = Self::parse_bhv_param(p[7], &bhv);
 
         Some(Spawn {
             modelo: p[0].to_string(),
             pos: [num(p[1]), num(p[2]), num(p[3])],
-            yaw: num(p[5]),
-            comportamiento: p[8].to_string(),
+            yaw: yaw_deg,
+            yaw_s16: Self::grados_a_s16(i32::from(yaw_deg)),
+            comportamiento: bhv,
+            param,
             actos: if con_actos {
                 p.get(9)
                     .and_then(|s| s.trim().parse::<u8>().ok())
@@ -164,6 +182,327 @@ impl SpawnCompiler {
                 0
             },
         })
+    }
+
+    /// Convierte grados sexagesimales al ángulo binario `s16` de N64 (`ANGLE_TO_S16` en `level_commands.h`).
+    #[must_use]
+    pub fn grados_a_s16(deg: i32) -> i16 {
+        (((deg * 0x10000) / 360) & 0xFFFF) as u16 as i16
+    }
+
+    /// Extrae los símbolos `TERRAIN(...)` y `MACRO_OBJECTS(...)` asociados a cada `AREA(idx, ...)`.
+    #[must_use]
+    pub fn parse_area_links(src: &str) -> Vec<AreaLinks> {
+        let mut fuera = Vec::new();
+        for (area, cuerpo) in Self::bloques_de_area(src) {
+            let mut terrain = None;
+            let mut macro_objs = None;
+            for linea in cuerpo.lines() {
+                let limpia = crate::sin_comentarios(linea);
+                let l = limpia.trim();
+                if let Some(arg) = Self::entre_parentesis(l, "TERRAIN") {
+                    let s = arg.trim();
+                    if !s.is_empty() {
+                        terrain = Some(s.to_string());
+                    }
+                } else if let Some(arg) = Self::entre_parentesis(l, "MACRO_OBJECTS") {
+                    let s = arg.trim();
+                    if !s.is_empty() {
+                        macro_objs = Some(s.to_string());
+                    }
+                }
+            }
+            if terrain.is_some() || macro_objs.is_some() {
+                fuera.push(AreaLinks {
+                    area,
+                    terrain,
+                    macro_objs,
+                });
+            }
+        }
+        fuera
+    }
+
+    /// Extrae los `SPECIAL_OBJECT*` de los arrays `const Collision <simbolo>[]` de un fichero.
+    #[must_use]
+    pub fn parse_special_arrays(src: &str) -> HashMap<String, Vec<Spawn>> {
+        let mut fuera = HashMap::new();
+        for (inicio, _) in src.match_indices("Collision ") {
+            let resto = &src[inicio..];
+            let (Some(nombre), Some(cuerpo)) = (
+                crate::mesh_compiler::MeshCompiler::nombre_de_array(resto, "Collision "),
+                crate::mesh_compiler::MeshCompiler::cuerpo_del_array(resto),
+            ) else {
+                continue;
+            };
+            let mut lista = Vec::new();
+            for linea in cuerpo.lines() {
+                let limpia = crate::sin_comentarios(linea);
+                if let Some(sp) = Self::special_object(limpia.trim()) {
+                    lista.push(sp);
+                }
+            }
+            if !lista.is_empty() {
+                fuera.insert(nombre, lista);
+            }
+        }
+        fuera
+    }
+
+    /// Extrae los `MACRO_OBJECT*` soportados de los arrays `const MacroObject <simbolo>[]`.
+    #[must_use]
+    pub fn parse_macro_arrays(src: &str) -> HashMap<String, Vec<Spawn>> {
+        let mut fuera = HashMap::new();
+        for (inicio, _) in src.match_indices("MacroObject ") {
+            let resto = &src[inicio..];
+            let (Some(nombre), Some(cuerpo)) = (
+                crate::mesh_compiler::MeshCompiler::nombre_de_array(resto, "MacroObject "),
+                crate::mesh_compiler::MeshCompiler::cuerpo_del_array(resto),
+            ) else {
+                continue;
+            };
+            let mut lista = Vec::new();
+            for linea in cuerpo.lines() {
+                let limpia = crate::sin_comentarios(linea);
+                if let Some(sp) = Self::macro_object(limpia.trim()) {
+                    lista.push(sp);
+                }
+            }
+            if !lista.is_empty() {
+                fuera.insert(nombre, lista);
+            }
+        }
+        fuera
+    }
+
+    /// Parsea una línea `SPECIAL_OBJECT*` resolviendo su preset de `special_presets.inc.c`.
+    fn special_object(l: &str) -> Option<Spawn> {
+        let (args, tiene_yaw, tiene_param) =
+            if let Some(a) = Self::entre_parentesis(l, "SPECIAL_OBJECT_WITH_YAW_AND_PARAM") {
+                (a, true, true)
+            } else if let Some(a) = Self::entre_parentesis(l, "SPECIAL_OBJECT_WITH_YAW") {
+                (a, true, false)
+            } else {
+                let a = Self::entre_parentesis(l, "SPECIAL_OBJECT")?;
+                (a, false, false)
+            };
+
+        let p: Vec<&str> = args.split(',').map(str::trim).collect();
+        if p.len() < 4 {
+            return None;
+        }
+        let (modelo, bhv, def_param) = Self::preset_especial(p[0])?;
+        let num = |s: &str| Self::entero_literal(s).unwrap_or(0) as i16;
+        let yaw_u8 = if tiene_yaw {
+            p.get(4)
+                .and_then(|s| Self::entero_literal(s))
+                .unwrap_or(0)
+                .rem_euclid(256) as u8
+        } else {
+            0
+        };
+        let param = if tiene_param {
+            let p2 = p.get(5).and_then(|s| Self::entero_literal(s)).unwrap_or(0) as u8;
+            if bhv == "bhvDoorWarp" {
+                p2 & 0x3F
+            } else {
+                p2
+            }
+        } else {
+            def_param
+        };
+
+        Some(Spawn {
+            modelo: modelo.to_string(),
+            pos: [num(p[1]), num(p[2]), num(p[3])],
+            yaw: ((i32::from(yaw_u8) * 360) / 256) as i16,
+            yaw_s16: (u16::from(yaw_u8) << 8) as i16,
+            comportamiento: bhv.to_string(),
+            param,
+            actos: 0,
+        })
+    }
+
+    /// Parsea una línea `MACRO_OBJECT*` para los presets cuyo bucle tiene cobertura 100 % en el motor.
+    fn macro_object(l: &str) -> Option<Spawn> {
+        let (args, tiene_param) =
+            if let Some(a) = Self::entre_parentesis(l, "MACRO_OBJECT_WITH_BHV_PARAM") {
+                (a, true)
+            } else {
+                let a = Self::entre_parentesis(l, "MACRO_OBJECT")?;
+                (a, false)
+            };
+
+        let p: Vec<&str> = args.split(',').map(str::trim).collect();
+        if p.len() < 5 {
+            return None;
+        }
+        let (modelo, bhv, def_param) = Self::preset_macro(p[0])?;
+        let num = |s: &str| Self::entero_literal(s).unwrap_or(0) as i16;
+        let yaw_deg = num(p[1]);
+        let param = if tiene_param {
+            p.get(5)
+                .map(|s| Self::parse_bhv_param(s, bhv))
+                .unwrap_or(def_param)
+        } else {
+            def_param
+        };
+
+        Some(Spawn {
+            modelo: modelo.to_string(),
+            pos: [num(p[2]), num(p[3]), num(p[4])],
+            yaw: yaw_deg,
+            yaw_s16: Self::grados_a_s16(i32::from(yaw_deg)),
+            comportamiento: bhv.to_string(),
+            param,
+            actos: 0,
+        })
+    }
+
+    /// Tabla verificada de `sSpecialObjectPresets` (`include/special_presets.inc.c`) cuyos scripts
+    /// tienen cobertura completa en `ejecutores.rs` o `ObjectState::Door` (cero deuda de bucle).
+    fn preset_especial(nombre: &str) -> Option<(&'static str, &'static str, u8)> {
+        Some(match nombre {
+            "special_yellow_coin" | "special_yellow_coin_2" => {
+                ("MODEL_YELLOW_COIN", "bhvYellowCoin", 0)
+            }
+            "special_butterfly" => ("MODEL_BUTTERFLY", "bhvButterfly", 0),
+            "special_wf_rotating_wooden_platform" => (
+                "MODEL_WF_ROTATING_WOODEN_PLATFORM",
+                "bhvWFRotatingWoodenPlatform",
+                0,
+            ),
+            "special_level_geo_03" => ("MODEL_LEVEL_GEOMETRY_03", "bhvStaticObject", 0),
+            "special_level_geo_04" => ("MODEL_LEVEL_GEOMETRY_04", "bhvStaticObject", 0),
+            "special_level_geo_05" => ("MODEL_LEVEL_GEOMETRY_05", "bhvStaticObject", 0),
+            "special_level_geo_06" => ("MODEL_LEVEL_GEOMETRY_06", "bhvStaticObject", 0),
+            "special_level_geo_07" => ("MODEL_LEVEL_GEOMETRY_07", "bhvStaticObject", 0),
+            "special_level_geo_08" => ("MODEL_LEVEL_GEOMETRY_08", "bhvStaticObject", 0),
+            "special_level_geo_09" => ("MODEL_LEVEL_GEOMETRY_09", "bhvStaticObject", 0),
+            "special_level_geo_0A" => ("MODEL_LEVEL_GEOMETRY_0A", "bhvStaticObject", 0),
+            "special_level_geo_0B" => ("MODEL_LEVEL_GEOMETRY_0B", "bhvStaticObject", 0),
+            "special_level_geo_0C" => ("MODEL_LEVEL_GEOMETRY_0C", "bhvStaticObject", 0),
+            "special_level_geo_0D" => ("MODEL_LEVEL_GEOMETRY_0D", "bhvStaticObject", 0),
+            "special_level_geo_0E" => ("MODEL_LEVEL_GEOMETRY_0E", "bhvStaticObject", 0),
+            "special_level_geo_0F" => ("MODEL_LEVEL_GEOMETRY_0F", "bhvStaticObject", 0),
+            "special_level_geo_10" => ("MODEL_LEVEL_GEOMETRY_10", "bhvStaticObject", 0),
+            "special_level_geo_11" => ("MODEL_LEVEL_GEOMETRY_11", "bhvStaticObject", 0),
+            "special_level_geo_12" => ("MODEL_LEVEL_GEOMETRY_12", "bhvStaticObject", 0),
+            "special_level_geo_13" => ("MODEL_LEVEL_GEOMETRY_13", "bhvStaticObject", 0),
+            "special_level_geo_14" => ("MODEL_LEVEL_GEOMETRY_14", "bhvStaticObject", 0),
+            "special_level_geo_15" => ("MODEL_LEVEL_GEOMETRY_15", "bhvStaticObject", 0),
+            "special_level_geo_16" => ("MODEL_LEVEL_GEOMETRY_16", "bhvStaticObject", 0),
+            "special_bubble_tree" => ("MODEL_BOB_BUBBLY_TREE", "bhvTree", 0),
+            "special_spiky_tree" => ("MODEL_COURTYARD_SPIKY_TREE", "bhvTree", 0),
+            "special_snow_tree" => ("MODEL_CCM_SNOW_TREE", "bhvTree", 0),
+            "special_unknown_tree" => ("MODEL_UNKNOWN_TREE_1A", "bhvTree", 0),
+            "special_palm_tree" => ("MODEL_SSL_PALM_TREE", "bhvTree", 0),
+            "special_castle_door" => ("MODEL_CASTLE_CASTLE_DOOR_UNUSED", "bhvDoor", 0),
+            "special_wooden_door" | "special_haunted_door" => {
+                ("MODEL_CASTLE_WOODEN_DOOR_UNUSED", "bhvDoor", 0)
+            }
+            "special_metal_door" => ("MODEL_HMC_METAL_DOOR", "bhvDoor", 0),
+            "special_hmc_door" => ("MODEL_HMC_HAZY_MAZE_DOOR", "bhvDoor", 0),
+            "special_0stars_door" => ("MODEL_CASTLE_DOOR_0_STARS", "bhvDoor", 0),
+            "special_1star_door" => ("MODEL_CASTLE_DOOR_1_STAR", "bhvDoor", 1),
+            "special_3star_door" => ("MODEL_CASTLE_DOOR_3_STARS", "bhvDoor", 3),
+            "special_key_door" => ("MODEL_CASTLE_KEY_DOOR", "bhvDoor", 0),
+            "special_castle_door_warp" => ("MODEL_CASTLE_CASTLE_DOOR", "bhvDoorWarp", 0),
+            "special_wooden_door_warp" => ("MODEL_CASTLE_WOODEN_DOOR", "bhvDoorWarp", 0),
+            "special_unknown1_door_warp" => ("MODEL_UNKNOWN_DOOR_28", "bhvDoorWarp", 0),
+            "special_metal_door_warp" => ("MODEL_CASTLE_METAL_DOOR", "bhvDoorWarp", 0),
+            "special_unknown2_door_warp" => ("MODEL_UNKNOWN_DOOR_2A", "bhvDoorWarp", 0),
+            "special_unknown3_door_warp" => ("MODEL_UNKNOWN_DOOR_2B", "bhvDoorWarp", 0),
+            _ => return None,
+        })
+    }
+
+    /// Tabla verificada de `sMacroObjectPresets` (`include/macro_presets.inc.c`) con cobertura 100 %.
+    fn preset_macro(nombre: &str) -> Option<(&'static str, &'static str, u8)> {
+        Some(match nombre {
+            "macro_yellow_coin_1" => ("MODEL_YELLOW_COIN", "bhvYellowCoin", 0),
+            "macro_yellow_coin_2" => ("MODEL_YELLOW_COIN", "bhvOneCoin", 0),
+            "macro_red_coin" => ("MODEL_RED_COIN", "bhvRedCoin", 0),
+            "macro_wooden_signpost" => ("MODEL_WOODEN_SIGNPOST", "bhvMessagePanel", 0),
+            "macro_butterfly" => ("MODEL_BUTTERFLY", "bhvButterfly", 0),
+            "macro_huge_goomba" => ("MODEL_GOOMBA", "bhvGoomba", 1),
+            "macro_tiny_goomba" => ("MODEL_GOOMBA", "bhvGoomba", 2),
+            "macro_goomba" => ("MODEL_GOOMBA", "bhvGoomba", 0),
+            "macro_bobomb" => ("MODEL_BLACK_BOBOMB", "bhvBobomb", 0),
+            "macro_bobomb_stationary" => ("MODEL_BLACK_BOBOMB", "bhvBobomb", 1),
+            _ => return None,
+        })
+    }
+
+    /// Reduce expresiones `BPARAM1(a) | BPARAM2(b)` o literales `0x000A0000` al byte `param` que
+    /// consume el motor. En `bhvDoorWarp` empaqueta `(key & 0x03) << 6 | (warp_node & 0x3F)`.
+    #[must_use]
+    pub fn parse_bhv_param(expr: &str, bhv: &str) -> u8 {
+        let mut bp1: Option<u8> = None;
+        let mut bp2: Option<u8> = None;
+
+        for parte in expr.split('|') {
+            let t = parte.trim();
+            if let Some(inner) = Self::entre_parentesis(t, "BPARAM1") {
+                bp1 = Self::valor_simbolo_o_num(inner).map(|v| v as u8);
+            } else if let Some(inner) = Self::entre_parentesis(t, "BPARAM2") {
+                bp2 = Self::valor_simbolo_o_num(inner).map(|v| v as u8);
+            }
+        }
+
+        if bp1.is_none() && bp2.is_none() {
+            if let Some(raw) = Self::valor_simbolo_o_num(expr.trim()) {
+                let raw_u = raw as u32;
+                if raw_u > 0xFF {
+                    let b1 = ((raw_u >> 24) & 0xFF) as u8;
+                    let b2 = ((raw_u >> 16) & 0xFF) as u8;
+                    bp1 = (b1 != 0).then_some(b1);
+                    bp2 = (b2 != 0).then_some(b2);
+                } else {
+                    bp2 = Some(raw_u as u8);
+                }
+            }
+        }
+
+        if bhv == "bhvDoorWarp" {
+            let k = bp1.unwrap_or(0) & 0x03;
+            let n = bp2.unwrap_or(0) & 0x3F;
+            return (k << 6) | n;
+        }
+        if matches!(
+            bhv,
+            "bhvStarDoor"
+                | "bhvDoor"
+                | "bhvStar"
+                | "bhvStarSpawnCoordinates"
+                | "bhvHiddenRedCoinStar"
+        ) {
+            return bp1.or(bp2).unwrap_or(0);
+        }
+        bp2.or(bp1).unwrap_or(0)
+    }
+
+    fn valor_simbolo_o_num(s: &str) -> Option<i32> {
+        let t = s.trim();
+        if let Some(hex) = t.strip_prefix("WARP_NODE_") {
+            if hex == "DEATH" {
+                return Some(0xF1);
+            }
+            return i32::from_str_radix(hex, 16).ok();
+        }
+        if let Some(dec) = t.strip_prefix("DIALOG_") {
+            return dec.parse::<i32>().ok();
+        }
+        Self::entero_literal(t)
+    }
+
+    fn entero_literal(s: &str) -> Option<i32> {
+        let t = s.trim();
+        if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            i32::from_str_radix(hex, 16).ok()
+        } else {
+            t.parse::<i32>().ok()
+        }
     }
 
     /// El contenido entre paréntesis de una macro, si la línea empieza por ella.

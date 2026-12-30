@@ -1354,6 +1354,17 @@ impl LevelSurfaces {
         self.floor_order[k]
     }
 
+    /// Devuelve el tipo crudo `0x00..=0xFF` de una [`SurfaceRef`] estática del nivel.
+    #[must_use]
+    pub fn surface_type_raw(&self, s: SurfaceRef) -> Option<u8> {
+        if s.es_dinamica() {
+            return None;
+        }
+        self.surfaces[..self.count]
+            .get(s.indice())
+            .map(|sf| sf.surface_type.raw())
+    }
+
     /// Lo mismo para el recorrido de techos. Ver [`LevelSurfaces::floor_order_at`].
     #[must_use]
     pub fn ceil_order_at(&self, k: usize) -> u16 {

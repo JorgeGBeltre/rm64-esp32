@@ -97,6 +97,54 @@ impl TileBuffer {
         }
     }
 
+    /// Limpia el buffer de color proyectando la ventana panorámica de `90°` de un skybox `128×128`
+    /// RGB565 de SM64 (`src/game/skybox.c:127-177`: `SKYBOX_WIDTH = 4 * SCREEN_WIDTH`, por lo que
+    /// la pantalla abarca `32×32` téxeles del panorama completo de `128×128`).
+    pub fn clear_skybox(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        skybox: &[u16],
+        cam_yaw: i16,
+        cam_pitch: i16,
+    ) {
+        use rm64_assets::{SKYBOX_DIM, SKYBOX_PIXELS};
+        if skybox.len() < SKYBOX_PIXELS {
+            return;
+        }
+
+        const VENTANA_Q16: i32 = 32 << 16;
+        const PASO_X_Q16: i32 = VENTANA_Q16 / (crate::geometry::WIDTH as i32);
+        const PASO_Y_Q16: i32 = VENTANA_Q16 / (crate::geometry::HEIGHT as i32);
+
+        // `calculate_skybox_scaled_x`: `yaw` `0..65536` recorre los 128 téxeles en sentido inverso.
+        let yaw_u = u32::from(cam_yaw as u16);
+        let x_izq_q16 = ((128 << 16) - ((yaw_u * 128) as i32)) & ((128 << 16) - 1);
+
+        // `calculate_skybox_scaled_y`: con `pitch == 0` el borde superior arranca en 3 octavos
+        // (`48` de `128`), centrando el horizonte en `v = 64`; mirar arriba (`pitch > 0`) sube hacia 0.
+        let pitch_q16 = i32::from(cam_pitch) * 128;
+        let v_top_q16 = ((48 << 16) - pitch_q16).clamp(0, 96 << 16);
+
+        let mut u_cols = [0_usize; TILE_WIDTH];
+        let mut u_q16 = x_izq_q16 + (tx as i32) * PASO_X_Q16;
+        for col in &mut u_cols {
+            *col = ((u_q16 >> 16) as usize) & (SKYBOX_DIM - 1);
+            u_q16 += PASO_X_Q16;
+        }
+
+        let mut v_q16 = v_top_q16 + (ty as i32) * PASO_Y_Q16;
+        for fila in 0..TILE_HEIGHT {
+            let v = ((v_q16 >> 16).clamp(0, (SKYBOX_DIM - 1) as i32)) as usize;
+            let fila_sky = &skybox[v * SKYBOX_DIM..(v + 1) * SKYBOX_DIM];
+            let dst = &mut self.color[fila * TILE_WIDTH..(fila + 1) * TILE_WIDTH];
+            for (d, &u) in dst.iter_mut().zip(&u_cols) {
+                *d = fila_sky[u];
+            }
+            v_q16 += PASO_Y_Q16;
+        }
+    }
+
     /// Limpia solo el Z-buffer a `u16::MAX`.
     pub fn clear_depth(&mut self) {
         self.depth.fill(u16::MAX);

@@ -160,6 +160,8 @@ pub struct TexturaActiva {
     pub ancho: u16,
     /// Altura en texeles.
     pub alto: u16,
+    /// Banderas `rm64_assets::tex_flags` (`CLAMP_S/T`, `MIRROR_S/T`, `DECAL`).
+    pub flags: u16,
 }
 
 /// El estado del RSP y del RDP que importa para reconstruir una malla.
@@ -181,6 +183,14 @@ struct Estado {
     cull_back: bool,
     /// Si el muestreo de textura del RSP está habilitado (`gsSPTexture(..., G_ON)`).
     textura_habilitada: bool,
+    /// Escala S (`gsSPTexture`, `0xFFFF` ≈ 1.0).
+    scale_s: u16,
+    /// Escala T (`gsSPTexture`, `0xFFFF` ≈ 1.0).
+    scale_t: u16,
+    /// Banderas vigentes de direccionamiento de tile (`CLAMP_S/T`, `MIRROR_S/T`).
+    tile_flags: u16,
+    /// Banderas vigentes del combinador del RDP (`DECAL` o `BLEND_SHADE`).
+    combine_flags: u16,
     /// La textura puesta, si hay alguna. Ver [`TexturaActiva`].
     textura: Option<TexturaActiva>,
     /// La luz cargada, si hay alguna. Ver [`LuzActiva`].
@@ -197,6 +207,10 @@ impl Default for Estado {
             luz_apagada_explicita: false,
             cull_back: true,
             textura_habilitada: false,
+            scale_s: 0xFFFF,
+            scale_t: 0xFFFF,
+            tile_flags: 0,
+            combine_flags: 0,
             textura: None,
             luz: None,
         }
@@ -210,6 +224,7 @@ struct ClaveVertice {
     iluminado: bool,
     luz: Option<String>,
     textura: Option<String>,
+    tex_flags: u16,
 }
 
 /// Compilador de display lists a mallas.
@@ -556,10 +571,56 @@ impl MeshCompiler {
     ///
     /// De los 2.229 vínculos del juego, 2.118 son RGBA de 16 bits, 110 IA de 16 y uno IA de 8.
     fn aplica_textura(l: &str, estado: &mut Estado) {
+        if let Some(args) = Self::llamada(l, "gsDPSetCombineMode") {
+            if let Some(primero) = args.split(',').next() {
+                estado.combine_flags = if primero.contains("BLENDRGB") {
+                    rm64_assets::tex_flags::BLEND_SHADE
+                } else if primero.contains("DECAL") {
+                    rm64_assets::tex_flags::DECAL
+                } else {
+                    0
+                };
+            }
+            if let Some(t) = estado.textura.as_mut() {
+                t.flags = estado.tile_flags | estado.combine_flags;
+            }
+            return;
+        }
+
         if let Some(args) = Self::llamada(l, "gsSPTexture") {
-            if let Some(ultimo) = args.split(',').next_back() {
-                let on = ultimo.trim();
-                estado.textura_habilitada = on != "G_OFF" && on != "0";
+            let p: Vec<&str> = args.split(',').map(str::trim).collect();
+            if let Some(s) = p.first().and_then(|v| Self::entero_u16(v)) {
+                estado.scale_s = s;
+            }
+            if let Some(t) = p.get(1).and_then(|v| Self::entero_u16(v)) {
+                estado.scale_t = t;
+            }
+            if let Some(&ultimo) = p.last() {
+                estado.textura_habilitada = ultimo != "G_OFF" && ultimo != "0";
+            }
+            return;
+        }
+
+        if let Some(args) = Self::llamada(l, "gsDPSetTile") {
+            let p: Vec<&str> = args.split(',').map(str::trim).collect();
+            // `G_TX_RENDERTILE` (0) fija los modos de repetición reales; `G_TX_LOADTILE` (7) es
+            // solo para transferencia DMA a TMEM. En `gbi.h`, arg[6] es `cmt` (V) y arg[9] `cms` (U).
+            if p.len() >= 10 && (p[4] == "G_TX_RENDERTILE" || p[4] == "0") {
+                let mut f = 0_u16;
+                if p[9].contains("G_TX_CLAMP") {
+                    f |= rm64_assets::tex_flags::CLAMP_S;
+                } else if p[9].contains("G_TX_MIRROR") && !p[9].contains("G_TX_NOMIRROR") {
+                    f |= rm64_assets::tex_flags::MIRROR_S;
+                }
+                if p[6].contains("G_TX_CLAMP") {
+                    f |= rm64_assets::tex_flags::CLAMP_T;
+                } else if p[6].contains("G_TX_MIRROR") && !p[6].contains("G_TX_NOMIRROR") {
+                    f |= rm64_assets::tex_flags::MIRROR_T;
+                }
+                estado.tile_flags = f;
+                if let Some(t) = estado.textura.as_mut() {
+                    t.flags = estado.tile_flags | estado.combine_flags;
+                }
             }
             return;
         }
@@ -574,6 +635,7 @@ impl MeshCompiler {
                     bits: p[1].trim_start_matches("G_IM_SIZ_").to_string(),
                     ancho: 0,
                     alto: 0,
+                    flags: estado.tile_flags | estado.combine_flags,
                 });
             }
             return;
@@ -598,6 +660,15 @@ impl MeshCompiler {
                 }
             }
         }
+    }
+
+    /// Parsea un entero `u16` en decimal o hexadecimal (`0xFFFF`, `0x8000`).
+    fn entero_u16(s: &str) -> Option<u16> {
+        let s = s.trim();
+        s.strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .and_then(|h| u16::from_str_radix(h, 16).ok())
+            .or_else(|| s.parse::<u16>().ok())
     }
 
     /// El tamaño que declara un `gsDPSetTileSize`.
@@ -730,15 +801,27 @@ impl MeshCompiler {
                 return;
             };
 
+            let mut vert = *v;
+            if tex_activa.is_some() {
+                if estado.scale_s != 0xFFFF && estado.scale_s != 0 {
+                    vert.uv[0] = ((i32::from(vert.uv[0]) * i32::from(estado.scale_s)) >> 16) as i16;
+                }
+                if estado.scale_t != 0xFFFF && estado.scale_t != 0 {
+                    vert.uv[1] = ((i32::from(vert.uv[1]) * i32::from(estado.scale_t)) >> 16) as i16;
+                }
+            }
+            let tex_flags = tex_activa.as_ref().map_or(0, |t| t.flags);
+
             let clave = ClaveVertice {
-                bytes: Self::clave(v),
+                bytes: Self::clave(&vert),
                 iluminado,
                 luz: luz_sim.clone(),
                 textura: tex_activa.as_ref().map(|t| t.simbolo.clone()),
+                tex_flags,
             };
             let n = vistos.len();
             let entrada = *vistos.entry(clave).or_insert_with(|| {
-                malla.vertices.push(*v);
+                malla.vertices.push(vert);
                 malla.meta_vertices.push(MetaVertice {
                     iluminado,
                     luz_apagada_explicita: estado.luz_apagada_explicita,

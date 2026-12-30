@@ -46,6 +46,8 @@
 //! búfer desalineado hace que `esp-storage` reserve cuatro kilobytes en la pila para copiar,
 //! mientras que uno alineado se lee y se escribe directamente.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use esp_bootloader_esp_idf::partitions::{read_partition_table, PARTITION_TABLE_MAX_LEN};
 use esp_hal::peripherals::FLASH;
@@ -224,11 +226,22 @@ impl<'d> FlashSave<'d> {
         // alternativa, `Ignore`, es `unsafe` y solo vale si uno puede jurar que el otro núcleo
         // no toca la flash mientras tanto; aquí sí la toca, porque el código del juego vive en
         // ella.
+        if FLASH_TOMADA.swap(true, Ordering::AcqRel) {
+            return Err(SetupError::PartitionTable);
+        }
+
         let mut flash = FlashStorage::new(flash).multicore_auto_park();
 
-        let mut buf = [0_u8; PARTITION_TABLE_MAX_LEN];
+        // SAFETY: `FLASH_TOMADA.swap(true, AcqRel)` garantiza que ninguna otra instancia de
+        // `FlashSave` existe ni accede a `SECTOR_TEMPORAL`, y su alineación a 4 bytes evita
+        // además que `esp-storage` reserve otro sector de 4 KiB en la pila de Core 0.
+        let buf = unsafe {
+            let s = &mut *core::ptr::addr_of_mut!(SECTOR_TEMPORAL);
+            s.0[..PARTITION_TABLE_MAX_LEN].fill(0);
+            &mut s.0[..PARTITION_TABLE_MAX_LEN]
+        };
         let tabla =
-            read_partition_table(&mut flash, &mut buf).map_err(|_| SetupError::PartitionTable)?;
+            read_partition_table(&mut flash, buf).map_err(|_| SetupError::PartitionTable)?;
 
         let entrada = tabla
             .iter()
@@ -272,9 +285,23 @@ impl<'d> FlashSave<'d> {
     }
 }
 
+impl Drop for FlashSave<'_> {
+    fn drop(&mut self) {
+        FLASH_TOMADA.store(false, Ordering::Release);
+    }
+}
+
 /// Un búfer del tamaño de un sector, alineado a palabra.
-#[repr(align(4))]
+#[repr(C, align(4))]
 struct SectorBuf([u8; SECTOR_SIZE]);
+
+/// Guarda de unicidad para garantizar acceso exclusivo a [`SECTOR_TEMPORAL`].
+static FLASH_TOMADA: AtomicBool = AtomicBool::new(false);
+
+/// Búfer alineado de 4 KiB en `.dram2_uninit` para lecturas de `FlashSave` sin agotar `.stack`
+/// en Core 0 (`store::load` / `store::save` ya mantienen su propio sector de 4 KiB en pila).
+#[unsafe(link_section = ".dram2_uninit")]
+static mut SECTOR_TEMPORAL: SectorBuf = SectorBuf([0; SECTOR_SIZE]);
 
 /// Un búfer del tamaño de un registro, alineado a palabra.
 ///
@@ -288,12 +315,14 @@ impl SaveStorage for FlashSave<'_> {
     type Error = esp_storage::FlashStorageError;
 
     fn read_sector(&mut self, out: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
-        // `out` viene de quien llame y no hay forma de exigirle alineación en el tipo, así que
-        // se lee a uno alineado de aquí y se copia. La copia son cuatro kilobytes de memcpy;
-        // la alternativa es que `esp-storage` reserve otros cuatro en la pila.
-        let mut buf = SectorBuf([0; SECTOR_SIZE]);
-        self.flash.read(self.addr, &mut buf.0)?;
-        out.copy_from_slice(&buf.0);
+        if (out.as_ptr() as usize).is_multiple_of(4) {
+            return self.flash.read(self.addr, out);
+        }
+        // SAFETY: `&mut self` sobre la única instancia permitida por `FLASH_TOMADA` garantiza
+        // acceso exclusivo a `SECTOR_TEMPORAL` durante toda la lectura.
+        let buf = unsafe { &mut (*core::ptr::addr_of_mut!(SECTOR_TEMPORAL)).0 };
+        self.flash.read(self.addr, buf)?;
+        out.copy_from_slice(buf);
         Ok(())
     }
 

@@ -59,10 +59,14 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
         // Máquina de estados dedicada cuando el objeto se creó con su variante tipada.
         "bhv_goomba_update" => matches!(obj.state, ObjectState::Goomba { .. }),
         "bhv_bobomb_loop" => matches!(obj.state, ObjectState::Bobomb { .. }),
-        "bhv_door_loop" => matches!(obj.state, ObjectState::Door { .. }),
+        "bhv_door_loop" | "bhv_star_door_loop" | "bhv_star_door_loop_2" => {
+            matches!(obj.state, ObjectState::Door { .. })
+        }
         // Ejecutores nativos de este módulo.
         "bhv_collect_star_loop"
         | "bhv_yellow_coin_loop"
+        | "bhv_red_coin_loop"
+        | "bhv_pole_base_loop"
         | "bhv_wf_rotating_wooden_platform_loop"
         | "bhv_merry_go_round_loop"
         | "bhv_bitfs_sinking_platform_loop"
@@ -102,11 +106,15 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
                 obj.face_angle.y = obj.face_angle.y.wrapping_add(0x800);
                 toco_script = true;
             }
-            "bhv_yellow_coin_loop" => {
-                // `coin.inc.c:43-46`: el bucle solo avanza `oAnimState`; recogerla es cosa de Mario.
+            "bhv_yellow_coin_loop" | "bhv_red_coin_loop" => {
+                // `coin.inc.c:43-46` / `red_coin.inc.c`: avanza `oAnimState`; recogerla es cosa de Mario.
                 let mut anim = u32::from(sc.anim_state);
                 collectible::coin_loop(&mut anim);
                 sc.anim_state = anim as u16;
+                toco_script = true;
+            }
+            "bhv_pole_base_loop" => {
+                // `pole_base.inc.c:3-10`: árbol/poste estático con cilindro de apoyo.
                 toco_script = true;
             }
             "bhv_wf_rotating_wooden_platform_loop" => {

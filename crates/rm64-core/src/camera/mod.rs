@@ -54,6 +54,10 @@ pub struct Camera {
     pub distance: f32,
     /// Modo de cámara activo.
     pub mode: CameraMode,
+    /// Desfase angular manual aplicado con `C_LEFT` / `C_RIGHT` (`0` = seguimiento puro).
+    pub manual_yaw: i16,
+    /// Nivel de zoom (`0` = normal `800`, `1` = cercano `520`, `2` = amplio `1120`).
+    pub zoom_mode: u8,
 }
 
 impl Default for Camera {
@@ -69,6 +73,8 @@ impl Default for Camera {
             pitch: Angle::ZERO,
             distance: 800.0,
             mode: CameraMode::LakituRadial,
+            manual_yaw: 0,
+            zoom_mode: 0,
         }
     }
 }
@@ -90,6 +96,55 @@ impl Camera {
         Angle(atan2s(pos.z - focus.z, pos.x - focus.x))
     }
 
+    /// Aplica controles manuales de cámara con los botones C (`C_LEFT`/`C_RIGHT` orbitan a Lakitu,
+    /// `C_UP`/`C_DOWN` alternan zoom cercano/normal/amplio). Cuando no se pulsan botones C, no
+    /// altera ningún campo, conservando intactos los 8 golden traces.
+    pub fn apply_c_buttons(&mut self, input: &crate::ControllerState) {
+        if input.held(crate::buttons::C_LEFT) {
+            self.manual_yaw = self.manual_yaw.wrapping_sub(0x0380);
+        }
+        if input.held(crate::buttons::C_RIGHT) {
+            self.manual_yaw = self.manual_yaw.wrapping_add(0x0380);
+        }
+        if input.just_pressed(crate::buttons::C_UP) {
+            match self.zoom_mode {
+                2 => {
+                    self.zoom_mode = 0;
+                    self.distance = 800.0;
+                }
+                0 => {
+                    self.zoom_mode = 1;
+                    self.distance = 520.0;
+                }
+                _ => {
+                    self.manual_yaw = 0;
+                }
+            }
+        }
+        if input.just_pressed(crate::buttons::C_DOWN) {
+            match self.zoom_mode {
+                1 => {
+                    self.zoom_mode = 0;
+                    self.distance = 800.0;
+                }
+                _ => {
+                    self.zoom_mode = 2;
+                    self.distance = 1120.0;
+                }
+            }
+        }
+    }
+
+    /// Ángulo vertical efectivo de mirada (`s16`) para proyectar el skybox panorámico.
+    #[must_use]
+    pub fn sky_pitch(&self) -> i16 {
+        let dx = self.focus.x - self.pos.x;
+        let dz = self.focus.z - self.pos.z;
+        let dy = self.focus.y - self.pos.y;
+        let horiz = libm::sqrtf(dx * dx + dz * dz).max(1.0);
+        atan2s(horiz, dy)
+    }
+
     /// Actualiza la posición de la cámara según el estado de Mario.
     pub fn update(&mut self, mario_pos: Vec3f, mario_face_yaw: Angle) {
         match self.mode {
@@ -97,23 +152,21 @@ impl Camera {
                 // Enfoque a Mario con offset de altura
                 self.focus = mario_pos + Vec3f::new(0.0, 120.0, 0.0);
 
-                // La cámara se coloca detrás del rumbo de Mario.
-                let sin_y = sins(mario_face_yaw.0);
-                let cos_y = coss(mario_face_yaw.0);
+                // Cuando `manual_yaw == 0`, usa exactamente `mario_face_yaw` sin desviación.
+                let rumbo_orbita = if self.manual_yaw == 0 {
+                    mario_face_yaw
+                } else {
+                    mario_face_yaw.wrapping_add(Angle(self.manual_yaw))
+                };
+
+                let sin_y = sins(rumbo_orbita.0);
+                let cos_y = coss(rumbo_orbita.0);
                 let cam_x = self.focus.x - self.distance * sin_y;
                 let cam_z = self.focus.z - self.distance * cos_y;
-                // Elevación natural de Lakitu en SM64 (~160 unidades sobre `focus`, ~11° de
-                // cabeceo): sitúa el horizonte en el tercio superior de la pantalla para mostrar
-                // el cielo, montañas, árboles y torres del castillo sin alterar `self.yaw`.
                 let cam_y = self.focus.y + 160.0;
 
                 self.pos = Vec3f::new(cam_x, cam_y, cam_z);
-
-                // Media vuelta sobre el rumbo de Mario, que es exactamente lo que da
-                // `calculate_yaw(focus, pos)` con la cámara colocada detrás. Se pone
-                // directo en vez de recalcularlo desde la posición para no pasar por la
-                // LUT dos veces y arrastrar el error de ida y vuelta.
-                self.yaw = mario_face_yaw.wrapping_add(Angle(HALF_TURN));
+                self.yaw = rumbo_orbita.wrapping_add(Angle(HALF_TURN));
             }
             CameraMode::Fixed => {
                 self.focus = mario_pos;

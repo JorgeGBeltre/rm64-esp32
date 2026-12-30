@@ -15,7 +15,8 @@
 
 use bytemuck::bytes_of;
 use rm64_assets::{
-    AreaHeader, BlobHeader, LightDef, MeshHeader, ModelHeader, ModelPart, Spawn, Vertex, BLOB_MAGIC,
+    AreaHeader, BlobHeader, LightDef, MeshHeader, ModelHeader, ModelPart, Spawn, TextureDef,
+    Vertex, BLOB_MAGIC,
 };
 use std::fs::File;
 use std::io::{Result, Write};
@@ -41,6 +42,10 @@ impl BlobWriter {
         areas: &[AreaHeader],
         spawns: &[Spawn],
         lights: &[LightDef],
+        textures: &[u8],
+        tex_defs: &[TextureDef],
+        vertex_tex: &[u16],
+        skyboxes: &[u16],
     ) -> Result<()> {
         let mut file = File::create(path)?;
 
@@ -53,6 +58,9 @@ impl BlobWriter {
         let area_bytes_size = std::mem::size_of_val(areas) as u32;
         let spawn_bytes_size = std::mem::size_of_val(spawns) as u32;
         let light_bytes_size = std::mem::size_of_val(lights) as u32;
+        let texture_bytes_size = std::mem::size_of_val(textures) as u32;
+        let tex_def_bytes_size = std::mem::size_of_val(tex_defs) as u32;
+        let vertex_tex_bytes_size = std::mem::size_of_val(vertex_tex) as u32;
 
         // ---------------------------------------------------------------------------------
         // CADA SECCIÓN ARRANCA EN UN MÚLTIPLO DE CUATRO, Y NO ES COSMÉTICO
@@ -78,10 +86,15 @@ impl BlobWriter {
         let areas_offset = alinea(model_parts_offset + part_bytes_size);
         let spawns_offset = alinea(areas_offset + area_bytes_size);
         let lights_offset = alinea(spawns_offset + spawn_bytes_size);
+        let textures_offset = alinea(lights_offset + light_bytes_size);
+        let tex_defs_offset = alinea(textures_offset + texture_bytes_size);
+        let vertex_tex_offset = alinea(tex_defs_offset + tex_def_bytes_size);
+        let skyboxes_offset = alinea(vertex_tex_offset + vertex_tex_bytes_size);
+        let skybox_count = (skyboxes.len() / rm64_assets::SKYBOX_PIXELS) as u32;
 
         let header = BlobHeader {
             magic: BLOB_MAGIC,
-            // Versión 2: la 1 no tenía índices, así que sus mallas no se podían dibujar.
+            // Versión 2: mallas indexadas + extensiones retrocompatibles al final de cabecera.
             version: 2,
             vertices_offset,
             vertices_count: vertices.len() as u32,
@@ -91,8 +104,8 @@ impl BlobWriter {
             meshes_count: meshes.len() as u32,
             collision_offset,
             collision_count: 0,
-            textures_offset: lights_offset + light_bytes_size,
-            textures_size: 0,
+            textures_offset,
+            textures_size: texture_bytes_size,
             models_offset,
             models_count: models.len() as u32,
             model_parts_offset,
@@ -103,6 +116,12 @@ impl BlobWriter {
             spawns_count: spawns.len() as u32,
             lights_offset,
             lights_count: lights.len() as u32,
+            tex_defs_offset,
+            tex_defs_count: tex_defs.len() as u32,
+            vertex_tex_offset,
+            vertex_tex_count: vertex_tex.len() as u32,
+            skyboxes_offset,
+            skyboxes_count: skybox_count,
         };
 
         // Cuántos bytes hay que rellenar para llegar al siguiente offset declarado.
@@ -169,12 +188,47 @@ impl BlobWriter {
             escrito += std::mem::size_of::<Spawn>() as u32;
         }
 
-        // 10. Las luces. Es la última sección: su contador ya no lo lee nadie, pero se mantiene
-        // para que añadir una undécima no obligue a acordarse de reactivarlo.
+        // 10. Las luces.
         hasta(&mut file, lights_offset, &mut escrito)?;
         for l in lights {
             file.write_all(bytes_of(l))?;
+            escrito += std::mem::size_of::<LightDef>() as u32;
         }
+
+        // 11. Atlas de texturas RGB565 little-endian (XIP zero-copy).
+        if !textures.is_empty() {
+            hasta(&mut file, textures_offset, &mut escrito)?;
+            file.write_all(textures)?;
+            escrito += texture_bytes_size;
+        }
+
+        // 12. Descriptores `TextureDef`.
+        if !tex_defs.is_empty() {
+            hasta(&mut file, tex_defs_offset, &mut escrito)?;
+            for td in tex_defs {
+                file.write_all(bytes_of(td))?;
+                escrito += std::mem::size_of::<TextureDef>() as u32;
+            }
+        }
+
+        // 13. Vínculo `vertex_tex` (`u16` paralelo a `vertices`).
+        if !vertex_tex.is_empty() {
+            hasta(&mut file, vertex_tex_offset, &mut escrito)?;
+            for vt in vertex_tex {
+                file.write_all(&vt.to_le_bytes())?;
+                escrito += 2;
+            }
+        }
+
+        // 14. Skyboxes panorámicos `128×128` RGB565.
+        if !skyboxes.is_empty() {
+            hasta(&mut file, skyboxes_offset, &mut escrito)?;
+            for px in skyboxes {
+                file.write_all(&px.to_le_bytes())?;
+                escrito += 2;
+            }
+        }
+        let _ = escrito;
 
         file.flush()?;
         Ok(())
@@ -214,6 +268,10 @@ mod tests {
             &vertices,
             &[0, 1, 2],
             &meshes,
+            &[],
+            &[],
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -281,6 +339,10 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
+            &[],
+            &[],
+            &[],
         )
         .unwrap();
 
@@ -308,7 +370,22 @@ mod tests {
     #[test]
     fn una_malla_inexistente_no_revienta() {
         let bin_path = std::env::temp_dir().join("rm64_malla_inexistente.bin");
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &[], &[], &[], &[], &[]).unwrap();
+        BlobWriter::write_archive(
+            &bin_path,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");
@@ -355,8 +432,22 @@ mod tests {
             },
         ];
 
-        BlobWriter::write_archive(&bin_path, &[], &[], &[], &models, &parts, &[], &[], &[])
-            .unwrap();
+        BlobWriter::write_archive(
+            &bin_path,
+            &[],
+            &[],
+            &[],
+            &models,
+            &parts,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
 
         let bytes = std::fs::read(&bin_path).unwrap();
         let archive = AssetArchive::parse(&bytes).expect("valida");

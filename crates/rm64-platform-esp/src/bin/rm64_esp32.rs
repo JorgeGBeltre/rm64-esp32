@@ -228,17 +228,65 @@ fn juego() -> Option<&'static rm64_core::simulacion::Simulacion> {
 
 /// El área que se carga al arrancar.
 ///
-/// Bob-omb Battlefield, área 1: 1 060 triángulos de colisión, que caben en los 1 200 de
-/// `MAX_VISIBLE_TRIS`. **Está elegida por eso.** Big Boo's Haunt tiene 2 150 y no cabría: se
-/// verían dos tercios del nivel y el resto sería agujeros.
-const NIVEL: rm64_core::level::LevelId = rm64_core::level::LevelId::Bob;
+/// El área inicial al arrancar la consola: Jardines del Castillo de Peach (`CastleGrounds`),
+/// área 1, nodo `0x04` (salida de la tubería inicial frente al puente, los árboles, la cascada,
+/// la vidriera de Peach y las puertas principales hacia el vestíbulo interior del Castillo).
+const NIVEL: rm64_core::level::LevelId = rm64_core::level::LevelId::CastleGrounds;
 /// El área dentro del nivel.
 const AREA: u8 = 1;
-/// El nodo de aparición: el que el propio juego usa para entrar.
-const NODO: u8 = 0x0A;
+/// El nodo de aparición oficial del inicio de partida en *Super Mario 64*.
+const NODO: u8 = 0x04;
 
 /// Driver de pantalla ST77922 QSPI global (placa LCDwiki ES3C35P 3.5" 320×480), con GDMA.
 static mut LCD_DRIVER: Option<rm64_platform_esp::display::St77922QspiDma<'static>> = None;
+
+/// Descriptores GDMA del anillo circular de audio `I2S0` (`ES8311`).
+static mut AUDIO_DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
+    rm64_platform_esp::audio_es8311::AUDIO_DESCRIPTORS] =
+    [esp_hal::dma::DmaDescriptor::EMPTY; rm64_platform_esp::audio_es8311::AUDIO_DESCRIPTORS];
+
+/// Búfer circular PCM estéreo de `8 192 B` (`85,3 ms` a `24 kHz`) en `.dram2_uninit` (`0 B` de
+/// `dram_seg` / pila de Core 0). `AudioEs8311::init` lo pone a cero antes de arrancar `I2S0`.
+#[unsafe(link_section = ".dram2_uninit")]
+static mut AUDIO_DMA_BUFFER: rm64_platform_esp::audio_es8311::AudioDmaBuffer =
+    rm64_platform_esp::audio_es8311::AudioDmaBuffer(
+        [0; rm64_platform_esp::audio_es8311::AUDIO_DMA_BYTES],
+    );
+
+/// Carga la tabla de particiones y la sesión de guardado en un marco de pila aislado para que
+/// los búferes temporales de `4 KiB` se liberen antes de teñir la marca de agua de Core 0.
+#[inline(never)]
+fn inicializa_guardado(
+    flash: esp_hal::peripherals::FLASH<'static>,
+) -> (
+    Option<rm64_platform_esp::save_flash::FlashSave<'static>>,
+    rm64_core::save::SaveSession,
+    Option<rm64_platform_esp::save_flash::SetupError>,
+) {
+    match rm64_platform_esp::save_flash::FlashSave::new(flash) {
+        Ok(mut fs) => match rm64_core::save::SaveSession::load(&mut fs) {
+            Ok(sesion) => (Some(fs), sesion, None),
+            Err(_) => (Some(fs), rm64_core::save::SaveSession::new(), None),
+        },
+        Err(err) => (None, rm64_core::save::SaveSession::new(), Some(err)),
+    }
+}
+
+/// Vuelca los cambios pendientes de la partida en la partición `savegame` usando un marco de pila
+/// separado del lazo caliente de Core 0.
+#[inline(never)]
+fn volcar_guardado(
+    flash_save: &mut Option<rm64_platform_esp::save_flash::FlashSave<'static>>,
+    sesion: &mut rm64_core::save::SaveSession,
+    guardados_ok: &mut u32,
+) -> Option<Result<Option<rm64_core::save::SaveReport>, esp_storage::FlashStorageError>> {
+    let fs = flash_save.as_mut()?;
+    let res = sesion.flush(fs);
+    if matches!(res, Ok(Some(_))) {
+        *guardados_ok = guardados_ok.wrapping_add(1);
+    }
+    Some(res)
+}
 
 /// Descriptores y memoria del DMA del panel.
 ///
@@ -485,6 +533,11 @@ fn app_core_main() {
                 if let Some(juego) = juego() {
                     let (cielo_arriba, cielo_abajo) = juego.level.level.sky_gradient();
                     render_ref.set_sky_gradient(cielo_arriba, cielo_abajo);
+                    render_ref.set_skybox(
+                        juego.level.level.skybox_for_area(juego.level.area_index),
+                        juego.camera.yaw.0,
+                        juego.camera.sky_pitch(),
+                    );
                     let t_geom = profiler::ccount();
                     // SAFETY: préstamo compartido de la lista. El núcleo 0 la escribe entera
                     // antes de publicar `FRAME_LISTO` con `Release`, y esta lectura va después
@@ -678,6 +731,18 @@ fn main() -> ! {
     );
     let mut delay = esp_hal::delay::Delay::new();
 
+    // Liberar el reset del controlador táctil (`TP_RST = GPIO48`, activo en BAJO) ANTES de
+    // levantar el LCD y el bus `I2C0`: en arranque en frío el ST7123 retiene `SDA` (`GPIO38`) si
+    // permanece en reset, y mientras el LCD inicializa (~150 ms) el táctil completa de sobra sus
+    // 30 ms de estabilización.
+    let mut tp_rst = esp_hal::gpio::Output::new(
+        peripherals.GPIO48,
+        esp_hal::gpio::Level::Low,
+        esp_hal::gpio::OutputConfig::default(),
+    );
+    delay.delay_millis(10);
+    tp_rst.set_high();
+
     // Retroiluminación en GPIO41 (activa en ALTO): arranca apagada hasta limpiar la GRAM.
     let bl = esp_hal::gpio::Output::new(
         peripherals.GPIO41,
@@ -742,14 +807,16 @@ fn main() -> ! {
             let h = a.header();
             let _ = writeln!(
                 uart0,
-                "Recursos: {} B, v{} | {} verts, {} indices, {} mallas, {} modelos, {} apariciones",
+                "Recursos: {} B, v{} | {} verts, {} indices, {} mallas, {} modelos, {} apariciones | {} texturas, {} skyboxes",
                 rm64_platform_esp::assets_flash::bytes().len(),
                 h.version,
                 h.vertices_count,
                 h.indices_count,
                 h.meshes_count,
                 h.models_count,
-                h.spawns_count
+                h.spawns_count,
+                h.tex_defs_count,
+                h.skyboxes_count
             );
         }
         None => {
@@ -817,14 +884,111 @@ fn main() -> ! {
         );
     }
 
-    // El mapa de teclas, impreso al arrancar. Un mando cuyos botones hay que buscar en el código
-    // no es un mando.
+    // 3 quater. Persistencia en flash (`savegame`), audio `ES8311` (`I2S0` + `I2C0 0x18`) y
+    // panel táctil capacitivo `ST77922`/`ST7123` (`I2C0 0x55`).
+    let (mut flash_save, mut save_session, err_save) = inicializa_guardado(peripherals.FLASH);
+    match (&flash_save, err_save) {
+        (Some(fs), _) => {
+            let _ = writeln!(
+                uart0,
+                "Guardado FlashSave: particion 'savegame' en {:#08x} ({} B) | estrellas cargadas: {}",
+                fs.addr(),
+                fs.len(),
+                save_session.file().total_stars()
+            );
+        }
+        (None, Some(e)) => {
+            let _ = writeln!(
+                uart0,
+                "AVISO: guardado en flash no disponible ({e:?}); la partida vive en RAM."
+            );
+        }
+        (None, None) => {}
+    }
+
+    let i2c_cfg = esp_hal::i2c::master::Config::default()
+        .with_frequency(esp_hal::time::Rate::from_khz(400))
+        .with_software_timeout(esp_hal::i2c::master::SoftwareTimeout::Transaction(
+            esp_hal::time::Duration::from_millis(5),
+        ));
+
+    let (mut audio_hw, mut touch_hw) =
+        match esp_hal::i2c::master::I2c::new(peripherals.I2C0, i2c_cfg) {
+            Ok(i2c_raw) => {
+                let mut i2c0 = i2c_raw
+                    .with_sda(peripherals.GPIO38)
+                    .with_scl(peripherals.GPIO39);
+
+                // Pin SHUTDOWN del amplificador SC8002B en GPIO1 (activo en BAJO; arranca en ALTO = mudo).
+                let pa_shutdown = esp_hal::gpio::Output::new(
+                    peripherals.GPIO1,
+                    esp_hal::gpio::Level::High,
+                    esp_hal::gpio::OutputConfig::default(),
+                );
+                // SAFETY: referencias únicas tomadas una sola vez antes de arrancar Core 1.
+                let audio_desc = unsafe { &mut *core::ptr::addr_of_mut!(AUDIO_DMA_DESCRIPTORES) };
+                let audio_buf = unsafe { &mut *core::ptr::addr_of_mut!(AUDIO_DMA_BUFFER) };
+
+                let audio = match rm64_platform_esp::audio_es8311::AudioEs8311::init(
+                    peripherals.I2S0,
+                    peripherals.DMA_CH1,
+                    peripherals.GPIO17,
+                    peripherals.GPIO18,
+                    peripherals.GPIO21,
+                    peripherals.GPIO15,
+                    pa_shutdown,
+                    audio_desc,
+                    audio_buf,
+                    &mut i2c0,
+                    &mut delay,
+                ) {
+                    Ok(a) => {
+                        let _ = writeln!(
+                        uart0,
+                        "Audio I2S0 + ES8311 (0x18, 24 kHz estereo): codec={} | PA GPIO1 activo",
+                        if a.is_codec_present() { "OK" } else { "AUSENTE" }
+                    );
+                        Some(a)
+                    }
+                    Err(e) => {
+                        let _ = writeln!(uart0, "AVISO: no se pudo iniciar I2S0 audio: {e:?}");
+                        None
+                    }
+                };
+
+                let touch = rm64_platform_esp::input::TouchSt77922::new(i2c0, tp_rst);
+                let _ = writeln!(
+                    uart0,
+                    "Tactil ST77922/ST7123 (I2C0 0x55, SDA=38, SCL=39, RST=48): {}",
+                    if touch.is_present() {
+                        "OK"
+                    } else {
+                        "NO DETECTADO"
+                    }
+                );
+                (audio, Some(touch))
+            }
+            Err(e) => {
+                let _ = writeln!(uart0, "AVISO: no se pudo configurar I2C0 (38/39): {e:?}");
+                (None, None)
+            }
+        };
+
+    let mut audio_engine = rm64_core::audio::AudioEngine::with_sample_rate(
+        rm64_platform_esp::audio_es8311::AUDIO_SAMPLE_RATE_HZ,
+    );
+    audio_engine.play_music(rm64_core::audio::MusicTrack::for_level(NIVEL));
+    if let Some(a) = audio_hw.as_mut() {
+        a.pump(&mut audio_engine);
+    }
+
+    // Controles táctiles y serie impresos al arrancar.
     let _ = writeln!(
         uart0,
-        "\r\nMando por el puerto serie (el de 74HC165 todavia no esta cableado):\r\n\
-         \x20 WASD  stick     ESPACIO/J  A     K  B     L  Z     P  Start\r\n\
-         \x20 U/I   L/R       TFGH       C arriba/izq/abajo/der\r\n\
-         Escribe en esta misma ventana; manten la tecla para mantener el boton.\r\n"
+        "\r\nControles activos (Tactil capacitivo multitactil + Consola USB/UART):\r\n\
+         \x20 [Tactil] Mitad izq.: stick analogico flotante | Banda sup.: START (Pausa / 20 Cursos)\r\n\
+         \x20 [Tactil] Der. abajo: Z / B / A (Salto)        | Der. media: Camara C-Izq / C-Arr / C-Der\r\n\
+         \x20 [Serie]  WASD stick | ESPACIO/J A | K B | L Z | P Start | TFGH Camara C\r\n"
     );
 
     let _ = writeln!(uart0, "Poniendo en marcha tubería Dual-Core (Fase 2A)...");
@@ -883,27 +1047,17 @@ fn main() -> ! {
         );
     }
 
-    // 5. Bucle principal de Core 0 (ProCpu): Entrada, Físicas, Lógica de Juego y Publicación SPSC
+    // 5. Bucle principal de Core 0 (ProCpu): Entrada táctil+serie, Lógica SM64, Audio I2S y Guardado
     let mut frame_count: u32 = 0;
     let mut last_ccount = profiler::ccount();
+    let mut guardados_ok: u32 = 0;
 
-    // La partida guardada. Las puertas la leen para saber cuántas estrellas hay; en la placa
-    // todavía no se persiste, así que es una partida nueva cada arranque y eso se sabe.
-    let partida = rm64_core::save::SaveFile::new();
+    let mut pause_menu = rm64_core::menu::PauseMenu::default();
+    let mut course_complete: Option<rm64_core::level::course_complete::CourseCompleteScreen> = None;
+    let mut dialog_timer: u16 = 0;
 
-    // **El mando, de momento por el puerto serie.**
-    //
-    // El de verdad son dos 74HC165 y un joystick por ADC1, que no están cableados. Esto usa el
-    // monitor que ya está abierto en cada flasheo, así que funciona hoy y no estorba luego: lo
-    // único que cambia el día que haya hardware son los bytes que entran.
-    //
-    // Vive fuera del bucle porque recuerda el frame anterior —para los flancos— y la retención
-    // de cada tecla. Ver `rm64_core::teclas`.
     let mut teclado = rm64_core::teclas::Teclado::nuevo();
     let mut buzon = [0_u8; 32];
-    // Cuántos bytes han entrado por el puerto y cuál fue el último. Sin esto, «Mario no se mueve»
-    // no distingue entre que no pulses nada, que el monitor no reenvíe las teclas, y que lleguen
-    // pero el mapa falle. Son tres causas con el mismo síntoma.
     let mut bytes_entrados = 0_u32;
     let mut ultimo_byte = 0_u8;
 
@@ -913,41 +1067,40 @@ fn main() -> ! {
 
         let input = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
-            // Lo que haya llegado por UART0 o USB-Serial/JTAG, sin bloquear. Si no hay nada, el
-            // mando decae solo por la retención.
             let n = uart0.lee_no_bloqueante(&mut buzon);
             for &b in &buzon[..n] {
                 teclado.tecla(b);
                 bytes_entrados += 1;
                 ultimo_byte = b;
             }
-            teclado.frame()
+            let serial_input = teclado.frame();
+            let touch_input = touch_hw
+                .as_mut()
+                .map_or(rm64_core::ControllerState::NEUTRAL, |t| t.poll());
+            rm64_core::touch::merge_controllers(touch_input, serial_input)
         };
 
-        {
+        let ev = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Mario);
-            // **Un frame de juego de verdad.**
-            //
-            // Es la misma función que corre en el PC: `rm64_core::simulacion::Simulacion::paso`.
-            // No hay una segunda copia del orden del frame, que es lo que garantiza que la física
-            // de la placa sea la que los ocho golden traces verifican.
-            //
-            // SAFETY: el segundo núcleo solo lee `JUEGO` para dibujar, y lo hace desde su propio
-            // bucle después de que este publique el frame. La ventana en la que este núcleo
-            // escribe está antes de `publish_frame`.
             // SAFETY: el segundo núcleo solo LEE `JUEGO`, y esta escritura ocurre antes de
             // publicar `FRAME_LISTO`; el `Release` de esa publicación la ordena.
             let j = unsafe { (*core::ptr::addr_of_mut!(JUEGO)).assume_init_mut() };
-            j.paso(&input, &partida);
+            let ev = j.paso_interactivo(
+                &input,
+                &mut save_session,
+                &mut pause_menu,
+                &mut course_complete,
+                &mut dialog_timer,
+                archivo.as_ref(),
+            );
 
-            // **La lista de dibujo se construye aquí, en el núcleo 0, y no es por repartir carga.**
-            //
-            // Ya está medido que mover trabajo entre núcleos no acorta la pared: las dos fases son
-            // seriales a través de la barrera. El motivo es de memoria: construirla en el núcleo 1
-            // exigiría o una segunda lista —otros 37 KB que no existen— o leer `JUEGO` mientras el
-            // núcleo 0 lo escribe. Construyéndola aquí, dentro de la misma ventana en la que ya se
-            // toca `JUEGO`, el `Release` de `FRAME_LISTO` publica las dos cosas a la vez.
-            //
+            if ev.cambio_de_area {
+                audio_engine.play_music(rm64_core::audio::MusicTrack::for_level(j.level.level));
+            }
+            if let Some(sfx) = ev.sfx {
+                audio_engine.play_sfx(sfx);
+            }
+
             // SAFETY: misma ventana y mismo argumento que `JUEGO`. El núcleo 1 solo lee, y solo
             // después del `Acquire`.
             let lista = unsafe { (*core::ptr::addr_of_mut!(LISTA)).assume_init_mut() };
@@ -959,8 +1112,14 @@ fn main() -> ! {
                 &j.objects,
                 lista,
             );
-            rm64_core::HudState::from_mario_y_partida(&j.mario, &partida)
+            rm64_core::HudState::from_mario_y_partida(&j.mario, save_session.file())
                 .emit_2d_elements(&mut lista.hud_2d);
+            pause_menu.emit_2d_elements(&mut lista.hud_2d);
+            ev
+        };
+
+        if let Some(a) = audio_hw.as_mut() {
+            a.pump(&mut audio_engine);
         }
 
         // **Publicar, y esperar a que el otro termine antes de volver a simular.**
@@ -983,6 +1142,9 @@ fn main() -> ! {
         // callarse es una tarde de depuración.
         let t_espera = profiler::ccount();
         while FRAME_HECHO.load(Ordering::Acquire) != marca {
+            if let Some(a) = audio_hw.as_mut() {
+                a.pump(&mut audio_engine);
+            }
             if profiler::cycles_since(t_espera) > CICLOS_ESPERA_BARRERA {
                 let e = CORE1_ETAPA.load(Ordering::Relaxed);
                 let _ = writeln!(
@@ -1000,6 +1162,14 @@ fn main() -> ! {
                 break;
             }
             core::hint::spin_loop();
+        }
+
+        if ev.guardar_partida {
+            if let Some(Err(e)) =
+                volcar_guardado(&mut flash_save, &mut save_session, &mut guardados_ok)
+            {
+                let _ = writeln!(uart0, "AVISO: fallo al guardar en flash: {e:?}");
+            }
         }
 
         // Medición de rendimiento CCOUNT
@@ -1115,17 +1285,28 @@ fn main() -> ! {
                 //   bytes 0             -> el monitor no reenvía las teclas (o no pulsaste)
                 //   bytes >0, stick 0   -> llegan, pero el mapa no las reconoce; mira el ultimo
                 //   stick != 0 y quieto -> llegan y se mapean; el problema está en la simulación
+                let (tp_pts, tp_frames, tp_xy) = touch_hw.as_ref().map_or((0, 0, (0, 0)), |t| {
+                    (t.active_points(), t.touch_frames(), t.last_landscape())
+                });
+                let audio_chunks = audio_hw.as_ref().map_or(0, |a| a.pushed_chunks());
                 let _ = writeln!(
                     uart0,
-                    "  Mando: {bytes_entrados} bytes | ultimo {ultimo_byte:#04x} ('{}') | stick ({}, {}) | botones {:#06x}",
+                    "  Mando: {bytes_entrados} B serie ('{}') | tactil {} ded ({} fr, {},{}) | stick ({}, {}) | btn {:#06x} | audio {} blq | estrellas {} (saves {})",
                     if ultimo_byte.is_ascii_graphic() {
                         ultimo_byte as char
                     } else {
                         '.'
                     },
+                    tp_pts,
+                    tp_frames,
+                    tp_xy.0,
+                    tp_xy.1,
                     input.stick_x,
                     input.stick_y,
                     input.buttons,
+                    audio_chunks,
+                    save_session.file().total_stars(),
+                    guardados_ok,
                 );
                 // **El reparto que faltaba.** Con los dos costes en un solo número, el frame
                 // parecía un problema de rasterizado y no lo es.

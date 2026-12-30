@@ -36,9 +36,11 @@
 
 /// El blob de recursos incrustado en la flash mapeada.
 pub mod assets_flash;
-/// Drivers de pantalla ST7796S e i8080 LCD_CAM.
+/// Driver de salida de audio ES8311 (I2C 0x18) + I2S0 GDMA circular.
+pub mod audio_es8311;
+/// Drivers de pantalla ST7796S, ST77922 QSPI e i8080 LCD_CAM.
 pub mod display;
-/// Drivers de controles 74HC165 y ADC1.
+/// Drivers de controles 74HC165, ADC1 y panel táctil capacitivo I2C.
 pub mod input;
 
 /// Instrumentación de ciclos. Ver PERFORMANCE_GUIDE.md §3.
