@@ -799,10 +799,22 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
                 obj.pos.z = obj.home.z + desp * coss(obj.move_yaw);
                 toco_script = true;
             }
+            "bhv_ferris_wheel_platform_update" => {
+                // `ferris_wheel.inc.c:52-70`: órbita circular de radio 400 alrededor del eje.
+                let slot = i16::from((obj.behavior_param >> 2) & 0x03);
+                let ang0 = slot.wrapping_mul(0x4000);
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0100);
+                let ang = ang0.wrapping_add(sc.sub_timer);
+                let dxz = 400.0 * (coss(ang) - coss(ang0));
+                let dy = 400.0 * (sins(ang) - sins(ang0));
+                obj.pos.x = obj.home.x + dxz * sins(obj.move_yaw);
+                obj.pos.y = obj.home.y + dy;
+                obj.pos.z = obj.home.z + dxz * coss(obj.move_yaw);
+                toco_script = true;
+            }
             "bhv_wf_elevator_tower_platform_loop"
             | "bhv_pyramid_elevator_loop"
             | "bhv_checkerboard_platform_loop"
-            | "bhv_ferris_wheel_platform_update"
             | "bhv_ssl_moving_pyramid_wall_loop" => {
                 sc.sub_timer = sc.sub_timer.wrapping_add(0x0130);
                 obj.pos.y = obj.home.y + sins(sc.sub_timer) * 260.0;

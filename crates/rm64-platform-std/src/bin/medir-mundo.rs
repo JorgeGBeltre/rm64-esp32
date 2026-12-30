@@ -310,20 +310,19 @@ struct ColisionDelArea {
 /// Mide la colisión de objeto de un área ya poblada.
 fn colision_del_area(runner: &HostRunner) -> ColisionDelArea {
     // Los objetos con malla, con su posición: hace falta las dos cosas para la cota en rango.
-    let solidos: Vec<(rm64_math::Vec3f, usize)> = runner
+    let solidos: Vec<(rm64_math::Vec3f, f32, usize)> = runner
         .sim
         .objects
         .active_objects()
         .filter_map(|o| {
-            let i = o.comportamiento()?.collision?;
-            let (_, malla) = rm64_assets::behaviors::OBJECT_COLLISION.get(i)?;
-            Some((o.pos, malla.tris.len()))
+            let malla = o.malla_de_colision()?;
+            Some((o.pos, o.distancia_colision(), malla.tris.len()))
         })
         .collect();
 
     let mut c = ColisionDelArea {
         objetos: solidos.len(),
-        tris: solidos.iter().map(|(_, n)| n).sum(),
+        tris: solidos.iter().map(|(_, _, n)| n).sum(),
         ..ColisionDelArea::default()
     };
 
@@ -336,24 +335,19 @@ fn colision_del_area(runner: &HostRunner) -> ColisionDelArea {
         .sim
         .objects
         .active_objects()
-        .filter_map(|o| {
-            let i = o.comportamiento()?.collision?;
-            rm64_assets::behaviors::OBJECT_COLLISION
-                .get(i)
-                .map(|(_, m)| m.verts.len())
-        })
+        .filter_map(|o| o.malla_de_colision().map(|m| m.verts.len()))
         .sum();
 
     // El peor punto: cada objeto sólido como si Mario estuviera encima. Ver la nota de
     // `presupuesto_de_colision_dinamica`.
-    for (centro, _) in &solidos {
+    for (centro, _, _) in &solidos {
         let en_rango: usize = solidos
             .iter()
-            .filter(|(p, _)| {
+            .filter(|(p, dist, _)| {
                 let d = *p - *centro;
-                d.x * d.x + d.y * d.y + d.z * d.z <= RADIO_COLISION * RADIO_COLISION
+                d.x * d.x + d.y * d.y + d.z * d.z < dist * dist
             })
-            .map(|(_, n)| n)
+            .map(|(_, _, n)| n)
             .sum();
         c.tris_en_rango = c.tris_en_rango.max(en_rango);
     }

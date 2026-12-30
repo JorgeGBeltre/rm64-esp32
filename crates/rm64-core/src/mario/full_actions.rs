@@ -326,7 +326,7 @@ pub mod catalog {
 /// Despacha las acciones estacionarias extendidas sin tocar la ruta clásica de `ACT_IDLE`.
 pub fn try_step_extended_stationary(
     mario: &mut MarioState,
-    _grid: &SpatialCollisionGrid,
+    grid: &SpatialCollisionGrid,
 ) -> Option<bool> {
     use catalog as c;
     let woke = (mario.input
@@ -396,33 +396,84 @@ pub fn try_step_extended_stationary(
             Some(false)
         }
         c::ACT_IN_QUICKSAND | c::ACT_UNKNOWN_0002020E => {
-            mario.set_animation(anim::IDLE_IN_QUICKSAND);
-            mario.pos.y -= 1.8;
             if (mario.input & stationary::input_flags::A_PRESSED) != 0 {
-                mario.vel.y = 36.0;
-                mario.set_action(actions::ACT_JUMP);
+                mario.quicksand_depth = 0.0;
+                mario.set_jumping_action(actions::ACT_JUMP, 0);
                 return Some(true);
             }
-            if mario.floor_height - mario.pos.y > 110.0 {
-                mario.health = 0;
+            if mario.quicksand_depth >= 160.0 {
+                mario.held = None;
                 mario.set_action(super::death::ids::QUICKSAND_DEATH);
+                return Some(true);
+            }
+            if (mario.input & stationary::input_flags::NONZERO_ANALOG) != 0 {
+                mario.set_animation(anim::MOVE_IN_QUICKSAND);
+                let speed = (mario.intended_mag * 0.12).min(4.0);
+                mario.face_angle.0 = mario.intended_yaw;
+                let mut mv = mario.to_move_state();
+                moving::set_forward_vel(&mut mv, speed);
+                mario.apply_move_state(mv);
+                let mut st = mario.to_step_state();
+                let res = step::perform_ground_step(&mut st, grid);
+                mario.apply_step_state(st);
+                if res == step::GroundStep::LeftGround {
+                    mario.quicksand_depth = 0.0;
+                    mario.set_action(actions::ACT_FREEFALL);
+                    return Some(true);
+                }
+                mario.pos.y -= mario.quicksand_depth;
+            } else {
+                mario.set_animation(anim::IDLE_IN_QUICKSAND);
+                let res = mario.stationary_ground_step(grid);
+                if res == step::GroundStep::LeftGround {
+                    mario.quicksand_depth = 0.0;
+                    mario.set_action(actions::ACT_FREEFALL);
+                    return Some(true);
+                }
+            }
+            if mario.quicksand_depth <= 0.0 {
+                mario.set_action(actions::ACT_IDLE);
                 return Some(true);
             }
             Some(false)
         }
         c::ACT_START_CRAWLING => {
-            mario.set_animation(anim::START_CRAWLING);
-            if mario.is_anim_at_end() {
-                mario.set_action(c::ACT_CRAWLING);
+            if (mario.input & stationary::input_flags::OFF_FLOOR) != 0 {
+                mario.set_action(actions::ACT_FREEFALL);
                 return Some(true);
+            }
+            if (mario.input & stationary::input_flags::ABOVE_SLIDE) != 0 {
+                mario.set_action(stationary::ids::BEGIN_SLIDING);
+                return Some(true);
+            }
+            let res = mario.stationary_ground_step(grid);
+            if res == step::GroundStep::LeftGround {
+                mario.set_action(actions::ACT_FREEFALL);
+                return Some(true);
+            }
+            mario.set_animation(anim::START_CRAWLING);
+            if mario.is_anim_past_end() {
+                mario.set_action(c::ACT_CRAWLING);
             }
             Some(false)
         }
         c::ACT_STOP_CRAWLING => {
-            mario.set_animation(anim::STOP_CRAWLING);
-            if mario.is_anim_at_end() {
-                mario.set_action(actions::ACT_CROUCHING);
+            if (mario.input & stationary::input_flags::OFF_FLOOR) != 0 {
+                mario.set_action(actions::ACT_FREEFALL);
                 return Some(true);
+            }
+            if (mario.input & stationary::input_flags::ABOVE_SLIDE) != 0 {
+                mario.set_action(stationary::ids::BEGIN_SLIDING);
+                return Some(true);
+            }
+            let res = mario.stationary_ground_step(grid);
+            if res == step::GroundStep::LeftGround {
+                mario.set_action(actions::ACT_FREEFALL);
+                return Some(true);
+            }
+            mario.set_animation(anim::STOP_CRAWLING);
+            if mario.is_anim_past_end() {
+                mario.set_action(actions::ACT_CROUCHING);
             }
             Some(false)
         }
@@ -439,29 +490,59 @@ pub fn try_step_extended_stationary(
             }
             Some(false)
         }
+        c::ACT_GROUND_POUND_LAND => {
+            // `act_ground_pound_land` (`mario_actions_stationary.c:1057-1072`): Mario permanece
+            // sentado hasta completar `MARIO_ANIM_GROUND_POUND_LANDING` y pasa a `BUTT_SLIDE_STOP`
+            // (o desliza si cayó sobre una rampa `ABOVE_SLIDE`).
+            mario.action_state = 1;
+            if (mario.input & stationary::input_flags::STOMPED) != 0 {
+                mario.held = None;
+                mario.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                return Some(true);
+            }
+            if (mario.input & stationary::input_flags::OFF_FLOOR) != 0 {
+                mario.set_action(actions::ACT_FREEFALL);
+                return Some(true);
+            }
+            if (mario.input & stationary::input_flags::ABOVE_SLIDE) != 0 {
+                mario.set_action(moving::ids::BUTT_SLIDE);
+                return Some(true);
+            }
+            let res = mario.stationary_ground_step(grid);
+            if res == step::GroundStep::LeftGround {
+                mario.set_action(actions::ACT_FREEFALL);
+                return Some(true);
+            }
+            mario.set_animation(anim::GROUND_POUND_LANDING);
+            mario.action_timer = mario.action_timer.saturating_add(1);
+            let fin = if super::animation::anim_metadata(anim::GROUND_POUND_LANDING).is_some() {
+                mario.is_anim_at_end()
+            } else {
+                mario.action_timer >= 14
+            };
+            if fin {
+                mario.set_action(stationary::ids::BUTT_SLIDE_STOP);
+            }
+            Some(false)
+        }
         c::ACT_TWIRL_LAND
         | c::ACT_LAVA_BOOST_LAND
         | c::ACT_SLIDE_KICK_SLIDE_STOP
-        | c::ACT_AIR_THROW_LAND
-        | c::ACT_GROUND_POUND_LAND => {
+        | c::ACT_AIR_THROW_LAND => {
             let a = match mario.action {
                 c::ACT_TWIRL_LAND => anim::TWIRL_LAND,
                 c::ACT_LAVA_BOOST_LAND => anim::STAND_UP_FROM_LAVA_BOOST,
-                c::ACT_GROUND_POUND_LAND => anim::GROUND_POUND_LANDING,
                 _ => anim::GENERAL_LAND,
             };
-            mario.set_animation(a);
-            mario.action_timer = mario.action_timer.saturating_add(1);
-            if mario.action == c::ACT_GROUND_POUND_LAND
-                && (mario.input & stationary::input_flags::A_PRESSED) != 0
-            {
-                mario.vel.y = 52.0;
-                mario.set_action(actions::ACT_BACKFLIP);
+            let res = mario.stationary_ground_step(grid);
+            if res == step::GroundStep::LeftGround {
+                mario.set_action(actions::ACT_FREEFALL);
                 return Some(true);
             }
+            mario.set_animation(a);
+            mario.action_timer = mario.action_timer.saturating_add(1);
             if mario.is_anim_at_end() || mario.action_timer >= 18 {
                 mario.set_action(actions::ACT_IDLE);
-                return Some(true);
             }
             Some(false)
         }
@@ -489,32 +570,39 @@ pub fn try_step_extended_moving(
     use catalog as c;
     match mario.action {
         c::ACT_RIDING_SHELL_GROUND => {
+            // `act_riding_shell_ground` + `update_shell_speed` (`mario_actions_moving.c:1203-1242, 429-467`).
+            if mario.action_timer < 10 {
+                mario.action_timer += 1;
+            }
             mario.set_animation(anim::RIDING_SHELL);
             if (mario.input & stationary::input_flags::A_PRESSED) != 0 {
-                mario.vel.y = 42.0;
+                mario.vel.y = 42.0 + mario.forward_vel.max(0.0) * 0.25;
                 mario.set_action(c::ACT_RIDING_SHELL_JUMP);
                 return Some(true);
             }
-            if (mario.input & stationary::input_flags::Z_DOWN) != 0 {
+            if (mario.input & stationary::input_flags::Z_PRESSED) != 0 {
                 mario.riding_shell = false;
                 mario.set_action(actions::ACT_IDLE);
                 return Some(true);
             }
-            // Surfear a 64 u/frame con giro suave hacia `intended_yaw`, incluso sobre agua/lava.
-            let target_speed = 64.0_f32.min(24.0 + mario.intended_mag * 1.4);
-            mario.forward_vel += (target_speed - mario.forward_vel) * 0.25;
-            if mario.intended_mag > 1.0 {
-                let diff = i32::from(mario.intended_yaw.0.wrapping_sub(mario.face_angle.0 .0));
-                mario.face_angle.0 = Angle(
-                    mario
-                        .face_angle
-                        .0
-                         .0
-                        .wrapping_add(diff.clamp(-0x700, 0x700) as i16),
-                );
+            let mut target_speed = (mario.intended_mag * 2.0).clamp(16.0, 64.0);
+            if mario.forward_vel <= 0.0 {
+                mario.forward_vel += 1.1;
+            } else if mario.forward_vel <= target_speed {
+                mario.forward_vel += 1.1 - mario.forward_vel / 58.0;
+            } else if mario.floor_info.normal_y >= 0.95 {
+                mario.forward_vel -= 1.0;
             }
+            if mario.forward_vel > 64.0 {
+                mario.forward_vel = 64.0;
+            }
+            target_speed = mario.forward_vel;
+            let dyaw = mario.intended_yaw.0.wrapping_sub(mario.face_angle.0 .0);
+            let step_yaw = i32::from(dyaw).clamp(-0x800, 0x800) as i16;
+            mario.face_angle.0 = Angle(mario.face_angle.0 .0.wrapping_add(step_yaw));
             let mut mv = mario.to_move_state();
-            moving::set_forward_vel(&mut mv, mario.forward_vel);
+            moving::set_forward_vel(&mut mv, target_speed);
+            moving::apply_slope_accel(&mut mv, &mario.floor_info);
             mario.apply_move_state(mv);
 
             let mut st = mario.to_step_state();
@@ -526,39 +614,97 @@ pub fn try_step_extended_moving(
             } else if res == step::GroundStep::LeftGround {
                 mario.set_action(c::ACT_RIDING_SHELL_FALL);
                 return Some(true);
+            } else if matches!(
+                res,
+                step::GroundStep::HitWallStopQsteps | step::GroundStep::HitWallContinueQsteps
+            ) && mario.forward_vel > 32.0
+            {
+                mario.riding_shell = false;
+                mario.particle_flags |= particulas::flags::VERTICAL_STAR;
+                mario.set_action(super::knockback::ids::BACKWARD_GROUND_KB);
+                return Some(true);
+            }
+            Some(false)
+        }
+        c::ACT_QUICKSAND_JUMP_LAND | c::ACT_HOLD_QUICKSAND_JUMP_LAND => {
+            mario.quicksand_depth = (mario.quicksand_depth + 4.0).min(30.0);
+            if (mario.input & stationary::input_flags::A_PRESSED) != 0 {
+                mario.quicksand_depth = 0.0;
+                mario.set_jumping_action(actions::ACT_DOUBLE_JUMP, 0);
+                return Some(true);
+            }
+            let res = mario.stationary_ground_step(grid);
+            if res == step::GroundStep::LeftGround {
+                mario.quicksand_depth = 0.0;
+                mario.set_action(actions::ACT_FREEFALL);
+                return Some(true);
+            }
+            mario.set_animation(anim::GENERAL_LAND);
+            mario.action_timer = mario.action_timer.saturating_add(1);
+            if mario.is_anim_at_end() || mario.action_timer >= 8 {
+                mario.set_action(c::ACT_IN_QUICKSAND);
             }
             Some(false)
         }
         c::ACT_CRAWLING => {
-            if (mario.input & stationary::input_flags::Z_DOWN) == 0 {
+            // `act_crawling` (`mario_actions_moving.c:1244-1292`): velocidad `intendedMag * 0.1`
+            // (`<= 3.2 u/frame` vía `update_walking_speed`), salto con `A` y golpe con `B`.
+            if moving::should_begin_sliding(
+                mario.input,
+                mario.forward_vel,
+                mario.floor_info.angle,
+                mario.face_angle.0 .0,
+                mario.terrain_is_slide,
+            ) {
+                mario.set_action(stationary::ids::BEGIN_SLIDING);
+                return Some(true);
+            }
+            if (mario.input & stationary::input_flags::FIRST_PERSON) != 0 {
                 mario.set_action(c::ACT_STOP_CRAWLING);
                 return Some(true);
             }
-            if (mario.input & stationary::input_flags::NONZERO_ANALOG) == 0 {
-                mario.forward_vel = 0.0;
-                mario.set_action(actions::ACT_CROUCHING);
+            if (mario.input & stationary::input_flags::A_PRESSED) != 0 {
+                mario.set_jumping_action(actions::ACT_JUMP, 0);
                 return Some(true);
             }
-            mario.set_animation(anim::CRAWLING);
-            let diff = i32::from(mario.intended_yaw.0.wrapping_sub(mario.face_angle.0 .0));
-            mario.face_angle.0 = Angle(
-                mario
-                    .face_angle
-                    .0
-                     .0
-                    .wrapping_add(diff.clamp(-0x400, 0x400) as i16),
-            );
-            let speed = (mario.intended_mag * 0.25).clamp(2.0, 8.0);
+            if mario.check_ground_dive_or_punch() {
+                return Some(true);
+            }
+            if (mario.input & stationary::input_flags::UNKNOWN_5) != 0
+                || (mario.input & stationary::input_flags::Z_DOWN) == 0
+            {
+                mario.set_action(c::ACT_STOP_CRAWLING);
+                return Some(true);
+            }
+            let crawl_mag = mario.intended_mag * 0.1;
             let mut mv = mario.to_move_state();
-            moving::set_forward_vel(&mut mv, speed);
+            moving::update_walking_speed(
+                &mut mv,
+                &mario.floor_info,
+                crawl_mag,
+                mario.intended_yaw.0,
+            );
             mario.apply_move_state(mv);
+
             let mut st = mario.to_step_state();
             let res = step::perform_ground_step(&mut st, grid);
             mario.apply_step_state(st);
-            if res == step::GroundStep::LeftGround {
-                mario.set_action(actions::ACT_FREEFALL);
-                return Some(true);
+            match res {
+                step::GroundStep::LeftGround => {
+                    mario.set_action(actions::ACT_FREEFALL);
+                }
+                step::GroundStep::HitWallStopQsteps | step::GroundStep::HitWallContinueQsteps => {
+                    if mario.forward_vel > 10.0 {
+                        let mut mv = mario.to_move_state();
+                        moving::set_forward_vel(&mut mv, 10.0);
+                        mario.apply_move_state(mv);
+                    }
+                }
+                step::GroundStep::None => {}
             }
+            let accel = ((crawl_mag * 2.0 * 65_536.0) as i32).max(0x1000);
+            let _ = mario.set_visual_anim_with_accel(anim::CRAWLING, accel);
+            let _ = mario.set_animation(anim::CRAWLING);
             Some(false)
         }
         c::ACT_HOLD_HEAVY_WALKING => {
@@ -648,28 +794,58 @@ pub fn try_step_extended_airborne(
     use catalog as c;
     match mario.action {
         c::ACT_FLYING => {
-            // Aerodinámica fiel a `act_flying` (`mario_actions_airborne.c:1810-1895`):
-            // cabeceo controlado por `stick_y`, alabeo y giro por `stick_x`, intercambio energía
-            // potencial <-> cinética (`forward_vel -= 2.0 * sins(pitch)`), y salida con `Z`.
-            if !mario.wing_cap || (mario.input & stationary::input_flags::Z_DOWN) != 0 {
+            // `update_flying_yaw`, `update_flying_pitch`, `update_flying` (`mario_actions_airborne.c:1810-1895`).
+            if !mario.wing_cap || (mario.input & stationary::input_flags::Z_PRESSED) != 0 {
                 mario.face_angle.1 = Angle::ZERO;
                 mario.face_angle.2 = Angle::ZERO;
+                mario.angle_vel_pitch = 0;
+                mario.angle_vel_yaw = 0;
                 mario.set_action(actions::ACT_FREEFALL);
                 return Some(true);
             }
             mario.set_animation(anim::WING_CAP_FLY);
-            let pitch_delta = (-mario.stick_y * 12.0) as i16;
-            let next_pitch = (i32::from(mario.face_angle.1 .0) + i32::from(pitch_delta))
-                .clamp(-0x3400, 0x3000) as i16;
+            let target_pitch_vel = (-(mario.stick_y / 4.0) * 64.0) as i32;
+            mario.angle_vel_pitch = if target_pitch_vel > 0 {
+                if mario.angle_vel_pitch < 0 {
+                    mario.angle_vel_pitch + 0x40
+                } else {
+                    (i32::from(mario.angle_vel_pitch) + 0x10).min(target_pitch_vel) as i16
+                }
+            } else if target_pitch_vel < 0 {
+                if mario.angle_vel_pitch > 0 {
+                    mario.angle_vel_pitch - 0x40
+                } else {
+                    (i32::from(mario.angle_vel_pitch) - 0x10).max(target_pitch_vel) as i16
+                }
+            } else {
+                moving::approach_s32(i32::from(mario.angle_vel_pitch), 0, 0x40, 0x40) as i16
+            };
+            let mut next_pitch = (i32::from(mario.face_angle.1 .0)
+                + i32::from(mario.angle_vel_pitch))
+            .clamp(-0x2AAA, 0x2AAA) as i16;
+            next_pitch = moving::approach_s32(i32::from(next_pitch), 0, 4, 4) as i16;
             mario.face_angle.1 = Angle(next_pitch);
 
-            let yaw_delta = (-mario.stick_x * 9.0) as i16;
-            mario.face_angle.0 = Angle(mario.face_angle.0 .0.wrapping_add(yaw_delta));
-            mario.face_angle.2 = Angle((-mario.stick_x * 95.0) as i16);
+            let target_yaw_vel = (-(mario.stick_x / 4.0) * 64.0) as i32;
+            mario.angle_vel_yaw = if target_yaw_vel != 0 {
+                moving::approach_s32(i32::from(mario.angle_vel_yaw), target_yaw_vel, 0x20, 0x20)
+                    as i16
+            } else {
+                moving::approach_s32(i32::from(mario.angle_vel_yaw), 0, 0x40, 0x40) as i16
+            };
+            mario.face_angle.0 = Angle(mario.face_angle.0 .0.wrapping_add(mario.angle_vel_yaw));
+            mario.face_angle.2 = Angle(-mario.angle_vel_yaw.saturating_mul(8));
 
             let sp = sins(next_pitch);
             let cp = coss(next_pitch);
-            mario.forward_vel = (mario.forward_vel - 1.6 * sp - 0.08).clamp(10.0, 74.0);
+            mario.forward_vel -= 2.0 * (next_pitch as f32 / 10_922.667) + 0.1;
+            mario.forward_vel -=
+                0.5 * (1.0 - (mario.angle_vel_yaw as f32 / 1_024.0).abs().min(0.4));
+            mario.forward_vel = mario.forward_vel.clamp(0.0, 80.0);
+            if mario.forward_vel < 16.0 {
+                next_pitch = (i32::from(next_pitch) - 0x100).max(-0x2AAA) as i16;
+                mario.face_angle.1 = Angle(next_pitch);
+            }
             mario.vel.x = mario.forward_vel * cp * sins(mario.face_angle.0 .0);
             mario.vel.y = mario.forward_vel * sp;
             mario.vel.z = mario.forward_vel * cp * coss(mario.face_angle.0 .0);
@@ -688,9 +864,18 @@ pub fn try_step_extended_airborne(
             if res == step::AirStep::HitWall {
                 mario.face_angle.1 = Angle::ZERO;
                 mario.face_angle.2 = Angle::ZERO;
-                mario.forward_vel = -12.0;
+                let mut mv = mario.to_move_state();
+                moving::set_forward_vel(&mut mv, -16.0);
+                mario.apply_move_state(mv);
+                mario.particle_flags |= particulas::flags::VERTICAL_STAR;
                 mario.set_action(super::knockback::ids::BACKWARD_AIR_KB);
                 return Some(true);
+            }
+            if res == step::AirStep::HitLavaWall {
+                mario.face_angle.1 = Angle::ZERO;
+                mario.face_angle.2 = Angle::ZERO;
+                mario.lava_boost_on_wall(grid);
+                return Some(false);
             }
             Some(false)
         }
@@ -723,15 +908,36 @@ pub fn try_step_extended_airborne(
             step_simple_air_to_land(mario, grid, sliding::ids::DIVE_SLIDE)
         }
         c::ACT_TWIRLING => {
-            mario.set_animation(anim::TWIRL);
-            let spin = if (mario.input & stationary::input_flags::Z_DOWN) != 0 {
-                0x2400_i16
+            // `act_twirling` + `apply_twirl_gravity` (`mario_actions_airborne.c:1563-1607`, `mario_step.c:553-577`).
+            let target_spin = if (mario.input & stationary::input_flags::Z_DOWN) != 0 {
+                0x2800_i32
             } else {
-                0x1600_i16
+                0x1800_i32
             };
-            mario.face_angle.0 = Angle(mario.face_angle.0 .0.wrapping_add(spin));
-            mario.vel.y = mario.vel.y.max(-14.0);
-            step_simple_air_to_land(mario, grid, c::ACT_TWIRL_LAND)
+            if mario.angle_vel_yaw == 0 {
+                mario.angle_vel_yaw = 0x1800;
+            }
+            mario.angle_vel_yaw =
+                moving::approach_s32(i32::from(mario.angle_vel_yaw), target_spin, 0x200, 0x200)
+                    as i16;
+            mario.face_angle.0 = Angle(mario.face_angle.0 .0.wrapping_add(mario.angle_vel_yaw));
+            mario.set_animation(anim::TWIRL);
+            mario.apply_air_without_turn();
+            let mut st = mario.to_step_state();
+            let res = air::perform_air_step(&mut st, grid, 0);
+            mario.apply_step_state(st);
+            let heaviness = if mario.angle_vel_yaw > 0x1000 {
+                (f32::from(mario.angle_vel_yaw) / 4_096.0).max(1.0)
+            } else {
+                1.0
+            };
+            let terminal = -75.0 / heaviness;
+            mario.vel.y = (mario.vel.y - 4.0 / heaviness).max(terminal);
+            if res == step::AirStep::Landed {
+                mario.vel.y = 0.0;
+                mario.set_action(c::ACT_TWIRL_LAND);
+            }
+            Some(false)
         }
         c::ACT_VERTICAL_WIND => {
             mario.set_animation(anim::TWIRL);
@@ -1072,7 +1278,13 @@ pub fn try_step_extended_submerged(
             match mario.action_state {
                 0 => {
                     mario.set_animation(anim::WATER_GRAB_OBJ_PART1);
-                    if mario.is_anim_at_end() || mario.action_timer >= 8 {
+                    let fin =
+                        if super::animation::anim_metadata(anim::WATER_GRAB_OBJ_PART1).is_some() {
+                            mario.is_anim_at_end()
+                        } else {
+                            mario.action_timer >= 14
+                        };
+                    if fin {
                         mario.action_timer = 0;
                         mario.action_state = if mario.held.is_some() || mario.riding_shell {
                             2
@@ -1083,14 +1295,26 @@ pub fn try_step_extended_submerged(
                 }
                 1 => {
                     mario.set_animation(anim::WATER_GRAB_OBJ_PART2);
-                    if mario.is_anim_at_end() || mario.action_timer >= 10 {
+                    let fin =
+                        if super::animation::anim_metadata(anim::WATER_GRAB_OBJ_PART2).is_some() {
+                            mario.is_anim_at_end()
+                        } else {
+                            mario.action_timer >= 14
+                        };
+                    if fin {
                         mario.set_action(water::ids::WATER_ACTION_END);
                         return Some(true);
                     }
                 }
                 _ => {
                     mario.set_animation(anim::WATER_PICK_UP_OBJ);
-                    if mario.is_anim_at_end() || mario.action_timer >= 10 {
+                    let fin = if super::animation::anim_metadata(anim::WATER_PICK_UP_OBJ).is_some()
+                    {
+                        mario.is_anim_at_end()
+                    } else {
+                        mario.action_timer >= 14
+                    };
+                    if fin {
                         if mario.riding_shell {
                             mario.set_action(c::ACT_WATER_SHELL_SWIMMING);
                         } else {
@@ -1408,17 +1632,38 @@ pub fn step_automatic_group(mario: &mut MarioState, grid: &SpatialCollisionGrid)
         }
         c::ACT_START_HANGING | c::ACT_HANGING | c::ACT_HANG_MOVING => {
             if (mario.input & stationary::input_flags::A_DOWN) == 0
-                && (mario.input & stationary::input_flags::Z_DOWN) != 0
+                || (mario.input & stationary::input_flags::Z_PRESSED) != 0
             {
                 mario.set_action(actions::ACT_FREEFALL);
                 return true;
             }
             if mario.intended_mag > 2.0 {
+                mario.action = c::ACT_HANG_MOVING;
                 mario.set_animation(anim::MOVE_ON_WIRE_NET_RIGHT);
-                mario.face_angle.0 = mario.intended_yaw;
-                mario.pos.x += sins(mario.intended_yaw.0) * 10.0;
-                mario.pos.z += coss(mario.intended_yaw.0) * 10.0;
+                let dyaw = mario.intended_yaw.0.wrapping_sub(mario.face_angle.0 .0);
+                let step_yaw = i32::from(dyaw).clamp(-0x800, 0x800) as i16;
+                mario.face_angle.0 = Angle(mario.face_angle.0 .0.wrapping_add(step_yaw));
+                let speed = (mario.intended_mag * 0.25).min(4.0);
+                let nx = mario.pos.x + sins(mario.face_angle.0 .0) * speed;
+                let nz = mario.pos.z + coss(mario.face_angle.0 .0) * speed;
+                let next_ceil = grid.find_ceil(Vec3f::new(nx, mario.floor_height + 80.0, nz));
+                if let Some(ch) = next_ceil {
+                    let es_rejilla = grid
+                        .surface(ch.surface)
+                        .is_some_and(|s| s.surface_type == crate::collision::SurfaceType::HANGABLE);
+                    if !es_rejilla {
+                        mario.set_action(actions::ACT_FREEFALL);
+                        return true;
+                    }
+                    mario.pos.x = nx;
+                    mario.pos.z = nz;
+                    mario.pos.y = ch.height - 160.0;
+                } else {
+                    mario.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
             } else {
+                mario.action = c::ACT_HANGING;
                 mario.set_animation(anim::HANG_ON_CEILING);
             }
             false
@@ -1577,28 +1822,52 @@ pub fn step_object_group(mario: &mut MarioState, grid: &SpatialCollisionGrid) ->
     use catalog as c;
     match mario.action {
         c::ACT_PUNCHING => {
-            // Combo clásico de 3 golpes de SM64: `FIRST_PUNCH` (0) -> `SECOND_PUNCH` (1) -> `GROUND_KICK` (2).
-            if (mario.input & stationary::input_flags::B_PRESSED) != 0 && mario.action_state < 2 {
-                mario.action_state += 1;
-                mario.action_timer = 0;
+            // `act_punching` + `mario_update_punch_sequence` (`mario_actions_object.c:149-174`).
+            const PUNCH_VELS: [f32; 8] = [0.0, 1.0, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0];
+            if (mario.input & stationary::input_flags::STOMPED) != 0 {
+                mario.held = None;
+                mario.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                return true;
             }
-            let a = match mario.action_state {
-                0 => anim::FIRST_PUNCH,
-                1 => anim::SECOND_PUNCH,
-                _ => anim::GROUND_KICK,
-            };
-            mario.set_animation(a);
-            mario.action_timer = mario.action_timer.saturating_add(1);
-            let fwd = if mario.action_timer < 5 { 6.0 } else { 0.0 };
+            let exits = stationary::input_flags::NONZERO_ANALOG
+                | stationary::input_flags::A_PRESSED
+                | stationary::input_flags::OFF_FLOOR
+                | stationary::input_flags::ABOVE_SLIDE;
+            if (mario.input & exits) != 0 {
+                let ctx = stationary::StationaryContext {
+                    input: mario.input,
+                    floor_normal_y: mario.floor_info.normal_y,
+                    intended_yaw: mario.intended_yaw.0,
+                };
+                return mario.apply_common_exits(stationary::check_common_action_exits(&ctx));
+            }
+            if mario.action_state == 0 && (mario.input & stationary::input_flags::A_DOWN) != 0 {
+                mario.set_action(super::jumps::ids::JUMP_KICK);
+                return true;
+            }
+            mario.action_state = 1;
+            if mario.action_arg == 0 {
+                mario.action_timer = 7;
+            }
+            let fwd = PUNCH_VELS[(mario.action_timer as usize).min(7)];
+            if mario.action_timer > 0 {
+                mario.action_timer -= 1;
+            }
             let mut mv = mario.to_move_state();
             moving::set_forward_vel(&mut mv, fwd);
             mario.apply_move_state(mv);
-            let mut st = mario.to_step_state();
-            let _ = step::perform_ground_step(&mut st, grid);
-            mario.apply_step_state(st);
-            if mario.is_anim_at_end() || mario.action_timer >= 18 {
-                mario.set_action(actions::ACT_IDLE);
+            let prev_act = mario.action;
+            if mario.update_punch_sequence(grid) {
                 return true;
+            }
+            if mario.action != prev_act {
+                return false;
+            }
+            let mut st = mario.to_step_state();
+            let res = step::perform_ground_step(&mut st, grid);
+            mario.apply_step_state(st);
+            if res == step::GroundStep::LeftGround {
+                mario.set_action(actions::ACT_FREEFALL);
             }
             false
         }

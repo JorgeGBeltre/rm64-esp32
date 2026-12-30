@@ -337,17 +337,164 @@ impl GameObject {
 
     /// La geometría que hace sólido a este objeto, si la tiene.
     ///
-    /// Sale de `LOAD_COLLISION_DATA` en su script. 108 comportamientos la declaran; los objetos
-    /// que la resuelven en código nativo —19 comportamientos con tablas indexadas por su
-    /// parámetro— siguen devolviendo `None`.
+    /// Resuelve tanto las mallas declaradas estáticamente con `LOAD_COLLISION_DATA` en el script
+    /// como las **19 tablas indexadas por parámetro en C** (`o->collisionData` /
+    /// `obj_set_collision_data` en `src/game/behaviors/*.inc.c`), cubriendo las 86 plataformas
+    /// dinámicas de `TTC`, `RR`, `BitS`, `Bowser 3`, `WF`, `BitFS`, `BitDW`, `WDW`, `BBH`, `LLL`,
+    /// `SSL`, `HMC` y `CastleInside`.
     #[must_use]
     pub fn malla_de_colision(
         &self,
     ) -> Option<&'static rm64_assets::behaviors::ObjectCollisionMesh> {
-        let i = self.comportamiento()?.collision?;
-        rm64_assets::behaviors::OBJECT_COLLISION
-            .get(i)
-            .map(|(_, m)| m)
+        let (nombre, b) = rm64_assets::behaviors::BEHAVIORS.get(self.bhv as usize)?;
+        if let Some(i) = b.collision {
+            return rm64_assets::behaviors::OBJECT_COLLISION
+                .get(i)
+                .map(|(_, m)| m);
+        }
+        let p = self.behavior_param;
+        let sym = match *nombre {
+            "bhvPlatformOnTrack" => match (p >> 4) & 0x07 {
+                0 => "rr_seg7_collision_07029038",
+                1 => "ccm_seg7_collision_070163F8",
+                2 => "checkerboard_platform_seg8_collision_0800D710",
+                3 => "bitfs_seg7_collision_070157E0",
+                _ => return None,
+            },
+            "bhvSeesawPlatform" => match p & 0x07 {
+                0 => "bitdw_seg7_collision_0700F70C",
+                1 => "bits_seg7_collision_0701ADD8",
+                2 => "bits_seg7_collision_0701AE5C",
+                3 => "bob_seg7_collision_bridge",
+                4 => "bitfs_seg7_collision_07015928",
+                5 => "rr_seg7_collision_07029750",
+                6 => "rr_seg7_collision_07029858",
+                _ => "vcutm_seg7_collision_0700AC44",
+            },
+            "bhvRotatingPlatform" => match p & 0x01 {
+                0 => "wf_seg7_collision_rotating_platform",
+                _ => "wdw_seg7_collision_070186B4",
+            },
+            "bhvFallingBowserPlatform" => match p {
+                1 => "bowser_3_seg7_collision_07004B94",
+                2 => "bowser_3_seg7_collision_07004C18",
+                3 => "bowser_3_seg7_collision_07004C9C",
+                4 => "bowser_3_seg7_collision_07004D20",
+                5 => "bowser_3_seg7_collision_07004DA4",
+                6 => "bowser_3_seg7_collision_07004E28",
+                7 => "bowser_3_seg7_collision_07004EAC",
+                8 => "bowser_3_seg7_collision_07004F30",
+                9 => "bowser_3_seg7_collision_07004FB4",
+                10 => "bowser_3_seg7_collision_07005038",
+                _ => return None,
+            },
+            "bhvTTCCog" => match (p >> 1) & 0x01 {
+                0 => "ttc_seg7_collision_07015584",
+                _ => "ttc_seg7_collision_07015650",
+            },
+            "bhvTTCTreadmill" => match p & 0x01 {
+                0 => "ttc_seg7_collision_070152B4",
+                _ => "ttc_seg7_collision_070153E0",
+            },
+            "bhvTTCPitBlock" => match p & 0x01 {
+                0 => "ttc_seg7_collision_07015754",
+                _ => "ttc_seg7_collision_070157D8",
+            },
+            "bhvTTCRotatingSolid" => match p & 0x01 {
+                0 => "ttc_seg7_collision_07014F70",
+                _ => "ttc_seg7_collision_07015008",
+            },
+            "bhvOctagonalPlatformRotating" => match p & 0x01 {
+                0 => "bits_seg7_collision_0701AA84",
+                _ => "rr_seg7_collision_07029508",
+            },
+            "bhvSlidingPlatform2" => match p & 0x07 {
+                0 => "bits_seg7_collision_0701A9A0",
+                1 => "bits_seg7_collision_0701AA0C",
+                2 => "bitfs_seg7_collision_07015714",
+                3 => "bitfs_seg7_collision_07015768",
+                4 => "rr_seg7_collision_070295F8",
+                5 => "rr_seg7_collision_0702967C",
+                7 => "bitdw_seg7_collision_0700F688",
+                _ => return None,
+            },
+            "bhvAnotherTiltingPlatform" => "bitdw_seg7_collision_0700F688",
+            "bhvActivatedBackAndForthPlatform" => match p & 0x03 {
+                0 => "bits_seg7_collision_0701AD54",
+                1 => "bitfs_seg7_collision_070157E0",
+                _ => "bitfs_seg7_collision_07015124",
+            },
+            "bhvFerrisWheelAxle" => match p & 0x01 {
+                0 => "bits_seg7_collision_0701ACAC",
+                _ => "bitdw_seg7_collision_0700F7F0",
+            },
+            "bhvFerrisWheelPlatform" => match p & 0x01 {
+                0 => "bits_seg7_collision_0701AC28",
+                _ => "bitdw_seg7_collision_0700F898",
+            },
+            "bhvAnimatesOnFloorSwitchPress" => match p {
+                0 => "bits_seg7_collision_0701B734",
+                1 => "bitdw_seg7_collision_0700FD9C",
+                _ => "rr_seg7_collision_0702A6B4",
+            },
+            "bhvTumblingBridgePlatform" => match p & 0x03 {
+                0 => "wf_seg7_collision_tumbling_bridge",
+                1 => "bbh_seg7_collision_07026B1C",
+                2 => "lll_seg7_collision_0701D21C",
+                _ => "bitfs_seg7_collision_07015288",
+            },
+            "bhvOpenableCageDoor" => match p & 0x01 {
+                0 => "bob_seg7_collision_gate",
+                _ => "hmc_seg7_collision_0702B65C",
+            },
+            "bhvDDDWarp" => "inside_castle_seg7_collision_ddd_warp",
+            "bhvDorrie" => "dorrie_seg6_collision_0600F644",
+            "bhvEyerokHand" => "ssl_seg7_collision_07028274",
+            "bhvHiddenObject" => {
+                if p == 0 {
+                    "breakable_box_seg8_collision_08012D70"
+                } else {
+                    "wdw_seg7_collision_07018528"
+                }
+            }
+            _ => return None,
+        };
+        rm64_assets::behaviors::collision_mesh(sym)
+    }
+
+    /// Radio `oCollisionDistance` dentro del cual la plataforma u objeto carga su colisión
+    /// (`spawn_object.c:272` + `SET_FLOAT(oCollisionDistance)` + sobreescrituras C en `init`).
+    #[must_use]
+    pub fn distancia_colision(&self) -> f32 {
+        let Some((nombre, b)) = rm64_assets::behaviors::BEHAVIORS.get(self.bhv as usize) else {
+            return RADIO_COLISION;
+        };
+        match *nombre {
+            "bhvSeesawPlatform" if (self.behavior_param & 0x07) == 2 => 2_000.0,
+            "bhvRotatingPlatform" if (self.behavior_param & 0x01) == 0 => 2_000.0,
+            "bhvFerrisWheelAxle"
+            | "bhvFerrisWheelPlatform"
+            | "bhvSlidingPlatform2"
+            | "bhvOctagonalPlatformRotating"
+            | "bhvActivatedBackAndForthPlatform" => b.collision_distance.max(1_600.0),
+            _ => b.collision_distance,
+        }
+    }
+
+    /// Escala `[sx, sy, sz]` aplicada a `transform_object_vertices` (`surface_load.c:677`).
+    #[must_use]
+    pub fn escala_colision(&self) -> [f32; 3] {
+        let Some((nombre, b)) = rm64_assets::behaviors::BEHAVIORS.get(self.bhv as usize) else {
+            return [1.0, 1.0, 1.0];
+        };
+        match *nombre {
+            "bhvRotatingPlatform" if (self.behavior_param & 0x01) == 1 => [1.5, 1.5, 1.5],
+            "bhvPlatformOnTrack" if ((self.behavior_param >> 4) & 0x07) == 2 => [1.0, 2.0, 1.0],
+            _ => {
+                let s = if b.scale > 0.0 { b.scale } else { 1.0 };
+                [s, s, s]
+            }
+        }
     }
 
     /// Si este objeto se dibuja siempre de cara a la cámara.
@@ -679,18 +826,22 @@ impl ObjectPool {
                 };
             }
             BehaviorType::Goomba => {
-                let size = match param & 0x03 {
-                    1 => enemies::GoombaSize::Huge,
-                    2 => enemies::GoombaSize::Tiny,
-                    _ => enemies::GoombaSize::Regular,
-                };
-                obj.state = ObjectState::Goomba {
-                    size,
-                    act: enemies::GoombaAct::Walk,
-                    target_yaw: yaw,
-                    relative_speed: 4.0 / 3.0,
-                    walk_timer: 0,
-                };
+                if nombre_bhv == Some("bhvGoombaTripletSpawner") {
+                    obj.state = ObjectState::None;
+                } else {
+                    let size = match param & 0x03 {
+                        1 => enemies::GoombaSize::Huge,
+                        2 => enemies::GoombaSize::Tiny,
+                        _ => enemies::GoombaSize::Regular,
+                    };
+                    obj.state = ObjectState::Goomba {
+                        size,
+                        act: enemies::GoombaAct::Walk,
+                        target_yaw: yaw,
+                        relative_speed: 4.0 / 3.0,
+                        walk_timer: 0,
+                    };
+                }
             }
             _ => {}
         }
@@ -812,16 +963,23 @@ impl ObjectPool {
                 continue;
             };
 
+            let radio = obj.distancia_colision();
             let d = obj.pos - mario_pos;
-            if d.x * d.x + d.y * d.y + d.z * d.z >= RADIO_COLISION * RADIO_COLISION {
+            if d.x * d.x + d.y * d.y + d.z * d.z >= radio * radio {
                 continue;
             }
 
             // **El de cara y no el de movimiento.** `obj_build_transform_from_pos_and_angle` usa
-            // `O_FACE_ANGLE_INDEX`, y son campos distintos: uno es hacia dónde va el objeto y
-            // otro hacia dónde apunta. Coinciden en casi todo lo que hay hoy, y en una
-            // plataforma que se traslada mientras gira no coinciden en nada.
-            let m = crate::collision::DynamicSurfaces::transformacion(obj.pos, obj.face_angle);
+            // `O_FACE_ANGLE_INDEX`, seguido de `obj_apply_scale_to_matrix` (`surface_load.c:677`).
+            let mut m = crate::collision::DynamicSurfaces::transformacion(obj.pos, obj.face_angle);
+            let [sx, sy, sz] = obj.escala_colision();
+            if (sx - 1.0).abs() > 1e-5 || (sy - 1.0).abs() > 1e-5 || (sz - 1.0).abs() > 1e-5 {
+                for j in 0..3 {
+                    m.0[0][j] *= sx;
+                    m.0[1][j] *= sy;
+                    m.0[2][j] *= sz;
+                }
+            }
 
             tris += dinamica.cargar_malla(malla, &m, idx as u16);
         }
@@ -1134,6 +1292,9 @@ impl GameObject {
         }
 
         let mut st = self.to_step_state();
+        if st.gravity == 0.0 {
+            st.gravity = size.gravity();
+        }
         st.vel.x = self.forward_vel * rm64_math::sins(self.move_yaw);
         st.vel.z = self.forward_vel * rm64_math::coss(self.move_yaw);
         step::simple_step(&mut st);
