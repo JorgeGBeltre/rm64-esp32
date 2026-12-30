@@ -188,8 +188,23 @@ impl TileBinning {
         min_y: f32,
         max_y: f32,
     ) -> bool {
-        // Culling básico fuera de pantalla
-        if max_x < 0.0 || min_x >= WIDTH as f32 || max_y < 0.0 || min_y >= HEIGHT as f32 {
+        // Culling exacto frente a los centros de píxel `(0.5 .. W - 0.5) × (0.5 .. H - 0.5)` con
+        // margen `1e-4` frente a redondeo ULP: descarta márgenes y astillas subpíxel que no tocan
+        // ningún centro `(ix + 0.5, iy + 0.5)` de la pantalla.
+        const LO_BIAS: f32 = 0.4999; // 0.5 - 1e-4
+        const HI_BIAS: f32 = 0.5001; // 0.5 + 1e-4
+        if max_x < LO_BIAS
+            || min_x > (WIDTH as f32 - LO_BIAS)
+            || max_y < LO_BIAS
+            || min_y > (HEIGHT as f32 - LO_BIAS)
+        {
+            return false;
+        }
+        let px_min_x = crate::fmax(min_x + LO_BIAS, 0.0) as usize;
+        let px_max_x = ((max_x + HI_BIAS) as usize).min(WIDTH);
+        let px_min_y = crate::fmax(min_y + LO_BIAS, 0.0) as usize;
+        let px_max_y = ((max_y + HI_BIAS) as usize).min(HEIGHT);
+        if px_min_x >= px_max_x || px_min_y >= px_max_y {
             return false;
         }
 
@@ -197,29 +212,36 @@ impl TileBinning {
             WIDTH == TILE_WIDTH * 3 && HEIGHT == TILE_HEIGHT * 4,
             "los umbrales directos de columna (0..2) y fila (0..3) asumen rejilla 3x4"
         );
-        let col_tile = |x: f32| -> usize {
-            if x < TILE_WIDTH as f32 {
+        let col_tile_idx = |px: usize| -> usize {
+            if px < TILE_WIDTH {
                 0
-            } else if x < (TILE_WIDTH * 2) as f32 {
+            } else if px < TILE_WIDTH * 2 {
                 1
             } else {
                 2
             }
         };
-        let fila_tile = |y: f32| -> usize {
-            if y < (TILE_HEIGHT * 2) as f32 {
-                usize::from(y >= TILE_HEIGHT as f32)
-            } else if y < (TILE_HEIGHT * 3) as f32 {
-                2
-            } else {
-                3
-            }
-        };
+        let fila_tile_idx = |py: usize| -> usize { py / TILE_HEIGHT };
 
-        let tile_min_x = col_tile(min_x);
-        let tile_max_x = col_tile(max_x);
-        let tile_min_y = fila_tile(min_y);
-        let tile_max_y = fila_tile(max_y);
+        let tile_min_x = col_tile_idx(px_min_x);
+        let tile_max_x = col_tile_idx(px_max_x - 1);
+        let tile_min_y = fila_tile_idx(px_min_y);
+        let tile_max_y = fila_tile_idx(px_max_y - 1);
+
+        // Vía rápida O(1) para triángulos contenidos en un único tile (`> 75 %` de la escena:
+        // extremidades de Mario, actores, árboles, monedas y terreno lejano), evitando el cálculo
+        // de aristas, conversiones entero->float y el doble bucle anidado.
+        if tile_min_x == tile_max_x && tile_min_y == tile_max_y {
+            let tile_idx = tile_min_y * 3 + tile_min_x;
+            let count = self.counts[tile_idx];
+            if count < BIN_CAPACITY {
+                self.bins[tile_idx][count] = tri_idx;
+                self.counts[tile_idx] = count + 1;
+            } else {
+                self.desbordados = self.desbordados.saturating_add(1);
+            }
+            return true;
+        }
 
         // Descarte exacto por semiplano de arista frente a la esquina óptima del tile cuando la
         // caja 2D abarca al menos `2×2` tiles: elimina tiles esquina fuera de triángulos diagonales
@@ -375,5 +397,59 @@ mod tests {
         let cero = pack_tri_uv([[0, 0]; 3], 0);
         assert_ne!(cero, SIN_UV);
         assert_eq!(unpack_tri_uv(&cero).1, Some(0));
+    }
+
+    #[test]
+    fn test_binning_descarta_costuras_y_astillas_sin_centros_de_pixel() {
+        let mut binning = TileBinning::default();
+
+        // 1. Triángulo que rebasa la frontera `x = 80.0` hasta `80.2`, sin alcanzar el primer
+        //    centro de píxel del Tile 1 (`x = 80.5`): solo debe entrar en el Tile 0.
+        let costura = ScreenTriangle::nuevo(
+            [70.0, 10.0, 100.0],
+            [80.2, 10.0, 100.0],
+            [75.0, 30.0, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+        assert!(binning.add_triangle(0, &costura));
+        assert_eq!(binning.get_tile_triangles(0), &[0]);
+        assert_eq!(binning.get_tile_triangles(1), &[]);
+
+        // 2. Triángulo que sí alcanza `x = 80.55` (>= `80.5`): entra en Tile 0 y Tile 1.
+        let cruza = ScreenTriangle::nuevo(
+            [70.0, 10.0, 100.0],
+            [80.55, 10.0, 100.0],
+            [75.0, 30.0, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+        assert!(binning.add_triangle(1, &cruza));
+        assert_eq!(binning.get_tile_triangles(0), &[0, 1]);
+        assert_eq!(binning.get_tile_triangles(1), &[1]);
+
+        // 3. Astilla en el margen `[0.1..0.4]` antes del primer centro `(0.5, 0.5)`: 0 bins.
+        let margen = ScreenTriangle::nuevo(
+            [0.1, 0.1, 100.0],
+            [0.4, 0.1, 100.0],
+            [0.2, 0.4, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+        assert!(!binning.add_triangle(2, &margen));
+
+        // 4. Astilla inter-tile en `(79.6..80.4)` entre los centros `79.5` y `80.5`: 0 bins.
+        let grieta = ScreenTriangle::nuevo(
+            [79.6, 10.0, 100.0],
+            [80.4, 10.0, 100.0],
+            [80.0, 20.0, 100.0],
+            0xFFFF,
+            255,
+            rm64_assets::Layer::Opaque as u8,
+        );
+        assert!(!binning.add_triangle(3, &grieta));
     }
 }

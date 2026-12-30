@@ -1441,12 +1441,21 @@ impl SoftwareRenderer {
             let max_x = crate::fmax(crate::fmax(p0.sx, p1.sx), p2.sx);
             let min_y = crate::fmin(crate::fmin(p0.sy, p1.sy), p2.sy);
             let max_y = crate::fmax(crate::fmax(p0.sy, p1.sy), p2.sy);
-            if max_x < 0.0
-                || min_x >= crate::geometry::WIDTH as f32
-                || max_y < 0.0
-                || min_y >= crate::geometry::HEIGHT as f32
+            const LO_BIAS: f32 = 0.4999;
+            const HI_BIAS: f32 = 0.5001;
+            if max_x < LO_BIAS
+                || min_x > (crate::geometry::WIDTH as f32 - LO_BIAS)
+                || max_y < LO_BIAS
+                || min_y > (crate::geometry::HEIGHT as f32 - LO_BIAS)
             {
                 self.stats.culled_frustum += 1;
+                continue;
+            }
+            let px_min_x = crate::fmax(min_x + LO_BIAS, 0.0) as usize;
+            let px_max_x = ((max_x + HI_BIAS) as usize).min(crate::geometry::WIDTH);
+            let px_min_y = crate::fmax(min_y + LO_BIAS, 0.0) as usize;
+            let px_max_y = ((max_y + HI_BIAS) as usize).min(crate::geometry::HEIGHT);
+            if px_min_x >= px_max_x || px_min_y >= px_max_y {
                 continue;
             }
 
@@ -1569,14 +1578,14 @@ impl SoftwareRenderer {
         let (mut color, mut alpha) = if cromo_metal {
             (ilumina_cromo_con_dir(cromo_dir, v.color), 255)
         } else if v.light != Vertex::SIN_LUZ {
-            if let Some((def, dir_q8)) = Self::resuelve_luz_vertice_q8(
+            if let Some(slot) = Self::resuelve_luz_vertice_q8(
                 lights_slice,
                 v.light,
                 modelo,
                 es_identidad,
                 cache_luz,
             ) {
-                (ilumina_entero(&def, dir_q8, v.color), 255)
+                (ilumina_entero(&slot.1, slot.2, v.color), 255)
             } else {
                 (GRIS_SIN_LUCES, 255)
             }
@@ -1616,26 +1625,25 @@ impl SoftwareRenderer {
     }
 
     #[inline(always)]
-    fn resuelve_luz_vertice_q8(
+    fn resuelve_luz_vertice_q8<'a>(
         lights_slice: &[rm64_assets::LightDef],
         light_id: u16,
         modelo: &Mat4,
         es_identidad: bool,
-        cache: &mut [(u16, rm64_assets::LightDef, [i32; 3]); 4],
-    ) -> Option<(rm64_assets::LightDef, [i32; 3])> {
+        cache: &'a mut [(u16, rm64_assets::LightDef, [i32; 3]); 4],
+    ) -> Option<&'a (u16, rm64_assets::LightDef, [i32; 3])> {
         let slot = &mut cache[(light_id as usize) & 3];
-        if slot.0 == light_id {
-            return Some((slot.1, slot.2));
+        if slot.0 != light_id {
+            let def = *lights_slice.get(light_id as usize)?;
+            let dir = direccion_en_modelo_flag(def.dir, modelo, es_identidad);
+            let dir_q8 = [
+                (dir[0] * 256.0) as i32,
+                (dir[1] * 256.0) as i32,
+                (dir[2] * 256.0) as i32,
+            ];
+            *slot = (light_id, def, dir_q8);
         }
-        let def = *lights_slice.get(light_id as usize)?;
-        let dir = direccion_en_modelo_flag(def.dir, modelo, es_identidad);
-        let dir_q8 = [
-            (dir[0] * 256.0) as i32,
-            (dir[1] * 256.0) as i32,
-            (dir[2] * 256.0) as i32,
-        ];
-        *slot = (light_id, def, dir_q8);
-        Some((def, dir_q8))
+        Some(&*slot)
     }
 
     /// En qué orden dibujar las órdenes del frame, de delante hacia atrás.
@@ -2342,14 +2350,15 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Reordena establemente en $O(N)$ el prefijo opaco de cada tile combinando 4 bandas gruesas
-    /// de profundidad Reverse-Z (`d <= 1816`, `1816..4192`, `4192..10220`, `> 10220`) con
-    /// agrupación secundaria por `tex_id` (`12` subcubetas por banda en `1..=48`, y `15`
+    /// Reordena establemente en $O(N)$ el prefijo opaco de cada tile combinando 8 bandas
+    /// logarítmicas de distancia en vista (`near = 100`, `far = 20 000`: `d <= 470`, `470..870`,
+    /// `870..1 450`, `1 450..2 325`, `2 325..3 595`, `3 595..5 635`, `5 635..8 810`, `> 8 810 u`)
+    /// con agrupación secundaria por `tex_id` (`6` subcubetas por banda en `1..=48`, y `15`
     /// subcubetas de `tex_id` en `49..=63` para `OpaqueDecal`/`Alpha`).
     ///
-    /// Así el primer plano llena el Z-buffer primero (activando Early-Z sobre el fondo) **sin**
-    /// intercalar texturas distintas triángulo a triángulo, evitando el *thrashing* de copias
-    /// `2 KiB` PSRAM -> `TMEM` cuando una escena combina hierba, arena, puente, muros y árboles.
+    /// Así Mario (`~350 u`) y el puente cercano (`400..850 u`) jamás quedan detrás de fachadas a
+    /// `1 450 u` que antes compartían una única banda gruesa `rem >= 1 800`, llenando el Z-buffer
+    /// de delante hacia atrás para Early-Z sin provocar *thrashing* en `TMEM`.
     #[cfg_attr(
         target_arch = "xtensa",
         unsafe(link_section = ".rwtext"),
@@ -2383,16 +2392,24 @@ impl SoftwareRenderer {
                 let avg_z = (tri.v0[2] + tri.v1[2] + tri.v2[2]) * (1.0 / 3.0);
                 let z_u32 = crate::fclamp(avg_z, 0.0, 32_704.0) as u32;
                 let rem = 32_705_u32 - z_u32;
-                let band: u32 = if rem >= 1_800 {
+                let band: u32 = if rem >= 6_800 {
                     0
-                } else if rem >= 780 {
+                } else if rem >= 3_600 {
                     1
-                } else if rem >= 320 {
+                } else if rem >= 2_100 {
                     2
-                } else {
+                } else if rem >= 1_250 {
                     3
+                } else if rem >= 750 {
+                    4
+                } else if rem >= 420 {
+                    5
+                } else if rem >= 210 {
+                    6
+                } else {
+                    7
                 };
-                (1 + band * 12 + ((tex_h * 12) >> 16)) as u8
+                (1 + band * 6 + ((tex_h * 6) >> 16)) as u8
             } else {
                 (49 + ((tex_h * 15) >> 16)) as u8
             };
@@ -2833,14 +2850,16 @@ fn proyecta_vert_cacheado(
     if sz_w < 0.0 || cw <= 1e-4 {
         outcode |= OUT_NEAR;
     }
-    if sx_w < cw * vp_bounds[0] {
+    let min_vx = vp_bounds[0];
+    if (min_vx == 0.0 && sx_w < 0.0) || (min_vx != 0.0 && sx_w < cw * min_vx) {
         outcode |= OUT_LEFT;
     } else if sx_w > cw * vp_bounds[1] {
         outcode |= OUT_RIGHT;
     }
+    let min_vy = vp_bounds[2];
     if sy_w > cw * vp_bounds[3] {
         outcode |= OUT_BOTTOM;
-    } else if sy_w < cw * vp_bounds[2] {
+    } else if (min_vy == 0.0 && sy_w < 0.0) || (min_vy != 0.0 && sy_w < cw * min_vy) {
         outcode |= OUT_TOP;
     }
 

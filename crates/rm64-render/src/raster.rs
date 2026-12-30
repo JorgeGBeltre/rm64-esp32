@@ -1187,10 +1187,28 @@ fn rasterize_sin_tex_defs<const CORTE: u8>(
         let u00 = uv.map_or(0, |u| u[0][0]);
         return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(u00));
     }
-    let min_x = fmax(fmin(fmin(x0, x1), x2), 0.0) as usize;
-    let min_y = fmax(fmin(fmin(y0, y1), y2), 0.0) as usize;
-    let max_x = (fmax(fmax(fmax(x0, x1), x2), 0.0) as usize + 1).min(TILE_WIDTH);
-    let max_y = (fmax(fmax(fmax(y0, y1), y2), 0.0) as usize + 1).min(TILE_HEIGHT);
+    const LO_BIAS: f32 = 0.4999;
+    const HI_BIAS: f32 = 0.5001;
+    let raw_max_x = fmax(fmax(x0, x1), x2);
+    let raw_max_y = fmax(fmax(y0, y1), y2);
+    let raw_min_x = fmin(fmin(x0, x1), x2);
+    let raw_min_y = fmin(fmin(y0, y1), y2);
+    if CORTE == corte::TODO {
+        if raw_max_x < LO_BIAS || raw_max_y < LO_BIAS {
+            return RasterStats::default();
+        }
+        let px_min_x = fmax(raw_min_x + LO_BIAS, 0.0) as usize;
+        let px_max_x = ((raw_max_x + HI_BIAS) as usize).min(TILE_WIDTH);
+        let px_min_y = fmax(raw_min_y + LO_BIAS, 0.0) as usize;
+        let px_max_y = ((raw_max_y + HI_BIAS) as usize).min(TILE_HEIGHT);
+        if px_min_x >= px_max_x || px_min_y >= px_max_y {
+            return RasterStats::default();
+        }
+    }
+    let min_x = fmax(raw_min_x, 0.0) as usize;
+    let min_y = fmax(raw_min_y, 0.0) as usize;
+    let max_x = (fmax(raw_max_x, 0.0) as usize + 1).min(TILE_WIDTH);
+    let max_y = (fmax(raw_max_y, 0.0) as usize + 1).min(TILE_HEIGHT);
     if min_x >= max_x || min_y >= max_y {
         return RasterStats::default();
     }
@@ -1500,10 +1518,40 @@ pub fn rasterize_con_texturas_tmem<const CORTE: u8>(
         return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(u00));
     }
 
-    let min_x = fmax(fmin(fmin(x0, x1), x2), 0.0) as usize;
-    let mut min_y = fmax(fmin(fmin(y0, y1), y2), 0.0) as usize;
-    let max_x = (fmax(fmax(fmax(x0, x1), x2), 0.0) as usize + 1).min(TILE_WIDTH);
-    let mut max_y = (fmax(fmax(fmax(y0, y1), y2), 0.0) as usize + 1).min(TILE_HEIGHT);
+    // En `corte::TODO` descartamos en ~20 ciclos las astillas subpíxel que no alcanzan ningún
+    // centro `(ix + 0.5, iy + 0.5)` del tile antes de `Early-Z`, `1/area`, recíprocos y `TMEM`, y
+    // ajustamos los topes `max_x`/`max_y` sin desplazar el origen `(min_x + 0.5, min_y + 0.5)`.
+    let raw_max_x = fmax(fmax(x0, x1), x2);
+    let raw_max_y = fmax(fmax(y0, y1), y2);
+    let raw_min_x = fmin(fmin(x0, x1), x2);
+    let raw_min_y = fmin(fmin(y0, y1), y2);
+    let (min_x, mut min_y, max_x, mut max_y) = if CORTE == corte::TODO {
+        const LO_BIAS: f32 = 0.4999;
+        const HI_BIAS: f32 = 0.5001;
+        if raw_max_x < LO_BIAS || raw_max_y < LO_BIAS {
+            return RasterStats::default();
+        }
+        let px_min_x = fmax(raw_min_x + LO_BIAS, 0.0) as usize;
+        let px_max_x = ((raw_max_x + HI_BIAS) as usize).min(TILE_WIDTH);
+        let px_min_y = fmax(raw_min_y + LO_BIAS, 0.0) as usize;
+        let px_max_y = ((raw_max_y + HI_BIAS) as usize).min(TILE_HEIGHT);
+        if px_min_x >= px_max_x || px_min_y >= px_max_y {
+            return RasterStats::default();
+        }
+        (
+            fmax(raw_min_x, 0.0) as usize,
+            fmax(raw_min_y, 0.0) as usize,
+            px_max_x,
+            px_max_y,
+        )
+    } else {
+        (
+            fmax(raw_min_x, 0.0) as usize,
+            fmax(raw_min_y, 0.0) as usize,
+            (fmax(raw_max_x, 0.0) as usize + 1).min(TILE_WIDTH),
+            (fmax(raw_max_y, 0.0) as usize + 1).min(TILE_HEIGHT),
+        )
+    };
 
     if min_x >= max_x || min_y >= max_y {
         return RasterStats::default();
