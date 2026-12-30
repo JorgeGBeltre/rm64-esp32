@@ -442,6 +442,23 @@ impl SkelTreeBuilder<'_> {
                     });
                     pending_parent = Some(idx);
                 }
+            } else if let Some(args) = extract_args(l, "GEO_BILLBOARD_WITH_PARAMS") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 4 {
+                    let idx = self.push_node(SkeletonNode {
+                        parent: cur_parent,
+                        mesh: SkeletonNode::SIN_MALLA,
+                        scale_q8: 256,
+                        layer: crate::capa_a_numero(p[0]),
+                        kind: skel_flags::KIND_STATIC,
+                        switch_kind: sw_kind,
+                        switch_case: sw_case,
+                        flags: rewind_flag | skel_flags::NODE_BILLBOARD,
+                        offset: [parse_i16(p[1]), parse_i16(p[2]), parse_i16(p[3])],
+                        fixed_rot: [0, 0, 0],
+                    });
+                    pending_parent = Some(idx);
+                }
             } else if extract_args(l, "GEO_BILLBOARD").is_some() {
                 let idx = self.push_node(SkeletonNode {
                     parent: cur_parent,

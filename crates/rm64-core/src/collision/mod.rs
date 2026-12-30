@@ -701,6 +701,18 @@ impl<'a> SpatialCollisionGrid<'a> {
         self.surfaces
     }
 
+    /// Resuelve una [`SurfaceRef`] tanto si pertenece a la geometría estática del nivel como al
+    /// depósito dinámico de objetos (`SurfaceRef::DINAMICA = 0x8000`, p. ej. carteles, cajas,
+    /// puertas o plataformas móviles).
+    #[must_use]
+    pub fn surface(&self, r: SurfaceRef) -> Option<&'a Surface> {
+        if r.es_dinamica() {
+            self.dinamica?.superficies().get(r.indice())
+        } else {
+            self.surfaces.get(r.indice())
+        }
+    }
+
     /// Cuántas superficies miraría una consulta de esta clase en `(x, z)`.
     ///
     /// # Es la medida honesta del coste, y no depende del hardware
@@ -2253,5 +2265,70 @@ mod tests {
             peor < particion::MAX_CELL_ENTRIES,
             "la peor de las grandes gasta {peor}"
         );
+    }
+
+    #[test]
+    fn mario_choca_contra_pared_dinamica_en_tierra_y_aire_sin_panico() {
+        use rm64_assets::behaviors::ObjectCollisionMesh;
+
+        let piso = [Surface::new(
+            [-1_000, 0, -1_000],
+            [-1_000, 0, 1_000],
+            [1_000, 0, 1_000],
+            SurfaceType::DEFAULT,
+        )
+        .expect("suelo válido")];
+
+        // Muro vertical dinámico en `Z = 40` mirando hacia `-Z` (`normal = (0, 0, -1)`),
+        // igual que el cartel de madera (`SurfaceRef(0x8005)`) frente a la cabaña de CCM.
+        static VERTS_CARTEL: [[i16; 3]; 4] =
+            [[-120, 0, 40], [120, 0, 40], [120, 220, 40], [-120, 220, 40]];
+        static TRIS_CARTEL: [(u16, u16, u16, u8); 2] = [(0, 1, 2, 0), (0, 2, 3, 0)];
+        let malla = ObjectCollisionMesh {
+            verts: &VERTS_CARTEL,
+            tris: &TRIS_CARTEL,
+        };
+
+        let mut din = dinamica::DynamicSurfaces::new();
+        let id = crate::collision::dinamica::DynamicSurfaces::transformacion(
+            Vec3f::ZERO,
+            rm64_math::Vec3s::ZERO,
+        );
+        assert_eq!(din.cargar_malla(&malla, &id, 0), 2);
+
+        let grid = SpatialCollisionGrid::new(&piso).con_dinamica(&din);
+        let hit = grid.find_wall_collisions(Vec3f::new(0.0, 0.0, 20.0), 60.0, 50.0);
+        assert!(hit.num_walls > 0, "debe detectar el muro dinámico");
+        assert!(
+            hit.walls[0].expect("hay ref").es_dinamica(),
+            "la referencia debe llevar la marca SurfaceRef::DINAMICA (0x8000)"
+        );
+        assert!(
+            grid.surface(hit.walls[0].unwrap()).is_some(),
+            "SpatialCollisionGrid::surface debe resolver referencias 0x8000+"
+        );
+
+        let mut mario = crate::mario::MarioState {
+            pos: Vec3f::new(0.0, 0.0, 15.0),
+            forward_vel: 24.0,
+            vel: Vec3f::new(0.0, 0.0, 24.0),
+            ..crate::mario::MarioState::default()
+        };
+        mario.face_angle.0 = rm64_math::Angle(0); // mirando hacia +Z (contra el muro)
+        mario.set_action(crate::mario::actions::ACT_WALKING);
+        let input = crate::ControllerState {
+            stick_x: 0,
+            stick_y: 80,
+            ..crate::ControllerState::NEUTRAL
+        };
+        mario.update_inputs(&input, rm64_math::Angle(0));
+        mario.step(&grid);
+
+        mario.pos = Vec3f::new(0.0, 30.0, 15.0);
+        mario.forward_vel = 24.0;
+        mario.vel = Vec3f::new(0.0, 10.0, 24.0);
+        mario.set_action(crate::mario::actions::ACT_JUMP);
+        mario.update_inputs(&input, rm64_math::Angle(0));
+        mario.step(&grid);
     }
 }

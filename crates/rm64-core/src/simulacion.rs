@@ -291,8 +291,14 @@ impl Simulacion {
     ) -> usize {
         self.objects = ObjectPool::VACIO;
         let grid = self.level_surfaces.grid();
+        let act_bit = 1_u8 << self.level.curr_act.clamp(1, 6).saturating_sub(1);
         let mut n = 0;
         for s in archivo.spawns_de(nivel, area) {
+            // `OBJECT_WITH_ACTS` (`level_script.c:level_cmd_init_object`): `acts == 0` (o `ALL_ACTS`)
+            // instancia en cualquier estrella; de lo contrario exige que el bit del acto activo esté presente.
+            if s.acts != 0 && s.acts != 0x1F && s.acts != 0x3F && (s.acts & act_bit) == 0 {
+                continue;
+            }
             let pos = Vec3f::new(
                 f32::from(s.pos[0]),
                 f32::from(s.pos[1]),
@@ -374,7 +380,18 @@ impl Simulacion {
         // 1b. Selector de estrella (`ActSelectMenu`: `COURSE 1..15`, `STAR 1..6`).
         if self.act_select.active {
             if let Some(act) = self.act_select.step_input(input) {
+                let prev_act = self.level.curr_act;
                 self.level.curr_act = act;
+                if prev_act != act {
+                    if let Some(a) = archivo {
+                        self.poblar_area(a, self.level.level as u8, self.level.area_index);
+                        self.quests.reset_for_area(
+                            self.level.level,
+                            self.level.area_index,
+                            save.file(),
+                        );
+                    }
+                }
                 ev.sfx = Some(crate::audio::SoundEffect::MarioLetsAGo);
                 ev.cambio_de_area = true;
             }

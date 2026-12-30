@@ -404,4 +404,69 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
         "la cabeza 3D de Mario Goddard debe rasterizar sus >500 triángulos frontales"
     );
     assert_eq!(r.renderer.stats().dropped, 0);
+
+    // Ejecutar las 7 demos completas de modo atracción sin intervención (`bitdw`, `wf`, `ccm`,
+    // `bbh`, `jrb`, `hmc`, `pss`) verificando que ninguna demo ni su audio/rasterizador se cuelgue.
+    let mut audio = Box::new(rm64_core::audio::AudioEngine::with_sample_rate(24_000));
+    audio.set_assets(arch);
+    let mut pcm = [0_i16; 512];
+    let mut demos_vistas = Vec::new();
+    let mut retornos_a_goddard = 0_usize;
+    let mut en_demo_prev = false;
+
+    for f in 0..16_000_u32 {
+        let out = consola.step_and_build(
+            &mut r.sim,
+            &mut r.save,
+            r.assets.as_ref(),
+            &mem.siguiente(0, 0, 0),
+            &[],
+            None,
+            &mut r.draw_list,
+        );
+        if let Some(tr) = out.music {
+            audio.play_music(tr);
+        }
+        if let Some(s) = out.sfx {
+            audio.play_sfx(s);
+        }
+        if f.is_multiple_of(4) {
+            audio.fill_interleaved_i16(&mut pcm);
+        }
+        let en_demo = matches!(consola.intro.phase, BootScreenPhase::DemoPlayback { .. });
+        if let BootScreenPhase::DemoPlayback { demo_idx, .. } = consola.intro.phase {
+            if !demos_vistas.contains(&demo_idx) {
+                demos_vistas.push(demo_idx);
+            }
+            let (top, bot) = r.sim.level.level.sky_gradient();
+            r.renderer.set_sky_gradient(top, bot);
+            r.renderer.set_skybox(
+                r.sim.level.level.skybox_for_area(r.sim.level.area_index),
+                r.sim.camera.yaw.0,
+                r.sim.camera.sky_pitch(),
+            );
+            r.renderer.set_view_and_projection(out.view, out.proj);
+            r.renderer.begin_frame();
+            r.renderer
+                .draw_with_dynamic(&r.draw_list, consola.dynamic_mesh(r.assets.as_ref()));
+            r.renderer.end_frame();
+        }
+        if en_demo_prev && !en_demo {
+            retornos_a_goddard += 1;
+            if demos_vistas.len() == 7 && retornos_a_goddard >= 7 {
+                break;
+            }
+        }
+        en_demo_prev = en_demo;
+    }
+    assert_eq!(
+        demos_vistas.len(),
+        7,
+        "debe recorrer las 7 demos oficiales: vistas={demos_vistas:?}, fase={:?}",
+        consola.intro.phase
+    );
+    assert!(
+        retornos_a_goddard >= 7,
+        "todas las demos deben terminar y regresar a Goddard: retornos={retornos_a_goddard}"
+    );
 }

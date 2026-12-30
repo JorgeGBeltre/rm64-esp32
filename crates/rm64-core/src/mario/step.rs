@@ -664,8 +664,8 @@ fn perform_ground_quarter_step(
     st.ceil = ceil_ref;
     st.ceil_height = ceil_height;
 
-    if let Some(w) = upper_wall {
-        let normal = grid.surfaces()[w.0 as usize].normal;
+    if let Some(surf) = upper_wall.and_then(|w| grid.surface(w)) {
+        let normal = surf.normal;
         let wall_dyaw = i32::from(atan2s(normal.z, normal.x).wrapping_sub(st.face_yaw));
 
         // Roce tangencial: el empuje ya deslizó a Mario, no se reporta golpe.

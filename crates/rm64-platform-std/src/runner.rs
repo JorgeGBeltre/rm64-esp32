@@ -268,8 +268,12 @@ impl HostRunner {
     /// que una que cabe: los dos casos dan un mundo poblado y solo uno está completo.
     #[must_use]
     pub fn spawns_declarados(&self) -> usize {
+        let act_bit = 1_u8 << self.sim.level.curr_act.clamp(1, 6).saturating_sub(1);
         self.assets.as_ref().map_or(0, |a| {
             a.spawns_de(self.sim.level.level as u8, self.sim.level.area_index)
+                .filter(|s| {
+                    s.acts == 0 || s.acts == 0x1F || s.acts == 0x3F || (s.acts & act_bit) != 0
+                })
                 .count()
         })
     }

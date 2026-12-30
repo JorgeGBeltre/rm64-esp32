@@ -175,13 +175,43 @@ impl SpawnCompiler {
             comportamiento: bhv,
             param,
             actos: if con_actos {
-                p.get(9)
-                    .and_then(|s| s.trim().parse::<u8>().ok())
-                    .unwrap_or(0)
+                p.get(9).map_or(0, |s| Self::parse_actos(s))
             } else {
                 0
             },
         })
+    }
+
+    /// Parsea máscaras simbólicas o numéricas de actos (`ACT_1..ACT_6`, `ALL_ACTS`, `ACT_2 | ACT_3`).
+    fn parse_actos(raw: &str) -> u8 {
+        let mut mask = 0_u8;
+        for tok in raw.split('|') {
+            let t = tok.trim().trim_matches(|c| c == '(' || c == ')');
+            match t {
+                "" => {}
+                "ALL_ACTS" | "ALL_ACTS_MACRO" => return 0,
+                "ACT_1" => mask |= 1 << 0,
+                "ACT_2" => mask |= 1 << 1,
+                "ACT_3" => mask |= 1 << 2,
+                "ACT_4" => mask |= 1 << 3,
+                "ACT_5" => mask |= 1 << 4,
+                "ACT_6" => mask |= 1 << 5,
+                _ => {
+                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                        if let Ok(v) = u8::from_str_radix(hex, 16) {
+                            mask |= v;
+                        }
+                    } else if let Ok(v) = t.parse::<u8>() {
+                        mask |= v;
+                    }
+                }
+            }
+        }
+        if mask == 0x1F || mask == 0x3F {
+            0
+        } else {
+            mask
+        }
     }
 
     /// Convierte grados sexagesimales al ángulo binario `s16` de N64 (`ANGLE_TO_S16` en `level_commands.h`).
@@ -435,7 +465,11 @@ impl SpawnCompiler {
             "macro_coin_ring_vertical_flying" => ("MODEL_NONE", "bhvCoinFormation", 0x13),
             "macro_hidden_star_trigger" => ("MODEL_NONE", "bhvHiddenStarTrigger", 0),
             "macro_wooden_signpost" => ("MODEL_WOODEN_SIGNPOST", "bhvMessagePanel", 0),
-            "macro_cannon_closed" | "macro_cannon_open" => ("MODEL_CANNON_BASE", "bhvCannon", 0),
+            "macro_cannon_closed" => ("MODEL_DL_CANNON_LID", "bhvCannonClosed", 0),
+            "macro_cannon_open" => ("MODEL_CANNON_BASE", "bhvCannon", 0),
+            "macro_water_bomb_cannon_1" | "macro_water_bomb_cannon_2" => {
+                ("MODEL_CANNON_BASE", "bhvWaterBombCannon", 0)
+            }
             "macro_bobomb_buddy_opens_cannon_1" | "macro_bobomb_buddy_opens_cannon_2" => {
                 ("MODEL_BOBOMB_BUDDY", "bhvBobombBuddyOpensCannon", 0)
             }

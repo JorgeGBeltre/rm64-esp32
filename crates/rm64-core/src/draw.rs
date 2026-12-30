@@ -259,12 +259,44 @@ impl FrameDrawListBuilder {
             }
 
             let nivel_anim = Self::nivel_pose_actor(archive, nivel, obj.model, frame, obj_ord);
-            Self::push_model_con_rot(
+            if obj.model == 0x80 {
+                // `MODEL_CANNON_BASE` (`0x80`) mantiene su cureña azul nivelada sobre el terreno y
+                // acopla su hijo `MODEL_CANNON_BARREL` (`0x7F`, `bhvCannonBarrel` / `bhvCannonBarrelBubbles`)
+                // inclinado en `pitch` entre los muñones laterales.
+                let base_rot = rm64_math::Vec3s::new(0, obj.face_angle.y, 0);
+                let barrel_pitch = if obj.face_angle.x != 0 {
+                    obj.face_angle.x
+                } else {
+                    0x1C00
+                };
+                let barrel_rot = rm64_math::Vec3s::new(barrel_pitch, obj.face_angle.y, 0);
+                Self::push_model_con_rot(
+                    archive,
+                    nivel_anim,
+                    0x80,
+                    obj.pos,
+                    base_rot,
+                    false,
+                    target_list,
+                );
+                Self::push_model_con_rot(
+                    archive,
+                    nivel_anim,
+                    0x7F,
+                    obj.pos,
+                    barrel_rot,
+                    false,
+                    target_list,
+                );
+                continue;
+            }
+            Self::push_model_con_rot_y_escala(
                 archive,
                 nivel_anim,
                 obj.model,
                 obj.pos,
                 obj.face_angle,
+                obj.escala_visual(),
                 obj.es_billboard(),
                 target_list,
             );
@@ -661,6 +693,23 @@ impl FrameDrawListBuilder {
         billboard: bool,
         lista: &mut DrawList,
     ) -> usize {
+        Self::push_model_con_rot_y_escala(
+            archive, nivel, modelo, pos, face_angle, 1.0, billboard, lista,
+        )
+    }
+
+    /// Igual que [`FrameDrawListBuilder::push_model_con_rot`], aplicando además escala uniforme de objeto.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_model_con_rot_y_escala(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        modelo: u8,
+        pos: Vec3f,
+        face_angle: rm64_math::Vec3s,
+        escala_obj: f32,
+        billboard: bool,
+        lista: &mut DrawList,
+    ) -> usize {
         if modelo == MODEL_NONE && nivel != MARIO_POSE_LEVEL {
             return 0;
         }
@@ -668,11 +717,14 @@ impl FrameDrawListBuilder {
             return 0;
         };
 
-        let rotacion = if face_angle.x == 0 && face_angle.z == 0 {
+        let mut rotacion = if face_angle.x == 0 && face_angle.z == 0 {
             Mat4::from_rotation_y(face_angle.y)
         } else {
             Mat4::rotate_zxy_and_translate(Vec3f::ZERO, face_angle)
         };
+        if (escala_obj - 1.0).abs() > 1e-4 {
+            rotacion = rotacion.scale_vec3f(Vec3f::new(escala_obj, escala_obj, escala_obj));
+        }
         let sitio = Mat4::from_translation(pos.x, pos.y, pos.z);
 
         let mut n = 0;
