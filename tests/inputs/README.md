@@ -51,7 +51,7 @@ Los números de abajo están **medidos sobre los traces grabados**, no supuestos
 | `walk` | 600 | `bob` | 10 004 u | dos alturas de suelo, 553 frames moviéndose |
 | `jumps` | 690 | `bob` | 6 678 u | 153 frames en el aire, 8 acciones distintas |
 | `edge` | 700 | `bob` | 5 720 u | baja de `y=1200` a `y=0` cayéndose por el borde |
-| `slide` | 750 | `tobogan` | 12 562 u | **222 alturas de suelo distintas, v=49,2** contra 33 andando |
+| `slide` | 750 | `tobogan` | 16 140 u | **deslizamiento sentado `ACT_BUTT_SLIDE` (`INPUT_ABOVE_SLIDE`), v_máx=100,2** |
 | `wallkick` | 696 | `castillo` | 734 u | 696 frames contra pared: casi no avanza, y eso *es* la prueba |
 | `water` | 728 | `agua` | 5 990 u | **728 frames nadando**: 621 de braza, y 725 piden partículas |
 | `enemies` | 722 | `enemigos` | 3 996 u | lo mismo que `walk` con tres enemigos, 10 acciones |

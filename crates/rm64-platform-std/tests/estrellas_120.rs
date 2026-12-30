@@ -423,6 +423,11 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
     let mut inicios_demo: [(bool, Vec3f, i16); 7] = [(false, Vec3f::ZERO, 0); 7];
     let mut cam_dist_hist: (u8, f32, f32) = (0xFF, 0.0, 0.0);
     let mut oscilaciones_cam_wf_ccm = 0_usize;
+    let mut pss_min_y = f32::INFINITY;
+    let mut pss_max_vel = 0.0_f32;
+    let mut pss_vio_slide = false;
+    let mut max_racha_turning = 0_usize;
+    let mut racha_turning = 0_usize;
 
     for f in 0..16_000_u32 {
         let out = consola.step_and_build(
@@ -495,6 +500,18 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
                     == rm64_core::mario::actions::ACT_GROUP_SUBMERGED
             {
                 wf_frames_agua += 1;
+            } else if r.sim.level.level == rm64_core::level::LevelId::Pss {
+                pss_min_y = pss_min_y.min(r.sim.mario.pos.y);
+                pss_max_vel = pss_max_vel.max(r.sim.mario.forward_vel);
+                if r.sim.mario.action == rm64_core::mario::moving::ids::BUTT_SLIDE {
+                    pss_vio_slide = true;
+                }
+            }
+            if r.sim.mario.action == rm64_core::mario::moving::ids::TURNING_AROUND {
+                racha_turning += 1;
+                max_racha_turning = max_racha_turning.max(racha_turning);
+            } else {
+                racha_turning = 0;
             }
             let (top, bot) = r.sim.level.level.sky_gradient();
             r.renderer.set_sky_gradient(top, bot);
@@ -544,6 +561,14 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
     assert!(
         oscilaciones_cam_wf_ccm <= 4,
         "Lakitu no debe oscilar diente de sierra junto a paredes en WF/CCM: oscilaciones={oscilaciones_cam_wf_ccm}"
+    );
+    assert!(
+        pss_vio_slide && pss_max_vel > 85.0 && pss_min_y < 1_500.0,
+        "la demo de The Princess's Secret Slide debe deslizarse hasta abajo (ACT_BUTT_SLIDE): slide={pss_vio_slide}, max_vel={pss_max_vel}, min_y={pss_min_y}"
+    );
+    assert!(
+        max_racha_turning <= 20,
+        "Mario nunca debe quedarse clavado en ACT_TURNING_AROUND durante las demos: racha_max={max_racha_turning}"
     );
 
     // Verificar posición inicial `MARIO_POS` y ángulo exacto de las 7 demos oficiales US
@@ -677,5 +702,466 @@ fn camaras_outward_radial_boss_corrientes_planas_cofres_jrb_y_hud_rom_verificado
             cofres_ship, 4,
             "JRB área 2 (barco) debe instanciar sus 4 cofres 0x65"
         );
+    }
+}
+
+#[test]
+fn mecanicas_mario_tierra_aire_tobogan_lava_y_bowser_completas() {
+    use rm64_core::collision::{SpatialCollisionGrid, Surface, SurfaceType};
+    use rm64_core::mario::{actions, full_actions::catalog as cat, jumps, MarioState};
+    use rm64_math::Angle;
+
+    // 0. Salud inicial exacta `0x0880` (`MAX_HEALTH`).
+    assert_eq!(MarioState::default().health, 0x0880);
+
+    let piso = [
+        Surface::from_f32(
+            Vec3f::new(-9000.0, 0.0, -9000.0),
+            Vec3f::new(-9000.0, 0.0, 9000.0),
+            Vec3f::new(9000.0, 0.0, -9000.0),
+            SurfaceType::DEFAULT,
+        )
+        .unwrap(),
+        Surface::from_f32(
+            Vec3f::new(9000.0, 0.0, 9000.0),
+            Vec3f::new(9000.0, 0.0, -9000.0),
+            Vec3f::new(-9000.0, 0.0, 9000.0),
+            SurfaceType::DEFAULT,
+        )
+        .unwrap(),
+    ];
+    let grid = SpatialCollisionGrid::new(&piso);
+    let cam = Angle(i16::MIN); // cámara detrás mirando a `+Z`
+
+    // 1. Correr y dar media vuelta: gira (`TURNING_AROUND` -> `FINISH_TURNING_AROUND` -> `WALKING`)
+    //    y sigue corriendo en sentido contrario en vez de quedarse clavado mientras se mantiene el stick.
+    {
+        let mut m = MarioState::new(Vec3f::ZERO);
+        let mut mem = ControllerState::memoria();
+        for _ in 0..40 {
+            m.update_inputs(&mem.siguiente(0, 80, 0), cam);
+            m.step(&grid);
+        }
+        assert!(m.forward_vel > 28.0);
+        let z_pico = m.pos.z;
+        let mut vio_giro = false;
+        for _ in 0..50 {
+            m.update_inputs(&mem.siguiente(0, -80, 0), cam);
+            m.step(&grid);
+            if matches!(
+                m.action,
+                actions::ACT_TURNING_AROUND | actions::ACT_FINISH_TURNING_AROUND
+            ) {
+                vio_giro = true;
+            }
+        }
+        assert!(vio_giro, "debe pasar por ACT_TURNING_AROUND");
+        assert_eq!(
+            m.action,
+            actions::ACT_WALKING,
+            "debe terminar la media vuelta y volver a ACT_WALKING"
+        );
+        assert!(
+            z_pico - m.pos.z > 400.0,
+            "tras dar media vuelta manteniendo el stick atrás debe correr hacia -Z, no quedarse clavado (z_pico={z_pico}, z={})",
+            m.pos.z
+        );
+    }
+
+    // 2. Correr y soltar la palanca: frena y pasa a `ACT_IDLE` en <= 24 fotogramas.
+    {
+        let mut m = MarioState::new(Vec3f::ZERO);
+        let mut mem = ControllerState::memoria();
+        for _ in 0..40 {
+            m.update_inputs(&mem.siguiente(0, 80, 0), cam);
+            m.step(&grid);
+        }
+        let mut frames_hasta_idle = None;
+        for f in 1..=30_usize {
+            m.update_inputs(&mem.siguiente(0, 0, 0), cam);
+            m.step(&grid);
+            if m.action == actions::ACT_IDLE {
+                frames_hasta_idle = Some(f);
+                break;
+            }
+        }
+        assert!(
+            frames_hasta_idle.is_some_and(|f| f <= 24),
+            "al soltar la palanca corriendo debe parar a ACT_IDLE en <= 24 frames: {frames_hasta_idle:?} (action={:#010x})",
+            m.action
+        );
+    }
+
+    // 3. Correr + `B` -> zambullida (`ACT_DIVE`) -> `ACT_DIVE_SLIDE`.
+    {
+        let mut m = MarioState::new(Vec3f::ZERO);
+        let mut mem = ControllerState::memoria();
+        for _ in 0..40 {
+            m.update_inputs(&mem.siguiente(0, 80, 0), cam);
+            m.step(&grid);
+        }
+        m.update_inputs(&mem.siguiente(0, 80, buttons::B), cam);
+        m.step(&grid);
+        assert_eq!(
+            m.action,
+            actions::ACT_DIVE,
+            "correr a tope + B debe lanzar ACT_DIVE, no puñetazo"
+        );
+    }
+
+    // 4. En el aire: `B` lento -> `ACT_JUMP_KICK`, `Z` -> `ACT_GROUND_POUND` -> `ACT_GROUND_POUND_LAND`,
+    //    y un salto normal con stick lateral NO rota `face_angle`, solo desplaza de lado.
+    {
+        let mut m = MarioState::new(Vec3f::ZERO);
+        let mut mem = ControllerState::memoria();
+        m.update_inputs(&mem.siguiente(0, 0, buttons::A), cam);
+        m.step(&grid);
+        assert_eq!(m.action, actions::ACT_JUMP);
+        m.update_inputs(&mem.siguiente(0, 0, buttons::B), cam);
+        m.step(&grid);
+        assert_eq!(m.action, cat::ACT_JUMP_KICK);
+
+        let mut gp = MarioState::new(Vec3f::ZERO);
+        let mut mem_gp = ControllerState::memoria();
+        gp.update_inputs(&mem_gp.siguiente(0, 0, buttons::A), cam);
+        gp.step(&grid);
+        for _ in 0..6 {
+            gp.update_inputs(&mem_gp.siguiente(0, 0, buttons::A), cam);
+            gp.step(&grid);
+        }
+        gp.update_inputs(&mem_gp.siguiente(0, 0, buttons::Z), cam);
+        gp.step(&grid);
+        assert_eq!(gp.action, actions::ACT_GROUND_POUND);
+        let mut aterrizo_gp = false;
+        for _ in 0..30 {
+            gp.update_inputs(&mem_gp.siguiente(0, 0, 0), cam);
+            gp.step(&grid);
+            if gp.action == cat::ACT_GROUND_POUND_LAND {
+                aterrizo_gp = true;
+                break;
+            }
+        }
+        assert!(
+            aterrizo_gp,
+            "el golpe de suelo debe aterrizar en ACT_GROUND_POUND_LAND"
+        );
+
+        let mut strafe = MarioState::new(Vec3f::ZERO);
+        let mut mem_st = ControllerState::memoria();
+        strafe.update_inputs(&mem_st.siguiente(0, 0, buttons::A), cam);
+        strafe.step(&grid);
+        let yaw0 = strafe.face_angle.0 .0;
+        for _ in 0..18 {
+            strafe.update_inputs(&mem_st.siguiente(80, 0, buttons::A), cam);
+            strafe.step(&grid);
+        }
+        assert_eq!(
+            strafe.face_angle.0 .0, yaw0,
+            "un salto normal no debe rotar el yaw de Mario en el aire"
+        );
+        assert!(
+            strafe.pos.x.abs() > 40.0,
+            "el stick lateral en el aire debe producir desplazamiento lateral: x={}",
+            strafe.pos.x
+        );
+    }
+
+    // 5. Correr + `Z` + `A` -> `ACT_LONG_JUMP` (cubre mucha más distancia que el salto normal).
+    {
+        let mut m = MarioState::new(Vec3f::ZERO);
+        let mut mem = ControllerState::memoria();
+        for _ in 0..35 {
+            m.update_inputs(&mem.siguiente(0, 80, 0), cam);
+            m.step(&grid);
+        }
+        m.update_inputs(&mem.siguiente(0, 80, buttons::Z), cam);
+        m.step(&grid);
+        assert_eq!(m.action, actions::ACT_CROUCH_SLIDE);
+        m.update_inputs(&mem.siguiente(0, 80, buttons::Z | buttons::A), cam);
+        m.step(&grid);
+        assert_eq!(m.action, actions::ACT_LONG_JUMP);
+        let z_ini = m.pos.z;
+        while (m.action & actions::ACT_FLAG_AIR) != 0 {
+            m.update_inputs(&mem.siguiente(0, 80, buttons::A), cam);
+            m.step(&grid);
+        }
+        let alcance_largo = m.pos.z - z_ini;
+        assert!(
+            alcance_largo > 1_250.0,
+            "el vuelo del salto largo debe superar 1.250 u en un solo salto: {alcance_largo}"
+        );
+    }
+
+    // 6. Media vuelta + `A` -> `ACT_SIDE_FLIP` (altura ~512), Agachado + `A` -> `ACT_BACKFLIP` (~512),
+    //    y toque corto de `A` (~54) vs mantener `A` (~200).
+    {
+        let mut sf = MarioState::new(Vec3f::ZERO);
+        let mut mem = ControllerState::memoria();
+        for _ in 0..35 {
+            sf.update_inputs(&mem.siguiente(0, 80, 0), cam);
+            sf.step(&grid);
+        }
+        sf.update_inputs(&mem.siguiente(0, -80, 0), cam);
+        sf.step(&grid);
+        assert_eq!(sf.action, actions::ACT_TURNING_AROUND);
+        sf.update_inputs(&mem.siguiente(0, -80, buttons::A), cam);
+        sf.step(&grid);
+        assert_eq!(sf.action, actions::ACT_SIDE_FLIP);
+        let mut max_sf = 0.0_f32;
+        for _ in 0..25 {
+            sf.update_inputs(&mem.siguiente(0, 0, 0), cam);
+            sf.step(&grid);
+            max_sf = max_sf.max(sf.pos.y);
+        }
+        assert!(
+            (500.0..=525.0).contains(&max_sf),
+            "el salto lateral debe alcanzar ~512 u de altura: {max_sf}"
+        );
+
+        let mut bf = MarioState::new(Vec3f::ZERO);
+        let mut mem_bf = ControllerState::memoria();
+        for _ in 0..10 {
+            bf.update_inputs(&mem_bf.siguiente(0, 0, buttons::Z), cam);
+            bf.step(&grid);
+        }
+        assert_eq!(bf.action, actions::ACT_CROUCHING);
+        bf.update_inputs(&mem_bf.siguiente(0, 0, buttons::Z | buttons::A), cam);
+        bf.step(&grid);
+        assert_eq!(bf.action, actions::ACT_BACKFLIP);
+        let mut max_bf = 0.0_f32;
+        for _ in 0..25 {
+            bf.update_inputs(&mem_bf.siguiente(0, 0, 0), cam);
+            bf.step(&grid);
+            max_bf = max_bf.max(bf.pos.y);
+        }
+        assert!(
+            (500.0..=525.0).contains(&max_bf),
+            "el salto hacia atrás agachado debe alcanzar ~512 u de altura: {max_bf}"
+        );
+
+        let mut corto = MarioState::new(Vec3f::ZERO);
+        let mut mem_c = ControllerState::memoria();
+        corto.update_inputs(&mem_c.siguiente(0, 0, buttons::A), cam);
+        corto.step(&grid);
+        let mut max_corto = corto.pos.y;
+        for _ in 0..20 {
+            corto.update_inputs(&mem_c.siguiente(0, 0, 0), cam);
+            corto.step(&grid);
+            max_corto = max_corto.max(corto.pos.y);
+        }
+
+        let mut mantenido = MarioState::new(Vec3f::ZERO);
+        let mut mem_m = ControllerState::memoria();
+        let mut max_mantenido = 0.0_f32;
+        for _ in 0..25 {
+            mantenido.update_inputs(&mem_m.siguiente(0, 0, buttons::A), cam);
+            mantenido.step(&grid);
+            max_mantenido = max_mantenido.max(mantenido.pos.y);
+        }
+        assert!(
+            (95.0..=98.0).contains(&max_corto) && (240.0..=244.0).contains(&max_mantenido),
+            "toque corto de A (96.5 u = 42 + 54.5) vs mantenido (242 u = 42 + 200): corto={max_corto}, mantenido={max_mantenido}"
+        );
+    }
+
+    // 7. Pared en el aire + `A` -> `ACT_WALL_KICK_AIR`, Borde de plataforma -> `ACT_LEDGE_GRAB`,
+    //    y suelo de lava (`SURFACE_BURNING`) -> `ACT_LAVA_BOOST`.
+    {
+        // Muro vertical en `z = 250` mirando hacia `-Z`.
+        let escena_muro = [
+            piso[0],
+            piso[1],
+            Surface::from_f32(
+                Vec3f::new(-400.0, 0.0, 250.0),
+                Vec3f::new(-400.0, 600.0, 250.0),
+                Vec3f::new(400.0, 0.0, 250.0),
+                SurfaceType::DEFAULT,
+            )
+            .unwrap(),
+            Surface::from_f32(
+                Vec3f::new(400.0, 600.0, 250.0),
+                Vec3f::new(400.0, 0.0, 250.0),
+                Vec3f::new(-400.0, 600.0, 250.0),
+                SurfaceType::DEFAULT,
+            )
+            .unwrap(),
+        ];
+        let g_muro = SpatialCollisionGrid::new(&escena_muro);
+        let mut wk = MarioState::new(Vec3f::new(0.0, 0.0, -200.0));
+        let mut mem_wk = ControllerState::memoria();
+        for _ in 0..16 {
+            wk.update_inputs(&mem_wk.siguiente(0, 80, 0), cam);
+            wk.step(&g_muro);
+        }
+        wk.update_inputs(&mem_wk.siguiente(0, 80, buttons::A), cam);
+        wk.step(&g_muro);
+        let mut hizo_wallkick = false;
+        for _ in 0..25 {
+            if wk.action == jumps::ids::AIR_HIT_WALL {
+                wk.update_inputs(&mem_wk.siguiente(0, 80, buttons::A), cam);
+            } else {
+                wk.update_inputs(&mem_wk.siguiente(0, 80, 0), cam);
+            }
+            wk.step(&g_muro);
+            if wk.action == actions::ACT_WALL_KICK_AIR {
+                hizo_wallkick = true;
+                break;
+            }
+        }
+        assert!(
+            hizo_wallkick,
+            "chocar contra pared en el aire + A debe disparar ACT_WALL_KICK_AIR"
+        );
+
+        // Plataforma elevada en `z >= 150` a altura `y = 260` (> 242 del salto simple, por lo que
+        // Mario no puede superarla de un salto y debe agarrarse al borde al caer entre `110 < y < 160`).
+        // Nota: `SpatialCollisionGrid::new` recorre las superficies en el orden dado (a diferencia
+        // de `LevelSurfaces` que las preordena de mayor a menor `vertex1[1]`), así que el suelo
+        // superior (`y = 260`) precede al suelo inferior (`y = 0`).
+        let escena_cornisa = [
+            Surface::from_f32(
+                Vec3f::new(-400.0, 260.0, 150.0),
+                Vec3f::new(-400.0, 260.0, 600.0),
+                Vec3f::new(400.0, 260.0, 150.0),
+                SurfaceType::DEFAULT,
+            )
+            .unwrap(),
+            Surface::from_f32(
+                Vec3f::new(400.0, 260.0, 600.0),
+                Vec3f::new(400.0, 260.0, 150.0),
+                Vec3f::new(-400.0, 260.0, 600.0),
+                SurfaceType::DEFAULT,
+            )
+            .unwrap(),
+            Surface::from_f32(
+                Vec3f::new(-400.0, 0.0, 150.0),
+                Vec3f::new(-400.0, 260.0, 150.0),
+                Vec3f::new(400.0, 0.0, 150.0),
+                SurfaceType::DEFAULT,
+            )
+            .unwrap(),
+            Surface::from_f32(
+                Vec3f::new(400.0, 260.0, 150.0),
+                Vec3f::new(400.0, 0.0, 150.0),
+                Vec3f::new(-400.0, 260.0, 150.0),
+                SurfaceType::DEFAULT,
+            )
+            .unwrap(),
+            piso[0],
+            piso[1],
+        ];
+        let g_cornisa = SpatialCollisionGrid::new(&escena_cornisa);
+        let mut lg = MarioState::new(Vec3f::new(0.0, 0.0, 45.0));
+        let mut mem_lg = ControllerState::memoria();
+        for _ in 0..4 {
+            lg.update_inputs(&mem_lg.siguiente(0, 64, 0), cam);
+            lg.step(&g_cornisa);
+        }
+        for jf in 0..20 {
+            let btn = if jf < 3 { buttons::A } else { 0 };
+            lg.update_inputs(&mem_lg.siguiente(0, 64, btn), cam);
+            lg.step(&g_cornisa);
+            if lg.action == cat::ACT_LEDGE_GRAB {
+                break;
+            }
+        }
+        let agarro_cornisa = lg.action == cat::ACT_LEDGE_GRAB;
+        assert!(
+            agarro_cornisa,
+            "Mario debe agarrarse al borde de la plataforma (ACT_LEDGE_GRAB)"
+        );
+        // Soltar A un fotograma para que `A_PRESSED` se dispare limpio al trepar.
+        lg.update_inputs(&mem_lg.siguiente(0, 0, 0), cam);
+        lg.step(&g_cornisa);
+        lg.update_inputs(&mem_lg.siguiente(0, 0, buttons::A), cam);
+        lg.step(&g_cornisa);
+        for _ in 0..25 {
+            lg.update_inputs(&mem_lg.siguiente(0, 0, 0), cam);
+            lg.step(&g_cornisa);
+            if lg.action == actions::ACT_IDLE {
+                break;
+            }
+        }
+        assert_eq!(lg.action, actions::ACT_IDLE);
+        assert!((lg.pos.y - 260.0).abs() < 1.0);
+
+        // Lava (`SurfaceType::BURNING`).
+        let lava = [Surface::from_f32(
+            Vec3f::new(-1000.0, 0.0, -1000.0),
+            Vec3f::new(0.0, 0.0, 1000.0),
+            Vec3f::new(1000.0, 0.0, -1000.0),
+            SurfaceType::BURNING,
+        )
+        .unwrap()];
+        let g_lava = SpatialCollisionGrid::new(&lava);
+        let mut ml = MarioState::new(Vec3f::ZERO);
+        let mut mem_lv = ControllerState::memoria();
+        ml.update_inputs(&mem_lv.siguiente(0, 0, 0), cam);
+        ml.step(&g_lava);
+        assert_eq!(ml.action, cat::ACT_LAVA_BOOST);
+        assert!(
+            ml.vel.y > 75.0
+                && ml.hurt_counter >= 11
+                && ml.health < rm64_core::mario::health::MAX_HEALTH
+        );
+    }
+
+    // 8. Con `target/assets.bin` presente: verificar que en El Tobogán Secreto de la Princesa (`PSS`)
+    //    Mario entra automáticamente en deslizamiento sentado (`ACT_BUTT_SLIDE`) y supera 90 u/frame,
+    //    y que `Bowser 1, 2, 3` instancian `MODEL_BOWSER` (`0x64`) + bombas `bhvBowserBomb` (`0xB3`).
+    let mut r = runner_opcional();
+    if r.assets.is_some() {
+        r.entrar_y_colocar(LevelId::Pss, 1, 0x0A);
+        let mut mem_pss = ControllerState::memoria();
+        let mut vio_butt_slide = false;
+        let mut vel_max_pss = 0.0_f32;
+        for _ in 0..220 {
+            let _ = r.step_frame(mem_pss.siguiente(0, 64, 0));
+            if r.sim.mario.action == rm64_core::mario::moving::ids::BUTT_SLIDE {
+                vio_butt_slide = true;
+            }
+            vel_max_pss = vel_max_pss.max(r.sim.mario.forward_vel);
+        }
+        assert!(
+            vio_butt_slide && vel_max_pss > 85.0,
+            "en The Princess's Secret Slide Mario debe deslizarse en ACT_BUTT_SLIDE (>85 u/frame), no caminar: slide={vio_butt_slide}, vel_max={vel_max_pss}"
+        );
+
+        for (arena, min_bombas) in [
+            (LevelId::Bowser1, 4_usize),
+            (LevelId::Bowser2, 4_usize),
+            (LevelId::Bowser3, 5_usize),
+        ] {
+            r.sim.objects = rm64_core::ObjectPool::VACIO;
+            r.entrar_y_colocar(arena, 1, 0x0A);
+            let bowsers = r
+                .sim
+                .objects
+                .active_objects()
+                .filter(|o| {
+                    rm64_assets::behaviors::BEHAVIORS
+                        .get(o.bhv as usize)
+                        .is_some_and(|(nm, _)| *nm == "bhvBowser")
+                })
+                .count();
+            let bombas = r
+                .sim
+                .objects
+                .active_objects()
+                .filter(|o| {
+                    rm64_assets::behaviors::BEHAVIORS
+                        .get(o.bhv as usize)
+                        .is_some_and(|(nm, _)| *nm == "bhvBowserBomb")
+                })
+                .count();
+            assert_eq!(
+                bowsers, 1,
+                "{arena:?} debe instanciar a Bowser (special_bowser)"
+            );
+            assert!(
+                bombas >= min_bombas,
+                "{arena:?} debe instanciar al menos {min_bombas} bombas bhvBowserBomb, halló {bombas}"
+            );
+        }
     }
 }

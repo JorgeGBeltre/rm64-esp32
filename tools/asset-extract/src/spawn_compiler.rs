@@ -441,6 +441,10 @@ impl SpawnCompiler {
             "special_yellow_coin" | "special_yellow_coin_2" => {
                 ("MODEL_YELLOW_COIN", "bhvYellowCoin", 0)
             }
+            "special_bowser" => ("MODEL_BOWSER", "bhvBowser", 0),
+            "special_mine" => ("MODEL_WATER_MINE", "bhvBowserBomb", 0),
+            "special_moving_blue_coin" => ("MODEL_BLUE_COIN", "bhvMovingBlueCoin", 0),
+            "special_big_bully" => ("MODEL_BULLY_BOSS", "bhvBigBully", 0),
             "special_butterfly" => ("MODEL_BUTTERFLY", "bhvButterfly", 0),
             "special_wf_rotating_wooden_platform" => (
                 "MODEL_WF_ROTATING_WOODEN_PLATFORM",

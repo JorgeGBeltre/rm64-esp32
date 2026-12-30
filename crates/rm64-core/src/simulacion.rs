@@ -261,6 +261,10 @@ impl Simulacion {
             }
             self.camera.mode = crate::camera::CameraMode::BossFight { boss_pos };
         }
+        self.camera.set_mario_motion(
+            self.mario.forward_vel,
+            self.mario.stick_x != 0.0 || self.mario.stick_y != 0.0,
+        );
         self.camera
             .update_with_collision(self.mario.pos, self.mario.face_angle.0, &grid);
         self.objects.step(&grid, self.mario.pos, &mut self.rng);
@@ -671,7 +675,7 @@ impl Simulacion {
         // Detectar Game Over cuando Mario pierde su última vida (`num_lives < 0`).
         if self.mario.num_lives < 0 && self.mario.health <= 0xFF {
             self.mario.num_lives = 4;
-            self.mario.health = 0x0800;
+            self.mario.health = crate::mario::health::MAX_HEALTH;
             ev.game_over = true;
         }
 

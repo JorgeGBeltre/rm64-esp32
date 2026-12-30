@@ -215,7 +215,12 @@ pub fn try_push_mario_realtime_ov(
     }
 
     let (gfx_pos, visual_pitch) = mario_visual_root_pos_and_pitch(mario);
-    let root_rot = Vec3s::new(visual_pitch, mario.face_angle.0 .0, mario.face_angle.2 .0);
+    let visual_yaw = if mario.action == actions::ACT_FINISH_TURNING_AROUND {
+        mario.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16)
+    } else {
+        mario.face_angle.0 .0
+    };
+    let root_rot = Vec3s::new(visual_pitch, visual_yaw, mario.face_angle.2 .0);
     let world_root = Mat4::rotate_zxy_and_translate(gfx_pos, root_rot);
 
     let hooks = EvalHooks {
@@ -780,7 +785,10 @@ fn mario_visual_root_pos_and_pitch(mario: &MarioState) -> (Vec3f, i16) {
             pos,
             gfx_pitch.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
         )
-    } else if mario.action == actions::ACT_FLYING {
+    } else if mario.action == actions::ACT_FLYING
+        || mario.action == actions::ACT_DIVE
+        || mario.action == crate::mario::full_actions::catalog::ACT_SHOT_FROM_CANNON
+    {
         (mario.pos, mario.face_angle.1 .0.wrapping_neg())
     } else {
         (

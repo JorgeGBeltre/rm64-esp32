@@ -35,6 +35,11 @@ pub mod input_flags {
     pub const ABOVE_SLIDE: u16 = 0x0008;
     /// Se ha pedido la vista en primera persona.
     pub const FIRST_PERSON: u16 = 0x0010;
+    /// Ni stick fuera de zona muerta ni flanco de A (`!(NONZERO_ANALOG | A_PRESSED)`).
+    ///
+    /// Equivalente a `INPUT_UNKNOWN_5` (`include/sm64.h:57`, `game/mario.c:1391`). Es lo que
+    /// dispara el frenado/deceleración cuando el jugador suelta el stick al correr.
+    pub const UNKNOWN_5: u16 = 0x0020;
     /// A está **mantenido**, no recién pulsado.
     ///
     /// Distinto de [`A_PRESSED`], que es el flanco. Nadar usa los dos para cosas distintas:
@@ -66,6 +71,8 @@ pub mod input_flags {
     pub const B_PRESSED: u16 = 0x2000;
     /// Z está mantenido.
     pub const Z_DOWN: u16 = 0x4000;
+    /// Z se acaba de pulsar este frame.
+    pub const Z_PRESSED: u16 = 0x8000;
 }
 
 /// Identificadores de acción estacionaria, verificados contra `include/sm64.h`.
@@ -100,6 +107,8 @@ pub mod ids {
     pub const TRIPLE_JUMP_LAND_STOP: u32 = 0x0800_023A;
     /// Parada de frenado. `include/sm64.h:209`.
     pub const BRAKING_STOP: u32 = 0x0C00_023D;
+    /// Parada tras deslizarse sentado. `include/sm64.h:210`.
+    pub const BUTT_SLIDE_STOP: u32 = 0x0C00_023E;
     /// Empezando a deslizarse. `include/sm64.h:225`.
     pub const BEGIN_SLIDING: u32 = 0x0000_0050;
     /// Caminando. Reexportado desde [`super::super::moving::ids`], su sitio natural.

@@ -3,16 +3,16 @@
 [![Toolchain](https://img.shields.io/badge/Rust-Xtensa%20(esp%201.95.0.0)-orange?logo=rust)](https://github.com/esp-rs/rust)
 [![Target Platform](https://img.shields.io/badge/Platform-ESP32--S3--N16R8%20%2F%20ES3C35P-blue?logo=espressif)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![esp-hal](https://img.shields.io/badge/esp--hal-1.1.1%20(no__std)-blue?logo=espressif)](https://github.com/esp-rs/esp-hal)
-[![Performance](https://img.shields.io/badge/Hardware%20FPS-30.0%20FPS%20TE--Locked%20(240%20MHz%20Dual--Core)-brightgreen)](#22-measured-esp32-s3-frame-telemetry--cycle-breakdown)
-[![CI / Tests](https://img.shields.io/badge/Tests-1%2C000%2B%20Passing%20%7C%208%2F8%20Golden%20Traces-brightgreen)](#44-running-on-desktop--executing-the-test-suite)
-[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-teal)](LICENSE)
+[![Performance](https://img.shields.io/badge/Hardware%20FPS-28.1--30.3%20FPS%20TE--Locked%20(240%20MHz%20Dual--Core)-brightgreen)](#22-measured-esp32-s3-frame-telemetry--cycle-breakdown)
+[![CI / Tests](https://img.shields.io/badge/Tests-1%2C050%2B%20Passing%20%7C%208%2F8%20Golden%20Traces-brightgreen)](#44-running-on-desktop--executing-the-test-suite)
+[![License](https://img.shields.io/badge/License-MIT)](LICENSE)
 [![Donate](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal)](https://www.paypal.com/donate/?hosted_button_id=2VLA8BWT967LU)
 
 ---
 
 **RM64 (`rm64-esp32`)** is a bare-metal, clean-room 3D platforming engine written from scratch in **`no_std` Rust** that runs the complete *Super Mario 64* experience on an **ESP32-S3-N16R8** microcontroller (`Xtensa LX7` dual-core @ `240 MHz`, `512 KB` internal SRAM, `8 MB` Octal PSRAM, `16 MB` SPI NOR Flash) **without a GPU, without FreeRTOS, and without dynamic heap allocation**.
 
-The entire math library (`rm64-math`) and game simulation core (`rm64-core`) enforce **`#![forbid(unsafe_code)]`** and compile identically across **`xtensa-esp32s3-none-elf`**, **`x86_64`**, and **`aarch64`**. On physical **LCDwiki `ES3C35P`** hardware (`3.5"` `320×480` IPS panel over `40 MHz` Quad-SPI GDMA + `ST7123` capacitive multi-touch + `ES8311` `24 kHz` stereo I2S audio), an overlapped dual-core sort-middle software rasterizer executing from `.rwtext` IRAM sustains **30.0–30.2 FPS (`33.33 ms` exact N64 30.00 Hz timestep phase-locked to the panel's 60 Hz `TE` VBLANK pulse; `28.6–30.4 FPS` during full-screen translucent water swimming in *Jolly Roger Bay*)** across the 3D Splash screen, interactive 3D elastic Goddard Mario Head, 3D File Select room, Peach's Castle, and all 15 main courses + secret stages, while locking physics against regressions via **8 deterministic golden traces**.
+The entire math library (`rm64-math`) and game simulation core (`rm64-core`) enforce **`#![forbid(unsafe_code)]`** and compile identically across **`xtensa-esp32s3-none-elf`**, **`x86_64`**, and **`aarch64`**. On physical **LCDwiki `ES3C35P`** hardware (`3.5"` `320×480` IPS panel over `40 MHz` Quad-SPI GDMA + `ST7123` capacitive multi-touch + `ES8311` `24 kHz` stereo I2S audio), an overlapped dual-core sort-middle software rasterizer executing from `.rwtext` IRAM sustains **30.0–30.3 FPS (`33.33 ms` exact N64 30.00 Hz timestep phase-locked to the panel's 60 Hz `TE` VBLANK pulse; `28.1–29.9 FPS` during full-screen translucent water swimming in *Jolly Roger Bay*)** across the 3D Splash screen, interactive 3D elastic Goddard Mario Head, 3D File Select room, Peach's Castle, and all 15 main courses + secret stages, while locking physics against engine regressions via **8 deterministic golden traces**.
 
 <p align="center">
   <img src="docs/images/hardware_es3c35p.jpg" alt="RM64 running live at 30.7 FPS on physical LCDwiki ES3C35P (ESP32-S3-N16R8) hardware with speaker attached" width="760">
@@ -144,9 +144,9 @@ Every subsystem listed below is implemented in tree, covered by **`1,000+` autom
   - **3D `File Select` & `Star Select` Rooms**: 10 3D beveled stone/wood buttons (`MARIO A..D`, `SCORE`, `COPY`, `ERASE`, `SOUND: Stereo / Mono / Headset`), 3D animated Glove Cursor, and the white 3D spinning `MODEL_STAR` / `MODEL_TRANSPARENT_STAR` Act Selector (`COURSE 1..15`, `STAR 1..6`).
   - **Opening & Ending Cutscenes**: Voiced Princess Peach letter (`DIALOG_020`), `sIntroStartToPipe` cubic B-spline Lakitu camera flyby over Peach's Castle with birds (`bhvEndBirds1/2`), green warp-pipe emergence, Lakitu tutorial (`DIALOG_033`), Bowser 3 Jumbo Star victory flight, 20-stop `sCreditsSequence` world camera tour, `ending/cake.png` `"THE END"` screen, and 120-Star Castle Roof cannon + Yoshi (`100` lives & sparkly triple jump).
 - **Deterministic N64 Physics, Real-Time 433-Clip Skeleton & 120-Star World**:
-  - **Bit-exact Mario physics** across all **264 `ACT_*` actions** (including full `mario_actions_submerged.c` chained/unchained breaststrokes, `common_idle_step` stick yaw/pitch, surface swim bobbing & `water_head_pitch`, floor-slope pitch alignment, shallow-water shore exit, drowning, 3-phase `ACT_WATER_PUNCH` underwater object/shell grab, per-triangle `COL_TRI_SPECIAL` `SURFACE_FLOWING_WATER` currents `[28, 12, 8, 4]`, and the 4 N64 `WHIRLPOOL` / jet-stream attractors), locked against regressions via **8 deterministic golden traces** (`idle`, `walk`, `jumps`, `edge`, `slide`, `wallkick`, `water`, `enemies`).
+  - **Deterministic N64-derived Mario physics & 264-action state machine** (covering stationary, running/braking/turn-around, crouch/butt/stomach slides via `INPUT_ABOVE_SLIDE` & persistent `slide_yaw`, variable-height single/double/triple/long/side/backflip jumps, mid-air dive/kick/ground-pound, wall-normal wall-kicks, ledge grab/climb, `SURFACE_BURNING` lava boost, object/pole/cannon actions, cutscenes, and full `mario_actions_submerged.c` chained/unchained breaststrokes, `common_idle_step` stick yaw/pitch, surface swim bobbing & `water_head_pitch`, floor-slope pitch alignment, shallow-water shore exit, drowning, 3-phase `ACT_WATER_PUNCH` underwater object/shell grab, per-triangle `COL_TRI_SPECIAL` `SURFACE_FLOWING_WATER` currents `[28, 12, 8, 4]`, and the 4 N64 `WHIRLPOOL` / jet-stream attractors), locked against engine regressions via **8 deterministic golden traces** (`idle`, `walk`, `jumps`, `edge`, `slide`, `wallkick`, `water`, `enemies`).
   - **Real-time hierarchical skeletal animation** across **45 `SkeletonModel` trees (`1,515` bone nodes)** and **433 deduplicated N64 animation clips** (`209` Mario `0x00..=0xD0` slots + `224` enemy/boss/NPC clips), including authentic N64 `anim_and_audio_for_walk` (`START_TIPTOE` -> `TIPTOE` -> `WALKING` -> `RUNNING` with Q16.16 speed-proportional `anim_accel`), `mario_misc.c` torso lean (`geo_mario_tilt_torso` & `oMarioWalkingPitch`), head tracking, eye blinking, hand/cap switching (Wing, Metal chrome specular, Vanish translucent), 3D circular floor drop shadow (`MODEL_MARIO_SHADOW`), and synchronized terrain footstep SFX.
-  - **All 45 Level Areas & 120-Star `QuestTracker`**: `2,627` world spawns (`100%` linked to compiled behavior scripts, `97%` driven by active native behavior executors), `room.inc.c` portal culling (`0 / 45` areas overflow `MAX_VISIBLE_TRIS = 1,650`), timed *Koopa the Quick* & *Racing Penguin* spline races, `PSS < 21.0 s` slide timer, *Tuxie* penguin delivery, snowman head assembly, Chain Chomp gate, *Whomp's Fortress* breakable wall & *Hoot*, *Jolly Roger Bay* *Unagi* & 4 ordered articulated 3D treasure chests (`0x65` base + `-90°` hinged `0x66` lid + perspective-scaled beveled `bhvOrangeNumber` `1..4`), *Dire, Dire Docks* Manta rings & sub/chest puzzle, *Big Boo's Haunt* Boo hunt + 3 library books + *Mr. I*, *Hazy Maze Cave* *Dorrie*, *Shifting Sand Land* *Klepto* + pyramid pillars + 2-hand *Eyerok*, *Wet-Dry World* live water-level crystals, *Tall, Tall Mountain* *Ukiki*, *Tiny-Huge Island* Huge↔Tiny pipes + *Wiggler*, *Tick Tock Clock* 4 entry-hand speeds, *Rainbow Ride* magic carpets, Castle moat drain, 70-Star Endless Stairs, and interactive bosses (*King Bob-omb*, *Whomp King*, *Big Boo*, *Big/Chill Bully*, *Bowser 1/2/3*).
+  - **All 45 Level Areas & 120-Star `QuestTracker`**: `2,634` world spawns (`100%` linked to compiled behavior scripts, `97%` driven by active native behavior executors, including `special_bowser` and `special_mine` across all 3 Bowser arenas), `room.inc.c` portal culling (`0 / 45` areas overflow `MAX_VISIBLE_TRIS = 1,650`), timed *Koopa the Quick* & *Racing Penguin* spline races, `PSS < 21.0 s` slide timer, *Tuxie* penguin delivery, snowman head assembly, Chain Chomp gate, *Whomp's Fortress* breakable wall & *Hoot*, *Jolly Roger Bay* *Unagi* & 4 ordered articulated 3D treasure chests (`0x65` base + `-90°` hinged `0x66` lid + perspective-scaled beveled `bhvOrangeNumber` `1..4`), *Dire, Dire Docks* Manta rings & sub/chest puzzle, *Big Boo's Haunt* Boo hunt + 3 library books + *Mr. I*, *Hazy Maze Cave* *Dorrie*, *Shifting Sand Land* *Klepto* + pyramid pillars + 2-hand *Eyerok*, *Wet-Dry World* live water-level crystals, *Tall, Tall Mountain* *Ukiki*, *Tiny-Huge Island* Huge↔Tiny pipes + *Wiggler*, *Tick Tock Clock* 4 entry-hand speeds, *Rainbow Ride* magic carpets, Castle moat drain, 70-Star Endless Stairs, and interactive bosses (*King Bob-omb*, *Whomp King*, *Big Boo*, *Big/Chill Bully*, *Bowser 1/2/3*).
 - **30 FPS Dual-Core `.rwtext` IRAM Software Rasterizer, Authentic `RGBA16` ROM HUD & Full Peripheral Stack**:
   - Overlapped dual-core 12-tile LPT pipeline with `.rwtext` IRAM zero-`callx8` geometry and 9 branchless `loopnez` POT texture/SWAR-water scanline kernels, `4 KB` per-core internal SRAM `TMEM` caches, panoramic `128×128` camera-tracking skyboxes, 3D rippling Castle paintings, UV-scrolling water/waterfalls/lava, 3D world-projected specular underwater bubbles (`bubble.rgba16`), per-tile stencil iris transitions, authentic US ROM `RGBA16` single-row top HUD (`main_hud_lut` sprites/digits, animated `POWER` medallion + 8-wedge dial, and `main_hud_camera_lut` Lakitu cameraman badge), continuous `24 kHz` stereo `VADPCM` + `.m64` music/voice synthesis on Core 1, and CRC-verified 4-slot wear-leveled NOR Flash persistence (`0x009000`).
 
@@ -291,10 +291,10 @@ Random per-pixel Z-buffer and RGB565 read-modify-write traffic over an external 
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ 512 KB INTERNAL SRAM (1-cycle access; zero MSPI bus contention)                  │
 ├──────────────────────────────────────────────────────────────────────────────────┤
-│ • `.rwtext` IRAM (`0x40378000`, `50,740 B`):                                     │
-│     `draw_mesh_coloreada`, `rasterize_con_texturas_tmem`, 8 branchless Xtensa    │
-│     `loopnez` POT texture kernels, `pintar_tramo_plano`, `ordena_bins_opacos`,   │
-│     `clear_skybox`, `expande_mitad_retrato_320x480`, `Cache_WriteBack_All` stub  │
+│ • `.rwtext` IRAM (`0x40378000`, `51,900 B`):                                     │
+│     `draw_mesh_coloreada`, `rasterize_con_texturas_tmem`, 9 branchless Xtensa    │
+│     `loopnez` POT/water kernels, `blit_tex_hud_iram`, `pintar_tramo_plano`,      │
+│     `ordena_bins_opacos`, `clear_skybox`, `expande_mitad_retrato_320x480`        │
 │ • `dram_seg` (`0x3FC94634`, `175,292 B` initialized/BSS + `30,176 B` `.stack`):  │
 │     - `RENDER: SoftwareRenderer` (`122.7 KB`: `1,650` `ScreenTriangle`s × `40 B` │
 │       + `1,650` `TriUv`s × `12 B` + `12 × 1,152` `TileBinning` + `TileBuffer`)   │
@@ -375,7 +375,7 @@ Memory-safety contract across cores (`Ordering::Acquire` / `Ordering::Release`):
    - Horizontal edges (`a == 0`) are pre-trimmed in `[min_y, max_y)` with exact top-left `-1` Q16.16 bias so `100%` of billboards and 3D menu buttons use pure-integer Q16.16 edge walkers (`aristas_q16`).
    - Untextured opaque triangles, `POT_BLEND_SHADE` shaded walls, `POT_MEZCLA` translucent water, and affine POT textured triangles (`<= 8%` depth delta across the polygon — `> 80%` of world triangles) execute **zero FPU instructions per scanline**, feeding **9 specialized hardware zero-overhead `loopnez` Xtensa assembly kernels** in `.rwtext` IRAM: 8 opaque `{WRAP_S, CLAMP_S} × {WRAP_T, CLAMP_T} × {DECAL, RGB565-shaded}` kernels plus a 32-bit SWAR (`0x07E0_F81F`, 2-multiply) translucent water-blending kernel (`115 c/px` across `78,873` written pixels in *Jolly Roger Bay*).
 6. **Zero-RAM Per-Tile Stencil Transitions & Authentic `RGBA16` 2D HUD (`transition.rs`, `hud2d.rs`):**
-   - Composites N64 iris wipes (`FadeColor`, `CircleIris`, `StarCutout`, `MarioFaceCutout`, `BowserCutout`) and the 2D HUD (36 original US ROM `RGBA16` sprites across `main_hud_lut` beveled digits/icons, `power_meter` `64×64` `"POWER"` cloud medallion + 8-wedge dial with 3-phase damage/submersion glide animation, `main_hud_camera_lut` Movie Camera + Lakitu cameraman badge, and `bubble.rgba16` 3D specular bubbles via Q16.16 fixed-point scaling, with automatic procedural fallback in zero-ROM CI mode, plus paginated `170`-entry US dialog boxes and course pause menu) per `80×40` tile right before DMA flush (`0 B` full-screen framebuffer RAM).
+   - Composites N64 iris wipes (`FadeColor`, `CircleIris`, `StarCutout`, `MarioFaceCutout`, `BowserCutout`) and the 2D HUD (36 original US ROM `RGBA16` sprites across `main_hud_lut` beveled digits/icons, `power_meter` `64×64` `"POWER"` cloud medallion + 8-wedge dial with 3-phase damage/submersion glide animation, `main_hud_camera_lut` Movie Camera + Lakitu cameraman badge, and `bubble.rgba16` 3D specular bubbles via `.rwtext` IRAM Q16.16 fixed-point `blit_tex_hud_iram` scaling, with automatic procedural fallback in zero-ROM CI mode, plus paginated `170`-entry US dialog boxes and course pause menu) per `80×40` tile right before DMA flush (`0 B` full-screen framebuffer RAM).
 
 ---
 
@@ -389,7 +389,7 @@ Memory-safety contract across cores (`Ordering::Acquire` / `Ordering::Release`):
   - `MarioState` separates `anim: AnimState` (mutated strictly by duration-gated N64 physics actions so all 8 golden traces remain bit-exact) from `visual_anim: AnimState` (advancing Q16.16 `anim_accel` locomotion cycles `START_TIPTOE 0xCA` -> `TIPTOE 0x92` -> `WALKING 0x48` -> `RUNNING 0x72`, `IDLE_HEAD_LEFT/RIGHT/CENTER`, jumps, landings, slides, swimming, and climbing every frame).
   - `skeleton.rs` evaluates hierarchical `GEO_ANIMATED_PART`, `GEO_ROTATION_NODE`, and `GEO_TRANSLATE_ROTATE` chains with `Mat4::rotate_zxy_and_translate` (`rendering_graph_node.c`) and exact `mario_misc.c:389` spine-axis permutation (`[torso_angle[1], torso_angle[2], torso_angle[0]]` + `walking_pitch`).
 - **9-Mode Collision-Bisected `GEO_CAMERA` Lakitu & Submerged Camera (`rm64-core::camera`):**
-  - Resolves per-area N64 `GEO_CAMERA` presets across `LakituRadial`, `AreaRadial` (inward fortress/mountain center focus in *Whomp's Fortress*, *Cool, Cool Mountain*, *Bob-omb Battlefield*, etc.), `OutwardRadial` (`GEO_CAMERA(2, ...)` `+180°` outward radial focus in *Dire, Dire Docks 1*, *Lethal Lava Land 2*, and *Tick Tock Clock*), `WaterSurface` / `BehindMario` (automatic depth-gated underwater & Wing-Cap flight camera), `InsideCannon`, `FirstPerson`, `BossFight` (tracking active *Bowser 1/2/3* or arena center), `Slide`, `SpiralStairs`, and `Radial8Dir` (`C`-button `45°` parallel octants & zoom), with bounded angular velocity (`<= 3.2°/frame`), 4-iteration binary-bisected wall collision, damped inward pull-in, and `wall_hold_frames` hysteresis (`<= 4` wall oscillations across recorded `WF`/`CCM` demos).
+  - Resolves per-area N64 `GEO_CAMERA` presets across `LakituRadial` (`CAMERA_MODE_FREE_ROAM` / `CAMERA_MODE_CLOSE` lazy `update_default_camera` tether in *Big Boo's Haunt*, *Hazy Maze Cave*, *Jolly Roger Bay*, and *Castle Grounds*), `AreaRadial` (inward fortress/mountain center focus with `baseDist = 1,000 u` and dynamic `±60°` `sModeOffsetYaw` behind-Mario drift in *Whomp's Fortress*, *Cool, Cool Mountain*, *Bob-omb Battlefield*, etc.), `OutwardRadial` (`GEO_CAMERA(2, ...)` `+180°` outward radial focus in *Dire, Dire Docks 1*, *Lethal Lava Land 2*, and *Tick Tock Clock*), `WaterSurface` / `BehindMario` (automatic depth-gated underwater & Wing-Cap flight camera), `InsideCannon`, `FirstPerson`, `BossFight` (authentic `CAMERA_MODE_BOSS_FIGHT` `45°` azimuth + `0x1000` elevation across *Bowser 1/2/3*), `Slide`, `SpiralStairs`, and `Radial8Dir` (`C`-button `45°` parallel octants & zoom), with bounded angular velocity, 4-iteration binary-bisected wall collision, damped inward pull-in, and `wall_hold_frames` hysteresis (`<= 4` wall oscillations across recorded `WF`/`CCM` demos).
 
 ---
 
@@ -418,7 +418,7 @@ Memory-safety contract across cores (`Ordering::Acquire` / `Ordering::Release`):
 │ • Models (`1,075` `(level, model_id)` entries resolving all 18 per-level      │
 │   `script_func_global_*` banks, `LevelId::Intro`, `LevelId::Menu`,            │
 │   `MODEL_MARIO_SHADOW`, `16` 3D Course Paintings, `39` UV-scrolling water DLs)│
-│ • World Spawns (`2,627` `SPECIAL_OBJECT` + `MACRO_OBJECT` + `OBJECT` w/       │
+│ • World Spawns (`2,634` `SPECIAL_OBJECT` + `MACRO_OBJECT` + `OBJECT` w/       │
 │   `bhvParam` & `act_mask`, `100%` linked to `533` compiled behavior entries)  │
 │ • Textures (`917` MIO0-decoded RGB565 `TextureDef`s including 36 canonical    │
 │   US ROM `RGBA16` HUD/`POWER`/Lakitu/bubble sprites at `0..36`; cutouts as    │
@@ -524,7 +524,7 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Audit 45-area triangle/bin/command budgets and 2,618-spawn behavior coverage
+# Audit 45-area triangle/bin/command budgets and 2,634-spawn behavior coverage
 cargo run --release -p rm64-platform-std --bin medir-dibujo
 cargo run --release -p rm64-platform-std --bin medir-mundo
 ```
@@ -626,7 +626,7 @@ Run from `crates/rm64-platform-esp` with the `esp 1.95.0.0` toolchain active:
 | :--- | :--- |
 | **`ver`** | `cargo run --release -p rm64-platform-std --features ventana --bin ver -- [--assets target/assets.bin] [--nivel <id>] [--area <1..8>]`<br>Interactive `480×320` desktop window running `ConsolaN64` + `SoftwareRenderer` at 30 Hz. |
 | **`medir-dibujo`** | `cargo run --release -p rm64-platform-std --bin medir-dibujo`<br>Loads all 45 level areas from `target/assets.bin`, renders representative camera sweeps, and verifies `0` dropped `DrawCmd`s (`<= 512`), `0` dropped triangles (`<= 1,650`), and `0` bin overflows (`<= 1,152`). |
-| **`medir-mundo`** | `cargo run --release -p rm64-platform-std --bin medir-mundo`<br>Audits all `2,618` world spawns across 45 areas, reporting collision surface counts, pool occupancy, compiled behavior linkage (`100%`), and active native behavior coverage (`97%`). |
+| **`medir-mundo`** | `cargo run --release -p rm64-platform-std --bin medir-mundo`<br>Audits all `2,634` world spawns (`2,583` active area instances) across 45 areas, reporting collision surface counts, pool occupancy, compiled behavior linkage (`100%`), and active native behavior coverage (`97%`). |
 | **`trace-gen`** | `cargo run --release -p rm64-platform-std --bin trace-gen -- <input.inp> <output.csv>`<br>Executes a deterministic `.inp` sequence through `rm64-core` and emits a golden-trace CSV/binary dump. |
 | **`bench-render`** | `cargo run --release -p rm64-platform-std --bin bench-render`<br>Host reference counterpart to `bench_placa` (`muro_denso` pixel/overdraw stats and `1_999_700_285` checksum). |
 | **`bench-colision`** | `cargo run --release -p rm64-platform-std --bin bench-colision`<br>Benchmarks `SpatialCollisionGrid` `find_floor` / `find_wall_collisions` / `find_ceil` query density across extracted SM64 areas (`benches/colision.csv`). |
@@ -710,7 +710,7 @@ rm64-esp32/
 │   └── OPEN-QUESTIONS.md
 ├── tests/
 │   ├── inputs/*.inp                       # 8 deterministic N64 controller input recordings
-│   └── traces/*.csv                       # 8 bit-exact deterministic regression golden traces
+│   └── traces/*.csv                       # 8 deterministic engine regression golden traces (LF)
 ├── tools/
 │   ├── asset-extract/                     # Pure-Rust C-decomp + US `.z64` MIO0/VADPCM/Goddard/Anim -> `BlobHeader v4`
 │   ├── lut-extract/                       # Trigonometric LUT & `sqrt_checksum` verifier
@@ -750,7 +750,7 @@ rm64-esp32/
 | `0x3CA3_0000 .. 0x3D23_0000` | External Octal PSRAM (via DCache) | `7,521 KiB` / `8,192 KiB` | Mirrored RGB565 textures, 3D geometry, skyboxes, `VADPCM` audio, skeletons/anims, `Simulacion`, `ConsolaN64` |
 | `0x3FC9_4634 .. 0x3FCC_BE00` | Internal SRAM `dram_seg` | `175,292 B` + `30,176 B` stack | `SoftwareRenderer`, `TILE_COLORS` (12 tiles), `TILE_PRO`, `TMEM_PRO`/`TMEM_APP`, `APP_CORE_STACK`, Core 0 `.stack` |
 | `0x3FCD_A200 .. 0x3FCE_BB34` | Internal SRAM `.dram2_uninit` | `71,972 B` | `LISTA: DrawList`, `25.6 KB` QSPI ping-pong GDMA buffer, `4 KB` `I2S0` GDMA ring, `4 KB` `FlashSave` sector |
-| `0x4037_8000 .. 0x4038_4634` | Internal SRAM `.rwtext` (IRAM) | `50,740 B` | Zero-wait-state 3D projection, 8-band radix sort, Q16.16 scanline setup, 8 Xtensa `loopnez` POT kernels, MSPI flush |
+| `0x4037_8000 .. 0x4038_4ABC` | Internal SRAM `.rwtext` (IRAM) | `51,900 B` | Zero-wait-state 3D projection, 8-band radix sort, Q16.16 scanline setup, 9 Xtensa `loopnez` POT/water kernels, `RGBA16` HUD blitter, MSPI flush |
 | `0x429D_0020 .. 0x42A2_C270` | IROM (Flash XIP via 32 KB ICache) | `377,424 B` | Cold/once-per-frame `.text` (menus, dialog formatting, boot init, 120-Star quest state machines) |
 
 ---
@@ -828,7 +828,7 @@ This repository contains **only original Rust source code, hardware drivers, bui
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0** (`Cargo.toml` `workspace.package.license`). See [LICENSE](LICENSE) for full license terms.
+Licensed under the MIT License. See [LICENSE](LICENSE) for full license terms.
 
 ---
 

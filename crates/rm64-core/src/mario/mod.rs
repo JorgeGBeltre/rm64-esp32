@@ -44,16 +44,6 @@ use self::step::StepState;
 /// como para que un ciclo entre dos acciones no cuelgue el frame.
 const MAX_ACTION_SHIFTS_PER_FRAME: u8 = 8;
 
-/// Si la acción fija la orientación de Mario en el aire.
-///
-/// El salto largo, la voltereta hacia atrás y el salto lateral no dejan girar: el stick
-/// produce desplazamiento lateral en vez de rotación. Todas las demás usan el modo con giro.
-fn uses_fixed_facing(action: u32) -> bool {
-    action == jumps::ids::BACKFLIP
-        || action == jumps::ids::SIDE_FLIP
-        || action == step::actions::LONG_JUMP
-}
-
 /// Definiciones de constantes de acciones de Mario.
 pub mod actions {
     /// Acción no inicializada.
@@ -509,6 +499,19 @@ pub struct MarioState {
     pub slide_vel_x: f32,
     /// Velocidad de deslizamiento en Z.
     pub slide_vel_z: f32,
+    /// Rumbo del vector de deslizamiento (`m->slideYaw`), persistido entre fotogramas para
+    /// conservar el control del stick al deslizarse de espaldas.
+    pub slide_yaw: i16,
+    /// Magnitud cruda del stick (`m->controller->stickMag`, `0..=64`), usada por `check_ground_dive_or_punch`.
+    pub controller_stick_mag: f32,
+    /// Ventana (`0..=5` frames) tras aterrizar para encadenar salto doble o triple (`m->doubleJumpTimer`).
+    pub double_jump_timer: u8,
+    /// Ventana (`0..=5` frames) tras `ACT_AIR_HIT_WALL` para ejecutar patada de pared (`m->wallKickTimer`).
+    pub wall_kick_timer: u8,
+    /// Bandera `MARIO_UNKNOWN_08` que habilita el corte de altura al soltar `A` durante el ascenso.
+    pub gravity_var_jump: bool,
+    /// Tipo de superficie del triángulo de suelo actual (`m->floor->type`).
+    pub floor_type: crate::collision::SurfaceType,
     /// Si Mario lleva activa la Gorra Alada (`Wing Cap`).
     pub wing_cap: bool,
     /// Si Mario va subido a un caparazón Koopa (`ACT_RIDING_SHELL_*`).
@@ -583,7 +586,7 @@ impl Default for MarioState {
             intended_mag: 0.0,
             intended_yaw: Angle::ZERO,
             floor_height: 0.0,
-            health: 0x0800,
+            health: health::MAX_HEALTH,
             hurt_counter: 0,
             heal_counter: 0,
             num_coins: 0,
@@ -600,6 +603,12 @@ impl Default for MarioState {
             ceil_height: step::CELL_HEIGHT_LIMIT,
             slide_vel_x: 0.0,
             slide_vel_z: 0.0,
+            slide_yaw: 0,
+            controller_stick_mag: 0.0,
+            double_jump_timer: 0,
+            wall_kick_timer: 0,
+            gravity_var_jump: false,
+            floor_type: crate::collision::SurfaceType::DEFAULT,
             wing_cap: false,
             riding_shell: false,
             special_triple_jump: false,
@@ -874,32 +883,27 @@ impl MarioState {
     /// ejecutarse. Es lo que hace la referencia en `mario.c:918`: `BEGIN_SLIDING` se traduce
     /// a sentarse o a caer de bruces según hacia dónde mire Mario, y nadie la ve puesta.
     pub fn set_action(&mut self, action: u32) {
+        self.set_action_with_arg(action, 0);
+    }
+
+    /// Cambia la acción de Mario especificando `action_arg` (`set_mario_action(m, action, actionArg)`).
+    pub fn set_action_with_arg(&mut self, action: u32, action_arg: u32) {
         let action = if action == stationary::ids::BEGIN_SLIDING {
             sliding::resolve_begin_sliding(self.floor_info.angle, self.face_angle.0 .0)
         } else {
             action
         };
 
-        // Con los brazos ocupados, el destino se traduce a su variante con objeto.
-        //
-        // La referencia NO hace esto: cada acción con objeto nombra explícitamente sus
-        // destinos con objeto, treinta veces. La tabla de parejas se construyó leyendo
-        // justamente esos destinos, así que traducir aquí da el mismo resultado con una
-        // trigésima parte del código.
-        //
-        // Lo que se pierde es la posibilidad de que una pareja fuera asimétrica —que una
-        // acción con objeto saltara a algo que no es la variante de su destino normal—. No
-        // ocurre en ninguna de las treinta, y si apareciera al implementar las que faltan,
-        // el sitio para tratarla es este.
         let action = if self.is_holding() {
             holding::held_variant(action).unwrap_or(action)
         } else {
             action
         };
 
-        if self.action != action {
+        if self.action != action || self.action_arg != action_arg {
             self.prev_action = self.action;
             self.action = action;
+            self.action_arg = action_arg;
             self.action_timer = 0;
             self.action_state = 0;
             self.stroke = water::StrokeState::default();
@@ -912,14 +916,94 @@ impl MarioState {
                 self.swim_bob_height = f32::from(self.face_angle.1 .0) / 256.0 + 20.0;
             }
 
-            // Entrar en un salto le da su impulso. La referencia lo hace aquí y no en la
-            // acción, y por eso es un efecto de **cambiar** de acción y no de estar en ella:
-            // volver a asignar la misma acción no relanza a Mario.
-            if let Some(salto) = jumps::jump_action(action) {
-                if salto.launch_vel_y != 0.0 {
-                    self.vel.y = jumps::launch_vel_y(salto, self.forward_vel);
-                    self.forward_vel *= salto.launch_forward_mul;
+            let base_act = holding::bare_variant(action).unwrap_or(action);
+            match action & actions::ACT_GROUP_MASK {
+                actions::ACT_GROUP_MOVING => {
+                    if action == actions::ACT_WALKING {
+                        let mag = self.intended_mag.min(8.0);
+                        if self.floor_info.class != moving::FloorClass::VerySlippery
+                            && 0.0 <= self.forward_vel
+                            && self.forward_vel < mag
+                        {
+                            self.forward_vel = mag;
+                        }
+                        self.walking_pitch = 0;
+                    } else if action == full_actions::catalog::ACT_HOLD_WALKING {
+                        let mag = self.intended_mag.min(8.0) * 0.5;
+                        if 0.0 <= self.forward_vel && self.forward_vel < mag {
+                            self.forward_vel = mag;
+                        }
+                    } else if let Some((la, _)) = moving::landing_action(base_act) {
+                        self.double_jump_timer = la.double_jump_timer as u8;
+                    }
                 }
+                actions::ACT_GROUP_AIRBORNE => {
+                    if let Some(salto) = jumps::jump_action(base_act) {
+                        if salto.launch_vel_y != 0.0 {
+                            self.vel.y = jumps::launch_vel_y(salto, self.forward_vel);
+                            self.forward_vel *= salto.launch_forward_mul;
+                        }
+                    }
+                    match base_act {
+                        jumps::ids::BACKFLIP => {
+                            self.forward_vel = -16.0;
+                            self.vel.y = 62.0;
+                        }
+                        jumps::ids::SIDE_FLIP => {
+                            self.vel.y = 62.0;
+                            self.forward_vel = 8.0;
+                            self.face_angle.0 = self.intended_yaw;
+                        }
+                        jumps::ids::WALL_KICK_AIR | full_actions::catalog::ACT_TOP_OF_POLE_JUMP => {
+                            self.vel.y = 62.0;
+                            if self.forward_vel < 24.0 {
+                                self.forward_vel = 24.0;
+                            }
+                            self.wall_kick_timer = 0;
+                        }
+                        jumps::ids::LONG_JUMP => {
+                            self.vel.y = 30.0;
+                            if self.forward_vel > 48.0 {
+                                self.forward_vel = 48.0;
+                            }
+                        }
+                        jumps::ids::STEEP_JUMP => {
+                            self.face_angle.1 = Angle(-0x2000);
+                        }
+                        jumps::ids::DIVE => {
+                            let fv = (self.forward_vel + 15.0).min(48.0);
+                            let mut mv = self.to_move_state();
+                            moving::set_forward_vel(&mut mv, fv);
+                            self.apply_move_state(mv);
+                        }
+                        full_actions::catalog::ACT_SLIDE_KICK => {
+                            self.vel.y = 12.0;
+                            if self.forward_vel < 32.0 {
+                                self.forward_vel = 32.0;
+                            }
+                        }
+                        jumps::ids::JUMP_KICK => {
+                            self.vel.y = 20.0;
+                        }
+                        full_actions::catalog::ACT_LAVA_BOOST => {
+                            self.vel.y = 84.0;
+                            if action_arg == 0 {
+                                self.forward_vel = 0.0;
+                            }
+                        }
+                        full_actions::catalog::ACT_BURNING_JUMP => {
+                            self.vel.y = 31.5;
+                            self.forward_vel = 8.0;
+                        }
+                        full_actions::catalog::ACT_FLYING_TRIPLE_JUMP => {
+                            self.vel.y = 82.0;
+                        }
+                        _ => {}
+                    }
+                    self.peak_height = self.pos.y;
+                    self.gravity_var_jump = true;
+                }
+                _ => {}
             }
 
             self.cutscene_launch(action);
@@ -964,6 +1048,7 @@ impl MarioState {
         let (stick_x, stick_y, stick_mag) = input.analog();
         self.stick_x = stick_x;
         self.stick_y = stick_y;
+        self.controller_stick_mag = stick_mag;
 
         // La respuesta del stick es CUADRÁTICA, no lineal: se normaliza a 64, se eleva al
         // cuadrado y se reescala. Con el stick a medias eso da un cuarto de la magnitud, no
@@ -984,6 +1069,20 @@ impl MarioState {
             // Sin stick el rumbo pretendido sigue al de la cara. Si se dejara el valor
             // anterior, soltar el stick y volver a moverse arrancaría con el rumbo viejo.
             self.intended_yaw = self.face_angle.0;
+        }
+
+        if (self.input
+            & (stationary::input_flags::NONZERO_ANALOG | stationary::input_flags::A_PRESSED))
+            == 0
+        {
+            self.input |= stationary::input_flags::UNKNOWN_5;
+        }
+
+        if self.wall_kick_timer > 0 {
+            self.wall_kick_timer -= 1;
+        }
+        if self.double_jump_timer > 0 {
+            self.double_jump_timer -= 1;
         }
     }
 
@@ -1011,15 +1110,26 @@ impl MarioState {
         if input.held(buttons::Z) {
             self.input |= f::Z_DOWN;
         }
+        if input.just_pressed(buttons::Z) {
+            self.input |= f::Z_PRESSED;
+        }
     }
 
     /// Flags que vienen de dónde está Mario. Necesita el suelo ya resuelto.
     ///
     /// Equivalente a la parte de `update_mario_geometry_inputs` que toca `m->input`.
-    ///
-    /// `ABOVE_SLIDE` queda pendiente: necesita saber si el suelo resbala, y eso pide
-    /// variantes de `SurfaceType` que aún no existen.
     fn update_geometry_flags(&mut self) {
+        if self.floor.is_some()
+            && self.pos.y > self.water_level - 40.0
+            && moving::floor_is_slippery(
+                self.floor_info.class,
+                self.floor_info.normal_y,
+                self.terrain_is_slide,
+            )
+        {
+            self.input |= stationary::input_flags::ABOVE_SLIDE;
+        }
+
         // Solo se está "fuera del suelo" si HAY suelo: la referencia ni entra en esta
         // comprobación cuando no lo hay. Parece al revés de lo esperado, pero quien cae al
         // vacío pasa a caída libre por el resultado del paso de tierra, no por este flag.
@@ -1142,6 +1252,26 @@ impl MarioState {
             }
         }
 
+        // `mario_handle_special_floors` (`src/game/interaction.c:1884-1891`): contacto en tierra con
+        // lava (`SURFACE_BURNING`) lanza a Mario en `ACT_LAVA_BOOST` (`vel.y = 84.0`) y suma daño.
+        if (self.action
+            & (actions::ACT_FLAG_AIR
+                | water::action_flags::SWIMMING
+                | water::action_flags::METAL_WATER))
+            == 0
+            && !self.riding_shell
+            && self.floor_type == crate::collision::SurfaceType::BURNING
+            && self.pos.y < self.floor_height + 10.0
+        {
+            if !self.metal_cap {
+                self.hurt_counter =
+                    self.hurt_counter
+                        .saturating_add(if self.cap_on_head { 12 } else { 18 });
+            }
+            self.held = None;
+            self.set_action(full_actions::catalog::ACT_LAVA_BOOST);
+        }
+
         // `geo_mario_tilt_torso` (`src/game/mario_misc.c:385-388`): anula `torsoAngle` fuera de
         // caminata, deslizamiento sentado y surf sobre caparazón.
         let conserva_torso = matches!(
@@ -1191,6 +1321,7 @@ impl MarioState {
             Some(hit) => {
                 self.floor_height = hit.height;
                 self.floor = Some(hit.surface);
+                self.floor_type = hit.surface_type;
 
                 // Todo lo derivado del suelo se calcula AQUÍ y solo aquí.
                 //
@@ -1211,6 +1342,7 @@ impl MarioState {
             None => {
                 self.floor_height = step::FLOOR_LOWER_LIMIT;
                 self.floor = None;
+                self.floor_type = crate::collision::SurfaceType::DEFAULT;
                 self.floor_info = moving::FloorInfo {
                     normal_y: 0.0,
                     terrain_is_slide: self.terrain_is_slide,
@@ -1276,6 +1408,7 @@ impl MarioState {
 
         // --- Inicialización, en el orden de la referencia. ---
         self.face_angle = (Angle(yaw), Angle(0), Angle(0));
+        self.slide_yaw = yaw;
         self.angle_vel_pitch = 0;
         self.angle_vel_yaw = 0;
 
@@ -2373,7 +2506,9 @@ impl MarioState {
         }
 
         // Bostezo y sueño tras 900 frames (~30 s) de reposo puro (estrictamente > 600 frames de `idle.csv`).
-        if self.action == actions::ACT_IDLE && self.input == 0 {
+        if self.action == actions::ACT_IDLE
+            && (self.input & !stationary::input_flags::UNKNOWN_5) == 0
+        {
             self.idle_sleep_frames = self.idle_sleep_frames.saturating_add(1);
             if self.idle_sleep_frames >= 900 {
                 self.idle_sleep_frames = 0;
@@ -2384,35 +2519,204 @@ impl MarioState {
             self.idle_sleep_frames = 0;
         }
 
-        // Gateo desde agachado (`Z` mantenido + stick analógico).
-        if self.action == actions::ACT_CROUCHING
-            && (self.input & stationary::input_flags::Z_DOWN) != 0
-            && (self.input & stationary::input_flags::NONZERO_ANALOG) != 0
-            && (self.input
-                & (stationary::input_flags::A_PRESSED | stationary::input_flags::B_PRESSED))
-                == 0
-        {
-            self.set_action(full_actions::catalog::ACT_START_CRAWLING);
-            return true;
-        }
-
         self.vel.x = 0.0;
         self.vel.z = 0.0;
         self.forward_vel = 0.0;
         self.slide_vel_x = 0.0;
         self.slide_vel_z = 0.0;
 
-        // Las cancelaciones se evalúan ANTES del paso, como en la referencia. Si se
-        // evaluaran después, un frame en el que Mario salta también ejecutaría el paso de
-        // tierra, que lo volvería a pegar al suelo y se comería el primer frame del salto.
         let ctx = stationary::StationaryContext {
             input: self.input,
             floor_normal_y: self.floor_info.normal_y,
             intended_yaw: self.intended_yaw.0,
         };
+        let input_bits = self.input;
+        let has = move |f: u16| input_bits & f != 0;
+        let base = self.config_action();
+
+        // Acciones estacionarias con cadena de salida propia en `mario_actions_stationary.c`:
+        // agacharse (`START_CROUCHING`, `CROUCHING`, `STOP_CROUCHING`), paradas (`BRAKING_STOP`,
+        // `BUTT_SLIDE_STOP`) y apoyo en pared (`STANDING_AGAINST_WALL`).
+        match base {
+            stationary::ids::START_CROUCHING | stationary::ids::STOP_CROUCHING => {
+                if has(stationary::input_flags::STOMPED) {
+                    self.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                    return true;
+                }
+                if has(stationary::input_flags::OFF_FLOOR) {
+                    self.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
+                if has(stationary::input_flags::A_PRESSED) {
+                    self.set_jumping_action(actions::ACT_BACKFLIP, 0);
+                    return true;
+                }
+                if has(stationary::input_flags::ABOVE_SLIDE) {
+                    self.set_action(stationary::ids::BEGIN_SLIDING);
+                    return true;
+                }
+                let mut st = self.to_step_state();
+                let result = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                if result == step::GroundStep::LeftGround {
+                    self.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
+                let clip = if base == stationary::ids::START_CROUCHING {
+                    animation::ids::START_CROUCHING
+                } else {
+                    animation::ids::STOP_CROUCHING
+                };
+                self.set_animation(clip);
+                if self.is_anim_past_end() {
+                    let next = if base == stationary::ids::START_CROUCHING {
+                        actions::ACT_CROUCHING
+                    } else {
+                        actions::ACT_IDLE
+                    };
+                    self.set_action(next);
+                }
+                return false;
+            }
+            stationary::ids::CROUCHING => {
+                if has(stationary::input_flags::STOMPED) {
+                    self.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                    return true;
+                }
+                if has(stationary::input_flags::A_PRESSED) {
+                    self.set_jumping_action(actions::ACT_BACKFLIP, 0);
+                    return true;
+                }
+                if has(stationary::input_flags::OFF_FLOOR) {
+                    self.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
+                if has(stationary::input_flags::ABOVE_SLIDE) {
+                    self.set_action(stationary::ids::BEGIN_SLIDING);
+                    return true;
+                }
+                if has(stationary::input_flags::FIRST_PERSON)
+                    || !has(stationary::input_flags::Z_DOWN)
+                {
+                    self.set_action(actions::ACT_STOP_CROUCHING);
+                    return true;
+                }
+                if has(stationary::input_flags::NONZERO_ANALOG) {
+                    self.set_action(full_actions::catalog::ACT_START_CRAWLING);
+                    return true;
+                }
+                if has(stationary::input_flags::B_PRESSED) {
+                    self.set_action_with_arg(stationary::ids::PUNCHING, 9);
+                    return true;
+                }
+                let mut st = self.to_step_state();
+                let result = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                if result == step::GroundStep::LeftGround {
+                    self.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
+                self.set_visual_animation(animation::ids::CROUCHING);
+                return false;
+            }
+            stationary::ids::BRAKING_STOP => {
+                if has(stationary::input_flags::STOMPED) {
+                    self.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                    return true;
+                }
+                if has(stationary::input_flags::OFF_FLOOR) {
+                    self.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
+                if has(stationary::input_flags::B_PRESSED) {
+                    self.set_action(stationary::ids::PUNCHING);
+                    return true;
+                }
+                let exits = stationary::input_flags::NONZERO_ANALOG
+                    | stationary::input_flags::A_PRESSED
+                    | stationary::input_flags::OFF_FLOOR
+                    | stationary::input_flags::ABOVE_SLIDE;
+                if !has(stationary::input_flags::FIRST_PERSON) && (self.input & exits) != 0 {
+                    return self.apply_cancel(stationary::check_common_action_exits(&ctx));
+                }
+                let mut st = self.to_step_state();
+                let result = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                if result == step::GroundStep::LeftGround {
+                    self.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
+                self.set_animation(animation::ids::STOP_SKID);
+                if self.is_anim_at_end() {
+                    self.set_action(actions::ACT_IDLE);
+                }
+                return false;
+            }
+            stationary::ids::BUTT_SLIDE_STOP => {
+                if has(stationary::input_flags::STOMPED) {
+                    self.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                    return true;
+                }
+                let exits = stationary::input_flags::NONZERO_ANALOG
+                    | stationary::input_flags::A_PRESSED
+                    | stationary::input_flags::OFF_FLOOR
+                    | stationary::input_flags::ABOVE_SLIDE;
+                if (self.input & exits) != 0 {
+                    return self.apply_cancel(stationary::check_common_action_exits(&ctx));
+                }
+                let mut st = self.to_step_state();
+                let result = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                if result == step::GroundStep::LeftGround {
+                    self.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
+                let clip = if self.is_holding() {
+                    animation::ids::STAND_UP_FROM_SLIDING_WITH_LIGHT_OBJ
+                } else {
+                    animation::ids::STOP_SLIDE
+                };
+                self.set_animation(clip);
+                if self.is_anim_at_end() {
+                    self.set_action(actions::ACT_IDLE);
+                }
+                return false;
+            }
+            stationary::ids::STANDING_AGAINST_WALL => {
+                if has(stationary::input_flags::STOMPED) {
+                    self.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                    return true;
+                }
+                let exits = stationary::input_flags::NONZERO_ANALOG
+                    | stationary::input_flags::A_PRESSED
+                    | stationary::input_flags::OFF_FLOOR
+                    | stationary::input_flags::ABOVE_SLIDE;
+                if (self.input & exits) != 0 {
+                    return self.apply_cancel(stationary::check_common_action_exits(&ctx));
+                }
+                if has(stationary::input_flags::FIRST_PERSON) {
+                    self.set_action(stationary::ids::FIRST_PERSON);
+                    return true;
+                }
+                if has(stationary::input_flags::B_PRESSED) {
+                    self.set_action(stationary::ids::PUNCHING);
+                    return true;
+                }
+                let mut st = self.to_step_state();
+                let result = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                if result == step::GroundStep::LeftGround {
+                    self.set_action(actions::ACT_FREEFALL);
+                    return true;
+                }
+                self.set_visual_animation(animation::ids::STAND_AGAINST_WALL);
+                return false;
+            }
+            _ => {}
+        }
 
         // Aterrizar y estar parado no usan la misma cadena, y no son intercambiables.
-        let cancel = match stationary::land_stop(self.config_action()) {
+        let cancel = match stationary::land_stop(base) {
             Some(s) => stationary::check_common_landing_cancels(&ctx, s.jump),
             None => stationary::check_common_idle_cancels(&ctx),
         };
@@ -2463,10 +2767,97 @@ impl MarioState {
                 true
             }
             stationary::Cancel::ToJump => {
-                self.set_action(actions::ACT_JUMP);
+                self.set_jump_from_landing();
                 true
             }
         }
+    }
+
+    pub(crate) fn apply_common_exits(&mut self, cancel: stationary::Cancel) -> bool {
+        self.apply_cancel(cancel)
+    }
+
+    /// Si la cuesta es demasiado empinada para saltar normal (`mario_floor_is_steep`, `mario.c:628-655`).
+    fn floor_is_steep(&self) -> bool {
+        if !moving::facing_downhill(self.floor_info.angle, self.face_angle.0 .0) {
+            let norm_y = match self.floor_info.class {
+                moving::FloorClass::VerySlippery => 0.965_925_8, // ~cos(15°)
+                moving::FloorClass::Slippery => 0.939_692_6,     // ~cos(20°)
+                moving::FloorClass::Default | moving::FloorClass::NotSlippery => 0.866_025_4, // ~cos(30°)
+            };
+            return self.floor_info.normal_y <= norm_y;
+        }
+        false
+    }
+
+    fn set_steep_jump_action(&mut self) {
+        if self.forward_vel > 0.0 {
+            let angle_temp = self.floor_info.angle.wrapping_add(-0x8000_i32 as i16);
+            let face_temp = self.face_angle.0 .0.wrapping_sub(angle_temp);
+            let y = sins(face_temp) * self.forward_vel;
+            let x = coss(face_temp) * self.forward_vel * 0.75;
+            self.forward_vel = libm::sqrtf(y * y + x * x);
+            self.face_angle.0 = Angle(atan2s(x, y).wrapping_add(angle_temp));
+        }
+        self.held = None;
+        self.set_action(jumps::ids::STEEP_JUMP);
+    }
+
+    fn set_jumping_action(&mut self, action: u32, arg: u32) {
+        if self.floor_is_steep() {
+            self.set_steep_jump_action();
+        } else {
+            self.set_action_with_arg(action, arg);
+        }
+    }
+
+    fn set_jump_from_landing(&mut self) {
+        if self.floor_is_steep() {
+            self.set_steep_jump_action();
+        } else if self.double_jump_timer == 0 {
+            self.set_action(actions::ACT_JUMP);
+        } else {
+            match self.prev_action {
+                moving::ids::JUMP_LAND
+                | moving::ids::FREEFALL_LAND
+                | stationary::ids::SIDE_FLIP_LAND_STOP => {
+                    self.set_action(actions::ACT_DOUBLE_JUMP);
+                }
+                moving::ids::DOUBLE_JUMP_LAND => {
+                    self.set_action(moving::triple_jump_action(self.forward_vel, self.wing_cap));
+                }
+                _ => {
+                    self.set_action(actions::ACT_JUMP);
+                }
+            }
+        }
+        self.double_jump_timer = 0;
+    }
+
+    fn begin_braking_action(&mut self) {
+        self.held = None;
+        if self.action_state == 1 {
+            self.face_angle.0 = Angle(self.action_arg as i16);
+            self.set_action(stationary::ids::STANDING_AGAINST_WALL);
+            return;
+        }
+        self.set_action(moving::braking_action(
+            self.forward_vel,
+            self.floor_info.normal_y,
+        ));
+    }
+
+    fn check_ground_dive_or_punch(&mut self) -> bool {
+        if (self.input & stationary::input_flags::B_PRESSED) != 0 {
+            if self.forward_vel >= 29.0 && self.controller_stick_mag > 48.0 {
+                self.vel.y = 20.0;
+                self.set_action_with_arg(actions::ACT_DIVE, 1);
+            } else {
+                self.set_action(actions::ACT_MOVE_PUNCHING);
+            }
+            return true;
+        }
+        false
     }
 
     /// Un frame moviéndose por el suelo.
@@ -2510,7 +2901,7 @@ impl MarioState {
                 input: self.input,
                 forward_vel: self.forward_vel,
                 face_yaw: self.face_angle.0 .0,
-                wing_cap: false, // La gorra alada aún no existe.
+                wing_cap: self.wing_cap,
             };
             if let Some(next) = moving::common_landing_cancels(
                 la,
@@ -2562,10 +2953,330 @@ impl MarioState {
             return false;
         }
 
+        let input_bits = self.input;
+        let has = move |f: u16| input_bits & f != 0;
+        let base = self.config_action();
+
+        // Subacciones de movimiento en tierra con máquina propia (`mario_actions_moving.c`):
+        // media vuelta (`TURNING_AROUND` -> `FINISH_TURNING_AROUND`), frenado (`BRAKING`),
+        // deceleración (`DECELERATING` / `HOLD_DECELERATING`) y puñetazo en marcha (`MOVE_PUNCHING`).
+        match base {
+            moving::ids::TURNING_AROUND => {
+                if has(stationary::input_flags::ABOVE_SLIDE) {
+                    self.set_action(stationary::ids::BEGIN_SLIDING);
+                    return true;
+                }
+                if has(stationary::input_flags::A_PRESSED) {
+                    self.set_jumping_action(actions::ACT_SIDE_FLIP, 0);
+                    return true;
+                }
+                if has(stationary::input_flags::UNKNOWN_5) {
+                    self.set_action(actions::ACT_BRAKING);
+                    return true;
+                }
+                if !moving::analog_stick_held_back(self.intended_yaw.0, self.face_angle.0 .0) {
+                    self.set_action(actions::ACT_WALKING);
+                    return true;
+                }
+                let mut mv = self.to_move_state();
+                let stopped =
+                    moving::apply_slope_decel(&mut mv, &self.floor_info, moving::SLOPE_DECEL_COEF);
+                self.apply_move_state(mv);
+                if stopped {
+                    self.face_angle.0 = self.intended_yaw;
+                    let mut mv = self.to_move_state();
+                    moving::set_forward_vel(&mut mv, moving::TURN_AROUND_EXIT_SPEED);
+                    self.apply_move_state(mv);
+                    self.set_action(actions::ACT_FINISH_TURNING_AROUND);
+                    return true;
+                }
+                let mut st = self.to_step_state();
+                let res = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                match res {
+                    step::GroundStep::LeftGround => {
+                        self.set_action(actions::ACT_FREEFALL);
+                        return false;
+                    }
+                    step::GroundStep::None => {
+                        self.particle_flags |= particulas::flags::DUST;
+                    }
+                    _ => {}
+                }
+                if self.forward_vel >= moving::TURN_AROUND_PART2_SPEED {
+                    self.set_animation(animation::ids::TURNING_PART1);
+                } else {
+                    self.set_animation(animation::ids::TURNING_PART2);
+                    if self.is_anim_at_end() {
+                        let exit_vel = if self.forward_vel > 0.0 {
+                            -self.forward_vel
+                        } else {
+                            moving::TURN_AROUND_EXIT_SPEED
+                        };
+                        self.face_angle.0 = self.intended_yaw;
+                        let mut mv = self.to_move_state();
+                        moving::set_forward_vel(&mut mv, exit_vel);
+                        self.apply_move_state(mv);
+                        self.set_action(actions::ACT_WALKING);
+                    }
+                }
+                return false;
+            }
+            moving::ids::FINISH_TURNING_AROUND => {
+                if has(stationary::input_flags::ABOVE_SLIDE) {
+                    self.set_action(stationary::ids::BEGIN_SLIDING);
+                    return true;
+                }
+                if has(stationary::input_flags::A_PRESSED) {
+                    self.set_jumping_action(actions::ACT_SIDE_FLIP, 0);
+                    return true;
+                }
+                let mut mv = self.to_move_state();
+                moving::update_walking_speed(
+                    &mut mv,
+                    &self.floor_info,
+                    self.intended_mag,
+                    self.intended_yaw.0,
+                );
+                self.apply_move_state(mv);
+                self.set_animation(animation::ids::TURNING_PART2);
+                let mut st = self.to_step_state();
+                let res = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                if res == step::GroundStep::LeftGround {
+                    self.set_action(actions::ACT_FREEFALL);
+                } else if self.is_anim_at_end() {
+                    self.set_action(actions::ACT_WALKING);
+                }
+                return false;
+            }
+            moving::ids::BRAKING => {
+                let exits = stationary::input_flags::NONZERO_ANALOG
+                    | stationary::input_flags::A_PRESSED
+                    | stationary::input_flags::OFF_FLOOR
+                    | stationary::input_flags::ABOVE_SLIDE;
+                if !has(stationary::input_flags::FIRST_PERSON) && (self.input & exits) != 0 {
+                    let ctx = stationary::StationaryContext {
+                        input: self.input,
+                        floor_normal_y: self.floor_info.normal_y,
+                        intended_yaw: self.intended_yaw.0,
+                    };
+                    return self.apply_cancel(stationary::check_common_action_exits(&ctx));
+                }
+                let mut mv = self.to_move_state();
+                let stopped =
+                    moving::apply_slope_decel(&mut mv, &self.floor_info, moving::SLOPE_DECEL_COEF);
+                self.apply_move_state(mv);
+                if stopped {
+                    self.set_action(actions::ACT_BRAKING_STOP);
+                    return true;
+                }
+                if has(stationary::input_flags::B_PRESSED) {
+                    self.set_action(actions::ACT_MOVE_PUNCHING);
+                    return true;
+                }
+                let mut st = self.to_step_state();
+                let res = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                match res {
+                    step::GroundStep::LeftGround => {
+                        self.set_action(actions::ACT_FREEFALL);
+                    }
+                    step::GroundStep::None => {
+                        self.particle_flags |= particulas::flags::DUST;
+                    }
+                    step::GroundStep::HitWallStopQsteps
+                    | step::GroundStep::HitWallContinueQsteps => {
+                        match sliding::slide_bonk(
+                            self.forward_vel,
+                            knockback::ids::BACKWARD_GROUND_KB,
+                            actions::ACT_BRAKING_STOP,
+                        ) {
+                            sliding::SlideBonk::Hard(a) => {
+                                let st = self.to_step_state();
+                                let (yaw, vel) = physics::bonk_reflection(
+                                    &st,
+                                    self.wall_normal(grid),
+                                    self.forward_vel,
+                                    true,
+                                );
+                                self.face_angle.0 = Angle(yaw);
+                                let mut mv = self.to_move_state();
+                                moving::set_forward_vel(&mut mv, vel);
+                                self.apply_move_state(mv);
+                                self.held = None;
+                                self.set_action(a);
+                            }
+                            sliding::SlideBonk::Soft(a) => {
+                                let mut mv = self.to_move_state();
+                                moving::set_forward_vel(&mut mv, 0.0);
+                                self.apply_move_state(mv);
+                                self.set_action(a);
+                            }
+                        }
+                    }
+                }
+                self.set_visual_animation(animation::ids::SKID_ON_GROUND);
+                return false;
+            }
+            moving::ids::DECELERATING => {
+                if !has(stationary::input_flags::FIRST_PERSON) {
+                    if moving::should_begin_sliding(
+                        self.input,
+                        self.forward_vel,
+                        self.floor_info.angle,
+                        self.face_angle.0 .0,
+                        self.terrain_is_slide,
+                    ) {
+                        self.set_action(stationary::ids::BEGIN_SLIDING);
+                        return true;
+                    }
+                    if self.is_holding() {
+                        if has(stationary::input_flags::B_PRESSED) {
+                            self.set_action(full_actions::catalog::ACT_THROWING);
+                            return true;
+                        }
+                        if has(stationary::input_flags::A_PRESSED) {
+                            self.set_jumping_action(actions::ACT_JUMP, 0);
+                            return true;
+                        }
+                        if has(stationary::input_flags::Z_PRESSED) {
+                            self.held = None;
+                            self.set_action(actions::ACT_CROUCH_SLIDE);
+                            return true;
+                        }
+                        if has(stationary::input_flags::NONZERO_ANALOG) {
+                            self.set_action(actions::ACT_WALKING);
+                            return true;
+                        }
+                    } else {
+                        if has(stationary::input_flags::A_PRESSED) {
+                            self.set_jump_from_landing();
+                            return true;
+                        }
+                        if self.check_ground_dive_or_punch() {
+                            return true;
+                        }
+                        if has(stationary::input_flags::NONZERO_ANALOG) {
+                            self.set_action(actions::ACT_WALKING);
+                            return true;
+                        }
+                        if has(stationary::input_flags::Z_PRESSED) {
+                            self.set_action(actions::ACT_CROUCH_SLIDE);
+                            return true;
+                        }
+                    }
+                }
+                let mut mv = self.to_move_state();
+                let stopped = moving::update_decelerating_speed(&mut mv);
+                self.apply_move_state(mv);
+                if stopped {
+                    self.set_action(actions::ACT_IDLE);
+                    return true;
+                }
+                let mut st = self.to_step_state();
+                let res = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                match res {
+                    step::GroundStep::LeftGround => {
+                        self.set_action(actions::ACT_FREEFALL);
+                    }
+                    step::GroundStep::HitWallStopQsteps
+                    | step::GroundStep::HitWallContinueQsteps => {
+                        if self.floor_info.class == moving::FloorClass::VerySlippery {
+                            let st = self.to_step_state();
+                            let (yaw, vel) = physics::bonk_reflection(
+                                &st,
+                                self.wall_normal(grid),
+                                self.forward_vel,
+                                true,
+                            );
+                            self.face_angle.0 = Angle(yaw);
+                            let mut mv = self.to_move_state();
+                            moving::set_forward_vel(&mut mv, vel);
+                            self.apply_move_state(mv);
+                        } else {
+                            let mut mv = self.to_move_state();
+                            moving::set_forward_vel(&mut mv, 0.0);
+                            self.apply_move_state(mv);
+                        }
+                    }
+                    step::GroundStep::None => {}
+                }
+                self.update_moving_animation(self.face_angle.0 .0);
+                return false;
+            }
+            moving::ids::MOVE_PUNCHING => {
+                if moving::should_begin_sliding(
+                    self.input,
+                    self.forward_vel,
+                    self.floor_info.angle,
+                    self.face_angle.0 .0,
+                    self.terrain_is_slide,
+                ) {
+                    self.set_action(stationary::ids::BEGIN_SLIDING);
+                    return true;
+                }
+                if self.action_state == 0 && has(stationary::input_flags::A_DOWN) {
+                    self.set_action(jumps::ids::JUMP_KICK);
+                    return true;
+                }
+                self.action_state = 1;
+                if has(stationary::input_flags::B_PRESSED) && self.action_arg < 2 {
+                    self.action_arg += 1;
+                    self.action_timer = 0;
+                }
+                let clip = match self.action_arg {
+                    0 => animation::ids::FIRST_PUNCH,
+                    1 => animation::ids::SECOND_PUNCH,
+                    _ => animation::ids::GROUND_KICK,
+                };
+                self.set_animation(clip);
+                self.action_timer = self.action_timer.saturating_add(1);
+                let mut mv = self.to_move_state();
+                if mv.forward_vel >= 0.0 {
+                    let _ = moving::apply_slope_decel(&mut mv, &self.floor_info, 0.5);
+                } else {
+                    mv.forward_vel = (mv.forward_vel + 8.0).min(0.0);
+                    moving::apply_slope_accel(&mut mv, &self.floor_info);
+                }
+                self.apply_move_state(mv);
+                let mut st = self.to_step_state();
+                let res = step::perform_ground_step(&mut st, grid);
+                self.apply_step_state(st);
+                match res {
+                    step::GroundStep::LeftGround => {
+                        self.set_action(actions::ACT_FREEFALL);
+                        return false;
+                    }
+                    step::GroundStep::HitWallStopQsteps
+                    | step::GroundStep::HitWallContinueQsteps => {
+                        let mut mv = self.to_move_state();
+                        moving::set_forward_vel(&mut mv, 0.0);
+                        self.apply_move_state(mv);
+                    }
+                    step::GroundStep::None => {
+                        self.particle_flags |= particulas::flags::DUST;
+                    }
+                }
+                if self.is_anim_at_end() || self.action_timer >= 18 {
+                    let next = if (self.input & stationary::input_flags::NONZERO_ANALOG) != 0
+                        || self.forward_vel > 0.0
+                    {
+                        actions::ACT_WALKING
+                    } else {
+                        actions::ACT_IDLE
+                    };
+                    self.set_action(next);
+                }
+                return false;
+            }
+            _ => {}
+        }
+
         let start_yaw = self.face_angle.0 .0;
 
-        // Cancelaciones de `act_walking`, en su orden. La primera que coincide gana, igual
-        // que en las cadenas de reposo.
+        // Cancelaciones de `act_walking` / `act_hold_walking`, en el orden exacto de C (`mario_actions_moving.c:776-810`).
         if moving::should_begin_sliding(
             self.input,
             self.forward_vel,
@@ -2577,30 +3288,54 @@ impl MarioState {
             return true;
         }
 
-        let has = |f: u16| self.input & f != 0;
+        if self.is_holding() {
+            if has(stationary::input_flags::B_PRESSED) {
+                self.set_action(full_actions::catalog::ACT_THROWING);
+                return true;
+            }
+            if has(stationary::input_flags::A_PRESSED) {
+                self.set_jumping_action(actions::ACT_JUMP, 0);
+                return true;
+            }
+            if has(stationary::input_flags::UNKNOWN_5) {
+                self.set_action(actions::ACT_DECELERATING);
+                return true;
+            }
+            if has(stationary::input_flags::Z_PRESSED) {
+                self.held = None;
+                self.set_action(actions::ACT_CROUCH_SLIDE);
+                return true;
+            }
+        } else {
+            if has(stationary::input_flags::FIRST_PERSON) {
+                self.begin_braking_action();
+                return true;
+            }
+            if has(stationary::input_flags::A_PRESSED) {
+                self.set_jump_from_landing();
+                return true;
+            }
+            if self.check_ground_dive_or_punch() {
+                return true;
+            }
+            if has(stationary::input_flags::UNKNOWN_5) {
+                self.begin_braking_action();
+                return true;
+            }
+            // Darse la vuelta pide el stick atrás **y** ir rápido (`>= 16.0`).
+            if moving::analog_stick_held_back(self.intended_yaw.0, self.face_angle.0 .0)
+                && self.forward_vel >= moving::BRAKE_MIN_SPEED
+            {
+                self.set_action(actions::ACT_TURNING_AROUND);
+                return true;
+            }
+            if has(stationary::input_flags::Z_PRESSED) {
+                self.set_action(actions::ACT_CROUCH_SLIDE);
+                return true;
+            }
+        }
 
-        if has(stationary::input_flags::FIRST_PERSON) {
-            self.set_action(moving::braking_action(
-                self.forward_vel,
-                self.floor_info.normal_y,
-            ));
-            return true;
-        }
-        if has(stationary::input_flags::A_PRESSED) {
-            self.set_action(actions::ACT_JUMP);
-            return true;
-        }
-        if has(stationary::input_flags::B_PRESSED) {
-            self.set_action(actions::ACT_MOVE_PUNCHING);
-            return true;
-        }
-        // Darse la vuelta pide el stick atrás **y** ir rápido. Lento, Mario simplemente gira.
-        if moving::analog_stick_held_back(self.intended_yaw.0, self.face_angle.0 .0)
-            && self.forward_vel >= moving::BRAKE_MIN_SPEED
-        {
-            self.set_action(actions::ACT_TURNING_AROUND);
-            return true;
-        }
+        self.action_state = 0;
 
         let mut mv = self.to_move_state();
         moving::update_walking_speed(
@@ -2615,9 +3350,33 @@ impl MarioState {
         let result = step::perform_ground_step(&mut st, grid);
         self.apply_step_state(st);
 
-        if result == step::GroundStep::LeftGround {
-            self.set_action(actions::ACT_FREEFALL);
-            return true;
+        match result {
+            step::GroundStep::LeftGround => {
+                self.set_action(actions::ACT_FREEFALL);
+                return false;
+            }
+            step::GroundStep::HitWallStopQsteps | step::GroundStep::HitWallContinueQsteps => {
+                // `push_or_sidle_wall` (`mario_actions_moving.c:678-705`): recorta la velocidad a 6.0.
+                if self.forward_vel > 6.0 {
+                    let mut mv = self.to_move_state();
+                    moving::set_forward_vel(&mut mv, 6.0);
+                    self.apply_move_state(mv);
+                }
+                if let Some(n) = self.wall_normal(grid) {
+                    let wall_angle = atan2s(n.z, n.x);
+                    let d_wall = wall_angle.wrapping_sub(self.face_angle.0 .0);
+                    if d_wall > -0x71C8 && d_wall < 0x71C8 {
+                        self.action_state = 1;
+                        self.action_arg = wall_angle.wrapping_add(-0x8000_i32 as i16) as u16 as u32;
+                    }
+                }
+                self.walk_anim_state = 0;
+            }
+            step::GroundStep::None => {
+                if self.intended_mag - self.forward_vel > 16.0 {
+                    self.particle_flags |= particulas::flags::DUST;
+                }
+            }
         }
 
         self.update_moving_animation(start_yaw);
@@ -3023,6 +3782,22 @@ impl MarioState {
         grid: &SpatialCollisionGrid,
         kb: knockback::AirKnockback,
     ) -> bool {
+        // `check_wall_kick` (`mario_actions_airborne.c:1150-1158`) en `BACKWARD_AIR_KB`,
+        // `FORWARD_AIR_KB` y `SOFT_BONK`.
+        if matches!(
+            kb.id,
+            knockback::ids::BACKWARD_AIR_KB
+                | knockback::ids::FORWARD_AIR_KB
+                | knockback::ids::SOFT_BONK
+        ) && (self.input & stationary::input_flags::A_PRESSED) != 0
+            && self.wall_kick_timer != 0
+            && self.prev_action == jumps::ids::AIR_HIT_WALL
+        {
+            self.face_angle.0 = Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
+            self.set_action(jumps::ids::WALL_KICK_AIR);
+            return true;
+        }
+
         // Los retrocesos por golpe imponen su velocidad cada frame; los de haber sido
         // lanzado conservan la que traigan.
         let speed = kb.speed.unwrap_or(self.forward_vel);
@@ -3104,31 +3879,62 @@ impl MarioState {
     /// así que a partir de ahí la salida queda abierta para siempre: es una espera inicial,
     /// no una ventana.
     fn step_sliding(&mut self, grid: &SpatialCollisionGrid, cfg: sliding::SlideConfig) -> bool {
-        let has = |f: u16| self.input & f != 0;
-        let abierto = !cfg.gated || self.action_timer >= sliding::SLIDE_EXIT_GATE;
+        let input_bits = self.input;
+        let has = move |f: u16| input_bits & f != 0;
 
-        if abierto {
-            match cfg.exit {
-                sliding::SlideExit::Jump(a) if has(stationary::input_flags::A_PRESSED) => {
-                    self.set_action(a);
+        // `act_crouch_slide` (`mario_actions_moving.c:1456-1491`): ventana inmediata de 30 frames
+        // para Salto Largo (`A` con `forward_vel > 10`) y Patada Deslizante (`B` con `forward_vel >= 10`).
+        if cfg.id == moving::ids::CROUCH_SLIDE {
+            if has(stationary::input_flags::ABOVE_SLIDE) {
+                self.set_action(moving::ids::BUTT_SLIDE);
+                return true;
+            }
+            if self.action_timer < 30 {
+                self.action_timer += 1;
+                if has(stationary::input_flags::A_PRESSED) && self.forward_vel > 10.0 {
+                    self.set_jumping_action(actions::ACT_LONG_JUMP, 0);
                     return true;
                 }
-                sliding::SlideExit::Rollout
-                    if !has(stationary::input_flags::ABOVE_SLIDE)
-                        && (has(stationary::input_flags::A_PRESSED)
-                            || has(stationary::input_flags::B_PRESSED)) =>
-                {
-                    // El deslizamiento boca abajo cuenta el cero como ir hacia adelante; la
-                    // zambullida no. Con velocidad exactamente cero salen volteretas
-                    // opuestas.
-                    let cero_adelante = cfg.id != sliding::ids::DIVE_SLIDE;
-                    self.set_action(sliding::rollout_action(self.forward_vel, cero_adelante));
-                    return true;
+            }
+            if has(stationary::input_flags::B_PRESSED) {
+                if self.forward_vel >= 10.0 {
+                    self.set_action(full_actions::catalog::ACT_SLIDE_KICK);
+                } else {
+                    self.set_action_with_arg(actions::ACT_MOVE_PUNCHING, 9);
                 }
-                _ => {}
+                return true;
+            }
+            if has(stationary::input_flags::A_PRESSED) {
+                self.set_jumping_action(actions::ACT_JUMP, 0);
+                return true;
+            }
+            if has(stationary::input_flags::FIRST_PERSON) {
+                self.set_action(actions::ACT_BRAKING);
+                return true;
             }
         } else {
-            self.action_timer += 1;
+            let abierto = !cfg.gated || self.action_timer >= sliding::SLIDE_EXIT_GATE;
+            if abierto {
+                match cfg.exit {
+                    sliding::SlideExit::Jump(a) if has(stationary::input_flags::A_PRESSED) => {
+                        self.set_jumping_action(a, 0);
+                        return true;
+                    }
+                    sliding::SlideExit::Rollout
+                        if !has(stationary::input_flags::ABOVE_SLIDE)
+                            && (has(stationary::input_flags::A_PRESSED)
+                                || has(stationary::input_flags::B_PRESSED)) =>
+                    {
+                        let cero_adelante = cfg.id != sliding::ids::DIVE_SLIDE;
+                        self.held = None;
+                        self.set_action(sliding::rollout_action(self.forward_vel, cero_adelante));
+                        return true;
+                    }
+                    _ => {}
+                }
+            } else {
+                self.action_timer += 1;
+            }
         }
 
         let mut mv = self.to_move_state();
@@ -3215,9 +4021,47 @@ impl MarioState {
     }
 
     /// Normal de la última pared tocada, si la hay.
-    fn wall_normal(&self, grid: &SpatialCollisionGrid) -> Option<Vec3f> {
+    pub(crate) fn wall_normal(&self, grid: &SpatialCollisionGrid) -> Option<Vec3f> {
         let w = self.wall?;
         grid.surface(w).map(|s| s.normal)
+    }
+
+    /// Rebote ardiente contra pared de lava (`lava_boost_on_wall`, `mario_actions_airborne.c:45-59`).
+    pub(crate) fn lava_boost_on_wall(&mut self, grid: &SpatialCollisionGrid) {
+        if let Some(n) = self.wall_normal(grid) {
+            self.face_angle.0 = Angle(atan2s(n.z, n.x));
+        }
+        if self.forward_vel < 24.0 {
+            self.forward_vel = 24.0;
+        }
+        if !self.metal_cap {
+            self.hurt_counter =
+                self.hurt_counter
+                    .saturating_add(if self.cap_on_head { 12 } else { 18 });
+        }
+        self.held = None;
+        self.set_action_with_arg(full_actions::catalog::ACT_LAVA_BOOST, 1);
+    }
+
+    /// Aplica `update_air_without_turn` al estado horizontal de Mario.
+    pub(crate) fn apply_air_without_turn(&mut self) {
+        let control_input = airborne::AirControlInput {
+            action: self.action,
+            nonzero_analog: self.intended_mag > 0.0,
+            intended_yaw: self.intended_yaw.0,
+            intended_mag: self.intended_mag,
+        };
+        let control = airborne::update_air_without_turn(
+            control_input,
+            self.forward_vel,
+            self.face_angle.0 .0,
+        );
+        self.forward_vel = control.forward_vel;
+        self.face_angle.0 = Angle(control.face_yaw);
+        self.slide_vel_x = control.slide_vel_x;
+        self.slide_vel_z = control.slide_vel_z;
+        self.vel.x = control.slide_vel_x;
+        self.vel.z = control.slide_vel_z;
     }
 
     /// Vuelca el estado a la forma que consume el modelo de velocidad.
@@ -3227,7 +4071,7 @@ impl MarioState {
             face_yaw: self.face_angle.0 .0,
             slide_vel_x: self.slide_vel_x,
             slide_vel_z: self.slide_vel_z,
-            slide_yaw: self.face_angle.0 .0,
+            slide_yaw: self.slide_yaw,
             vel: (self.vel.x, self.vel.y, self.vel.z),
         }
     }
@@ -3238,6 +4082,7 @@ impl MarioState {
         self.face_angle.0 = Angle(mv.face_yaw);
         self.slide_vel_x = mv.slide_vel_x;
         self.slide_vel_z = mv.slide_vel_z;
+        self.slide_yaw = mv.slide_yaw;
         self.vel = Vec3f::new(mv.vel.0, mv.vel.1, mv.vel.2);
     }
 
@@ -3263,93 +4108,501 @@ impl MarioState {
             return self.step_air_knockback(grid, *kb);
         }
 
-        let jump = jumps::jump_action(self.action);
+        let base = self.config_action();
+        let a_down = (self.input & stationary::input_flags::A_DOWN) != 0;
 
-        // 1. Control aéreo. Las acciones que fijan la orientación usan el modo sin giro.
-        let control_input = airborne::AirControlInput {
-            action: self.action,
-            nonzero_analog: self.intended_mag > 0.0,
-            intended_yaw: self.intended_yaw.0,
-            intended_mag: self.intended_mag,
-        };
+        // Acciones aéreas con despacho propio (`mario_actions_airborne.c`):
+        // `ACT_AIR_HIT_WALL`, `ACT_DIVE`, `ACT_GROUND_POUND`, `ACT_WATER_JUMP`,
+        // `ACT_FORWARD_ROLLOUT` / `ACT_BACKWARD_ROLLOUT` y `ACT_BUTT_SLIDE_AIR`.
+        match base {
+            jumps::ids::AIR_HIT_WALL => {
+                self.held = None;
+                self.action_timer = self.action_timer.saturating_add(1);
+                if self.action_timer <= 2 {
+                    if (self.input & stationary::input_flags::A_PRESSED) != 0 {
+                        self.vel.y = 52.0;
+                        self.face_angle.0 =
+                            Angle(self.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16));
+                        self.set_action(jumps::ids::WALL_KICK_AIR);
+                        return true;
+                    }
+                } else if self.forward_vel >= 38.0 {
+                    self.wall_kick_timer = 5;
+                    if self.vel.y > 0.0 {
+                        self.vel.y = 0.0;
+                    }
+                    self.particle_flags |= particulas::flags::VERTICAL_STAR;
+                    self.set_action(knockback::ids::BACKWARD_AIR_KB);
+                    return true;
+                } else {
+                    self.wall_kick_timer = 5;
+                    if self.vel.y > 0.0 {
+                        self.vel.y = 0.0;
+                    }
+                    if self.forward_vel > 8.0 {
+                        let mut mv = self.to_move_state();
+                        moving::set_forward_vel(&mut mv, -8.0);
+                        self.apply_move_state(mv);
+                    }
+                    self.set_action(knockback::ids::SOFT_BONK);
+                    return true;
+                }
+                let frame = self
+                    .set_animation(animation::ids::START_WALLKICK)
+                    .unwrap_or(0);
+                // Reproduce exactamente el retorno implícito de `set_mario_animation` en `act_air_hit_wall`
+                // (`mario_actions_airborne.c:1344-1350`): en el frame 0 devuelve `false` y en el frame 1 `true`.
+                return frame != 0;
+            }
+            jumps::ids::DIVE => {
+                self.set_animation(animation::ids::DIVE);
+                self.apply_air_without_turn();
+                let mut st = self.to_step_state();
+                let res = air::perform_air_step(&mut st, grid, 0);
+                self.apply_step_state(st);
+                if self.vel.y >= 0.0 {
+                    self.peak_height = self.pos.y;
+                }
+                let gctx = step::GravityContext {
+                    action: self.action,
+                    a_down,
+                    unknown_08: self.gravity_var_jump,
+                    wing_cap: self.wing_cap,
+                    getting_blown_gravity: 0.0,
+                };
+                self.vel.y = step::apply_gravity(&gctx, self.vel.y);
+                match res {
+                    step::AirStep::None if self.vel.y < 0.0 && self.face_angle.1 .0 > -0x2AAA => {
+                        let next = (i32::from(self.face_angle.1 .0) - 0x200).max(-0x2AAA);
+                        self.face_angle.1 = Angle(next as i16);
+                    }
+                    step::AirStep::Landed => {
+                        self.face_angle.1 = Angle::ZERO;
+                        self.vel.y = 0.0;
+                        let destino = if self.is_holding() {
+                            full_actions::catalog::ACT_DIVE_PICKING_UP
+                        } else {
+                            sliding::ids::DIVE_SLIDE
+                        };
+                        self.set_action(destino);
+                    }
+                    step::AirStep::HitWall => {
+                        let st = self.to_step_state();
+                        let (yaw, vel) = physics::bonk_reflection(
+                            &st,
+                            self.wall_normal(grid),
+                            self.forward_vel,
+                            true,
+                        );
+                        self.face_angle.0 = Angle(yaw);
+                        self.face_angle.1 = Angle::ZERO;
+                        if self.vel.y > 0.0 {
+                            self.vel.y = 0.0;
+                        }
+                        let mut mv = self.to_move_state();
+                        moving::set_forward_vel(&mut mv, vel);
+                        self.apply_move_state(mv);
+                        self.particle_flags |= particulas::flags::VERTICAL_STAR;
+                        self.held = None;
+                        self.set_action(knockback::ids::BACKWARD_AIR_KB);
+                    }
+                    step::AirStep::HitLavaWall => {
+                        self.face_angle.1 = Angle::ZERO;
+                        self.lava_boost_on_wall(grid);
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            jumps::ids::GROUND_POUND => {
+                if self.action_state == 0 {
+                    if self.action_timer < 10 {
+                        let y_off = (20_i32 - 2 * i32::from(self.action_timer)) as f32;
+                        if self.pos.y + y_off + 160.0 < self.ceil_height {
+                            self.pos.y += y_off;
+                            self.peak_height = self.pos.y;
+                        }
+                    }
+                    self.vel.y = -50.0;
+                    let mut mv = self.to_move_state();
+                    moving::set_forward_vel(&mut mv, 0.0);
+                    self.apply_move_state(mv);
+                    let clip = if self.action_arg == 0 {
+                        animation::ids::START_GROUND_POUND
+                    } else {
+                        animation::ids::TRIPLE_JUMP_GROUND_POUND
+                    };
+                    self.set_animation(clip);
+                    self.action_timer = self.action_timer.saturating_add(1);
+                    let end_limit = animation::anim_metadata(clip)
+                        .map_or(14_u16, |m| (m.loop_end.max(0) as u16).saturating_add(4));
+                    if self.action_timer >= end_limit {
+                        self.action_state = 1;
+                    }
+                } else {
+                    self.set_animation(animation::ids::GROUND_POUND);
+                    let mut st = self.to_step_state();
+                    let res = air::perform_air_step(&mut st, grid, 0);
+                    self.apply_step_state(st);
+                    if self.vel.y >= 0.0 {
+                        self.peak_height = self.pos.y;
+                    }
+                    let gctx = step::GravityContext {
+                        action: self.action,
+                        a_down,
+                        unknown_08: false,
+                        wing_cap: self.wing_cap,
+                        getting_blown_gravity: 0.0,
+                    };
+                    self.vel.y = step::apply_gravity(&gctx, self.vel.y);
+                    match res {
+                        step::AirStep::Landed => {
+                            self.vel.y = 0.0;
+                            self.set_action(full_actions::catalog::ACT_GROUND_POUND_LAND);
+                        }
+                        step::AirStep::HitWall => {
+                            let mut mv = self.to_move_state();
+                            moving::set_forward_vel(&mut mv, -16.0);
+                            self.apply_move_state(mv);
+                            if self.vel.y > 0.0 {
+                                self.vel.y = 0.0;
+                            }
+                            self.particle_flags |= particulas::flags::VERTICAL_STAR;
+                            self.set_action(knockback::ids::BACKWARD_AIR_KB);
+                        }
+                        step::AirStep::HitLavaWall => {
+                            self.lava_boost_on_wall(grid);
+                        }
+                        _ => {}
+                    }
+                }
+                return false;
+            }
+            water::ids::WATER_JUMP => {
+                if self.forward_vel < 15.0 {
+                    let mut mv = self.to_move_state();
+                    moving::set_forward_vel(&mut mv, 15.0);
+                    self.apply_move_state(mv);
+                }
+                self.set_visual_animation(if self.is_holding() {
+                    animation::ids::JUMP_WITH_LIGHT_OBJ
+                } else {
+                    animation::ids::SINGLE_JUMP
+                });
+                let flags = if self.is_holding() {
+                    0
+                } else {
+                    step::air_step_flags::CHECK_LEDGE_GRAB
+                };
+                let mut st = self.to_step_state();
+                let res = air::perform_air_step(&mut st, grid, flags);
+                self.apply_step_state(st);
+                if self.vel.y >= 0.0 {
+                    self.peak_height = self.pos.y;
+                }
+                let gctx = step::GravityContext {
+                    action: self.action,
+                    a_down,
+                    unknown_08: self.gravity_var_jump,
+                    wing_cap: self.wing_cap,
+                    getting_blown_gravity: 0.0,
+                };
+                self.vel.y = step::apply_gravity(&gctx, self.vel.y);
+                match res {
+                    step::AirStep::Landed => {
+                        self.vel.y = 0.0;
+                        self.set_action(actions::ACT_JUMP_LAND);
+                    }
+                    step::AirStep::HitWall => {
+                        let mut mv = self.to_move_state();
+                        moving::set_forward_vel(&mut mv, 15.0);
+                        self.apply_move_state(mv);
+                    }
+                    step::AirStep::GrabbedLedge => {
+                        self.set_animation(animation::ids::IDLE_ON_LEDGE);
+                        self.set_action(full_actions::catalog::ACT_LEDGE_GRAB);
+                    }
+                    step::AirStep::HitLavaWall => {
+                        self.lava_boost_on_wall(grid);
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            jumps::ids::FORWARD_ROLLOUT | jumps::ids::BACKWARD_ROLLOUT => {
+                if self.action_state == 0 {
+                    self.vel.y = 30.0;
+                    self.action_state = 1;
+                }
+                self.apply_air_without_turn();
+                let mut st = self.to_step_state();
+                let res = air::perform_air_step(&mut st, grid, 0);
+                self.apply_step_state(st);
+                if self.vel.y >= 0.0 {
+                    self.peak_height = self.pos.y;
+                }
+                let gctx = step::GravityContext {
+                    action: self.action,
+                    a_down,
+                    unknown_08: false,
+                    wing_cap: self.wing_cap,
+                    getting_blown_gravity: 0.0,
+                };
+                self.vel.y = step::apply_gravity(&gctx, self.vel.y);
+                match res {
+                    step::AirStep::None => {
+                        self.set_visual_animation(if base == jumps::ids::FORWARD_ROLLOUT {
+                            animation::ids::FORWARD_SPINNING
+                        } else {
+                            animation::ids::BACKWARD_SPINNING
+                        });
+                    }
+                    step::AirStep::Landed => {
+                        self.vel.y = 0.0;
+                        self.set_action(stationary::ids::FREEFALL_LAND_STOP);
+                    }
+                    step::AirStep::HitWall => {
+                        let mut mv = self.to_move_state();
+                        moving::set_forward_vel(&mut mv, 0.0);
+                        self.apply_move_state(mv);
+                    }
+                    step::AirStep::HitLavaWall => {
+                        self.lava_boost_on_wall(grid);
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            jumps::ids::BUTT_SLIDE_AIR => {
+                self.action_timer = self.action_timer.saturating_add(1);
+                if self.action_timer > 30 && self.pos.y - self.floor_height > 500.0 {
+                    self.set_action_with_arg(actions::ACT_FREEFALL, 1);
+                    return true;
+                }
+                let control = airborne::update_air_with_turn(
+                    airborne::AirControlInput {
+                        action: self.action,
+                        nonzero_analog: self.intended_mag > 0.0,
+                        intended_yaw: self.intended_yaw.0,
+                        intended_mag: self.intended_mag,
+                    },
+                    self.forward_vel,
+                    self.face_angle.0 .0,
+                );
+                self.forward_vel = control.forward_vel;
+                self.face_angle.0 = Angle(control.face_yaw);
+                self.slide_vel_x = control.slide_vel_x;
+                self.slide_vel_z = control.slide_vel_z;
+                self.vel.x = control.slide_vel_x;
+                self.vel.z = control.slide_vel_z;
+                let mut st = self.to_step_state();
+                let res = air::perform_air_step(&mut st, grid, 0);
+                self.apply_step_state(st);
+                if self.vel.y >= 0.0 {
+                    self.peak_height = self.pos.y;
+                }
+                let gctx = step::GravityContext {
+                    action: self.action,
+                    a_down,
+                    unknown_08: false,
+                    wing_cap: self.wing_cap,
+                    getting_blown_gravity: 0.0,
+                };
+                self.vel.y = step::apply_gravity(&gctx, self.vel.y);
+                match res {
+                    step::AirStep::Landed => {
+                        if self.action_state == 0
+                            && self.vel.y < 0.0
+                            && self.floor_info.normal_y >= 0.984_807_7
+                        {
+                            self.vel.y = -self.vel.y * 0.5;
+                            self.action_state = 1;
+                        } else {
+                            self.vel.y = 0.0;
+                            self.set_action(moving::ids::BUTT_SLIDE);
+                        }
+                    }
+                    step::AirStep::HitWall => {
+                        if self.vel.y > 0.0 {
+                            self.vel.y = 0.0;
+                        }
+                        self.held = None;
+                        self.particle_flags |= particulas::flags::VERTICAL_STAR;
+                        self.set_action(knockback::ids::BACKWARD_AIR_KB);
+                    }
+                    step::AirStep::HitLavaWall => {
+                        self.lava_boost_on_wall(grid);
+                    }
+                    _ => {}
+                }
+                self.set_visual_animation(if self.is_holding() {
+                    animation::ids::SLIDING_ON_BOTTOM_WITH_LIGHT_OBJ
+                } else {
+                    animation::ids::SLIDE
+                });
+                return false;
+            }
+            _ => {}
+        }
 
-        let control = if uses_fixed_facing(self.action) {
-            airborne::update_air_without_turn(control_input, self.forward_vel, self.face_angle.0 .0)
+        let jump = jumps::jump_action(base);
+
+        // 0. Transiciones aéreas con botones (`B` -> Plancha / Patada aérea, `Z` -> Golpe de suelo).
+        if let Some(j) = jump {
+            if !self.is_holding() {
+                if let Some(next) = jumps::check_jump_transitions(
+                    j,
+                    jumps::JumpInput {
+                        b_pressed: (self.input & stationary::input_flags::B_PRESSED) != 0,
+                        z_pressed: (self.input & stationary::input_flags::Z_PRESSED) != 0,
+                    },
+                    self.forward_vel,
+                ) {
+                    self.set_action(next);
+                    return true;
+                }
+            } else if (self.input & stationary::input_flags::B_PRESSED) != 0 {
+                self.set_action(full_actions::catalog::ACT_AIR_THROW);
+                return true;
+            } else if j.z_ground_pound && (self.input & stationary::input_flags::Z_PRESSED) != 0 {
+                self.held = None;
+                self.set_action(jumps::ids::GROUND_POUND);
+                return true;
+            }
+        }
+
+        // 1. Control aéreo: `common_air_action_step` (`mario_actions_airborne.c:395`) usa siempre
+        //    `update_air_without_turn` (desplazamiento lateral puro, sin rotar `face_yaw`),
+        //    excepto en `ACT_STEEP_JUMP` que decae `forward_vel *= 0.98`.
+        if base == jumps::ids::STEEP_JUMP {
+            let mut mv = self.to_move_state();
+            moving::set_forward_vel(&mut mv, 0.98 * self.forward_vel);
+            self.apply_move_state(mv);
         } else {
-            airborne::update_air_with_turn(control_input, self.forward_vel, self.face_angle.0 .0)
-        };
-
-        self.forward_vel = control.forward_vel;
-        self.face_angle.0 = Angle(control.face_yaw);
-        self.slide_vel_x = control.slide_vel_x;
-        self.slide_vel_z = control.slide_vel_z;
-        self.vel.x = control.slide_vel_x;
-        self.vel.z = control.slide_vel_z;
+            self.apply_air_without_turn();
+        }
 
         // 2. Paso de aire, con los modificadores que permita esta acción concreta.
-        let step_flags = jump.map_or(0, |a| a.step_flags);
+        let mut step_flags = jump.map_or(0, |a| a.step_flags);
+        if self.is_holding() {
+            step_flags = 0;
+        }
         let mut st = self.to_step_state();
         let result = air::perform_air_step(&mut st, grid, step_flags);
         self.apply_step_state(st);
 
-        // La cima se registra **mientras Mario no baje**, así que al empezar a caer se queda
-        // congelada en el punto más alto. Es la referencia contra la que se mide el daño por
-        // caída, y va justo aquí —tras los cuartos de paso, antes de la gravedad— porque en
-        // la referencia vive dentro de `perform_air_step`.
         if self.vel.y >= 0.0 {
             self.peak_height = self.pos.y;
         }
 
-        // 3. Gravedad. Va AQUÍ, entre el paso y el desenlace, no al final.
-        //
-        // En la referencia vive dentro de `perform_air_step`, justo tras los cuartos de
-        // paso, así que la acción ya ve la velocidad con la gravedad aplicada. Estaba al
-        // final del frame y era una divergencia real: un rebote fija la velocidad vertical
-        // a un valor concreto, y con la gravedad después ese valor se movía. Cada trace
-        // aéreo habría divergido a partir del primer choque.
-        //
-        // El vuelo con la gorra alada es la excepción y no la pasa por aquí.
+        // 3. Gravedad con altura variable real al soltar `A` (`a_down` + `MARIO_UNKNOWN_08`).
         if self.action != actions::ACT_FLYING {
             let gravity_ctx = step::GravityContext {
                 action: self.action,
-                a_down: false,
-                unknown_08: false,
-                wing_cap: false,
+                a_down,
+                unknown_08: self.gravity_var_jump,
+                wing_cap: self.wing_cap,
                 getting_blown_gravity: 0.0,
             };
             self.vel.y = step::apply_gravity(&gravity_ctx, self.vel.y);
         }
 
-        // 4. Desenlace.
+        // 4. Desenlace completo (`common_air_action_step`, `mario_actions_airborne.c:373-444`).
+        let pre_yaw = self.face_angle.0 .0;
         let mut action_st = airborne::AirActionState {
             forward_vel: self.forward_vel,
             vel_y: self.vel.y,
-            face_yaw: self.face_angle.0 .0,
+            face_yaw: pre_yaw,
             has_wall: self.wall.is_some(),
         };
         let outcome = airborne::resolve_air_step(&mut action_st, result);
         self.forward_vel = action_st.forward_vel;
         self.vel.y = action_st.vel_y;
-        self.face_angle.0 = Angle(action_st.face_yaw);
+        if matches!(
+            outcome,
+            airborne::AirOutcome::WallHit
+                | airborne::AirOutcome::WallKnockback
+                | airborne::AirOutcome::SoftBonk
+        ) {
+            // `mario_bonk_reflection(m, FALSE); m->faceAngle[1] += 0x8000;`
+            let mut st_ref = self.to_step_state();
+            st_ref.face_yaw = pre_yaw;
+            let (yaw, _) =
+                physics::bonk_reflection(&st_ref, self.wall_normal(grid), self.forward_vel, false);
+            self.face_angle.0 = Angle(yaw.wrapping_add(-0x8000_i32 as i16));
+        } else {
+            self.face_angle.0 = Angle(action_st.face_yaw);
+        }
 
         let mut cambio = false;
         match outcome {
             airborne::AirOutcome::Land => {
-                // Cada acción aterriza en la suya. Sin configuración conocida se cae a
-                // parado, que es el destino seguro.
-                let land = jump.map_or(actions::ACT_IDLE, |a| a.land);
+                if base == jumps::ids::STEEP_JUMP {
+                    self.face_angle.1 = Angle::ZERO;
+                }
+                let ctx = knockback::FallContext {
+                    peak_height: self.peak_height,
+                    pos_y: self.pos.y,
+                    vel_y: self.vel.y,
+                    floor_normal_y: self.floor_info.normal_y,
+                    floor_is_slippery: moving::floor_is_slippery(
+                        self.floor_info.class,
+                        self.floor_info.normal_y,
+                        self.terrain_is_slide,
+                    ),
+                    floor_is_burning: self.floor_type == crate::collision::SurfaceType::BURNING,
+                    twirling: false,
+                    ..knockback::FallContext::default()
+                };
+                let (desenlace, dano) = knockback::check_fall_damage(&ctx);
+                self.hurt_counter = self.hurt_counter.saturating_add(dano);
+                let land = match desenlace {
+                    knockback::FallOutcome::Stuck => knockback::ids::FEET_STUCK_IN_GROUND,
+                    knockback::FallOutcome::HardFall => knockback::ids::HARD_BACKWARD_GROUND_KB,
+                    knockback::FallOutcome::Damaged | knockback::FallOutcome::None => {
+                        if base == jumps::ids::STEEP_JUMP && self.forward_vel < 0.0 {
+                            stationary::ids::BEGIN_SLIDING
+                        } else {
+                            jump.map_or(actions::ACT_IDLE, |a| a.land)
+                        }
+                    }
+                };
                 self.set_action(land);
                 self.vel.y = 0.0;
                 cambio = true;
             }
-            airborne::AirOutcome::Airborne => {
+            airborne::AirOutcome::WallGraze => {
+                let mut mv = self.to_move_state();
+                moving::set_forward_vel(&mut mv, 0.0);
+                self.apply_move_state(mv);
                 self.update_airborne_animation();
             }
-            _ => {
-                // Los demás desenlaces necesitan acciones que aún no existen (agarre,
-                // colgado, retroceso, lava). Se dejan sin transición en vez de inventarse
-                // un destino: un salto que se queda en el aire es un fallo visible; uno que
-                // salta a una acción equivocada es un bug silencioso.
+            airborne::AirOutcome::WallHit => {
+                self.set_action(jumps::ids::AIR_HIT_WALL);
+            }
+            airborne::AirOutcome::WallKnockback => {
+                self.particle_flags |= particulas::flags::VERTICAL_STAR;
+                self.set_action(knockback::ids::BACKWARD_AIR_KB);
+            }
+            airborne::AirOutcome::SoftBonk => {
+                let mut mv = self.to_move_state();
+                moving::set_forward_vel(&mut mv, self.forward_vel);
+                self.apply_move_state(mv);
+                self.set_action(knockback::ids::SOFT_BONK);
+            }
+            airborne::AirOutcome::LedgeGrab => {
+                self.held = None;
+                self.set_animation(animation::ids::IDLE_ON_LEDGE);
+                self.set_action(full_actions::catalog::ACT_LEDGE_GRAB);
+            }
+            airborne::AirOutcome::Hang => {
+                self.set_action(full_actions::catalog::ACT_START_HANGING);
+            }
+            airborne::AirOutcome::LavaBoost => {
+                self.lava_boost_on_wall(grid);
+            }
+            airborne::AirOutcome::Airborne | airborne::AirOutcome::LandHard => {
+                self.update_airborne_animation();
             }
         }
 
@@ -3538,17 +4791,23 @@ impl MarioState {
         // constante y no la resolvía nadie, así que Mario entraba al agua y se quedaba ahí,
         // en la misma acción, hasta el final de la partida.
         if zambullendose {
+            let de_cabeza = self.prev_action & actions::ACT_FLAG_DIVING != 0
+                || self.input & stationary::input_flags::A_DOWN != 0;
             let cerca = water::swimming_near_surface(self.water_level, self.pos.y, metal_cap);
             if water::plunge_finished(resultado, self.vel.y, self.action_timer, cerca) {
-                // Entrando de cabeza o con A pulsada, Mario sigue nadando sin frenar. El
-                // cabeceo se mira en la acción **anterior**, no en la zambullida: es de dónde
-                // viene lo que decide cómo sale.
-                let de_cabeza = self.prev_action & actions::ACT_FLAG_DIVING != 0
-                    || self.input & stationary::input_flags::A_DOWN != 0;
                 let destino = water::plunge_exit(self.held.is_some(), de_cabeza, metal_cap);
                 self.set_action(destino);
-                return true;
+                self.swim_bob_inc = 0;
             }
+            let anim_plunge = if metal_cap {
+                animation::ids::GENERAL_FALL
+            } else if de_cabeza {
+                water::anims::FLUTTERKICK
+            } else {
+                water::anims::WATER_ACTION_END
+            };
+            self.set_animation(anim_plunge);
+            return false;
         }
 
         // Salir del agua de un salto es la única transición acuática cableada por ahora: el
@@ -3599,7 +4858,8 @@ impl MarioState {
             return Some(true);
         }
 
-        let has = |f: u16| self.input & f != 0;
+        let input_bits = self.input;
+        let has = move |f: u16| input_bits & f != 0;
         let analog = has(stationary::input_flags::NONZERO_ANALOG);
 
         match self.action {
@@ -3824,10 +5084,16 @@ impl MarioState {
         match resultado {
             water::WaterOutcome::Continue => {
                 // El final de una acción acuática espera a su animación.
-                if self.action == water::ids::WATER_ACTION_END {
+                if self.config_action() == water::ids::WATER_ACTION_END {
                     self.set_animation(water::anims::WATER_ACTION_END);
                     if self.is_anim_at_end() {
                         return Some(water::ids::WATER_IDLE);
+                    }
+                } else if self.config_action() == water::ids::FLUTTER_KICK {
+                    // `act_flutter_kick` (`mario_actions_submerged.c:630`): solo cambia a
+                    // `MARIO_ANIM_FLUTTERKICK` por debajo de velocidad 14.0.
+                    if self.forward_vel < 14.0 {
+                        self.set_animation(water::anims::FLUTTERKICK);
                     }
                 } else {
                     self.set_animation(self.water_anim());
@@ -4237,9 +5503,9 @@ mod tests {
     #[test]
     fn caminar_acelera_en_vez_de_copiar_la_magnitud() {
         let suelo = Surface::from_f32(
-            Vec3f::new(-2000.0, 0.0, -2000.0),
-            Vec3f::new(0.0, 0.0, 2000.0),
-            Vec3f::new(2000.0, 0.0, -2000.0),
+            Vec3f::new(-8000.0, 0.0, -8000.0),
+            Vec3f::new(0.0, 0.0, 8000.0),
+            Vec3f::new(8000.0, 0.0, -8000.0),
             SurfaceType::DEFAULT,
         )
         .expect("el triangulo de prueba tiene plano");

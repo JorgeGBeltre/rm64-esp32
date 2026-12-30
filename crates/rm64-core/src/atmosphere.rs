@@ -96,9 +96,19 @@ pub fn emit_weather_and_particles(
             let seed = i.wrapping_mul(73).wrapping_add(19);
             let drift =
                 (sins(((frame.wrapping_mul(380)).wrapping_add(i * 0x1500)) as i16) * 8.0) as i32;
-            let x = (((seed * 13 + frame + (i % 3)) as i32 + drift).rem_euclid(232) + 4) as i16;
+            let x = (((seed
+                .wrapping_mul(13)
+                .wrapping_add(frame)
+                .wrapping_add(i % 3)) as i32
+                + drift)
+                .rem_euclid(232)
+                + 4) as i16;
             let speed = 1 + (i % 2);
-            let y = (((seed * 29 + frame * speed) % 152) + 4) as i16;
+            let y = (((seed
+                .wrapping_mul(29)
+                .wrapping_add(frame.wrapping_mul(speed)))
+                % 152)
+                + 4) as i16;
             hud.push(DrawElement2D::Text {
                 x,
                 y,
@@ -166,8 +176,9 @@ pub fn emit_weather_and_particles(
         // Pavesas volcánicas ascendentes.
         for i in 0..10_u32 {
             let seed = i.wrapping_mul(61).wrapping_add(11);
-            let x = (((seed * 19 + frame) % 228) + 6) as i16;
-            let y = (154_u32.saturating_sub((seed * 31 + frame) % 146)) as i16;
+            let x = (((seed.wrapping_mul(19).wrapping_add(frame)) % 228) + 6) as i16;
+            let y =
+                (154_u32.saturating_sub((seed.wrapping_mul(31).wrapping_add(frame)) % 146)) as i16;
             hud.push(DrawElement2D::Text {
                 x,
                 y,
@@ -191,7 +202,8 @@ pub fn emit_weather_and_particles(
                 b'.'
             };
             for k in 0..3_i16 {
-                let ang = ((frame as i16).wrapping_mul(0x1800)).wrapping_add(k * 0x5500);
+                let ang =
+                    ((frame as i16).wrapping_mul(0x1800)).wrapping_add(k.wrapping_mul(0x5500));
                 let ox = (sins(ang) * 14.0) as i16;
                 let oy = (coss(ang) * 10.0) as i16;
                 hud.push(DrawElement2D::Text {

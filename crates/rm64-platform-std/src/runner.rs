@@ -1165,6 +1165,7 @@ mod tests_ciclo_de_aviso {
         r.sim
             .mario
             .set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim.mario.forward_vel = 4.0;
 
         r.step_simulation(ControllerState::NEUTRAL);
 
@@ -1189,6 +1190,7 @@ mod tests_ciclo_de_aviso {
         r.sim
             .mario
             .set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim.mario.forward_vel = 4.0;
 
         r.step_simulation(ControllerState::NEUTRAL);
 
@@ -1213,6 +1215,7 @@ mod tests_ciclo_de_aviso {
         r.sim
             .mario
             .set_action(rm64_core::mario::actions::ACT_WALKING);
+        r.sim.mario.forward_vel = 4.0;
         r.step_simulation(ControllerState::NEUTRAL);
         assert!(r.sim.objects.showing_door_text);
 
