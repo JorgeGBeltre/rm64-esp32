@@ -757,6 +757,7 @@ struct AreaCollision {
     area: u8,
     verts: Vec<[i16; 3]>,
     tris: Vec<(u16, u16, u16, u8)>,
+    rooms: Vec<u8>,
     /// Cajas de entorno: `(tipo, x1, z1, x2, z2, y)`.
     ///
     /// Van en el mismo fichero que la geometría porque **son geometría**: definen a qué
@@ -820,8 +821,12 @@ fn extraer_colisiones(decomp: &Path) -> Vec<AreaCollision> {
             let Ok(texto) = fs::read_to_string(&ruta) else {
                 continue;
             };
+            let texto_rooms = fs::read_to_string(adir.join("room.inc.c")).ok();
 
-            if let Some(c) = parsear_colision(&texto, &nombre, area, &tipos) {
+            if let Some(mut c) = parsear_colision(&texto, &nombre, area, &tipos) {
+                if let Some(rsrc) = texto_rooms.as_deref() {
+                    c.rooms = parsear_rooms(rsrc);
+                }
                 out.push(c);
             }
         }
@@ -1124,8 +1129,30 @@ fn parsear_colision(
         area,
         verts,
         tris,
+        rooms: Vec::new(),
         water,
     })
+}
+
+/// Extrae el byte de habitación por triángulo de `levels/<nivel>/areas/<area>/room.inc.c`.
+fn parsear_rooms(texto: &str) -> Vec<u8> {
+    let limpio = rama_de_version(texto);
+    let Some(ini) = limpio.find('{') else {
+        return Vec::new();
+    };
+    let Some(fin) = limpio[ini + 1..].find('}') else {
+        return Vec::new();
+    };
+    let mut fuera = Vec::new();
+    for linea in limpio[ini + 1..ini + 1 + fin].lines() {
+        let sin_com = linea.split("//").next().unwrap_or("");
+        for tok in sin_com.split(',') {
+            if let Ok(v) = tok.trim().parse::<u8>() {
+                fuera.push(v);
+            }
+        }
+    }
+    fuera
 }
 
 /// Lee los enteros de una lista separada por comas.
@@ -1245,14 +1272,14 @@ fn emitir_colisiones(areas: &[AreaCollision]) {
                 blob.extend_from_slice(&c.to_le_bytes());
             }
         }
-        for (x, y, z, t) in &a.tris {
+        for (idx_tri, (x, y, z, t)) in a.tris.iter().enumerate() {
             blob.extend_from_slice(&x.to_le_bytes());
             blob.extend_from_slice(&y.to_le_bytes());
             blob.extend_from_slice(&z.to_le_bytes());
             blob.push(*t);
-            // Relleno para que cada triángulo ocupe ocho bytes: un tamaño potencia de dos
-            // hace que el desplazamiento sea un corrimiento y no una multiplicación.
-            blob.push(0);
+            // Octavo byte del registro de 8 bytes: habitación de `room.inc.c` (`0` si el área no
+            // tiene partición por habitaciones). Cero coste adicional en flash.
+            blob.push(a.rooms.get(idx_tri).copied().unwrap_or(0));
         }
     }
     src.push_str("];\n");

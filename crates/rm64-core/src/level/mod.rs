@@ -147,6 +147,10 @@ pub struct ActiveLevel {
     pub terrain_type: u8,
     /// Número de estrellas disponibles en este curso.
     pub stars_count: u8,
+    /// Habitación activa de Mario (`1..=32` de `room.inc.c`, o `0` antes del primer suelo).
+    pub current_room: u8,
+    /// Estrella/acto actualmente seleccionado (`1..=6` desde `ActSelectMenu`).
+    pub curr_act: u8,
     /// Nodos de destino declarados por el área activa.
     pub warp_nodes: area::WarpNodeTable,
 
@@ -173,6 +177,8 @@ impl ActiveLevel {
             terrain_type: TERRAIN_GRASS,
             area_index: 1,
             stars_count,
+            current_room: 0,
+            curr_act: 1,
             warp_nodes: area::WarpNodeTable::new(),
             pending_warp: None,
         }
@@ -194,6 +200,7 @@ impl ActiveLevel {
             1
         };
         self.area_index = area;
+        self.current_room = 0;
         self.warp_nodes = area::WarpNodeTable::new();
 
         self.terrain_type = rm64_assets::warps::AREA_TERRAIN

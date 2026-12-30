@@ -257,6 +257,11 @@ pub struct SoftwareRenderer {
     /// todo lo que lo contiene —incluido el `static` del bench— a cambio de nada, porque no
     /// existe ningún caso en el que el blob viva menos que el renderizador.
     assets: Option<AssetArchive<'static>>,
+    /// Espejo opcional del atlas de texturas en Octal PSRAM (bus de 8 bits a 80 MHz DDR) para
+    /// eliminar la contención sobre la Flash Quad-SPI durante el rasterizado Dual-Core.
+    texture_override: Option<&'static [u8]>,
+    /// Desplazamiento animado `(du, dv)` en unidades `s10.5` aplicado a mallas con `UV_SCROLL`.
+    uv_scroll: [i16; 2],
     /// Si se descartan las caras orientadas en sentido contrario (Backface Culling).
     pub enable_backface_culling: bool,
     /// Si se activa el rechazo temprano por Z a nivel de tile (Early-Z).
@@ -424,6 +429,8 @@ impl SoftwareRenderer {
             hud_2d: rm64_assets::Hud2DList::new(),
             hay_hud: false,
             assets: None,
+            texture_override: None,
+            uv_scroll: [0, 0],
             enable_backface_culling: false,
             enable_early_z: false,
             stats: FrameStats::new(),
@@ -475,6 +482,16 @@ impl SoftwareRenderer {
     /// contarlas.
     pub fn set_assets(&mut self, archive: AssetArchive<'static>) {
         self.assets = Some(archive);
+    }
+
+    /// Sustituye los bytes crudos del atlas RGB565 por un espejo en RAM/PSRAM de baja latencia.
+    pub fn set_texture_override(&mut self, bytes: &'static [u8]) {
+        self.texture_override = (!bytes.is_empty()).then_some(bytes);
+    }
+
+    /// Fija el desplazamiento animado de coordenadas UV (`s10.5`) para superficies de agua/lava.
+    pub fn set_uv_scroll(&mut self, du_s10_5: i16, dv_s10_5: i16) {
+        self.uv_scroll = [du_s10_5, dv_s10_5];
     }
 
     /// Fija la cadena vista × proyección del frame.
@@ -630,7 +647,16 @@ impl SoftwareRenderer {
         usar_uv: bool,
     ) {
         self.draw_mesh_recortada_tex(
-            mvp, verts, indices, color, alpha, layer, doble_cara, usar_uv, None,
+            mvp,
+            verts,
+            indices,
+            color,
+            alpha,
+            layer,
+            doble_cara,
+            usar_uv,
+            None,
+            [0, 0],
         );
     }
 
@@ -648,6 +674,7 @@ impl SoftwareRenderer {
         doble_cara: bool,
         usar_uv: bool,
         tex_id: Option<u16>,
+        uv_offset: [i16; 2],
     ) {
         let sesgo_z = if matches!(
             layer,
@@ -669,9 +696,9 @@ impl SoftwareRenderer {
             };
 
             let entrada = [
-                Self::a_clip(mvp, a, usar_uv),
-                Self::a_clip(mvp, b, usar_uv),
-                Self::a_clip(mvp, c, usar_uv),
+                Self::a_clip_scroll(mvp, a, usar_uv, uv_offset),
+                Self::a_clip_scroll(mvp, b, usar_uv, uv_offset),
+                Self::a_clip_scroll(mvp, c, usar_uv, uv_offset),
             ];
             let dist = [
                 entrada[0].dist_near(),
@@ -798,6 +825,8 @@ impl SoftwareRenderer {
             usar_uv,
             luz_malla,
             layer,
+            uv_offset,
+            sombra_decal,
         } = mat;
 
         let mut cache_luz: Option<(u16, rm64_assets::LightDef, [f32; 3])> = None;
@@ -807,7 +836,7 @@ impl SoftwareRenderer {
                 continue;
             };
 
-            let (color, alpha) = if v.light != Vertex::SIN_LUZ {
+            let (mut color, mut alpha) = if v.light != Vertex::SIN_LUZ {
                 if let Some((def, dir)) =
                     Self::resuelve_luz_vertice(archive, v.light, modelo, &mut cache_luz)
                 {
@@ -838,8 +867,18 @@ impl SoftwareRenderer {
             };
             let tri_usa_uv = usar_uv && (vertex_tex.is_none() || tex_id.is_some());
 
+            // En SM64 las sombras de árboles/actores en `LAYER_TRANSPARENT_DECAL` traen vértices
+            // blancos `{0xFF, 0xFF, 0xFF, 0xFF}` y confían la opacidad parcial a la textura `IA8`.
+            // Fijar `alpha = 115` (~45 %) convierte los óvalos negros opacos en sombras suaves.
+            if (layer == rm64_assets::Layer::TransparentDecal || sombra_decal) && alpha > 160 {
+                alpha = 115;
+                if !tri_usa_uv {
+                    color = 0x0841;
+                }
+            }
+
             self.draw_mesh_recortada_tex(
-                mvp, verts, tri, color, alpha, layer, doble_cara, tri_usa_uv, tex_id,
+                mvp, verts, tri, color, alpha, layer, doble_cara, tri_usa_uv, tex_id, uv_offset,
             );
         }
     }
@@ -963,6 +1002,12 @@ impl SoftwareRenderer {
     /// Transforma un vértice del modelo a coordenadas homogéneas de recorte `(cx, cy, cz, cw)`.
     #[inline]
     fn a_clip(mvp: &Mat4, v: &Vertex, usar_uv: bool) -> ClipVert {
+        Self::a_clip_scroll(mvp, v, usar_uv, [0, 0])
+    }
+
+    /// Igual que [`SoftwareRenderer::a_clip`], desplazando las coordenadas UV por `uv_offset`.
+    #[inline]
+    fn a_clip_scroll(mvp: &Mat4, v: &Vertex, usar_uv: bool, uv_offset: [i16; 2]) -> ClipVert {
         let (x, y, z) = (
             f32::from(v.pos[0]),
             f32::from(v.pos[1]),
@@ -974,7 +1019,14 @@ impl SoftwareRenderer {
             cy: x * m[0][1] + y * m[1][1] + z * m[2][1] + m[3][1],
             cz: x * m[0][2] + y * m[1][2] + z * m[2][2] + m[3][2],
             cw: x * m[0][3] + y * m[1][3] + z * m[2][3] + m[3][3],
-            uv: if usar_uv { v.uv } else { [0, 0] },
+            uv: if usar_uv {
+                [
+                    v.uv[0].wrapping_add(uv_offset[0]),
+                    v.uv[1].wrapping_add(uv_offset[1]),
+                ]
+            } else {
+                [0, 0]
+            },
         }
     }
 
@@ -1151,6 +1203,11 @@ impl SoftwareRenderer {
 
     /// Devuelve el atlas de texturas solo cuando el blob cargado contiene píxeles (`textures_size > 0`).
     fn atlas_activo(&self) -> Option<rm64_assets::TextureAtlas<'static>> {
+        if let Some(bytes) = self.texture_override {
+            if !bytes.is_empty() {
+                return Some(rm64_assets::TextureAtlas::new(bytes));
+            }
+        }
         let archive = self.assets?;
         if archive.header().textures_size == 0 {
             return None;
@@ -1292,6 +1349,12 @@ impl Renderer for SoftwareRenderer {
                 self.stats.textured_meshes += 1;
             }
             let vertex_tex = archive.mesh_vertex_textures(cmd.mesh);
+            let uv_offset = if cmd.flags & rm64_assets::draw_flags::UV_SCROLL != 0 {
+                self.uv_scroll
+            } else {
+                [0, 0]
+            };
+            let sombra_decal = cmd.flags & rm64_assets::draw_flags::SHADOW_DECAL != 0;
             self.draw_mesh_coloreada(
                 archive,
                 &modelo,
@@ -1305,6 +1368,8 @@ impl Renderer for SoftwareRenderer {
                     usar_uv: tiene_atlas && (texturada || vertex_tex.is_some()),
                     luz_malla,
                     layer: cmd.layer,
+                    uv_offset,
+                    sombra_decal,
                 },
             );
         }
@@ -1334,6 +1399,10 @@ struct Material {
     luz_malla: Option<(rm64_assets::LightDef, [f32; 3])>,
     /// La capa de render.
     layer: rm64_assets::Layer,
+    /// Desplazamiento UV dinámico (`s10.5`) para agua/lava/cascadas.
+    uv_offset: [i16; 2],
+    /// Marca explícita de calcomanía de sombra suave.
+    sombra_decal: bool,
 }
 
 /// La dirección de una luz, pasada del espacio del mundo al del modelo.
@@ -1591,8 +1660,11 @@ mod tests {
         // y la pila del núcleo 0 queda en 18 364 — eso después de mudar los 25 600 del búfer del
         // DMA a `dram2_seg`, que es lo que hizo sitio. Si este límite sube, la pila baja, y
         // desbordarla no da error: pisa lo de al lado y la placa entra en bucle de arranque.
+        // Con `Simulacion` (`183.5 KiB`) alojada en PSRAM Octal en el ESP32-S3, `dram_seg` dispone
+        // de `>135 KiB` de holgura para `.stack` y los búferes de tiles Dual-Core, permitiendo
+        // `MAX_VISIBLE_TRIS = 1650` y `BIN_CAPACITY = 1152` (`129 664 B`, `0/45` áreas con pérdida).
         assert!(
-            size_of::<SoftwareRenderer>() <= 124_000,
+            size_of::<SoftwareRenderer>() <= 132_000,
             "el renderizador ocupa {} bytes. (total, ScreenTriangle, TileBuffer, TileBinning) = {:?}",
             size_of::<SoftwareRenderer>(),
             desglose(size_of::<SoftwareRenderer>())

@@ -144,20 +144,17 @@ pub mod budget {
     ///
     /// Y lo que bajó el peor caso de 9 651 a 5 552 no fue memoria, sino arreglar el compilador de
     /// geo layouts, que dibujaba cuatro Marios superpuestos.
-    pub const MAX_VISIBLE_TRIS: usize = 1550;
+    pub const MAX_VISIBLE_TRIS: usize = 1650;
 
     /// Vértices transformados por frame: 4k × 16 B = 64 KB.
     pub const MAX_TRANSFORMED_VERTS: usize = 4096;
 
-    /// Entradas por bin list: 12 tiles × 512 × 2 B = 12 KB.
+    /// Entradas por bin list: 12 tiles × 1152 × 2 B = 27 KB (`0/45` áreas desbordadas).
     ///
     /// Es un tope **distinto** de [`MAX_VISIBLE_TRIS`] y falla distinto: quedarse sin sitio aquí
     /// deja un agujero en un rectángulo de 80×40 concreto, no repartido por la imagen. Y se
     /// descartaba en silencio hasta que `TileBinning::desbordados` le puso contador.
-    ///
-    /// Subió de 256 a 512 con `MAX_VISIBLE_TRIS`: con más triángulos por frame, un tile recibe
-    /// más. Medido después: **ninguna de las 45 áreas lo desborda.**
-    pub const BIN_CAPACITY: usize = 512;
+    pub const BIN_CAPACITY: usize = 1152;
 }
 
 #[cfg(test)]

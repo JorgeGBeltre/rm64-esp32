@@ -258,32 +258,7 @@ impl HostRunner {
 
         let nivel = self.sim.level.level as u8;
         let area = self.sim.level.area_index;
-
-        let mut n = 0;
-        for s in archive.spawns_de(nivel, area) {
-            let pos = Vec3f::new(
-                f32::from(s.pos[0]),
-                f32::from(s.pos[1]),
-                f32::from(s.pos[2]),
-            );
-            if self
-                .sim
-                .objects
-                .spawn_del_nivel_con_param(
-                    pos,
-                    rm64_core::objects::BehaviorType::from_u8(s.behavior),
-                    s.model,
-                    s.yaw,
-                    s.bhv,
-                    s.param,
-                )
-                .is_some()
-            {
-                n += 1;
-            }
-        }
-
-        n
+        self.sim.poblar_area(&archive, nivel, area)
     }
 
     /// Cuántos objetos **declara** el nivel para el área activa, hayan entrado o no.
@@ -501,10 +476,21 @@ impl HostRunner {
         //
         // `transform` sale de aquí como modelo→mundo; la cámara la aplica el renderizador. Con
         // las dos metiéndola se aplicaría dos veces, y eso no da error: da una imagen imposible.
-        FrameDrawListBuilder::build(
+        if let Some(r) = self
+            .sim
+            .mario
+            .floor
+            .and_then(|s| self.sim.level_surfaces.surface_room(s))
+            .filter(|&r| r > 0)
+        {
+            self.sim.level.current_room = r;
+        }
+        FrameDrawListBuilder::build_ext(
             self.assets.as_ref(),
             self.sim.level.level as u8,
             self.sim.level.area_index,
+            self.sim.level.current_room,
+            self.sim.frame,
             &self.sim.mario,
             &self.sim.objects,
             &mut self.draw_list,
@@ -538,6 +524,9 @@ impl HostRunner {
             );
         }
 
+        let scroll_u = ((self.sim.frame.wrapping_mul(12)) & 0x3FF) as i16;
+        let scroll_v = ((self.sim.frame.wrapping_mul(20)) & 0x3FF) as i16;
+        self.renderer.set_uv_scroll(scroll_u, scroll_v);
         // 5. Renderizar Frame (Software Tile Renderer M5)
         self.renderer.begin_frame();
         self.renderer.draw(&self.draw_list);

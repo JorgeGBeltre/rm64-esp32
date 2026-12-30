@@ -72,6 +72,24 @@ impl DialogBox {
         self.active = true;
     }
 
+    /// Inicia la presentación de un cuadro de diálogo calculando automáticamente sus páginas
+    /// desde la tabla US `dialogs` del blob (`text/us/dialogs.h`).
+    pub fn open_from_archive(
+        &mut self,
+        dialog_id: u16,
+        archive: Option<&rm64_assets::AssetArchive<'_>>,
+    ) {
+        let pages =
+            if let Some((bytes, lines_per_box)) = archive.and_then(|a| a.dialog_text(dialog_id)) {
+                let total_lines = bytes.split(|&b| b == b'\n').count().max(1);
+                let lpb = usize::from(lines_per_box.clamp(2, 5));
+                total_lines.div_ceil(lpb).clamp(1, 32) as u8
+            } else {
+                1
+            };
+        self.open(dialog_id, pages);
+    }
+
     /// Avanza a la siguiente página o cierra si es la última.
     pub fn advance_page(&mut self) -> bool {
         if self.current_page + 1 < self.total_pages {
@@ -86,5 +104,73 @@ impl DialogBox {
     /// Cierra el cuadro de diálogo.
     pub fn close(&mut self) {
         self.active = false;
+    }
+
+    /// Renderiza la página activa del diálogo sobre `Hud2DList` (`240×160`).
+    pub fn emit_2d_elements(
+        &self,
+        archive: Option<&rm64_assets::AssetArchive<'_>>,
+        list: &mut rm64_assets::Hud2DList,
+    ) {
+        use rm64_assets::DrawElement2D;
+
+        if !self.active {
+            return;
+        }
+        list.push(DrawElement2D::Panel {
+            x: 8,
+            y: 96,
+            w: 224,
+            h: 58,
+        });
+
+        let Some((bytes, raw_lpb)) = archive.and_then(|a| a.dialog_text(self.dialog_id)) else {
+            // Respaldo compacto sin blob.
+            for (i, &ch) in b"DIALOG".iter().enumerate() {
+                list.push(DrawElement2D::Text {
+                    x: 16 + (i as i16) * 8,
+                    y: 108,
+                    char_code: ch,
+                    scale: 0,
+                });
+            }
+            return;
+        };
+
+        let lpb = usize::from(raw_lpb.clamp(2, 5));
+        let start_line = usize::from(self.current_page) * lpb;
+        for (row, line) in bytes
+            .split(|&b| b == b'\n')
+            .skip(start_line)
+            .take(lpb)
+            .enumerate()
+        {
+            let y = 102 + (row as i16) * 10;
+            let mut x = 14_i16;
+            for &ch in line.iter().take(27) {
+                if ch != b' ' {
+                    list.push(DrawElement2D::Text {
+                        x,
+                        y,
+                        char_code: ch,
+                        scale: 0,
+                    });
+                }
+                x += 8;
+            }
+        }
+
+        // Indicador de avance en la esquina inferior derecha (`>` si quedan páginas, `*` al final).
+        let ind = if self.current_page + 1 < self.total_pages {
+            b'>'
+        } else {
+            b'*'
+        };
+        list.push(DrawElement2D::Text {
+            x: 220,
+            y: 143,
+            char_code: ind,
+            scale: 0,
+        });
     }
 }

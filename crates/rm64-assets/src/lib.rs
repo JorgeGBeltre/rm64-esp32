@@ -239,6 +239,108 @@ pub struct BlobHeader {
     pub skyboxes_offset: u32,
     /// Cuántos skyboxes panorámicos contiene el blob (`0` o `10`).
     pub skyboxes_count: u32,
+    /// Offset de la tabla [`TextSpan`] de los 170 diálogos de `text/us/dialogs.h`.
+    pub dialogs_offset: u32,
+    /// Número de entradas de diálogo en [`BlobHeader::dialogs_offset`].
+    pub dialogs_count: u32,
+    /// Offset de la tabla [`TextSpan`] de nombres de cursos (`15`) + actos de estrella (`90`).
+    pub course_names_offset: u32,
+    /// Número de entradas en [`BlobHeader::course_names_offset`].
+    pub course_names_count: u32,
+    /// Offset del pool de bytes ASCII/UTF-8 compartido por diálogos y nombres de cursos/actos.
+    pub text_pool_offset: u32,
+    /// Tamaño en bytes del pool de texto.
+    pub text_pool_size: u32,
+    /// Offset de la tabla [`VadpcmInstrument`] extraída de `@sound ctl us`.
+    pub audio_insts_offset: u32,
+    /// Número de zonas de instrumento/percusión/SFX en [`BlobHeader::audio_insts_offset`].
+    pub audio_insts_count: u32,
+    /// Offset de la tabla [`SeqEntry`] para las secuencias musicales `.m64` (`0x00..=0x22`).
+    pub audio_seqs_offset: u32,
+    /// Número de descriptores [`SeqEntry`].
+    pub audio_seqs_count: u32,
+    /// Offset del pool concatenado de bytecodes `.m64`.
+    pub audio_seq_data_offset: u32,
+    /// Tamaño en bytes del pool `.m64`.
+    pub audio_seq_data_size: u32,
+    /// Offset del banco deduplicado de tramas VADPCM de 9 bytes (`@sound tbl us`).
+    pub audio_tbl_offset: u32,
+    /// Tamaño en bytes del banco VADPCM.
+    pub audio_tbl_size: u32,
+}
+
+/// Rango de texto en el pool `text_pool` del blob (`8 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct TextSpan {
+    /// Desplazamiento en bytes dentro de `text_pool`.
+    pub offset: u32,
+    /// Longitud en bytes.
+    pub len: u16,
+    /// Metadato auxiliar (`lines_per_box` en diálogos; `course_idx` en actos).
+    pub extra: u16,
+}
+
+/// Zona de instrumento melódico, percusión o efecto de sonido N64 VADPCM (`96 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct VadpcmInstrument {
+    /// Banco `CTL` (`0..38`).
+    pub bank_id: u8,
+    /// `0..127` = instrumento melódico (`chan_setinstr`), `0x80 | drum` = percusión.
+    pub inst_id: u8,
+    /// Nota MIDI mínima inclusiva cubierta por esta zona (`0..=127`).
+    pub key_lo: u8,
+    /// Nota MIDI máxima inclusiva cubierta por esta zona (`0..=127`).
+    pub key_hi: u8,
+    /// Velocidad de caída ADSR (`release_rate`).
+    pub release_rate: u8,
+    /// Panorama estéreo (`0..=127`, `64` = centro).
+    pub pan: u8,
+    /// Relleno explícito de alineación a 4 bytes.
+    pub _pad: u16,
+    /// Desplazamiento en bytes dentro de `audio_tbl` (múltiplo de 9 o inicio de onda).
+    pub tbl_offset: u32,
+    /// Tamaño útil en bytes de las tramas VADPCM de 9 bytes.
+    pub sample_bytes: u32,
+    /// Índice de muestra PCM donde comienza el bucle.
+    pub loop_start: u32,
+    /// Índice de muestra PCM donde termina el bucle.
+    pub loop_end: u32,
+    /// Contador de bucle (`0` = una sola reproducción, `!= 0` = bucle continuo).
+    pub loop_count: i32,
+    /// Factor de afinación base en Q16.16 respecto a `32 000 Hz` (`Sound.tuning * 65536`).
+    pub tuning_q16: u32,
+    /// Libro de predictores VADPCM de orden 2 (`2 predictores × 2 vectores × 8 = 32` `i16`).
+    pub book: [i16; 32],
+}
+
+impl Default for VadpcmInstrument {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+const _: () = assert!(
+    core::mem::size_of::<VadpcmInstrument>() == 96
+        && core::mem::align_of::<VadpcmInstrument>() == 4,
+    "VadpcmInstrument debe medir 96 bytes alineados a 4 para acceso zero-copy"
+);
+
+/// Descriptor de una secuencia `.m64` en el blob (`12 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct SeqEntry {
+    /// Desplazamiento dentro de `audio_seq_data`.
+    pub offset: u32,
+    /// Tamaño en bytes de la secuencia `.m64`.
+    pub len: u32,
+    /// Banco `CTL` principal de la secuencia (según `sound/sequences.json`).
+    pub primary_bank: u8,
+    /// Banco `CTL` alternativo (p. ej. `0x21` en `0A_level_spooky`), o `0xFF`.
+    pub secondary_bank: u8,
+    /// Relleno explícito.
+    pub _pad: u16,
 }
 
 /// Téxel centinela RGB565 que codifica transparencia de recorte (*alpha cutout*).
@@ -343,6 +445,17 @@ pub const MODEL_LEVEL_GLOBAL: u8 = 0xFF;
 /// directamente desde Flash XIP con cero coste de SRAM.
 pub const MARIO_POSE_LEVEL: u8 = 0xFE;
 
+/// Espacios `(level, model_id)` reservados para las fases esqueléticas `1..=3` de actores globales.
+pub const ACTOR_GLOBAL_PHASE_1: u8 = 0xFD;
+/// Fase esquelética `2` de actores globales.
+pub const ACTOR_GLOBAL_PHASE_2: u8 = 0xFC;
+/// Fase esquelética `3` de actores globales.
+pub const ACTOR_GLOBAL_PHASE_3: u8 = 0xFB;
+/// Bit OR sobre `level` (`1..=36`) para la fase esquelética `1` de actores específicos de nivel.
+pub const LEVEL_POSE_PHASE1_BIT: u8 = 0x40;
+/// Bit OR sobre `level` (`1..=36`) para la fase esquelética `2` de actores específicos de nivel.
+pub const LEVEL_POSE_PHASE2_BIT: u8 = 0x80;
+
 /// Índices de pose precalculados bajo [`MARIO_POSE_LEVEL`] en la tabla de modelos del blob.
 pub mod mario_poses {
     /// Reposo de pie (`IDLE_HEAD_LEFT` `0xC3`).
@@ -377,6 +490,46 @@ pub mod mario_poses {
     pub const WATER_IDLE: u8 = 22;
     /// Celebración / saludo (`TAKE_CAP_OFF_THEN_ON` `0x37`).
     pub const CELEBRATE: u8 = 23;
+    /// Salto triple / pirueta frontal (`TRIPLE_JUMP` `0xC9`).
+    pub const TRIPLE_JUMP: u8 = 24;
+    /// Voltereta lateral (`SIDE_FLIP` `0xBF`).
+    pub const SIDE_FLIP: u8 = 25;
+    /// Mortal hacia atrás (`BACKFLIP` `0x04`).
+    pub const BACKFLIP: u8 = 26;
+    /// Salto largo (`FAST_LONGJUMP` `0x13`).
+    pub const LONG_JUMP: u8 = 27;
+    /// Puñetazo inicial (`FIRST_PUNCH` `0x67`).
+    pub const PUNCH_1: u8 = 28;
+    /// Segundo puñetazo (`SECOND_PUNCH` `0x68`).
+    pub const PUNCH_2: u8 = 29;
+    /// Patada (`GROUND_KICK` `0x66`).
+    pub const KICK: u8 = 30;
+    /// Salto bomba (`GROUND_POUND` `0x3C`).
+    pub const GROUND_POUND: u8 = 31;
+    /// Agarrado a cornisa (`IDLE_ON_LEDGE` `0x33`).
+    pub const LEDGE_GRAB: u8 = 32;
+    /// Escalando mástil/árbol (4 fases: `33..=36`, `CLIMB_UP_POLE` `0x05`).
+    pub const CLIMB_BASE: u8 = 33;
+    /// Fases de escalada.
+    pub const CLIMB_PHASES: u8 = 4;
+    /// Brazada de natación (4 fases: `37..=40`, `SWIM_PART1` `0xA6`).
+    pub const SWIM_BASE: u8 = 37;
+    /// Fases de natación.
+    pub const SWIM_PHASES: u8 = 4;
+    /// Vuelo con Gorra Alada (`WING_CAP_FLY` `0x2A`).
+    pub const WING_FLY: u8 = 41;
+    /// Sujetando objeto pesado / Rey Bob-omb (`IDLE_HEAVY_OBJ` `0x30`).
+    pub const HOLD_HEAVY: u8 = 42;
+    /// Girando a Bowser por la cola (4 fases: `43..=46`, `TWirling`/`HOLDING_BOWSER` `0x3E`).
+    pub const BOWSER_SPIN_BASE: u8 = 43;
+    /// Fases del giro de Bowser.
+    pub const BOWSER_SPIN_PHASES: u8 = 4;
+    /// Gateando (4 fases: `47..=50`, `CRAWLING` `0x99`).
+    pub const CRAWL_BASE: u8 = 47;
+    /// Fases de gateo.
+    pub const CRAWL_PHASES: u8 = 4;
+    /// Derrotado / sin aliento (`DYING_ON_STOMACH` `0x2E`).
+    pub const DYING: u8 = 51;
 }
 
 /// Un modelo del juego: dónde están sus piezas.
@@ -578,6 +731,14 @@ impl ModelPart {
     pub const SIN_RAMA: u8 = 0xFF;
     /// La pieza cuelga de un nodo `GEO_BILLBOARD` y debe encarar siempre a la cámara.
     pub const PART_BILLBOARD: u16 = 1 << 0;
+    /// La pieza pertenece a `GEO_SWITCH_CASE(..., geo_switch_area)` y `branch` es `room - 1`.
+    pub const PART_ROOM_SWITCH: u16 = 1 << 1;
+    /// La pieza es una superficie animada `movtex` (agua, cascada, lava, arena) con scroll UV.
+    pub const PART_UV_SCROLL: u16 = 1 << 2;
+    /// La pieza es una copia LOD lejana de `GEO_RENDER_RANGE` que no debe duplicar a la cercana.
+    pub const PART_LOD_FAR: u16 = 1 << 3;
+    /// La pieza es una sombra `IA8`/`IA16` en `LAYER_TRANSPARENT_DECAL` que oscurece translúcida.
+    pub const PART_SHADOW_DECAL: u16 = 1 << 4;
     /// Unidad en punto fijo Q2.14 para [`ModelPart::rot_q14`].
     pub const ROT_Q14_ONE: i16 = 16_384;
     /// Matriz identidad 3×3 en punto fijo Q2.14.
@@ -872,6 +1033,127 @@ impl<'a> AssetArchive<'a> {
         bytemuck::try_cast_slice(todo.get(ini..fin)?).ok()
     }
 
+    /// Tabla zero-copy de los 170 diálogos (`text/us/dialogs.h`).
+    #[must_use]
+    pub fn dialogs(&self) -> Option<&'a [TextSpan]> {
+        if self.header.dialogs_count == 0 {
+            return None;
+        }
+        let len =
+            (self.header.dialogs_count as usize).checked_mul(core::mem::size_of::<TextSpan>())?;
+        self.seccion(self.header.dialogs_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Obtiene `(texto_ascii, lineas_por_pagina)` de un `dialog_id` (`0..170`).
+    #[must_use]
+    pub fn dialog_text(&self, dialog_id: u16) -> Option<(&'a [u8], u8)> {
+        let span = *self.dialogs()?.get(dialog_id as usize)?;
+        let pool = self.seccion(
+            self.header.text_pool_offset,
+            self.header.text_pool_size as usize,
+        )?;
+        let ini = span.offset as usize;
+        let fin = ini.checked_add(span.len as usize)?;
+        Some((pool.get(ini..fin)?, (span.extra as u8).max(1)))
+    }
+
+    /// Tabla zero-copy de nombres de cursos (`0..15`) seguidos de los `90` nombres de actos (`15..105`).
+    #[must_use]
+    pub fn course_names(&self) -> Option<&'a [TextSpan]> {
+        if self.header.course_names_count == 0 {
+            return None;
+        }
+        let len = (self.header.course_names_count as usize)
+            .checked_mul(core::mem::size_of::<TextSpan>())?;
+        self.seccion(self.header.course_names_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Devuelve el título ASCII de un curso principal (`course_idx` en `0..15`).
+    #[must_use]
+    pub fn course_title(&self, course_idx: usize) -> Option<&'a [u8]> {
+        if course_idx >= 15 {
+            return None;
+        }
+        let span = *self.course_names()?.get(course_idx)?;
+        let pool = self.seccion(
+            self.header.text_pool_offset,
+            self.header.text_pool_size as usize,
+        )?;
+        let ini = span.offset as usize;
+        let fin = ini.checked_add(span.len as usize)?;
+        pool.get(ini..fin)
+    }
+
+    /// Devuelve el título ASCII de una estrella (`course_idx` en `0..15`, `act_idx` en `0..6`).
+    #[must_use]
+    pub fn act_title(&self, course_idx: usize, act_idx: usize) -> Option<&'a [u8]> {
+        if course_idx >= 15 || act_idx >= 6 {
+            return None;
+        }
+        let span = *self.course_names()?.get(15 + course_idx * 6 + act_idx)?;
+        let pool = self.seccion(
+            self.header.text_pool_offset,
+            self.header.text_pool_size as usize,
+        )?;
+        let ini = span.offset as usize;
+        let fin = ini.checked_add(span.len as usize)?;
+        pool.get(ini..fin)
+    }
+
+    /// Tabla zero-copy de zonas de instrumentos y efectos VADPCM extraídos de `@sound ctl us`.
+    #[must_use]
+    pub fn audio_instruments(&self) -> Option<&'a [VadpcmInstrument]> {
+        if self.header.audio_insts_count == 0 {
+            return None;
+        }
+        let len = (self.header.audio_insts_count as usize)
+            .checked_mul(core::mem::size_of::<VadpcmInstrument>())?;
+        self.seccion(self.header.audio_insts_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Tabla zero-copy de descriptores de secuencias musicales `.m64` (`0x00..=0x22`).
+    #[must_use]
+    pub fn audio_sequences(&self) -> Option<&'a [SeqEntry]> {
+        if self.header.audio_seqs_count == 0 {
+            return None;
+        }
+        let len =
+            (self.header.audio_seqs_count as usize).checked_mul(core::mem::size_of::<SeqEntry>())?;
+        self.seccion(self.header.audio_seqs_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Obtiene `(descriptor, bytes_m64)` de una secuencia musical por su `seq_id` (`0x00..=0x22`).
+    #[must_use]
+    pub fn audio_sequence_bytes(&self, seq_id: u8) -> Option<(SeqEntry, &'a [u8])> {
+        let entry = *self.audio_sequences()?.get(seq_id as usize)?;
+        if entry.len == 0 {
+            return None;
+        }
+        let pool = self.seccion(
+            self.header.audio_seq_data_offset,
+            self.header.audio_seq_data_size as usize,
+        )?;
+        let ini = entry.offset as usize;
+        let fin = ini.checked_add(entry.len as usize)?;
+        Some((entry, pool.get(ini..fin)?))
+    }
+
+    /// Slice zero-copy del banco deduplicado de muestras VADPCM de 9 bytes (`@sound tbl us`).
+    #[must_use]
+    pub fn audio_tbl(&self) -> Option<&'a [u8]> {
+        if self.header.audio_tbl_size == 0 {
+            return None;
+        }
+        self.seccion(
+            self.header.audio_tbl_offset,
+            self.header.audio_tbl_size as usize,
+        )
+    }
+
     /// Un trozo del blob, comprobando que cabe.
     fn seccion(&self, offset: u32, len: usize) -> Option<&'a [u8]> {
         let start = offset as usize;
@@ -1048,6 +1330,10 @@ pub mod draw_flags {
     ///
     /// Así que se marca la intención y el renderizador, que sí tiene la cámara, hace la matriz.
     pub const BILLBOARD: u8 = 1 << 0;
+    /// Desplaza dinámicamente `(u, v)` en función del frame para agua, cascadas y lava (`movtex`).
+    pub const UV_SCROLL: u8 = 1 << 1;
+    /// Sombra translúcida (`alpha = 115`) sobre `Layer::TransparentDecal`.
+    pub const SHADOW_DECAL: u8 = 1 << 2;
 }
 
 /// Elemento 2D para overlay de HUD/diálogos (ADR-012).
@@ -1062,15 +1348,15 @@ pub enum DrawElement2D {
         /// ID del sprite (0 = Moneda, 1 = Estrella, 2 = Mario).
         sprite_id: u8,
     },
-    /// Glifo / Carácter numérico.
+    /// Glifo / Carácter numérico o de diálogo (`scale == 0` selecciona fuente compacta `6×8`).
     Text {
         /// Posición X en pantalla.
         x: i16,
         /// Posición Y en pantalla.
         y: i16,
-        /// Código de carácter.
+        /// Código de carácter ASCII.
         char_code: u8,
-        /// Escala de renderizado.
+        /// Escala de renderizado (`0` = `6×8` compacto para diálogos, `>= 1` = `8×8 * scale`).
         scale: u8,
     },
     /// Medidor de salud.
@@ -1081,6 +1367,17 @@ pub enum DrawElement2D {
         y: i16,
         /// Cuñas de energía (0..=8).
         health_wedges: u8,
+    },
+    /// Panel rectangular semitransparente con bisel de 1 px para cajas de diálogo y selectores N64.
+    Panel {
+        /// Esquina superior izquierda X en `240×160`.
+        x: i16,
+        /// Esquina superior izquierda Y en `240×160`.
+        y: i16,
+        /// Ancho en píxeles (`1..=240`).
+        w: u8,
+        /// Alto en píxeles (`1..=160`; bit `0x80` selecciona estilo claro tipo pergamino Act Select).
+        h: u8,
     },
 }
 
@@ -1094,8 +1391,8 @@ pub struct Hud2DList {
 }
 
 impl Hud2DList {
-    /// Capacidad máxima de elementos 2D por frame (HUD superior + menú de pausa/cursos).
-    pub const CAPACITY: usize = 96;
+    /// Capacidad máxima de elementos 2D por frame (HUD superior + cajas de diálogo / menús).
+    pub const CAPACITY: usize = 160;
 
     /// Crea una lista 2D vacía.
     #[must_use]
@@ -1110,9 +1407,9 @@ impl Hud2DList {
         }
     }
 
-    /// Añade un elemento 2D.
+    /// Añade un elemento 2D respetando la capacidad estática completa.
     pub fn push(&mut self, elem: DrawElement2D) {
-        if self.len < 32 {
+        if self.len < Self::CAPACITY {
             self.elements[self.len] = elem;
             self.len += 1;
         }
@@ -1416,7 +1713,7 @@ mod tests {
 
     #[test]
     fn parse_blob_con_magica_invalida_falla() {
-        let dummy_bytes = [0u8; 128];
+        let dummy_bytes = [0u8; core::mem::size_of::<BlobHeader>() + 16];
         assert!(AssetArchive::parse(&dummy_bytes).is_none());
     }
 
@@ -1430,7 +1727,7 @@ mod tests {
             ..BlobHeader::default()
         };
 
-        let mut buffer = [0u8; 160];
+        let mut buffer = [0u8; core::mem::size_of::<BlobHeader>() + 64];
         let header_bytes = bytemuck::bytes_of(&header);
         buffer[..header_bytes.len()].copy_from_slice(header_bytes);
 
@@ -1616,6 +1913,8 @@ pub mod collision {
         pub idx: [u16; 3],
         /// Tipo de superficie.
         pub surface_type: u8,
+        /// Habitación (`room.inc.c`, `0` si el área no usa portales por habitaciones).
+        pub room: u8,
     }
 
     /// Vista sobre la geometría de un área, sin copiar nada.
@@ -1746,6 +2045,7 @@ pub mod collision {
                     u16::from_le_bytes([self.tris[o + 4], self.tris[o + 5]]),
                 ],
                 surface_type: self.tris[o + 6],
+                room: self.tris[o + 7],
             })
         }
 

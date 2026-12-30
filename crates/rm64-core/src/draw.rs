@@ -22,8 +22,9 @@
 #![allow(clippy::float_arithmetic)] // Operaciones en coma flotante deliberadas (CODING_GUIDELINES §12)
 
 use rm64_assets::{
-    mario_poses, AssetArchive, DrawCmd, DrawList, Layer, MaterialRef, MeshRef, ModelPart,
-    MARIO_POSE_LEVEL,
+    draw_flags, mario_poses, AssetArchive, DrawCmd, DrawList, Layer, MaterialRef, MeshRef,
+    ModelPart, ACTOR_GLOBAL_PHASE_1, ACTOR_GLOBAL_PHASE_2, ACTOR_GLOBAL_PHASE_3,
+    LEVEL_POSE_PHASE1_BIT, LEVEL_POSE_PHASE2_BIT, MARIO_POSE_LEVEL, MODEL_LEVEL_GLOBAL,
 };
 use rm64_math::{Mat4, Vec3f};
 
@@ -55,60 +56,161 @@ impl FrameDrawListBuilder {
         objects: &ObjectPool,
         target_list: &mut DrawList,
     ) {
+        Self::build_ext(archive, nivel, area, 0, 0, mario, objects, target_list);
+    }
+
+    /// Construye la `DrawList` completa con filtrado de portales de habitación (`current_room`),
+    /// selección de nivel de detalle (`GEO_RENDER_RANGE`), poses multi-fotograma de Mario y
+    /// animación esquelética cíclica de actores/jefes (`frame`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_ext(
+        archive: Option<&AssetArchive<'_>>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        frame: u32,
+        mario: &MarioState,
+        objects: &ObjectPool,
+        target_list: &mut DrawList,
+    ) {
         target_list.clear();
 
         let Some(archive) = archive else {
             return;
         };
 
-        // El terreno primero. No es por rendimiento —el Z-buffer resuelve el orden— sino
-        // porque dibujar de delante hacia atrás rechaza más píxeles en el test de profundidad,
-        // y el terreno es lo que más superficie cubre.
-        Self::push_area(archive, nivel, area, target_list);
+        // El terreno primero, descartando LOD duplicados y filtrando por habitación activa.
+        Self::push_area_room(archive, nivel, area, current_room, target_list);
 
         if mario.visible {
             Self::push_mario(archive, nivel, mario, target_list);
         }
 
-        let poblamiento_alto = objects.active_count() > 24;
-        for obj in objects.active_objects() {
+        for (obj_ord, obj) in objects.active_objects().enumerate() {
             if obj.model == MODEL_NONE {
                 continue;
             }
-            // En áreas densas, replicamos `oDrawingDistance = 4000..5000` (`spawn_object.c:273` /
-            // `rendering_graph_node.c:756`) para actores pequeños, manteniendo hitos de nivel,
-            // árboles, puertas y estrellas (`0x03..=0x2B` o `Door`/`Star`) visibles a 20 000 u.
-            if poblamiento_alto {
-                let es_hito = (0x03..=0x2B).contains(&obj.model)
-                    || matches!(
-                        obj.behavior,
-                        crate::objects::BehaviorType::Door
-                            | crate::objects::BehaviorType::Star
-                            | crate::objects::BehaviorType::MovingPlatform
-                    );
-                if !es_hito {
-                    let dx = obj.pos.x - mario.pos.x;
-                    let dy = obj.pos.y - mario.pos.y;
-                    let dz = obj.pos.z - mario.pos.z;
-                    if dx * dx + dy * dy + dz * dz > 5_000.0 * 5_000.0 {
-                        continue;
-                    }
-                }
+            // Descarte por habitación (`ACTIVE_FLAG_IN_DIFFERENT_ROOM`, `object_list_processor.c`):
+            // en niveles con salas (`CastleInside`, `Bbh`, `Hmc`), un objeto con `oRoom` asignado
+            // (`1..14`) solo se dibuja cuando coincide con la sala activa de Mario (`current_room`,
+            // o `1` en el frame de entrada si `current_room == 0`). Los marcos de puerta (`room == 0`
+            // o `room >= 15`) se dibujan desde ambas salas contiguas.
+            let sala_mario = if current_room == 0 { 1 } else { current_room };
+            if obj.room != 0 && obj.room < 15 && obj.room != sala_mario {
+                continue;
             }
-            // El comportamiento compilado sabe si su modelo mira siempre a la cámara (`BILLBOARD`
-            // en `data/behavior_data.c`, 233 comportamientos del mundo y no solo los 7 de
-            // `BehaviorType`) y la orientación visual/colisión sale de `face_angle.y`
-            // (`obj_build_transform_from_pos_and_angle`), no de `move_yaw`.
-            Self::push_model_con(
+
+            let max_dist = Self::distancia_dibujo_objeto(nivel, obj);
+            let dx = obj.pos.x - mario.pos.x;
+            let dy = obj.pos.y - mario.pos.y;
+            let dz = obj.pos.z - mario.pos.z;
+            if dx * dx + dy * dy + dz * dz > max_dist * max_dist {
+                continue;
+            }
+
+            let nivel_anim = Self::nivel_pose_actor(archive, nivel, obj.model, frame, obj_ord);
+            Self::push_model_con_rot(
                 archive,
-                nivel,
+                nivel_anim,
                 obj.model,
                 obj.pos,
-                obj.face_angle.y,
+                obj.face_angle,
                 obj.es_billboard(),
                 target_list,
             );
         }
+    }
+
+    /// Devuelve `oDrawingDistance` fiel a `src/game/spawn_object.c:273-277` (`4 000 u` por defecto,
+    /// `2 000 u` en `LEVEL_TTC`) más las excepciones explícitas de `data/behavior_data.c`.
+    fn distancia_dibujo_objeto(nivel: u8, obj: &crate::objects::GameObject) -> f32 {
+        use crate::level::LevelId;
+
+        if matches!(
+            obj.behavior,
+            crate::objects::BehaviorType::Door | crate::objects::BehaviorType::Star
+        ) || matches!(obj.model, 0x79 | 0x7A)
+        {
+            return 20_000.0;
+        }
+        // Tuberías (`bhvWarpPipe`: `SET_FLOAT(oDrawingDistance, 16000)`).
+        if matches!(obj.model, 0x12 | 0x16 | 0x49) {
+            return 16_000.0;
+        }
+        // Árboles (`0x17..=0x1B`), anillo hexagonal de LLL (`0x3E`) y Tox Box / pirámide de SSL.
+        if (0x17..=0x1B).contains(&obj.model) {
+            return 8_000.0;
+        }
+
+        match LevelId::from_u8(nivel) {
+            // Exterior del Castillo: banderas `0x37`, rejas `0x36/0x38`, puertas `0x26/0x29` y Yoshi `0x55`.
+            Some(LevelId::CastleGrounds)
+                if (0x03..=0x3F).contains(&obj.model) || obj.model == 0x55 =>
+            {
+                20_000.0
+            }
+            // Torre central de Whomp's Fortress (`bhvTower`), submarino de Bowser en DDD y arenas de Bowser 2/3.
+            Some(LevelId::Wf) if (0x03..=0x11).contains(&obj.model) => 20_000.0,
+            Some(LevelId::Ddd) if matches!(obj.model, 0x36 | 0x37) => 20_000.0,
+            Some(LevelId::Bowser2 | LevelId::Bowser3) if (0x36..=0x3F).contains(&obj.model) => {
+                20_000.0
+            }
+            Some(LevelId::Ssl) if matches!(obj.model, 0x3A | 0xC7) => 8_000.0,
+            Some(LevelId::Lll) if obj.model == 0x3E => 8_000.0,
+            // Barco hundido y Unagi en Jolly Roger Bay (`SET_FLOAT(oDrawingDistance, 6000)`).
+            Some(LevelId::Jrb) if (0x35..=0x3A).contains(&obj.model) || obj.model == 0x55 => {
+                6_000.0
+            }
+            // `spawn_object.c:274`: en Tick Tock Clock el defecto es `2000.0f`.
+            Some(LevelId::Ttc) => 2_000.0,
+            // `behavior_data.c:2444` (`bhvPiranhaPlant`: `2000`) y `koopa.inc.c` (`1500`).
+            Some(LevelId::Thi | LevelId::Wf | LevelId::Bob) if matches!(obj.model, 0x64 | 0x68) => {
+                2_000.0
+            }
+            // `spawn_object.c:276`: `obj->oDrawingDistance = 4000.0f`.
+            _ => 4_000.0,
+        }
+    }
+
+    /// Selecciona la fase esquelética activa en Flash XIP si el actor/jefe tiene ciclo horneado.
+    fn nivel_pose_actor(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        modelo: u8,
+        frame: u32,
+        desfase_obj: usize,
+    ) -> u8 {
+        if frame == 0 {
+            return nivel;
+        }
+        let tick = (frame / 5).wrapping_add(desfase_obj as u32);
+        // 1. Ciclo específico de nivel (`0`, `nivel | 0x40`, `nivel | 0x80`).
+        if nivel < 0x40
+            && archive
+                .model(nivel | LEVEL_POSE_PHASE1_BIT, modelo)
+                .is_some()
+        {
+            return match tick % 3 {
+                1 => nivel | LEVEL_POSE_PHASE1_BIT,
+                2 if archive
+                    .model(nivel | LEVEL_POSE_PHASE2_BIT, modelo)
+                    .is_some() =>
+                {
+                    nivel | LEVEL_POSE_PHASE2_BIT
+                }
+                _ => nivel,
+            };
+        }
+        // 2. Ciclo global de 4 fases (`0xFF`, `0xFD`, `0xFC`, `0xFB`).
+        if archive.model(ACTOR_GLOBAL_PHASE_1, modelo).is_some() {
+            return match tick % 4 {
+                1 => ACTOR_GLOBAL_PHASE_1,
+                2 if archive.model(ACTOR_GLOBAL_PHASE_2, modelo).is_some() => ACTOR_GLOBAL_PHASE_2,
+                3 if archive.model(ACTOR_GLOBAL_PHASE_3, modelo).is_some() => ACTOR_GLOBAL_PHASE_3,
+                _ => MODEL_LEVEL_GLOBAL,
+            };
+        }
+        nivel
     }
 
     /// Mete en la lista el terreno de un área.
@@ -124,36 +226,59 @@ impl FrameDrawListBuilder {
         area: u8,
         lista: &mut DrawList,
     ) -> usize {
+        Self::push_area_room(archive, nivel, area, 0, lista)
+    }
+
+    /// Mete en la lista el terreno de un área respetando portales de habitación (`geo_switch_area`)
+    /// y descartando mallas LOD lejanas duplicadas (`GEO_RENDER_RANGE`).
+    pub fn push_area_room(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        lista: &mut DrawList,
+    ) -> usize {
         let Some(piezas) = archive.area(nivel, area) else {
             return 0;
         };
 
+        // En `object_helpers.c:190-196` (`geo_switch_area`), `selectedCase = sp20->room - 1`.
+        // Si Mario aún no ha tocado suelo en el primer frame (`current_room == 0`), la sala de
+        // entrada (`room = 1` -> `branch = 0`) es siempre el vestíbulo de aparición en BBH, HMC y
+        // el interior del Castillo; los marcos de puertas llevan `room >= 15`, cuya rama en el
+        // `GeoLayout` ya incluye ambas salas contiguas a la vez.
+        let rama_activa = current_room.saturating_sub(1);
+
         let mut n = 0;
         for pieza in piezas {
-            // **Aquí NO se filtra por rama, y es lo contrario que en un modelo.**
-            //
-            // Un `GEO_SWITCH_CASE` significa dos cosas distintas según dónde esté. En un actor son
-            // variantes del mismo sitio —el gorro puesto o quitado, los ojos abiertos o cerrados—
-            // y dibujar dos a la vez da z-fighting. En un nivel el selector elige **habitación**, y
-            // las habitaciones son geometría disjunta: quedarse solo con la rama cero deja el
-            // nivel con una sala y el resto vacío.
-            //
-            // Se midió al revés: con el filtro puesto, Big Boo's Haunt bajaba de 2 135 triángulos
-            // de terreno a 73, y el interior del castillo de 3 398 a 248. Casi todo el nivel.
-            //
-            // Lo correcto acabará siendo dibujar la habitación de Mario y sus vecinas —`DrawCmd`
-            // ya tiene el campo `room`—, pero eso es selección, no descarte.
+            if pieza.part_flags & ModelPart::PART_LOD_FAR != 0 {
+                continue;
+            }
+            if pieza.part_flags & ModelPart::PART_ROOM_SWITCH != 0
+                && pieza.branch != ModelPart::SIN_RAMA
+                && pieza.branch != rama_activa
+            {
+                continue;
+            }
+
+            let mut flags = 0;
+            if pieza.part_flags & ModelPart::PART_BILLBOARD != 0 {
+                flags |= draw_flags::BILLBOARD;
+            }
+            if pieza.part_flags & ModelPart::PART_UV_SCROLL != 0 {
+                flags |= draw_flags::UV_SCROLL;
+            }
+            if pieza.part_flags & ModelPart::PART_SHADOW_DECAL != 0 {
+                flags |= draw_flags::SHADOW_DECAL;
+            }
+
             lista.push(DrawCmd {
                 transform: Self::transformada(pieza, &Mat4::IDENTITY, &Mat4::IDENTITY).0,
                 mesh: MeshRef(pieza.mesh),
                 material: MaterialRef(0),
-                room: 0,
+                room: u16::from(current_room),
                 layer: capa(pieza.layer),
-                flags: if pieza.part_flags & ModelPart::PART_BILLBOARD != 0 {
-                    rm64_assets::draw_flags::BILLBOARD
-                } else {
-                    0
-                },
+                flags,
             });
             n += 1;
         }
@@ -208,6 +333,33 @@ impl FrameDrawListBuilder {
                 0x72 => return fase_ciclo(mario_poses::RUN_BASE, mario_poses::RUN_PHASES),
                 anim_ids::SINGLE_JUMP => return mario_poses::SINGLE_JUMP,
                 0x4C | anim_ids::LAND_FROM_DOUBLE_JUMP => return mario_poses::DOUBLE_JUMP,
+                0xC9 => return mario_poses::TRIPLE_JUMP,
+                0xBF => return mario_poses::SIDE_FLIP,
+                0x04 => return mario_poses::BACKFLIP,
+                0x13 | 0x14 => return mario_poses::LONG_JUMP,
+                0x67 => return mario_poses::PUNCH_1,
+                0x68 => return mario_poses::PUNCH_2,
+                0x66 | 0x4F => return mario_poses::KICK,
+                0x3A..=0x3C => return mario_poses::GROUND_POUND,
+                0x33 | 0x34 => return mario_poses::LEDGE_GRAB,
+                0x05..=0x0A => {
+                    return fase_ciclo(mario_poses::CLIMB_BASE, mario_poses::CLIMB_PHASES);
+                }
+                0xA6..=0xAF => {
+                    return fase_ciclo(mario_poses::SWIM_BASE, mario_poses::SWIM_PHASES);
+                }
+                0x2A => return mario_poses::WING_FLY,
+                0x30 => return mario_poses::HOLD_HEAVY,
+                0x3E..=0x41 => {
+                    return fase_ciclo(
+                        mario_poses::BOWSER_SPIN_BASE,
+                        mario_poses::BOWSER_SPIN_PHASES,
+                    );
+                }
+                0x99 | 0x9A => {
+                    return fase_ciclo(mario_poses::CRAWL_BASE, mario_poses::CRAWL_PHASES);
+                }
+                0x2E | 0x2F => return mario_poses::DYING,
                 anim_ids::FORWARD_SPINNING => return mario_poses::FORWARD_SPIN,
                 anim_ids::GENERAL_FALL => return mario_poses::GENERAL_FALL,
                 anim_ids::START_CROUCHING | 0x98 => return mario_poses::CROUCH,
@@ -231,10 +383,36 @@ impl FrameDrawListBuilder {
         }
 
         // Respaldo por grupo/acción cuando el reloj aún no ha fijado una animación específica.
+        if mario.action == crate::mario::caps::ids::FLYING {
+            return mario_poses::WING_FLY;
+        }
+        if mario.health <= 0xFF {
+            return mario_poses::DYING;
+        }
         match mario.action & actions::ACT_GROUP_MASK {
-            actions::ACT_GROUP_SUBMERGED => mario_poses::WATER_IDLE,
+            actions::ACT_GROUP_SUBMERGED => {
+                if mario.forward_vel.abs() > 2.0 {
+                    let paso =
+                        ((mario.action_timer / 4) % u16::from(mario_poses::SWIM_PHASES)) as u8;
+                    mario_poses::SWIM_BASE + paso
+                } else {
+                    mario_poses::WATER_IDLE
+                }
+            }
             actions::ACT_GROUP_AIRBORNE => {
-                if mario.action & actions::ACT_FLAG_DIVING != 0 {
+                if mario.action == actions::ACT_TRIPLE_JUMP {
+                    mario_poses::TRIPLE_JUMP
+                } else if mario.action == actions::ACT_SIDE_FLIP {
+                    mario_poses::SIDE_FLIP
+                } else if mario.action == actions::ACT_BACKFLIP {
+                    mario_poses::BACKFLIP
+                } else if mario.action == actions::ACT_LONG_JUMP {
+                    mario_poses::LONG_JUMP
+                } else if mario.action == actions::ACT_GROUND_POUND {
+                    mario_poses::GROUND_POUND
+                } else if mario.action == crate::mario::jumps::ids::JUMP_KICK {
+                    mario_poses::KICK
+                } else if mario.action & actions::ACT_FLAG_DIVING != 0 {
                     mario_poses::DIVE
                 } else if mario.vel.y > 4.0 {
                     mario_poses::SINGLE_JUMP
@@ -243,10 +421,18 @@ impl FrameDrawListBuilder {
                 }
             }
             actions::ACT_GROUP_MOVING => {
-                if mario.action == actions::ACT_CROUCH_SLIDE {
+                if mario.action == crate::mario::moving::ids::CRAWLING {
+                    let paso =
+                        ((mario.action_timer / 3) % u16::from(mario_poses::CRAWL_PHASES)) as u8;
+                    mario_poses::CRAWL_BASE + paso
+                } else if mario.action == actions::ACT_CROUCH_SLIDE {
                     mario_poses::SLIDE
                 } else if mario.action == actions::ACT_BRAKING {
                     mario_poses::SKID
+                } else if mario.forward_vel.abs() > 28.0 {
+                    let paso =
+                        ((mario.action_timer / 2) % u16::from(mario_poses::RUN_PHASES)) as u8;
+                    mario_poses::RUN_BASE + paso
                 } else if mario.forward_vel.abs() > 1.0 {
                     let paso =
                         ((mario.action_timer / 2) % u16::from(mario_poses::WALK_PHASES)) as u8;
@@ -256,7 +442,11 @@ impl FrameDrawListBuilder {
                 }
             }
             _ => {
-                if mario.action == actions::ACT_CROUCHING
+                if mario.action == crate::mario::stationary::ids::PUNCHING
+                    || mario.action == actions::ACT_MOVE_PUNCHING
+                {
+                    mario_poses::PUNCH_1
+                } else if mario.action == actions::ACT_CROUCHING
                     || mario.action == actions::ACT_START_CROUCHING
                 {
                     mario_poses::CROUCH
@@ -297,6 +487,29 @@ impl FrameDrawListBuilder {
         billboard: bool,
         lista: &mut DrawList,
     ) -> usize {
+        Self::push_model_con_rot(
+            archive,
+            nivel,
+            modelo,
+            pos,
+            rm64_math::Vec3s::new(0, yaw, 0),
+            billboard,
+            lista,
+        )
+    }
+
+    /// Igual que [`FrameDrawListBuilder::push_model_con`], aplicando la rotación 3D completa
+    /// `(pitch, yaw, roll)` de `GameObject::face_angle` (indispensable para plataformas balancín,
+    /// péndulos, cubos giratorios y manecillas de Tick Tock Clock).
+    pub fn push_model_con_rot(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        modelo: u8,
+        pos: Vec3f,
+        face_angle: rm64_math::Vec3s,
+        billboard: bool,
+        lista: &mut DrawList,
+    ) -> usize {
         if modelo == MODEL_NONE && nivel != MARIO_POSE_LEVEL {
             return 0;
         }
@@ -304,20 +517,31 @@ impl FrameDrawListBuilder {
             return 0;
         };
 
-        let rotacion = Mat4::from_rotation_y(yaw);
+        let rotacion = if face_angle.x == 0 && face_angle.z == 0 {
+            Mat4::from_rotation_y(face_angle.y)
+        } else {
+            Mat4::rotate_zxy_and_translate(Vec3f::ZERO, face_angle)
+        };
         let sitio = Mat4::from_translation(pos.x, pos.y, pos.z);
 
         let mut n = 0;
         for pieza in piezas {
-            // **Solo la rama activa.** Las alternativas de un selector son excluyentes: el
-            // original dibuja una. Hasta que alguien decida cuál toca, se dibuja la cero, que es
-            // con la que el intérprete de la referencia arranca. Dibujarlas todas daría
-            // z-fighting entre las caras de un mismo actor.
+            if pieza.part_flags & ModelPart::PART_LOD_FAR != 0 {
+                continue;
+            }
             if pieza.branch != ModelPart::SIN_RAMA && pieza.branch != 0 {
                 continue;
             }
 
             let es_billboard = billboard || (pieza.part_flags & ModelPart::PART_BILLBOARD != 0);
+            let mut flags = if es_billboard {
+                draw_flags::BILLBOARD
+            } else {
+                0
+            };
+            if pieza.part_flags & ModelPart::PART_SHADOW_DECAL != 0 {
+                flags |= draw_flags::SHADOW_DECAL;
+            }
 
             lista.push(DrawCmd {
                 transform: Self::transformada(pieza, &rotacion, &sitio).0,
@@ -325,11 +549,7 @@ impl FrameDrawListBuilder {
                 material: MaterialRef(0),
                 room: 0,
                 layer: capa(pieza.layer),
-                flags: if es_billboard {
-                    rm64_assets::draw_flags::BILLBOARD
-                } else {
-                    0
-                },
+                flags,
             });
             n += 1;
         }
