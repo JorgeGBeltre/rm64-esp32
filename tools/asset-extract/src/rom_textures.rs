@@ -119,7 +119,18 @@ impl RomTextureBuilder {
             skyboxes: Vec::new(),
         };
         builder.extract_all_skyboxes();
+        builder.preload_hud_sprites();
         Some(builder)
+    }
+
+    /// Precarga en las ranuras canónicas `0..hud_tex::COUNT` de `tex_defs` los 36 sprites `RGBA16`
+    /// originales del HUD (`segment2`), medidor `POWER` (`actors/power_meter`) y burbuja especular
+    /// (`actors/bubble/bubble.rgba16`) para composición 2D directa desde PSRAM Octal / XIP Flash.
+    fn preload_hud_sprites(&mut self) {
+        let clamp = rm64_assets::tex_flags::CLAMP_S | rm64_assets::tex_flags::CLAMP_T;
+        for &path in &rm64_assets::hud_tex::PATHS {
+            let _ = self.resolve_texture(path, clamp);
+        }
     }
 
     /// Bytes de la ROM normalizada big-endian `.z64` ya cargada en memoria.

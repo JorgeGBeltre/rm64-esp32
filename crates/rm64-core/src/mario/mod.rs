@@ -528,6 +528,14 @@ pub struct MarioState {
     pub walking_pitch: i16,
     /// Señal efímera de pisada sincronizada con fotogramas clave de locomoción.
     pub step_sfx_pending: bool,
+    /// Fase `sBobTimer` del balanceo vertical al nadar en superficie (`surface_swim_bob`).
+    pub swim_bob_timer: i16,
+    /// Paso angular `sBobIncrement` (`0x800` activo, `0` reposo) del balanceo superficial.
+    pub swim_bob_inc: i16,
+    /// Amplitud `sBobHeight` (`faceAngle[0] / 256 + 20`) del balanceo superficial.
+    pub swim_bob_height: f32,
+    /// Cabeceo visual de la cabeza al flotar/nadar (`marioBodyState->headAngle[0]`).
+    pub water_head_pitch: i16,
 }
 
 impl Default for MarioState {
@@ -601,6 +609,10 @@ impl Default for MarioState {
             torso_angle: [0, 0, 0],
             walking_pitch: 0,
             step_sfx_pending: false,
+            swim_bob_timer: 0,
+            swim_bob_inc: 0,
+            swim_bob_height: 0.0,
+            water_head_pitch: 0,
         }
     }
 }
@@ -893,6 +905,12 @@ impl MarioState {
             self.stroke = water::StrokeState::default();
             self.walk_anim_state = 0;
             self.idle_anim_phase = 0;
+            if matches!(action, water::ids::BREASTSTROKE | water::ids::FLUTTER_KICK) {
+                // `reset_bob_variables` (`mario_actions_submerged.c:420-424`).
+                self.swim_bob_timer = 0;
+                self.swim_bob_inc = 0x0800;
+                self.swim_bob_height = f32::from(self.face_angle.1 .0) / 256.0 + 20.0;
+            }
 
             // Entrar en un salto le da su impulso. La referencia lo hace aquí y no en la
             // acción, y por eso es un efecto de **cambiar** de acción y no de estar en ella:
@@ -3451,6 +3469,37 @@ impl MarioState {
                 water::find_floor_slope(self.pos, sw.yaw, -0x8000, grid).wrapping_neg();
             water::adjust_pitch_after_step(&mut sw, resultado, floor_pitch, self.stick_y);
             self.apply_swim_state(sw);
+            self.water_head_pitch =
+                moving::approach_s32(i32::from(self.water_head_pitch), 0, 0x200, 0x200) as i16;
+            // `surface_swim_bob` (`mario_actions_submerged.c:429-439`).
+            if self.swim_bob_inc != 0
+                && self.pos.y > self.water_level - 85.0
+                && self.face_angle.1 .0 >= 0
+            {
+                let next_bob = self.swim_bob_timer.wrapping_add(self.swim_bob_inc);
+                self.swim_bob_timer = next_bob;
+                if next_bob < 0 {
+                    self.swim_bob_inc = 0;
+                }
+            } else {
+                self.swim_bob_inc = 0;
+            }
+        } else if !zambullendose {
+            // `common_idle_step` (`mario_actions_submerged.c:320-325`): eleva la cabeza al mirar abajo.
+            self.water_head_pitch = if self.face_angle.1 .0 > 0 {
+                moving::approach_s32(
+                    i32::from(self.water_head_pitch),
+                    i32::from(self.face_angle.1 .0) / 2,
+                    0x80,
+                    0x200,
+                ) as i16
+            } else {
+                moving::approach_s32(i32::from(self.water_head_pitch), 0, 0x200, 0x200) as i16
+            };
+            self.swim_bob_inc = 0;
+        } else {
+            self.water_head_pitch = 0;
+            self.swim_bob_inc = 0;
         }
 
         // Las ondas de estar en la superficie. Equivalente a
@@ -3758,7 +3807,12 @@ impl MarioState {
                 metal_cap,
             ),
             water::ids::WATER_IDLE | water::ids::WATER_ACTION_END => {
-                water::check_water_idle_cancels(self.input, metal_cap)
+                let r = water::check_water_idle_cancels(self.input, metal_cap);
+                if self.is_holding() && r == water::WaterOutcome::To(water::ids::WATER_PUNCH) {
+                    water::WaterOutcome::To(full_actions::catalog::ACT_WATER_THROW)
+                } else {
+                    r
+                }
             }
             _ => water::WaterOutcome::Continue,
         };

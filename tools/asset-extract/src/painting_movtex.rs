@@ -393,17 +393,14 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
                     (tex_sym, color, "RGBA")
                 };
 
-                // Repetición UV proporcional al tamaño de la caja para ver las ondas del agua N64,
-                // acotada a `±8192` para no saturar `i16` al sumar `uv_scroll`.
-                let tiles_u = (((i32::from(x2) - i32::from(x1)) / 512).clamp(1, 6) * 1024) as i16;
-                let tiles_v = (((i32::from(z2) - i32::from(z1)) / 512).clamp(1, 6) * 1024) as i16;
-
                 let base = verts.len() as u16;
+                let tile_u = (((i32::from(x2) - i32::from(x1)) / 512).clamp(1, 16) * 1024) as i16;
+                let tile_v = (((i32::from(z2) - i32::from(z1)) / 512).clamp(1, 16) * 1024) as i16;
                 let pts = [
                     ([x1, wb_y, z1], [0, 0]),
-                    ([x1, wb_y, z2], [0, tiles_v]),
-                    ([x2, wb_y, z2], [tiles_u, tiles_v]),
-                    ([x2, wb_y, z1], [tiles_u, 0]),
+                    ([x1, wb_y, z2], [0, tile_v]),
+                    ([x2, wb_y, z2], [tile_u, tile_v]),
+                    ([x2, wb_y, z1], [tile_u, 0]),
                 ];
                 for (pos, uv) in pts {
                     verts.push(Vertex {
@@ -452,6 +449,53 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
             }
         }
     }
+}
+
+/// Genera la malla circular translúcida `__rm64_mario_shadow_dl` (`GEO_SHADOW_CIRCLE_PLAYER`,
+/// radio `52 u`, 10 sectores sobre `XZ`) para proyectar la sombra de Mario sobre tierra y fondo marino.
+pub fn inject_mario_shadow_mesh(geo: &mut Geometria) -> String {
+    const SECTORES: usize = 10;
+    const RADIO: f32 = 52.0;
+    let dl_name = "__rm64_mario_shadow_dl".to_string();
+    let mut verts = Vec::with_capacity(SECTORES + 1);
+    let mut metas = Vec::with_capacity(SECTORES + 1);
+    let mut idxs = Vec::with_capacity(SECTORES * 3);
+
+    // Centro más oscuro y borde ligeramente más suave para imitar el disco `IA8` de `shadow.c`.
+    verts.push(Vertex {
+        pos: [0, 0, 0],
+        uv: [0, 0],
+        color: [0x0C, 0x10, 0x18, 0x7A],
+        light: Vertex::SIN_LUZ,
+    });
+    metas.push(MetaVertice {
+        iluminado: false,
+        luz_apagada_explicita: true,
+        luz: None,
+        textura: None,
+    });
+    for i in 0..SECTORES {
+        let ang = (i as f32) * (core::f32::consts::TAU / SECTORES as f32);
+        let x = (ang.cos() * RADIO) as i16;
+        let z = (ang.sin() * RADIO) as i16;
+        verts.push(Vertex {
+            pos: [x, 0, z],
+            uv: [0, 0],
+            color: [0x10, 0x14, 0x1E, 0x64],
+            light: Vertex::SIN_LUZ,
+        });
+        metas.push(MetaVertice {
+            iluminado: false,
+            luz_apagada_explicita: true,
+            luz: None,
+            textura: None,
+        });
+        let curr = (i + 1) as u16;
+        let next = ((i + 1) % SECTORES + 1) as u16;
+        idxs.extend_from_slice(&[0, next, curr]);
+    }
+    push_synthetic_mesh(geo, &dl_name, verts, metas, idxs, mesh_flags::TWO_SIDED);
+    dl_name
 }
 
 fn push_synthetic_mesh(

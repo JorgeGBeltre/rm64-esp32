@@ -304,21 +304,49 @@ impl QuestTracker {
                     }
                 }
 
-                // 2. Caparazón Koopa (`bhvKoopaShell` en tierra/lava/agua y `bhvKoopaShellUnderwater`).
+                // 2. Caparazón Koopa (`bhvKoopaShell` en tierra/lava/agua y `bhvKoopaShellUnderwater`)
+                //    y objetos agarrables con puñetazo submarino (`check_water_grab`, `ACT_WATER_PUNCH`).
                 "bhvKoopaShell" | "bhvKoopaShellUnderwater" => {
-                    if dist_xz_sq < 120.0 * 120.0 && dy_abs < 140.0 && !mario.riding_shell {
+                    let grab_range = if mario.action == act_cat::ACT_WATER_PUNCH {
+                        155.0 * 155.0
+                    } else {
+                        120.0 * 120.0
+                    };
+                    if dist_xz_sq < grab_range && dy_abs < 145.0 && !mario.riding_shell {
                         pool.objects[idx].active = false;
                         pool.active_count = pool.active_count.saturating_sub(1);
                         mario.riding_shell = true;
-                        if bhv_name == "bhvKoopaShellUnderwater"
+                        if mario.action == act_cat::ACT_WATER_PUNCH && mario.action_state == 0 {
+                            // Deja que `ACT_WATER_PUNCH` complete `MARIO_ANIM_WATER_PICK_UP_OBJ` (`state 2`)
+                            // antes de pasar a `ACT_WATER_SHELL_SWIMMING`.
+                            out.sfx = Some(SoundEffect::PowerUp);
+                        } else if bhv_name == "bhvKoopaShellUnderwater"
                             || (mario.action & actions::ACT_GROUP_MASK)
                                 == actions::ACT_GROUP_SUBMERGED
                         {
                             mario.set_action(act_cat::ACT_WATER_SHELL_SWIMMING);
+                            out.sfx = Some(SoundEffect::PowerUp);
                         } else {
                             mario.set_action(act_cat::ACT_RIDING_SHELL_GROUND);
+                            out.sfx = Some(SoundEffect::PowerUp);
                         }
-                        out.sfx = Some(SoundEffect::PowerUp);
+                    }
+                }
+                "bhvBreakableBoxSmall" | "bhvJumpingBox" => {
+                    if mario.action == act_cat::ACT_WATER_PUNCH
+                        && mario.action_state == 0
+                        && mario.held.is_none()
+                        && dist_xz_sq < 150.0 * 150.0
+                        && dy_abs < 145.0
+                    {
+                        let ang_obj =
+                            rm64_math::atan2s(obj_pos.z - mario.pos.z, obj_pos.x - mario.pos.x);
+                        if ang_obj.wrapping_sub(mario.face_angle.0 .0).unsigned_abs() < 0x3000 {
+                            mario.held = Some(crate::mario::holding::Carry::Light(
+                                crate::objects::ObjectId(idx as u16),
+                            ));
+                            out.sfx = Some(SoundEffect::MarioJump);
+                        }
                     }
                 }
 
@@ -528,10 +556,15 @@ impl QuestTracker {
                 // 12. 4 Cofres del tesoro ordenados `1..=4` (`JRB` #2/#3, `DDD` #5, `THI`).
                 "bhvTreasureChestBottom" => {
                     let mut sc = script_of(&pool.objects[idx]);
+                    if sc.action >= 1 && sc.timer < 32 {
+                        sc.timer += 1;
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                    }
                     if sc.action == 0 && dist_xz_sq < 140.0 * 140.0 && dy_abs < 160.0 {
                         let order = pool.objects[idx].behavior_param.clamp(1, 4);
                         if order == self.next_chest_order {
                             sc.action = 1;
+                            sc.timer = 1;
                             pool.objects[idx].state = ObjectState::Script(sc);
                             self.floating_number =
                                 Some((order, 45, obj_pos + Vec3f::new(0.0, 140.0, 0.0)));

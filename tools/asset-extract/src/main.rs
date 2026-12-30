@@ -855,6 +855,25 @@ fn recoge_modelos(
     // Banco de poses precalculadas de Mario (`MARIO_POSE_LEVEL = 0xFE`, conservado como respaldo rápido).
     genera_poses_mario(decomp, &layouts, &geo.luces_finales, &mut fuera);
 
+    // Disco circular translúcido de sombra proyectada de Mario (`MODEL_MARIO_SHADOW = 0xFB`).
+    let shadow_dl = painting_movtex::inject_mario_shadow_mesh(geo);
+    fuera.push(Modelo {
+        id: u16::from(rm64_assets::MODEL_MARIO_SHADOW),
+        nombre: "MODEL_MARIO_SHADOW".to_string(),
+        geo: shadow_dl.clone(),
+        piezas: vec![geo_compiler::Pieza {
+            display_list: shadow_dl,
+            capa: "LAYER_TRANSPARENT_DECAL".to_string(),
+            offset: [0, 0, 0],
+            escala: 1.0,
+            rot_q14: ModelPart::IDENTIDAD_ROT_Q14,
+            billboard: false,
+            luz_heredada: None,
+            rama: None,
+        }],
+        nivel: MODEL_LEVEL_GLOBAL,
+    });
+
     // Banco completo de animación esquelética jerárquica en tiempo real (`526` clips C).
     let anim_bank = anim_bank::compile_full_anim_bank(
         decomp,

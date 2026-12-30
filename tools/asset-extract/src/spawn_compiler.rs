@@ -69,14 +69,16 @@ impl SpawnCompiler {
 
                 // Un objeto declarado dentro del propio bloque de área.
                 if let Some(s) = Self::objeto(l) {
-                    objetos.push(s);
+                    Self::emite_o_expande_spawn(s, &mut objetos);
                     continue;
                 }
 
                 // O una llamada a una función que los trae.
                 if let Some(destino) = Self::entre_parentesis(l, "JUMP_LINK") {
                     if let Some(cuerpo) = funciones.get(destino.trim()) {
-                        objetos.extend(cuerpo.lines().filter_map(|l| Self::objeto(l.trim())));
+                        for s in cuerpo.lines().filter_map(|l| Self::objeto(l.trim())) {
+                            Self::emite_o_expande_spawn(s, &mut objetos);
+                        }
                     }
                 }
             }
@@ -87,6 +89,49 @@ impl SpawnCompiler {
         }
 
         fuera
+    }
+
+    /// Expande controladores `MODEL_NONE` que instancian en `init` los 4 cofres submarinos
+    /// (`treasure_chest.inc.c:112-186`: `bhvTreasureChestsJRB`, `bhvTreasureChestsShip`,
+    /// `bhvTreasureChestsDDD` / `bhvTreasureChests`).
+    fn emite_o_expande_spawn(s: Spawn, out: &mut Vec<Spawn>) {
+        let cofres: Option<[([i16; 3], i16, u8); 4]> = match s.comportamiento.as_str() {
+            "bhvTreasureChestsJRB" => Some([
+                ([-1700, -2812, -1150], 0x7FFF, 1),
+                ([-1150, -2812, -1550], 0x7FFF, 2),
+                ([-2400, -2812, -1800], 0x7FFF, 3),
+                ([-1800, -2812, -2100], 0x7FFF, 4),
+            ]),
+            "bhvTreasureChestsShip" => Some([
+                ([400, -350, -2700], 0, 1),
+                ([650, -350, -940], -0x6001, 2),
+                ([-550, -350, -770], 0x5FFF, 3),
+                ([100, -350, -1700], 0, 4),
+            ]),
+            "bhvTreasureChestsDDD" | "bhvTreasureChests" => Some([
+                ([-4500, -5119, 1300], -0x6001, 1),
+                ([-1800, -5119, 1050], 0x1FFF, 2),
+                ([-4500, -5119, -1100], 9102, 3),
+                ([-2400, -4607, 125], 16019, 4),
+            ]),
+            _ => None,
+        };
+        if let Some(lista) = cofres {
+            for (pos, yaw_s16, orden) in lista {
+                let yaw_deg = ((i32::from(yaw_s16) * 360) / 0x10000) as i16;
+                out.push(Spawn {
+                    modelo: "MODEL_TREASURE_CHEST_BASE".to_string(),
+                    pos,
+                    yaw: yaw_deg,
+                    yaw_s16,
+                    comportamiento: "bhvTreasureChestBottom".to_string(),
+                    param: orden,
+                    actos: s.actos,
+                });
+            }
+        } else {
+            out.push(s);
+        }
     }
 
     /// Los `static const LevelScript <nombre>[] = { ... }` del fichero.

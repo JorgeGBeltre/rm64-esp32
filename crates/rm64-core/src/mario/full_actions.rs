@@ -849,8 +849,47 @@ pub fn try_step_extended_submerged(
             mario.floor_height = ws.floor_height;
             Some(false)
         }
-        c::ACT_WATER_PUNCH | c::ACT_WATER_THROW => {
-            if mario.action == c::ACT_WATER_PUNCH && mario.forward_vel < 7.0 {
+        c::ACT_WATER_THROW => {
+            let buoyancy = water::get_buoyancy(
+                mario.action,
+                mario.water_level,
+                mario.pos.y,
+                mario.metal_cap,
+            );
+            let mut sw = mario.to_swim_state();
+            water::update_swimming_yaw(&mut sw, mario.stick_x);
+            water::update_swimming_pitch(&mut sw, mario.stick_y);
+            water::update_swimming_speed(&mut sw, mario.action, buoyancy, water::MIN_SWIM_SPEED);
+            mario.apply_swim_state(sw);
+            let mut ws = water::WaterStepState {
+                pos: mario.pos,
+                vel: mario.vel,
+                floor: mario.floor,
+                floor_height: mario.floor_height,
+            };
+            let _ = water::perform_water_step(&mut ws, grid, mario.water_level);
+            mario.pos = ws.pos;
+            mario.vel = ws.vel;
+            mario.floor = ws.floor;
+            mario.floor_height = ws.floor_height;
+            mario.water_head_pitch =
+                moving::approach_s32(i32::from(mario.water_head_pitch), 0, 0x200, 0x200) as i16;
+
+            mario.set_animation(anim::WATER_THROW_OBJ);
+            mario.action_timer = mario.action_timer.saturating_add(1);
+            if mario.action_timer == 5 {
+                mario.held = None;
+            }
+            if mario.is_anim_at_end() || mario.action_timer >= 18 {
+                mario.set_action(water::ids::WATER_IDLE);
+                return Some(true);
+            }
+            Some(false)
+        }
+        c::ACT_WATER_PUNCH => {
+            // `act_water_punch` (`mario_actions_submerged.c:819-862`): 3 fases (`GRAB_PART1` ->
+            // `GRAB_PART2` si falla, o `WATER_PICK_UP_OBJ` si agarró objeto/caparazón).
+            if mario.forward_vel < 7.0 {
                 mario.forward_vel += 1.0;
             }
             let buoyancy = water::get_buoyancy(
@@ -875,24 +914,40 @@ pub fn try_step_extended_submerged(
             mario.vel = ws.vel;
             mario.floor = ws.floor;
             mario.floor_height = ws.floor_height;
+            mario.water_head_pitch =
+                moving::approach_s32(i32::from(mario.water_head_pitch), 0, 0x200, 0x200) as i16;
 
-            mario.set_animation(if mario.action == c::ACT_WATER_THROW {
-                anim::WATER_THROW_OBJ
-            } else {
-                anim::WATER_PICK_UP_OBJ
-            });
             mario.action_timer = mario.action_timer.saturating_add(1);
-            if mario.action == c::ACT_WATER_THROW && mario.action_timer >= 5 {
-                mario.held = None;
-            }
-            if mario.is_anim_at_end() || mario.action_timer >= 18 {
-                let next = if mario.action == c::ACT_WATER_PUNCH {
-                    water::ids::WATER_ACTION_END
-                } else {
-                    water::ids::WATER_IDLE
-                };
-                mario.set_action(next);
-                return Some(true);
+            match mario.action_state {
+                0 => {
+                    mario.set_animation(anim::WATER_GRAB_OBJ_PART1);
+                    if mario.is_anim_at_end() || mario.action_timer >= 8 {
+                        mario.action_timer = 0;
+                        mario.action_state = if mario.held.is_some() || mario.riding_shell {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                }
+                1 => {
+                    mario.set_animation(anim::WATER_GRAB_OBJ_PART2);
+                    if mario.is_anim_at_end() || mario.action_timer >= 10 {
+                        mario.set_action(water::ids::WATER_ACTION_END);
+                        return Some(true);
+                    }
+                }
+                _ => {
+                    mario.set_animation(anim::WATER_PICK_UP_OBJ);
+                    if mario.is_anim_at_end() || mario.action_timer >= 10 {
+                        if mario.riding_shell {
+                            mario.set_action(c::ACT_WATER_SHELL_SWIMMING);
+                        } else {
+                            mario.set_action(water::ids::WATER_ACTION_END);
+                        }
+                        return Some(true);
+                    }
+                }
             }
             Some(false)
         }

@@ -442,17 +442,16 @@ pub fn perform_water_step(
     water_level: f32,
 ) -> WaterStep {
     let mut step = st.vel;
-    // `apply_water_current` (`mario_actions_submerged.c:150-160`): `SURFACE_FLOWING_WATER`
-    // empuja a Mario según la pendiente horizontal del triángulo de cauce cuando no hay `force`
-    // explícito horneado, usando la velocidad nominal de corriente (`12.0 u/frame`).
+    // `apply_water_current` (`mario_actions_submerged.c:123-129`): cada triángulo
+    // `SURFACE_FLOWING_WATER` codifica en `force` el rumbo (`force << 8`) y el índice de velocidad
+    // (`sWaterCurrentSpeeds = { 28, 12, 8, 4 }` en `(force >> 8) & 3`), empujando incluso en cauces planos.
     if let Some(surf) = st.floor.and_then(|r| grid.surface(r)) {
         if surf.surface_type == crate::collision::SurfaceType::FLOWING_WATER {
-            let horiz = libm::sqrtf(surf.normal.x * surf.normal.x + surf.normal.z * surf.normal.z);
-            if horiz > 1e-4 {
-                let inv = 12.0 / horiz;
-                step.x += surf.normal.x * inv;
-                step.z += surf.normal.z * inv;
-            }
+            const WATER_CURRENT_SPEEDS: [f32; 4] = [28.0, 12.0, 8.0, 4.0];
+            let current_angle = (surf.force << 8) as i16;
+            let current_speed = WATER_CURRENT_SPEEDS[((surf.force >> 8) & 3) as usize];
+            step.x += current_speed * sins(current_angle);
+            step.z += current_speed * coss(current_angle);
         }
     }
     let mut next = st.pos + step;

@@ -223,10 +223,15 @@ impl Simulacion {
         self.mario.update_inputs(input, self.camera.yaw);
         self.mario.step(&grid);
         if (self.mario.action & crate::mario::water::action_flags::SWIMMING) != 0 {
+            let beat_bowser2 = (partida.flags
+                & (crate::objects::door_interact::save_flags::HAVE_KEY_2
+                    | crate::objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR))
+                != 0;
             Self::aplicar_remolinos_del_area(
                 self.level.level,
                 self.level.area_index,
                 self.level.curr_act,
+                beat_bowser2,
                 &mut self.mario,
                 &grid,
             );
@@ -238,6 +243,23 @@ impl Simulacion {
             .filter(|&r| r > 0)
         {
             self.level.current_room = r;
+        }
+        if matches!(
+            self.camera.mode,
+            crate::camera::CameraMode::BossFight { .. }
+        ) {
+            let mut boss_pos = Vec3f::ZERO;
+            for obj in self.objects.active_objects() {
+                if obj.model == 0x54
+                    || rm64_assets::behaviors::BEHAVIORS
+                        .get(obj.bhv as usize)
+                        .is_some_and(|(nm, _)| *nm == "bhvBowser")
+                {
+                    boss_pos = obj.pos;
+                    break;
+                }
+            }
+            self.camera.mode = crate::camera::CameraMode::BossFight { boss_pos };
         }
         self.camera
             .update_with_collision(self.mario.pos, self.mario.face_angle.0, &grid);
@@ -891,12 +913,33 @@ impl Simulacion {
         })
     }
 
+    /// Coloca a Mario exactamente en el `MARIO_POS(area, yaw, x, y, z)` declarado al final de
+    /// `levels/*/script.c` (`init_level`, `level_update.c:1174-1182`, usado por las 7 demos N64).
+    pub fn colocar_a_mario_inicio(&mut self, nivel: crate::level::LevelId) -> bool {
+        let Some(inicio) = rm64_assets::warps::mario_start_pos(nivel as u8) else {
+            return false;
+        };
+        let punto = rm64_assets::warps::SpawnPointData {
+            pos: inicio.pos,
+            yaw: inicio.yaw,
+            // `MARIO_SPAWN_IDLE` (`0x02`) coloca coordenadas exactas `(x, y, z)` sin el desplazamiento
+            // `+300` de `DOOR_WARP` (`0x01`) ni la caída girando de `SPIN_AIRBORNE`.
+            spawn_type: 0x02,
+        };
+        let carpeta = nivel.folder().unwrap_or("");
+        let grid = self.level_surfaces.grid();
+        self.mario.place_at_spawn(&punto, 0, &grid, |x, z| {
+            rm64_assets::collision::find_water_level(carpeta, inicio.area, x, z)
+        })
+    }
+
     /// Aplica los 4 remolinos y chorros de agua (`WHIRLPOOL`) declarados por los scripts de nivel
-    /// de SM64 (`jrb/script.c:150`, `ddd/script.c:89,100,101`, `mario_actions_submerged.c:131-178`).
+    /// de SM64 (`level_script.c:564-580`, `mario_actions_submerged.c:131-178`).
     fn aplicar_remolinos_del_area(
         level: crate::level::LevelId,
         area_index: u8,
         curr_act: u8,
+        beat_bowser2: bool,
         mario: &mut MarioState,
         grid: &crate::collision::SpatialCollisionGrid<'_>,
     ) {
@@ -904,7 +947,8 @@ impl Simulacion {
 
         let mut sources: [(Vec3f, f32); 2] = [(Vec3f::ZERO, 0.0); 2];
         let count = match (level, area_index) {
-            (L::Jrb, 1) if curr_act >= 4 => {
+            // `jrb/script.c`: `WHIRLPOOL(0, 3, 4979, -5222, 2482, -30)` -> `unk3 == 3` => `gCurrActNum >= 2`.
+            (L::Jrb, 1) if curr_act >= 2 => {
                 sources[0] = (Vec3f::new(4979.0, -5222.0, 2482.0), -30.0);
                 1
             }
@@ -914,7 +958,9 @@ impl Simulacion {
             }
             (L::Ddd, 2) => {
                 sources[0] = (Vec3f::new(3355.0, -3575.0, -515.0), -30.0);
-                if curr_act <= 1 {
+                // `ddd/script.c:93`: `WHIRLPOOL(1, 2, ...)` -> `unk3 == 2` => `beatBowser2`
+                // (`SAVE_FLAG_HAVE_KEY_2 | SAVE_FLAG_UNLOCKED_UPSTAIRS_DOOR`).
+                if beat_bowser2 {
                     sources[1] = (Vec3f::new(3917.0, -2040.0, -6041.0), 50.0);
                     2
                 } else {

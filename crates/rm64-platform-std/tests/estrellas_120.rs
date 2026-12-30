@@ -420,6 +420,9 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
     let mut wf_frames_agua = 0_usize;
     let mut cam_yaw_prev: Option<(u8, i16)> = None;
     let mut max_salto_yaw_demo = 0_u16;
+    let mut inicios_demo: [(bool, Vec3f, i16); 7] = [(false, Vec3f::ZERO, 0); 7];
+    let mut cam_dist_hist: (u8, f32, f32) = (0xFF, 0.0, 0.0);
+    let mut oscilaciones_cam_wf_ccm = 0_usize;
 
     for f in 0..16_000_u32 {
         let out = consola.step_and_build(
@@ -444,6 +447,10 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
         if let BootScreenPhase::DemoPlayback { demo_idx, .. } = consola.intro.phase {
             if !demos_vistas.contains(&demo_idx) {
                 demos_vistas.push(demo_idx);
+                if (demo_idx as usize) < inicios_demo.len() {
+                    inicios_demo[demo_idx as usize] =
+                        (true, r.sim.mario.pos, r.sim.mario.face_angle.0 .0);
+                }
             }
             if let Some((prev_idx, prev_yaw)) = cam_yaw_prev {
                 if prev_idx == demo_idx {
@@ -452,6 +459,22 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
                 }
             }
             cam_yaw_prev = Some((demo_idx, r.sim.camera.yaw.0));
+
+            if matches!(r.sim.level.level, LevelId::Wf | LevelId::Ccm) {
+                let dx = r.sim.camera.pos.x - r.sim.camera.focus.x;
+                let dz = r.sim.camera.pos.z - r.sim.camera.focus.z;
+                let cur_d = (dx * dx + dz * dz).sqrt();
+                if cam_dist_hist.0 == demo_idx {
+                    let d1 = cam_dist_hist.2 - cam_dist_hist.1;
+                    let d2 = cur_d - cam_dist_hist.2;
+                    if d1 * d2 < 0.0 && d1.abs() > 20.0 && d2.abs() > 20.0 {
+                        oscilaciones_cam_wf_ccm += 1;
+                    }
+                    cam_dist_hist = (demo_idx, cam_dist_hist.2, cur_d);
+                } else {
+                    cam_dist_hist = (demo_idx, cur_d, cur_d);
+                }
+            }
 
             if r.sim.level.level == rm64_core::level::LevelId::Jrb {
                 let act = r.sim.mario.action;
@@ -518,4 +541,141 @@ fn blob_v4_rasteriza_logo_3d_cabeza_goddard_salas_3d_y_7_demos() {
         max_salto_yaw_demo < 0x1000,
         "Lakitu no debe dar saltos bruscos de guiñada durante las demos: max_salto={max_salto_yaw_demo:#x}"
     );
+    assert!(
+        oscilaciones_cam_wf_ccm <= 4,
+        "Lakitu no debe oscilar diente de sierra junto a paredes en WF/CCM: oscilaciones={oscilaciones_cam_wf_ccm}"
+    );
+
+    // Verificar posición inicial `MARIO_POS` y ángulo exacto de las 7 demos oficiales US
+    // (`bitdw->Bowser1`, `wf`, `ccm`, `bbh`, `jrb`, `hmc`, `pss`).
+    if r.assets
+        .as_ref()
+        .and_then(|a| a.demos())
+        .is_some_and(|d| !d.is_empty())
+    {
+        let esperados: [(Vec3f, i16); 7] = [
+            (Vec3f::new(0.0, 307.0, 0.0), -32768),      // Bowser 1 (180°)
+            (Vec3f::new(2600.0, 256.0, 5120.0), 16384), // WF (90°)
+            (Vec3f::new(-1512.0, 2560.0, -2305.0), 25486), // CCM (140°)
+            (Vec3f::new(666.0, -204.0, 5350.0), -32768), // BBH (180°)
+            (Vec3f::new(-6750.0, 1126.0, 1482.0), 16384), // JRB (90°)
+            (Vec3f::new(-7152.0, 2161.0, 7181.0), 24576), // HMC (135°)
+            (Vec3f::new(5632.0, 6451.0, -5631.0), -16384), // PSS (270°)
+        ];
+        for (idx, &(espera_pos, espera_yaw)) in esperados.iter().enumerate() {
+            let (visto, pos, yaw) = inicios_demo[idx];
+            assert!(visto, "la demo #{idx} no registró inicio");
+            let dist = ((pos.x - espera_pos.x).powi(2)
+                + (pos.y - espera_pos.y).powi(2)
+                + (pos.z - espera_pos.z).powi(2))
+            .sqrt();
+            assert!(
+                dist <= 2.0,
+                "demo #{idx} arrancó en {pos:?} en vez de MARIO_POS {espera_pos:?} (dist={dist})"
+            );
+            assert_eq!(
+                yaw, espera_yaw,
+                "demo #{idx} arrancó con yaw {yaw} en vez de {espera_yaw}"
+            );
+        }
+    }
+}
+
+#[test]
+fn camaras_outward_radial_boss_corrientes_planas_cofres_jrb_y_hud_rom_verificados() {
+    use rm64_core::camera::{Camera, CameraMode};
+    use rm64_core::collision::{SpatialCollisionGrid, Surface, SurfaceType};
+    use rm64_core::mario::water::{perform_water_step, WaterStepState};
+
+    // 1. `DDD 1`, `LLL 2` y `TTC 1` usan `OutwardRadial` (+180° mirando desde el eje interior hacia afuera),
+    //    y `Bowser 1/2/3` usan `BossFight`.
+    for (lvl, area) in [(LevelId::Ddd, 1), (LevelId::Lll, 2), (LevelId::Ttc, 1)] {
+        let mode = Camera::default_mode_for_area(lvl, area);
+        assert!(
+            matches!(mode, CameraMode::OutwardRadial { .. }),
+            "{lvl:?} área {area} debe usar OutwardRadial, obtuvo {mode:?}"
+        );
+    }
+    let mut cam_out = Camera::new();
+    cam_out.mode = Camera::default_mode_for_area(LevelId::Ttc, 1);
+    cam_out.update(Vec3f::new(0.0, 0.0, 1000.0), rm64_math::Angle::ZERO);
+    assert!(
+        cam_out.pos.z < 900.0,
+        "OutwardRadial debe situar la cámara entre el centro (0,0) y Mario (z=1000): pos={:?}",
+        cam_out.pos
+    );
+    for lvl in [LevelId::Bowser1, LevelId::Bowser2, LevelId::Bowser3] {
+        assert!(matches!(
+            Camera::default_mode_for_area(lvl, 1),
+            CameraMode::BossFight { .. }
+        ));
+    }
+
+    // 2. `SURFACE_FLOWING_WATER` empuja en un cauce 100 % plano con las 4 velocidades N64 (28, 12, 8, 4).
+    for (idx_vel, vel_esp) in [28.0_f32, 12.0, 8.0, 4.0].into_iter().enumerate() {
+        let mut s = Surface::new(
+            [-500, 0, -500],
+            [-500, 0, 500],
+            [500, 0, 0],
+            SurfaceType::FLOWING_WATER,
+        )
+        .expect("suelo plano");
+        // Rumbo `0x40` (`+X`, `90°` -> `0x4000`) e índice de velocidad `idx_vel` en el byte alto.
+        s.force = ((idx_vel as u16) << 8) | 0x0040;
+        let arr = [s];
+        let grid = SpatialCollisionGrid::new(&arr);
+        let floor_ref = grid
+            .find_floor(Vec3f::new(0.0, 100.0, 0.0))
+            .unwrap()
+            .surface;
+        let mut ws = WaterStepState {
+            pos: Vec3f::new(0.0, 80.0, 0.0),
+            vel: Vec3f::ZERO,
+            floor: Some(floor_ref),
+            floor_height: 0.0,
+        };
+        let _ = perform_water_step(&mut ws, &grid, 500.0);
+        assert!(
+            (ws.pos.x - vel_esp).abs() < 0.05 && ws.pos.z.abs() < 0.05,
+            "corriente plana con force={:#06x} debía empujar +{vel_esp} en X, movió a {:?}",
+            s.force,
+            ws.pos
+        );
+    }
+
+    // 3. Si `target/assets.bin` con ROM está disponible, verificar los 36 sprites HUD RGBA16,
+    //    la sombra 3D de Mario y los cofres submarinos `0x65` de JRB.
+    let r = runner_opcional();
+    if let Some(ref arch) = r.assets {
+        if arch.header().textures_size > 0 {
+            assert!(
+                rm64_assets::hud_tex::has_rom_hud(arch.tex_defs().unwrap_or(&[])),
+                "tex_defs debe iniciar con el banco canónico de 36 sprites HUD RGBA16"
+            );
+        }
+        assert!(
+            arch.model(
+                rm64_assets::MODEL_LEVEL_GLOBAL,
+                rm64_assets::MODEL_MARIO_SHADOW
+            )
+            .is_some(),
+            "assets.bin debe incluir el disco 3D MODEL_MARIO_SHADOW"
+        );
+        let cofres_jrb = arch
+            .spawns_de(LevelId::Jrb as u8, 1)
+            .filter(|s| s.model == 0x65)
+            .count();
+        let cofres_ship = arch
+            .spawns_de(LevelId::Jrb as u8, 2)
+            .filter(|s| s.model == 0x65)
+            .count();
+        assert_eq!(
+            cofres_jrb, 4,
+            "JRB área 1 debe instanciar sus 4 cofres 0x65"
+        );
+        assert_eq!(
+            cofres_ship, 4,
+            "JRB área 2 (barco) debe instanciar sus 4 cofres 0x65"
+        );
+    }
 }

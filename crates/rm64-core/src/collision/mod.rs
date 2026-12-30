@@ -305,10 +305,12 @@ pub struct Surface {
     /// guarda como flag. Determina cuál de los dos tests de contención se usa.
     pub x_projection: bool,
     /// Habitación (`1..=32` de `room.inc.c`, o `0` si el área no particiona por habitaciones).
-    ///
-    /// Ocupa uno de los tres bytes de relleno posteriores a `x_projection`, manteniendo
-    /// `size_of::<Surface>() == 44` bytes exactos.
     pub room: u8,
+    /// Cuarto parámetro `force` de `COL_TRI_SPECIAL` (velocidad y rumbo de `SURFACE_FLOWING_WATER`).
+    ///
+    /// Ocupa los dos bytes finales de alineación de `Surface`, conservando `size_of::<Surface>() == 48`
+    /// con `0` bytes extra de SRAM.
+    pub force: u16,
 }
 
 impl Surface {
@@ -328,6 +330,7 @@ impl Surface {
         upper_y: 0.0,
         x_projection: false,
         room: 0,
+        force: 0,
     };
 
     /// Umbral por debajo del cual un triángulo no tiene plano.
@@ -418,6 +421,7 @@ impl Surface {
             x_projection: normal.x < -Self::UMBRAL_PROYECCION_X
                 || normal.x > Self::UMBRAL_PROYECCION_X,
             room: 0,
+            force: 0,
         })
     }
 
@@ -1309,6 +1313,7 @@ impl LevelSurfaces {
                 continue;
             };
             s.room = geo.tri(i).map_or(0, |t| t.room);
+            s.force = geo.tri_force(i);
 
             self.surfaces[self.count] = s;
             self.count += 1;

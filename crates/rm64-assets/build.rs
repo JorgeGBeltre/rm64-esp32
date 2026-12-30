@@ -47,7 +47,7 @@ fn main() {
         emitir(&BTreeMap::new());
         emitir_comportamientos(&BTreeMap::new(), 0, &[]);
         emitir_colisiones(&[]);
-        emitir_avisos(&[], &[], &[]);
+        emitir_avisos(&[], &[], &[], &[]);
         return;
     };
 
@@ -90,8 +90,8 @@ fn main() {
     let areas = extraer_colisiones(Path::new(&decomp));
     emitir_colisiones(&areas);
 
-    let (nodos, puntos, terrenos) = extraer_avisos(Path::new(&decomp));
-    emitir_avisos(&nodos, &puntos, &terrenos);
+    let (nodos, puntos, terrenos, inicios) = extraer_avisos(Path::new(&decomp));
+    emitir_avisos(&nodos, &puntos, &terrenos, &inicios);
 }
 
 /// Lee el orden de los identificadores de animación.
@@ -757,6 +757,7 @@ struct AreaCollision {
     area: u8,
     verts: Vec<[i16; 3]>,
     tris: Vec<(u16, u16, u16, u8)>,
+    forces: Vec<(u16, u16)>,
     rooms: Vec<u8>,
     /// Cajas de entorno: `(tipo, x1, z1, x2, z2, y)`.
     ///
@@ -1074,6 +1075,7 @@ fn parsear_colision(
 ) -> Option<AreaCollision> {
     let mut verts: Vec<[i16; 3]> = Vec::new();
     let mut tris: Vec<(u16, u16, u16, u8)> = Vec::new();
+    let mut forces: Vec<(u16, u16)> = Vec::new();
     let mut water: Vec<(u8, i16, i16, i16, i16, i16)> = Vec::new();
     let mut tipo_actual: u8 = 0;
 
@@ -1092,18 +1094,24 @@ fn parsear_colision(
         } else if let Some(resto) = t.strip_prefix("COL_TRI_INIT(") {
             let nombre = resto.split(',').next().unwrap_or("").trim();
             tipo_actual = tipo_superficie(nombre, tipos);
-        } else if let Some(resto) = t
+        } else if let Some((resto, especial)) = t
             .strip_prefix("COL_TRI(")
+            .map(|r| (r, false))
             // **Los especiales son triángulos como los demás.** Llevan un cuarto campo con un
-            // parámetro —la dirección de una corriente, la fuerza de un viento— que aquí no se
-            // usa todavía, pero su geometría es geometría: son setecientos cuarenta y tres
-            // triángulos en diez áreas, y sin ellos la arena movediza de Shifting Sand Land y
-            // el río de la Caverna de la Gorra Metálica no tienen suelo.
-            .or_else(|| t.strip_prefix("COL_TRI_SPECIAL("))
+            // parámetro (`force`: dirección y velocidad de corriente `SURFACE_FLOWING_WATER` o
+            // viento) que guardamos de forma dispersa solo cuando no es cero.
+            .or_else(|| t.strip_prefix("COL_TRI_SPECIAL(").map(|r| (r, true)))
         {
             let n = leer_enteros(resto);
             if n.len() >= 3 {
+                let tri_idx = tris.len() as u16;
                 tris.push((n[0] as u16, n[1] as u16, n[2] as u16, tipo_actual));
+                if especial && n.len() >= 4 {
+                    let f = (n[3] & 0xFFFF) as u16;
+                    if f != 0 {
+                        forces.push((tri_idx, f));
+                    }
+                }
             }
         } else if let Some(resto) = t.strip_prefix("COL_WATER_BOX(") {
             let n = leer_enteros(resto);
@@ -1129,6 +1137,7 @@ fn parsear_colision(
         area,
         verts,
         tris,
+        forces,
         rooms: Vec::new(),
         water,
     })
@@ -1159,7 +1168,16 @@ fn parsear_rooms(texto: &str) -> Vec<u8> {
 fn leer_enteros(s: &str) -> Vec<i32> {
     s.trim_end_matches([')', ',', ' '])
         .split(',')
-        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .filter_map(|p| {
+            let t = p.trim();
+            if let Some(hex) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+                i32::from_str_radix(hex, 16).ok().map(|v| -v)
+            } else if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                i32::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<i32>().ok()
+            }
+        })
         .collect()
 }
 
@@ -1321,6 +1339,42 @@ fn emitir_colisiones(areas: &[AreaCollision]) {
         );
     }
     src.push_str("];\n");
+
+    let mut fuerzas: Vec<(&str, u8, u16, u16)> = areas
+        .iter()
+        .flat_map(|a| {
+            a.forces
+                .iter()
+                .map(move |&(ti, f)| (a.level.as_str(), a.area, ti, f))
+        })
+        .collect();
+    fuerzas.sort_by(|a, b| {
+        a.0.cmp(b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let _ = writeln!(
+        src,
+        "\n/// Fuerza/rumbo de triángulos `COL_TRI_SPECIAL` no nulos: `(nivel, área, tri_idx, force)`."
+    );
+    let _ = writeln!(
+        src,
+        "pub type SpecialForceRow = (&'static str, u8, u16, u16);"
+    );
+    let _ = writeln!(
+        src,
+        "/// Parámetros `force` dispersos para corrientes de agua (`SURFACE_FLOWING_WATER`) y viento."
+    );
+    let _ = writeln!(
+        src,
+        "pub static SPECIAL_FORCES: [SpecialForceRow; {}] = [",
+        fuerzas.len()
+    );
+    for (nivel, area, ti, f) in &fuerzas {
+        let _ = writeln!(src, "    (\"{nivel}\", {area}, {ti}, {f}),");
+    }
+    src.push_str("];\n");
+
     let _ = writeln!(src, "\n/// Tamaño del blob en bytes.");
     let _ = writeln!(src, "pub const BLOB_LEN: usize = {};", blob.len());
 
@@ -1454,6 +1508,14 @@ struct PuntoAparicion {
     tipo: u8,
 }
 
+/// Posición inicial `MARIO_POS(area, yaw, x, y, z)` declarada al final de `levels/*/script.c`.
+struct InicioMario {
+    nivel: u8,
+    area: u8,
+    pos: [i16; 3],
+    yaw: i16,
+}
+
 /// Traduce el nombre de un tipo de terreno a su valor.
 fn terreno_por_nombre(nombre: &str) -> Option<u8> {
     Some(match nombre.trim() {
@@ -1522,14 +1584,22 @@ fn grados_a_s16(grados: i32) -> i16 {
 /// un objeto del castillo.
 ///
 /// Por eso son dos índices y no uno: se cruzan en tiempo de ejecución, no aquí.
-fn extraer_avisos(decomp: &Path) -> (Vec<NodoAviso>, Vec<PuntoAparicion>, Vec<TerrenoArea>) {
+fn extraer_avisos(
+    decomp: &Path,
+) -> (
+    Vec<NodoAviso>,
+    Vec<PuntoAparicion>,
+    Vec<TerrenoArea>,
+    Vec<InicioMario>,
+) {
     let mut nodos = Vec::new();
     let mut puntos = Vec::new();
     let mut terrenos = Vec::new();
+    let mut inicios = Vec::new();
 
     let raiz = decomp.join("levels");
     let Ok(entradas) = fs::read_dir(&raiz) else {
-        return (nodos, puntos, terrenos);
+        return (nodos, puntos, terrenos, inicios);
     };
     let mut dirs: Vec<PathBuf> = entradas.flatten().map(|e| e.path()).collect();
     // Orden estable: los índices generados tienen que salir iguales en cada build.
@@ -1548,12 +1618,19 @@ fn extraer_avisos(decomp: &Path) -> (Vec<NodoAviso>, Vec<PuntoAparicion>, Vec<Te
             continue;
         };
 
-        parsear_script_nivel(&texto, nivel, &mut nodos, &mut puntos, &mut terrenos);
+        parsear_script_nivel(
+            &texto,
+            nivel,
+            &mut nodos,
+            &mut puntos,
+            &mut terrenos,
+            &mut inicios,
+        );
     }
 
     extraer_aparaciones_especiales(decomp, &mut puntos);
 
-    (nodos, puntos, terrenos)
+    (nodos, puntos, terrenos, inicios)
 }
 
 /// Lee el script de un nivel.
@@ -1576,6 +1653,7 @@ fn parsear_script_nivel(
     nodos: &mut Vec<NodoAviso>,
     puntos: &mut Vec<PuntoAparicion>,
     terrenos: &mut Vec<TerrenoArea>,
+    inicios: &mut Vec<InicioMario>,
 ) {
     let bloques = leer_subrutinas(texto);
     let mut area: Option<u8> = None;
@@ -1593,6 +1671,27 @@ fn parsear_script_nivel(
         if en_subrutina {
             if t == "};" {
                 en_subrutina = false;
+            }
+            continue;
+        }
+
+        if let Some(resto) = t.strip_prefix("MARIO_POS(") {
+            let campos: Vec<&str> = resto.trim_end_matches([')', ',']).split(',').collect();
+            if campos.len() >= 5 {
+                if let (Ok(a), Ok(yaw_deg), Ok(x), Ok(y), Ok(z)) = (
+                    limpiar_campo(campos[0]).parse::<u8>(),
+                    limpiar_campo(campos[1]).parse::<i32>(),
+                    limpiar_campo(campos[2]).parse::<i32>(),
+                    limpiar_campo(campos[3]).parse::<i32>(),
+                    limpiar_campo(campos[4]).parse::<i32>(),
+                ) {
+                    inicios.push(InicioMario {
+                        nivel,
+                        area: a,
+                        pos: [x as i16, y as i16, z as i16],
+                        yaw: grados_a_s16(yaw_deg),
+                    });
+                }
             }
             continue;
         }
@@ -1798,7 +1897,12 @@ fn leer_campo_nivel(s: &str, n: usize) -> Option<&str> {
 }
 
 /// Emite los dos índices de avisos.
-fn emitir_avisos(nodos: &[NodoAviso], puntos: &[PuntoAparicion], terrenos: &[TerrenoArea]) {
+fn emitir_avisos(
+    nodos: &[NodoAviso],
+    puntos: &[PuntoAparicion],
+    terrenos: &[TerrenoArea],
+    inicios: &[InicioMario],
+) {
     let mut src = String::new();
     src.push_str("// Generado por build.rs. NO editar ni commitear.\n\n");
 
@@ -1916,6 +2020,32 @@ fn emitir_avisos(nodos: &[NodoAviso], puntos: &[PuntoAparicion], terrenos: &[Ter
         "];
 ",
     );
+
+    let _ = writeln!(
+        src,
+        "\n/// Posición inicial `MARIO_POS`: `(nivel, área, x, y, z, rumbo_s16)`."
+    );
+    let _ = writeln!(
+        src,
+        "pub type MarioStartRow = (u8, u8, i16, i16, i16, i16);"
+    );
+    let _ = writeln!(
+        src,
+        "/// Tabla `MARIO_POS` extraída de `levels/*/script.c` (usada por `init_level` y las 7 demos)."
+    );
+    let _ = writeln!(
+        src,
+        "pub static MARIO_START_POS: [MarioStartRow; {}] = [",
+        inicios.len()
+    );
+    for m in inicios {
+        let _ = writeln!(
+            src,
+            "    ({}, {}, {}, {}, {}, {}),",
+            m.nivel, m.area, m.pos[0], m.pos[1], m.pos[2], m.yaw
+        );
+    }
+    src.push_str("];\n");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("warps.rs"), src).expect("no se pudo escribir los avisos");

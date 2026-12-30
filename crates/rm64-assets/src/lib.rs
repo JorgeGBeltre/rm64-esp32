@@ -1891,6 +1891,115 @@ pub mod draw_flags {
     pub const ORTHO_320X240: u8 = 1 << 5;
 }
 
+/// Modelo global sintético (`0xFB`) con el disco translúcido circular de sombra proyectada de Mario (`GEO_SHADOW`).
+pub const MODEL_MARIO_SHADOW: u8 = 0xFB;
+
+/// Ranuras canónicas `0..36` reservadas al inicio de `tex_defs` cuando `asset-extract` se ejecuta
+/// con la ROM US de *Super Mario 64* (`segment2` `main_hud_lut` + `main_hud_camera_lut`,
+/// `actors/power_meter/*` y `actors/bubble/bubble.rgba16`).
+pub mod hud_tex {
+    use crate::TextureDef;
+
+    /// Primer dígito biselado `0` (`0..=9` ocupan `0..=9`, `16×16` RGBA16).
+    pub const CHAR_0: u8 = 0;
+    /// Signo `×` plateado 3D (`texture_hud_char_multiply`, `16×16` RGBA16).
+    pub const CHAR_MULTIPLY: u8 = 10;
+    /// Moneda dorada 3D con estrella grabada (`texture_hud_char_coin`, `16×16` RGBA16).
+    pub const ICON_COIN: u8 = 11;
+    /// Cabeza de Mario de perfil (`texture_hud_char_mario_head`, `16×16` RGBA16).
+    pub const ICON_MARIO_HEAD: u8 = 12;
+    /// Super Estrella 3D con ojos (`texture_hud_char_star`, `16×16` RGBA16).
+    pub const ICON_STAR: u8 = 13;
+    /// Apóstrofo `'` para minutos del cronómetro (`texture_hud_char_apostrophe`, `16×16` RGBA16).
+    pub const CHAR_APOSTROPHE: u8 = 14;
+    /// Comillas `"` para segundos del cronómetro (`texture_hud_char_double_quote`, `16×16` RGBA16).
+    pub const CHAR_DOUBLE_QUOTE: u8 = 15;
+    /// Cámara de cine metálica con dos bobinas (`texture_hud_char_camera`, `16×16` RGBA16).
+    pub const CAM_MOVIE: u8 = 16;
+    /// Cabeza del camarógrafo Lakitu con gafas (`texture_hud_char_lakitu`, `16×16` RGBA16).
+    pub const CAM_LAKITU: u8 = 17;
+    /// Icono `X` de cámara fija (`texture_hud_char_no_camera`, `16×16` RGBA16).
+    pub const CAM_NO_CAMERA: u8 = 18;
+    /// Flecha amarilla `C-Up` (`texture_hud_char_arrow_up`, `8×8` RGBA16).
+    pub const CAM_ARROW_UP: u8 = 19;
+    /// Flecha amarilla `C-Down` (`texture_hud_char_arrow_down`, `8×8` RGBA16).
+    pub const CAM_ARROW_DOWN: u8 = 20;
+    /// Mitad izquierda `32×64` del medallón dorado `POWER` (`power_meter_left_side`).
+    pub const POWER_LEFT: u8 = 21;
+    /// Mitad derecha `32×64` del medallón dorado `POWER` (`power_meter_right_side`).
+    pub const POWER_RIGHT: u8 = 22;
+    /// Primera textura `32×32` de cuñas de salud (`1..=8` ocupan `23..=30`).
+    pub const POWER_WEDGE_1: u8 = 23;
+    /// Burbuja submarina `32×32` con doble brillo especular (`actors/bubble/bubble.rgba16`).
+    pub const EFFECT_BUBBLE: u8 = 31;
+    /// Letra `T` biselada de `TIME` (`16×16` RGBA16).
+    pub const CHAR_T: u8 = 32;
+    /// Letra `I` biselada de `TIME` (`16×16` RGBA16).
+    pub const CHAR_I: u8 = 33;
+    /// Letra `M` biselada de `TIME` (`16×16` RGBA16).
+    pub const CHAR_M: u8 = 34;
+    /// Letra `E` biselada de `TIME` (`16×16` RGBA16).
+    pub const CHAR_E: u8 = 35;
+    /// Número total de sprites HUD/efectos precargados al inicio de `tex_defs`.
+    pub const COUNT: usize = 36;
+
+    /// Rutas exactas de `assets.json` en el orden canónico `0..COUNT`.
+    pub const PATHS: [&str; COUNT] = [
+        "textures/segment2/segment2.00000.rgba16.png",
+        "textures/segment2/segment2.00200.rgba16.png",
+        "textures/segment2/segment2.00400.rgba16.png",
+        "textures/segment2/segment2.00600.rgba16.png",
+        "textures/segment2/segment2.00800.rgba16.png",
+        "textures/segment2/segment2.00A00.rgba16.png",
+        "textures/segment2/segment2.00C00.rgba16.png",
+        "textures/segment2/segment2.00E00.rgba16.png",
+        "textures/segment2/segment2.01000.rgba16.png",
+        "textures/segment2/segment2.01200.rgba16.png",
+        "textures/segment2/segment2.05600.rgba16.png",
+        "textures/segment2/segment2.05800.rgba16.png",
+        "textures/segment2/segment2.05A00.rgba16.png",
+        "textures/segment2/segment2.05C00.rgba16.png",
+        "textures/segment2/segment2.04800.rgba16.png",
+        "textures/segment2/segment2.04A00.rgba16.png",
+        "textures/segment2/segment2.07B50.rgba16.png",
+        "textures/segment2/segment2.07D50.rgba16.png",
+        "textures/segment2/segment2.07F50.rgba16.png",
+        "textures/segment2/segment2.08150.rgba16.png",
+        "textures/segment2/segment2.081D0.rgba16.png",
+        "actors/power_meter/power_meter_left_side.rgba16.png",
+        "actors/power_meter/power_meter_right_side.rgba16.png",
+        "actors/power_meter/power_meter_one_segment.rgba16.png",
+        "actors/power_meter/power_meter_two_segments.rgba16.png",
+        "actors/power_meter/power_meter_three_segments.rgba16.png",
+        "actors/power_meter/power_meter_four_segments.rgba16.png",
+        "actors/power_meter/power_meter_five_segments.rgba16.png",
+        "actors/power_meter/power_meter_six_segments.rgba16.png",
+        "actors/power_meter/power_meter_seven_segments.rgba16.png",
+        "actors/power_meter/power_meter_full.rgba16.png",
+        "actors/bubble/bubble.rgba16.png",
+        "textures/segment2/segment2.03A00.rgba16.png",
+        "textures/segment2/segment2.02400.rgba16.png",
+        "textures/segment2/segment2.02C00.rgba16.png",
+        "textures/segment2/segment2.01C00.rgba16.png",
+    ];
+
+    /// Verifica en `O(1)` si `tex_defs` comienza con el banco canónico de 36 sprites HUD de la ROM.
+    #[must_use]
+    pub const fn has_rom_hud(tex_defs: &[TextureDef]) -> bool {
+        tex_defs.len() >= COUNT
+            && tex_defs[0].width == 16
+            && tex_defs[0].height == 16
+            && tex_defs[CAM_ARROW_UP as usize].width == 8
+            && tex_defs[CAM_ARROW_UP as usize].height == 8
+            && tex_defs[POWER_LEFT as usize].width == 32
+            && tex_defs[POWER_LEFT as usize].height == 64
+            && tex_defs[POWER_RIGHT as usize].width == 32
+            && tex_defs[POWER_RIGHT as usize].height == 64
+            && tex_defs[EFFECT_BUBBLE as usize].width == 32
+            && tex_defs[EFFECT_BUBBLE as usize].height == 32
+    }
+}
+
 /// Elemento 2D para overlay de HUD/diálogos (ADR-012).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DrawElement2D {
@@ -1900,8 +2009,19 @@ pub enum DrawElement2D {
         x: i16,
         /// Posición Y en pantalla.
         y: i16,
-        /// ID del sprite (0 = Moneda, 1 = Estrella, 2 = Mario).
+        /// ID del sprite (`0`=Moneda, `1`=Estrella, `2`=Mario, `3`=Cámara cine, `4`=Lakitu, `5`=Sin cámara, `6`=`C-Up`, `7`=`C-Down`).
         sprite_id: u8,
+    },
+    /// Sprite escalado libremente del banco [`hud_tex`] (burbujas 3D con perspectiva y `bhvOrangeNumber` `1..9`).
+    HudIcon {
+        /// Esquina superior izquierda X en `240×160`.
+        x: i16,
+        /// Esquina superior izquierda Y en `240×160`.
+        y: i16,
+        /// Ranura canónica en [`hud_tex`] (`0..36`).
+        tex_slot: u8,
+        /// Dimensión lateral en píxeles (`4..=48`).
+        size_px: u8,
     },
     /// Glifo / Carácter numérico o de diálogo (`scale == 0` selecciona fuente compacta `6×8`).
     Text {
@@ -2565,6 +2685,8 @@ pub mod collision {
     /// Vista sobre la geometría de un área, sin copiar nada.
     #[derive(Clone, Copy, Debug)]
     pub struct AreaGeometry {
+        level: &'static str,
+        area: u8,
         verts: &'static [u8],
         tris: &'static [u8],
         vert_count: usize,
@@ -2622,7 +2744,7 @@ pub mod collision {
     /// física.
     #[must_use]
     pub fn area_geometry(level: &str, area: u8) -> Option<AreaGeometry> {
-        let (_, _, offset) = AREA_INDEX
+        let (canonical_level, canonical_area, offset) = AREA_INDEX
             .iter()
             .find(|(l, a, _)| *l == level && *a == area)?;
 
@@ -2642,6 +2764,8 @@ pub mod collision {
         }
 
         Some(AreaGeometry {
+            level: canonical_level,
+            area: *canonical_area,
             verts: &BLOB[vinicio..vfin],
             tris: &BLOB[vfin..tfin],
             vert_count,
@@ -2709,6 +2833,22 @@ pub mod collision {
                 self.vertex(t.idx[2] as usize)?,
                 t.surface_type,
             ))
+        }
+
+        /// Devuelve el cuarto parámetro `force` de `COL_TRI_SPECIAL` (`0` para triángulos `COL_TRI` normales).
+        #[must_use]
+        pub fn tri_force(&self, i: usize) -> u16 {
+            let Ok(ti) = u16::try_from(i) else {
+                return 0;
+            };
+            SPECIAL_FORCES
+                .binary_search_by(|&(l, a, idx, _)| {
+                    l.cmp(self.level)
+                        .then_with(|| a.cmp(&self.area))
+                        .then_with(|| idx.cmp(&ti))
+                })
+                .ok()
+                .map_or(0, |pos| SPECIAL_FORCES[pos].3)
         }
     }
 }
@@ -2819,6 +2959,31 @@ pub mod warps {
                 pos: (*x, *y, *z),
                 yaw: *yaw,
                 spawn_type: *t,
+            })
+    }
+
+    /// Posición y rumbo iniciales declarados con `MARIO_POS(area, yaw, x, y, z)` en `levels/*/script.c`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MarioStartData {
+        /// Área donde arranca el nivel (`1` en todos los niveles estándar).
+        pub area: u8,
+        /// Coordenadas `(x, y, z)` en unidades de mundo.
+        pub pos: (i16, i16, i16),
+        /// Ángulo de guiñada inicial en formato binario `s16`.
+        pub yaw: i16,
+    }
+
+    /// Busca el `MARIO_POS` oficial de un nivel (`init_level` y las 7 demos grabadas de portada).
+    #[must_use]
+    pub fn mario_start_pos(level: u8) -> Option<MarioStartData> {
+        MARIO_START_POS
+            .iter()
+            .rev()
+            .find(|(l, ..)| *l == level)
+            .map(|(_, area, x, y, z, yaw)| MarioStartData {
+                area: *area,
+                pos: (*x, *y, *z),
+                yaw: *yaw,
             })
     }
 }
