@@ -25,10 +25,12 @@ The entire math library (`rm64-math`) and game simulation core (`rm64-core`) enf
 | 3D Splash Logo (`20.1–26.9 ms` active) | 3D Elastic Goddard Head (`23.3–24.2 ms` active) |
 | :---: | :---: |
 | <img src="docs/images/splash_logo_3d.png" alt="3D Super Mario 64 Splash Logo rendered by rm64-render" width="420"> | <img src="docs/images/title_goddard_3d.png" alt="808-vertex 19-joint elastic Goddard 3D Mario Head with 3D glove cursor" width="420"> |
-| **3D File Select Room (`22.1 ms` active)** | **Peach's Castle Grounds (`30.7–32.5 ms` active)** |
-| <img src="docs/images/file_select_3d.png" alt="3D File Select Room with MARIO A-D stone buttons and 3D wooden action buttons" width="420"> | <img src="docs/images/castle_grounds.png" alt="Mario running in Peach's Castle Grounds with stained-glass window, trees, dust particles, and HUD" width="420"> |
+| **3D File Select Room (`22.1–24.4 ms` active)** | **Peach's Castle Grounds (`28.3 ms` avg active)** |
+| <img src="docs/images/file_select_3d.png" alt="3D File Select Room with MARIO A-D stone buttons and 3D wooden action buttons" width="420"> | <img src="docs/images/castle_grounds.png" alt="Mario running in Peach's Castle Grounds with stained-glass window, 3D drop shadow, single-row RGBA16 HUD, and Lakitu cameraman badge" width="420"> |
 | **Peach's Castle Main Lobby (`22.0–31.6 ms` active)** | **Bob-omb Battlefield — Course 1 (`27.4–32.6 ms` active)** |
-| <img src="docs/images/castle_inside_lobby.png" alt="Peach's Castle Main Lobby with double entrance doors, Toad, red carpet, and Star Doors" width="420"> | <img src="docs/images/bob_omb_battlefield.png" alt="Mario mid-stride in Bob-omb Battlefield alongside Bob-omb Buddies, complete barrel-and-base cannon, and mountain" width="420"> |
+| <img src="docs/images/castle_inside_lobby.png" alt="Peach's Castle Main Lobby with double entrance doors, Toad, red carpet, Star Doors, and RGBA16 SM64 HUD" width="420"> | <img src="docs/images/bob_omb_battlefield.png" alt="Mario mid-stride in Bob-omb Battlefield alongside Bob-omb Buddy, cannon, mountain, single-row RGBA16 HUD, and Lakitu badge" width="420"> |
+| **Jolly Roger Bay — Surface Swim & `POWER` Meter** | **Jolly Roger Bay — 3D Underwater Chests & `POWER` Dial** |
+| <img src="docs/images/jolly_roger_bay_shore.png" alt="Mario swimming across translucent Jolly Roger Bay water with animated POWER medallion, 3D specular bubbles, and seafloor shadow" width="420"> | <img src="docs/images/jolly_roger_bay_underwater.png" alt="Mario swimming underwater in front of the 4 articulated 3D wooden treasure chests with 8-wedge POWER dial, specular bubbles, and Lakitu badge" width="420"> |
 
 ---
 
@@ -92,7 +94,7 @@ The entire math library (`rm64-math`) and game simulation core (`rm64-core`) enf
 | **SoC & Cores** | Dual-core **Xtensa LX7** @ `240 MHz` | **Core 0 (`ProCpu`)**: input, N64 physics, skeletons, `PreparaDibujo`, geometry projection, LPT tile stealing<br>**Core 1 (`AppCpu`)**: opaque bin radix sort, LPT tile stealing, `ST77922` QSPI GDMA streaming, `24 kHz` stereo `VADPCM` audio |
 | **Internal SRAM (`512 KB`)** | `dram_seg` + `dram2_seg` + `.rwtext` IRAM | `SoftwareRenderer` (`122.7 KB`), 12-tile `TILE_COLORS` (`76.8 KB`), dual `TileBuffer`s, dual `4 KB` `TMEM` caches, `51.3 KB` `.rwtext` IRAM kernels, `25.6 KB` QSPI ping-pong DMA, `4 KB` I2S DMA, Core 0/1 stacks |
 | **External PSRAM (`8 MB`)** | Octal SPI DDR (`PsramConfig::default()`) | `7,551 / 8,192 KiB` static arena (`0x3CA40000`): `2,104 KiB` RGB565 texture mirror (`917` defs), `2,764 KiB` 3D geometry & skyboxes, `2,283 KiB` `VADPCM` sample bank, `143 KiB` skeleton/animation bank, `Simulacion` (`183.5 KB`), `ConsolaN64`, `AudioEngine` |
-| **SPI NOR Flash (`16 MB`)** | Quad SPI XIP (`0x3C000000` DROM / `0x42000000` IROM) | `savegame` wear-leveled journal (`0x009000`, `28 KB`) + `factory` firmware & zero-copy `BlobHeader v4` archive (`10.90 / 16.71 MB`, `65.23%`) |
+| **SPI NOR Flash (`16 MB`)** | Quad SPI XIP (`0x3C000000` DROM / `0x42000000` IROM) | `savegame` wear-leveled journal (`0x009000`, `28 KB`) + `factory` firmware & zero-copy `BlobHeader v4` archive (`11.04 / 16.71 MB`, `66.07%`) |
 | **Display Bus** | `ST77922` `40 MHz` Quad-SPI (`SPI2` + `DMA_CH0`) | `RAMWR 0x2C` / `RAMWRC 0x3C` 4-line QSPI transfers with zero-extra-RAM 2× upscale + 90° portrait rotation (`St7796sDma` i8080 also supported) |
 | **Touch & Input** | `ST7123` (`I2C0 0x55`) + `USB_SERIAL_JTAG` / `UART0` | Single-burst 14-byte multi-touch poll (`30 Hz` active / `15 Hz` idle), floating `±80` virtual stick, live Goddard 3D face pinching, serial keyboard, or `74HC165`/`ADC1` |
 | **Audio Subsystem** | `ES8311` (`I2C0 0x18`) + `SC8002B` PA + `I2S0` (`DMA_CH1`) | `24 kHz` 16-bit stereo Philips I2S circular GDMA streaming real-time N64 order-2 `VADPCM` instruments, Mario/Peach voices, and 16-channel `.m64` sequences |
@@ -413,9 +415,9 @@ Memory-safety contract across cores (`Ordering::Acquire` / `Ordering::Release`):
 │     `pos: [i16; 3]` (6 B) + `uv: [i16; 2]` (4 B) + `color/normal: [u8; 4]`    │
 │     (4 B) + `light: u16` (2 B, `0xFFFF = SIN_LUZ`)                            │
 │ • Indices (`u16`), Meshes (`1,593` w/ `MeshBounds` 3D AABBs), Lights (`Lights1`)│
-│ • Models (`610` `(level, model_id)` entries, `GEO_RENDER_RANGE` + room IDs),  │
-│   `LevelId::Intro` (3D SM64 Logo & Copyright), `LevelId::Menu` (10 3D buttons │
-│   & 3D Glove Cursors), `MODEL_MARIO_SHADOW`, `16` 3D Paintings, `39` water DLs│
+│ • Models (`1,075` `(level, model_id)` entries resolving all 18 per-level      │
+│   `script_func_global_*` banks, `LevelId::Intro`, `LevelId::Menu`,            │
+│   `MODEL_MARIO_SHADOW`, `16` 3D Course Paintings, `39` UV-scrolling water DLs)│
 │ • World Spawns (`2,627` `SPECIAL_OBJECT` + `MACRO_OBJECT` + `OBJECT` w/       │
 │   `bhvParam` & `act_mask`, `100%` linked to `533` compiled behavior entries)  │
 │ • Textures (`917` MIO0-decoded RGB565 `TextureDef`s including 36 canonical    │
@@ -424,8 +426,8 @@ Memory-safety contract across cores (`Ordering::Acquire` / `Ordering::Release`):
 │ • Goddard 3D Elastic Mario Head (`808` base verts, `1,213` tris, `19` joints, │
 │   `592` skin weights), `"SUPER MARIO 64"` / `"GAME OVER"` backdrop tiles,     │
 │   `ending/cake.png` (`240×160` RGB565), and `7` US `@demos` (`1,678` records) │
-│ • Hierarchical Animation Bank (`45` `SkeletonModel`s, `1,515` `SkeletonNode`s,│
-│   `433` deduplicated `AnimClipDef`s covering Mario & all animated actors)     │
+│ • Hierarchical Animation Bank (`178` per-level `SkeletonModel`s, `3,577`      │
+│   `SkeletonNode`s, `433` deduplicated `AnimClipDef`s across Mario & actors)   │
 │ • US Localization (`170` paginated `dialogs.h` entries + `114` course titles) │
 │ • N64 Audio Bank (`1,292` `VADPCM` zones + predictor books + `35` `.m64` seqs)│
 └───────────────────────────────────────────────────────────────────────────────┘
@@ -736,7 +738,7 @@ rm64-esp32/
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | *(Bootloader & Table)* | System | — | `0x0000_0000` | `36 KB` (`0x9000`) | ESP-IDF 2nd-stage bootloader (`0x0`) + MD5 partition table (`0x8000`) |
 | **`savegame`** | `data` | `undefined` | `0x0000_9000` | `28 KB` (`0x7000`) | 7 NOR sectors (`7 × 4 KB`) for 4 wear-leveled `MARIO A..D` 64-byte save journals |
-| **`factory`** | `app` | `factory` | `0x0001_0000` | `15.94 MB` (`0xFF0000`) | Firmware `.text`/`.rwtext`/`.data` + embedded `BlobHeader v4` (`10,900,896 / 16,711,680 B` = **`65.23%`**) |
+| **`factory`** | `app` | `factory` | `0x0001_0000` | `15.94 MB` (`0xFF0000`) | Firmware `.text`/`.rwtext`/`.data` + embedded `BlobHeader v4` (`11,040,656 / 16,711,680 B` = **`66.07%`**) |
 
 ---
 

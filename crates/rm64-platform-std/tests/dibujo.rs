@@ -695,6 +695,9 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
             r.assets.as_ref(),
         );
         r.sim.mario.face_angle.0 = rm64_math::Angle(-0x8000_i32 as i16);
+        r.sim
+            .camera
+            .snap_for_area(LevelId::CastleInside, 1, &r.sim.mario);
         for _ in 0..24 {
             let inp = mem.siguiente(0, 0, 0);
             last_out = consola.step_and_build(
@@ -710,6 +713,107 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
         render_consola(&mut r, &consola, last_out, &mut pantalla);
         escribe_png_argb(
             &base.join("castle_inside_lobby.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // 6. Jolly Roger Bay (`Course 3`) — Nado superficial sobre la bahía translúcida con barco y medallón POWER.
+        r.sim.objects = rm64_core::ObjectPool::VACIO;
+        r.entrar_y_colocar(LevelId::Jrb, 1, 0x0A);
+        consola.jump_to_gameplay(
+            &mut r.sim,
+            &r.save,
+            LevelId::Jrb,
+            1,
+            0x0A,
+            r.assets.as_ref(),
+        );
+        for _ in 0..36 {
+            let inp = mem.siguiente(0, 0, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        for _ in 0..56 {
+            let inp = mem.siguiente(0, 80, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        for f in 0..54 {
+            let btn = if f % 14 == 0 {
+                rm64_core::buttons::A
+            } else {
+                0
+            };
+            let inp = mem.siguiente(0, 80, btn);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
+        escribe_png_argb(
+            &base.join("jolly_roger_bay_shore.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // 7. Jolly Roger Bay (`Course 3`) — Nado submarino frente a los 4 cofres 3D con medallón POWER,
+        //    8 cuñas, burbujas especulares `bubble.rgba16`, sombra en el lecho marino e insignia Lakitu.
+        r.sim.mario.pos = rm64_math::Vec3f::new(-1_730.0, -2_640.0, -640.0);
+        r.sim.mario.vel = rm64_math::Vec3f::ZERO;
+        r.sim.mario.forward_vel = 10.0;
+        r.sim.mario.face_angle = (
+            rm64_math::Angle(-0x8000_i32 as i16),
+            rm64_math::Angle(-0x0900),
+            rm64_math::Angle(0),
+        );
+        r.sim.mario.water_level = 1_024.0;
+        r.sim.mario.health = 0x0780; // 7 cuñas azules + 1 vacía como en la inmersión de SM64
+        r.sim
+            .mario
+            .set_action(rm64_core::mario::actions::ACT_BREASTSTROKE);
+        r.sim.camera.snap_for_area(LevelId::Jrb, 1, &r.sim.mario);
+        for f in 0..24 {
+            let btn = if f == 2 || f == 15 {
+                rm64_core::buttons::A
+            } else {
+                0
+            };
+            let inp = mem.siguiente(0, 68, btn);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
+        escribe_png_argb(
+            &base.join("jolly_roger_bay_underwater.png"),
             Pantalla::ancho(),
             Pantalla::alto(),
             pantalla.pixeles(),

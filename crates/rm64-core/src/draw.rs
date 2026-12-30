@@ -276,7 +276,16 @@ impl FrameDrawListBuilder {
             }
 
             let nivel_anim = Self::nivel_pose_actor(archive, nivel, obj.model, frame, obj_ord);
-            if obj.model == 0x65 {
+            let es_nivel_cofres = matches!(
+                crate::level::LevelId::from_u8(nivel),
+                Some(
+                    crate::level::LevelId::Jrb
+                        | crate::level::LevelId::Ddd
+                        | crate::level::LevelId::Sa
+                        | crate::level::LevelId::Wdw
+                )
+            );
+            if es_nivel_cofres && obj.model == 0x65 {
                 // `MODEL_TREASURE_CHEST_BASE` (`0x65`) + tapa hija articulada `MODEL_TREASURE_CHEST_LID`
                 // (`0x66`, `treasure_chest.inc.c:35,61`: bisagra en `(0, 102, -77)` que rota hasta `-90°`).
                 Self::push_model_con_rot(
