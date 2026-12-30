@@ -18,19 +18,24 @@ mod geo_compiler;
 mod level_compiler;
 mod material_palette;
 mod mesh_compiler;
+mod painting_movtex;
+mod rom_audio;
 mod rom_textures;
 mod spawn_compiler;
+mod text_compiler;
 
 use anim_compiler::AnimCursor;
 use bhv_compiler::BehaviorCompiler;
-use blob_writer::BlobWriter;
+use blob_writer::{BlobWriter, ExtraSections};
 use geo_compiler::{GeoCompiler, Modelo};
 use level_compiler::LevelCompiler;
 use material_palette::{modula_rgb, MaterialPalette};
 use mesh_compiler::MeshCompiler;
 use rm64_assets::{
     mario_poses, AreaHeader, LightDef, MeshHeader, ModelHeader, ModelPart, Spawn, TextureDef,
-    Vertex, MARIO_POSE_LEVEL, MODEL_LEVEL_GLOBAL, SKYBOX_PIXELS,
+    Vertex, ACTOR_GLOBAL_PHASE_1, ACTOR_GLOBAL_PHASE_2, ACTOR_GLOBAL_PHASE_3,
+    LEVEL_POSE_PHASE1_BIT, LEVEL_POSE_PHASE2_BIT, MARIO_POSE_LEVEL, MODEL_LEVEL_GLOBAL,
+    SKYBOX_PIXELS,
 };
 use std::path::{Path, PathBuf};
 
@@ -119,8 +124,9 @@ fn main() {
         let _ = std::fs::create_dir_all(padre);
     }
 
-    // El terreno de cada área, que es la mayor parte de lo que se ve.
-    let areas_crudas = recoge_areas(decomp_path, &geo.luces_finales);
+    // El terreno de cada área, más cuadros 3D (`painting.inc.c`) y láminas animadas de agua/lava.
+    let mut areas_crudas = recoge_areas(decomp_path, &geo.luces_finales);
+    painting_movtex::inject_paintings_and_water(decomp_path, &mut geo, &mut areas_crudas);
     let (tabla, piezas, tabla_areas) = tabla_de_modelos(&modelos, &areas_crudas, &mut geo);
 
     // Resolvemos albedos, texturas ROM (si hay `.z64` disponible) y luces por vértice DESPUÉS de
@@ -189,6 +195,31 @@ fn main() {
     println!("  [M14] Apariciones de objeto: {}.", spawns.len());
     informe_comportamientos(&spawns);
 
+    // Diálogos US (170 entradas) y títulos de cursos/estrellas (15 cursos + 90 actos + secretos).
+    let (dialogs, course_names, text_pool) =
+        text_compiler::compile_dialogs_and_courses(decomp_path);
+    println!(
+        "  [M15] Texto US: {} diálogos, {} entradas de cursos/estrellas ({} KiB pool).",
+        dialogs.len(),
+        course_names.len(),
+        text_pool.len() / 1024
+    );
+
+    // Audio N64 original (`@sound ctl us`, `@sound tbl us` deduplicado y 34 secuencias `.m64`).
+    let audio_rom = rom_builder
+        .as_ref()
+        .and_then(|rb| rom_audio::extract_rom_audio(decomp_path, rb.rom_bytes()));
+    if let Some(ref ar) = audio_rom {
+        let seqs_activas = ar.sequences.iter().filter(|s| s.len > 0).count();
+        println!(
+            "  [M16] Audio ROM US: {} zonas VADPCM ({} KiB tbl deduplicada) y {} secuencias .m64 ({} KiB).",
+            ar.instruments.len(),
+            ar.audio_tbl.len() / 1024,
+            seqs_activas,
+            ar.seq_data.len() / 1024
+        );
+    }
+
     let (atlas_bytes, tex_defs, skyboxes): (&[u8], &[TextureDef], &[u16]) = match rom_builder {
         Some(ref rb) => (&rb.atlas_bytes, &rb.tex_defs, &rb.skyboxes),
         None => (&[], &[], &[]),
@@ -198,9 +229,26 @@ fn main() {
     } else {
         &vertex_tex
     };
+    let extra = match audio_rom {
+        Some(ref ar) => ExtraSections {
+            dialogs: &dialogs,
+            course_names: &course_names,
+            text_pool: &text_pool,
+            audio_insts: &ar.instruments,
+            audio_seqs: &ar.sequences,
+            audio_seq_data: &ar.seq_data,
+            audio_tbl: &ar.audio_tbl,
+        },
+        None => ExtraSections {
+            dialogs: &dialogs,
+            course_names: &course_names,
+            text_pool: &text_pool,
+            ..ExtraSections::default()
+        },
+    };
 
     // **La colisión no va en este blob.** La extrae `rm64-assets/build.rs` a `collision.bin`.
-    match BlobWriter::write_archive(
+    match BlobWriter::write_archive_v3(
         &out_bin,
         &geo.vertices,
         &geo.indices,
@@ -214,6 +262,7 @@ fn main() {
         tex_defs,
         slice_vertex_tex,
         skyboxes,
+        extra,
     ) {
         Ok(()) => {
             let bytes = std::fs::metadata(&out_bin).map(|m| m.len()).unwrap_or(0);
@@ -250,12 +299,12 @@ fn ruta_rom_cli() -> Option<PathBuf> {
 
 /// La geometría de todo el juego, acumulada.
 #[derive(Default)]
-struct Geometria {
-    vertices: Vec<rm64_assets::Vertex>,
-    meta_vertices: Vec<mesh_compiler::MetaVertice>,
-    indices: Vec<u16>,
-    meshes: Vec<MeshHeader>,
-    origen_de_malla: Vec<(Option<String>, u8)>,
+pub(crate) struct Geometria {
+    pub(crate) vertices: Vec<rm64_assets::Vertex>,
+    pub(crate) meta_vertices: Vec<mesh_compiler::MetaVertice>,
+    pub(crate) indices: Vec<u16>,
+    pub(crate) meshes: Vec<MeshHeader>,
+    pub(crate) origen_de_malla: Vec<(Option<String>, u8)>,
     ficheros: usize,
     /// Las texturas que las mallas piden, por simbolo: `(bits, ancho, alto)`.
     texturas: std::collections::BTreeMap<String, (u32, u16, u16)>,
@@ -264,11 +313,11 @@ struct Geometria {
     /// Las definiciones de luz vistas, por simbolo.
     luces: std::collections::BTreeMap<String, rm64_assets::LightDef>,
     /// Que luz pidio cada malla, por su indice en `meshes`.
-    luz_de_malla: Vec<Option<String>>,
+    pub(crate) luz_de_malla: Vec<Option<String>>,
     /// Último `Lights1` que cada display list deja cargado en el RSP al terminar.
     luces_finales: std::collections::HashMap<String, Option<String>>,
     /// De nombre de display list a índice de malla.
-    por_nombre: std::collections::HashMap<String, u16>,
+    pub(crate) por_nombre: std::collections::HashMap<String, u16>,
     /// Caché de mallas clonadas con una luz RSP heredada `(mesh_base, simbolo_luz) -> mesh_id`.
     especializadas: std::collections::HashMap<(u16, String), u16>,
 }
@@ -623,15 +672,19 @@ fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
         if id == 0 {
             continue;
         }
+        let anim_actor = if layout == "mario_geo" {
+            None
+        } else {
+            actor_de_layout
+                .get(&layout)
+                .and_then(|actor| anims_actores.get(actor))
+        };
         let cursor = if layout == "mario_geo" {
             anim_mario_idle
                 .as_ref()
                 .map(|a| AnimCursor::new(a, 0, true))
         } else {
-            actor_de_layout
-                .get(&layout)
-                .and_then(|actor| anims_actores.get(actor))
-                .map(|a| AnimCursor::new(a, 0, false))
+            anim_actor.map(|a| AnimCursor::new(a, 0, false))
         };
 
         let piezas =
@@ -641,11 +694,68 @@ fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
         }
         fuera.push(Modelo {
             id,
-            nombre: modelo,
-            geo: layout,
+            nombre: modelo.clone(),
+            geo: layout.clone(),
             piezas,
             nivel,
         });
+
+        // Horneamos fases adicionales de animación esquelética para todos los actores y jefes C:
+        // - Globales (`0xFF`): 3 fases extra (`0xFD`, `0xFC`, `0xFB` -> ciclo suave de 4 poses).
+        // - De nivel (`1..=36`): 2 fases extra (`nivel | 0x40`, `nivel | 0x80` -> ciclo de 3 poses).
+        if let Some(anim) = anim_actor {
+            let total = anim.frame_count();
+            if total >= 4 {
+                if nivel == MODEL_LEVEL_GLOBAL {
+                    for (fase_idx, slot_lvl) in [
+                        (1_u32, ACTOR_GLOBAL_PHASE_1),
+                        (2_u32, ACTOR_GLOBAL_PHASE_2),
+                        (3_u32, ACTOR_GLOBAL_PHASE_3),
+                    ] {
+                        let f =
+                            ((u32::from(total) * fase_idx) / 4).min(u32::from(total - 1)) as u16;
+                        let p_fase = GeoCompiler::aplana_con_contexto(
+                            &layout,
+                            &layouts,
+                            Some(AnimCursor::new(anim, f, false)),
+                            Some(&geo.luces_finales),
+                        );
+                        if !p_fase.is_empty() {
+                            fuera.push(Modelo {
+                                id,
+                                nombre: format!("{modelo}_P{fase_idx}"),
+                                geo: layout.clone(),
+                                piezas: p_fase,
+                                nivel: slot_lvl,
+                            });
+                        }
+                    }
+                } else if nivel < 0x40 {
+                    for (fase_idx, bit_lvl) in [
+                        (1_u32, LEVEL_POSE_PHASE1_BIT),
+                        (2_u32, LEVEL_POSE_PHASE2_BIT),
+                    ] {
+                        let f =
+                            ((u32::from(total) * fase_idx) / 3).min(u32::from(total - 1)) as u16;
+                        let p_fase = GeoCompiler::aplana_con_contexto(
+                            &layout,
+                            &layouts,
+                            Some(AnimCursor::new(anim, f, false)),
+                            Some(&geo.luces_finales),
+                        );
+                        if !p_fase.is_empty() {
+                            fuera.push(Modelo {
+                                id,
+                                nombre: format!("{modelo}_P{fase_idx}"),
+                                geo: layout.clone(),
+                                piezas: p_fase,
+                                nivel: nivel | bit_lvl,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     for (modelo, dl, capa, nivel) in cargas_dl {
@@ -746,6 +856,50 @@ fn genera_poses_mario(
     anade_pose(mario_poses::BACKWARD_KB, 0x7B, 1, 3);
     anade_pose(mario_poses::WATER_IDLE, 0xB2, 0, 1);
     anade_pose(mario_poses::CELEBRATE, 0x37, 1, 2);
+    anade_pose(mario_poses::TRIPLE_JUMP, 0xC9, 1, 2);
+    anade_pose(mario_poses::SIDE_FLIP, 0xBF, 1, 2);
+    anade_pose(mario_poses::BACKFLIP, 0x04, 1, 2);
+    anade_pose(mario_poses::LONG_JUMP, 0x13, 1, 2);
+    anade_pose(mario_poses::PUNCH_1, 0x67, 1, 2);
+    anade_pose(mario_poses::PUNCH_2, 0x68, 1, 2);
+    anade_pose(mario_poses::KICK, 0x66, 1, 2);
+    anade_pose(mario_poses::GROUND_POUND, 0x3C, 1, 2);
+    anade_pose(mario_poses::LEDGE_GRAB, 0x33, 0, 1);
+    for k in 0..mario_poses::CLIMB_PHASES {
+        anade_pose(
+            mario_poses::CLIMB_BASE + k,
+            0x05,
+            u16::from(k),
+            u16::from(mario_poses::CLIMB_PHASES),
+        );
+    }
+    for k in 0..mario_poses::SWIM_PHASES {
+        anade_pose(
+            mario_poses::SWIM_BASE + k,
+            0xA6,
+            u16::from(k),
+            u16::from(mario_poses::SWIM_PHASES),
+        );
+    }
+    anade_pose(mario_poses::WING_FLY, 0x2A, 1, 2);
+    anade_pose(mario_poses::HOLD_HEAVY, 0x30, 0, 1);
+    for k in 0..mario_poses::BOWSER_SPIN_PHASES {
+        anade_pose(
+            mario_poses::BOWSER_SPIN_BASE + k,
+            0x3E,
+            u16::from(k),
+            u16::from(mario_poses::BOWSER_SPIN_PHASES),
+        );
+    }
+    for k in 0..mario_poses::CRAWL_PHASES {
+        anade_pose(
+            mario_poses::CRAWL_BASE + k,
+            0x99,
+            u16::from(k),
+            u16::from(mario_poses::CRAWL_PHASES),
+        );
+    }
+    anade_pose(mario_poses::DYING, 0x2E, 2, 3);
 }
 
 /// Junta los `GeoLayout[]` de `actors/<carpeta>/...`, asociando cada layout a su carpeta de actor.
@@ -1154,19 +1308,36 @@ impl Geometria {
 
 /// Convierte una pieza del compilador de geo layouts a su forma en el blob.
 fn pieza_a_blob(p: &geo_compiler::Pieza, mesh: u16) -> ModelPart {
+    let mut part_flags = if p.billboard {
+        ModelPart::PART_BILLBOARD
+    } else {
+        0
+    };
+    if let Some((ref sel, n)) = p.rama {
+        if sel == "geo_switch_area" {
+            part_flags |= ModelPart::PART_ROOM_SWITCH;
+        } else if sel == "__render_range" && n > 0 {
+            part_flags |= ModelPart::PART_LOD_FAR;
+        }
+    }
+    if p.display_list
+        .starts_with(painting_movtex::PREFIJO_MOVTEX_DL)
+    {
+        part_flags |= ModelPart::PART_UV_SCROLL;
+    }
+    let layer = capa_a_numero(&p.capa);
+    if layer == 6 {
+        part_flags |= ModelPart::PART_SHADOW_DECAL;
+    }
     ModelPart {
         mesh,
         scale_q8: (p.escala * 256.0).clamp(0.0, 65535.0) as u16,
-        layer: capa_a_numero(&p.capa),
+        layer,
         branch: p
             .rama
             .as_ref()
             .map_or(ModelPart::SIN_RAMA, |(_, n)| *n as u8),
-        part_flags: if p.billboard {
-            ModelPart::PART_BILLBOARD
-        } else {
-            0
-        },
+        part_flags,
         offset: p.offset,
         rot_q14: p.rot_q14,
     }

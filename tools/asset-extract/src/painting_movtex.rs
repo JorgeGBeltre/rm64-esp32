@@ -1,0 +1,497 @@
+//! Compilación estática de cuadros 3D (`struct Painting` en `painting.inc.c`) y superficies de
+//! agua, lava, cascadas y neblina (`WATER_BOXES` + `movtext.inc.c`) a mallas `MeshHeader`
+//! nativas para `assets.bin` (ADR-009).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use rm64_assets::{mesh_flags, tex_flags, MeshHeader, ModelPart, Vertex};
+use rm64_core::level::LevelId;
+
+use crate::geo_compiler::Pieza;
+use crate::mesh_compiler::{MetaVertice, TexturaActiva};
+use crate::Geometria;
+
+/// Prefijo de nombre de display list sintética para activar `ModelPart::PART_UV_SCROLL`.
+pub const PREFIJO_MOVTEX_DL: &str = "__movtex_";
+
+/// Añade a `geo` y `areas` todos los cuadros 3D del Castillo, HMC y TTM, además de las láminas de
+/// agua/lava/cascada (`WATER_BOXES` + `castle_grounds_movtex_tris_waterfall`).
+pub fn inject_paintings_and_water(
+    decomp: &Path,
+    geo: &mut Geometria,
+    areas: &mut Vec<(u8, u8, Vec<Pieza>)>,
+) {
+    let mut por_area: HashMap<(u8, u8), Vec<Pieza>> = HashMap::new();
+
+    // 1. Cuadros 3D de cursos (`CastleInside` áreas 1/2/3, `Hmc` área 1, `Ttm` área 1).
+    compile_painting_file(
+        &decomp.join("levels/castle_inside/painting.inc.c"),
+        LevelId::CastleInside as u8,
+        &mut por_area,
+        geo,
+    );
+    compile_painting_file(
+        &decomp.join("levels/hmc/areas/1/painting.inc.c"),
+        LevelId::Hmc as u8,
+        &mut por_area,
+        geo,
+    );
+    compile_painting_file(
+        &decomp.join("levels/ttm/areas/1/painting.inc.c"),
+        LevelId::Ttm as u8,
+        &mut por_area,
+        geo,
+    );
+
+    // 2. Cascada icónica junto al puente del Castillo de Peach (`castle_grounds_movtex_tris_waterfall`).
+    compile_castle_grounds_waterfall(decomp, &mut por_area, geo);
+
+    // 3. Superficies translúcidas animadas de agua/foso/lago/lava a partir de `WATER_BOXES`.
+    compile_all_water_boxes(&mut por_area, geo);
+
+    for ((nivel, area), nuevas) in por_area {
+        if let Some((_, _, piezas)) = areas.iter_mut().find(|(l, a, _)| *l == nivel && *a == area) {
+            piezas.extend(nuevas);
+        } else {
+            areas.push((nivel, area, nuevas));
+        }
+    }
+}
+
+/// Parsea `struct Painting` y sus arrays `const Texture *const ...[]` de un fichero `painting.inc.c`.
+fn compile_painting_file(
+    path: &Path,
+    level_id: u8,
+    por_area: &mut HashMap<(u8, u8), Vec<Pieza>>,
+    geo: &mut Geometria,
+) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let clean = crate::sin_comentarios(&raw);
+
+    // 1. Mapa `array_texturas -> Vec<simbolo_textura>`.
+    let mut tex_arrays: HashMap<String, Vec<String>> = HashMap::new();
+    for (idx, _) in clean.match_indices("Texture *const ") {
+        let rest = &clean[idx + "Texture *const ".len()..];
+        let Some(br) = rest.find('[') else {
+            continue;
+        };
+        let arr_name = rest[..br].trim().to_string();
+        let Some(open_brace) = rest.find('{') else {
+            continue;
+        };
+        let after_brace = &rest[open_brace + 1..];
+        let Some(close_brace) = after_brace.find('}') else {
+            continue;
+        };
+        let syms: Vec<String> = after_brace[..close_brace]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !syms.is_empty() {
+            tex_arrays.insert(arr_name, syms);
+        }
+    }
+
+    // 2. Cada `struct Painting <nombre> = { ... };`.
+    for (idx, _) in clean.match_indices("struct Painting ") {
+        let rest = &clean[idx + "struct Painting ".len()..];
+        let Some(eq) = rest.find('=') else {
+            continue;
+        };
+        let name = rest[..eq].trim();
+        let after_eq = &rest[eq + 1..];
+        let Some(open_b) = after_eq.find('{') else {
+            continue;
+        };
+        let body_start = &after_eq[open_b + 1..];
+        let Some(close_b) = body_start.find('}') else {
+            continue;
+        };
+        let fields: Vec<&str> = body_start[..close_b].split(',').map(str::trim).collect();
+        if fields.len() < 31 {
+            continue;
+        }
+
+        let Some(painting_id) = parse_c_int(fields[0]) else {
+            continue;
+        };
+        let image_count = parse_c_int(fields[1]).unwrap_or(2).clamp(1, 2) as usize;
+        let pitch_deg = parse_c_float(fields[7]).unwrap_or(0.0);
+        let yaw_deg = parse_c_float(fields[8]).unwrap_or(0.0);
+        let pos_x = parse_c_float(fields[9]).unwrap_or(0.0);
+        let pos_y = parse_c_float(fields[10]).unwrap_or(0.0);
+        let pos_z = parse_c_float(fields[11]).unwrap_or(0.0);
+        let tex_arr_sym = fields[24];
+        let alpha = parse_c_int(fields[29]).unwrap_or(255).clamp(40, 255) as u8;
+        let size = parse_c_float(fields[33])
+            .or_else(|| fields.last().and_then(|s| parse_c_float(s)))
+            .unwrap_or(614.0);
+
+        let Some(tex_syms) = tex_arrays.get(tex_arr_sym) else {
+            continue;
+        };
+
+        let area = if level_id == LevelId::CastleInside as u8 {
+            match painting_id {
+                0..=3 => 1,
+                4..=7 => 3,
+                8..=13 => 2,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+
+        let es_translucido = alpha < 240;
+        let capa = if es_translucido {
+            "LAYER_TRANSPARENT"
+        } else {
+            "LAYER_OPAQUE"
+        };
+
+        let dl_name = if pitch_deg.abs() > 45.0 {
+            format!("{PREFIJO_MOVTEX_DL}painting_{level_id}_{name}")
+        } else {
+            format!("__painting_{level_id}_{name}")
+        };
+
+        // Transformación local (x ∈ [0, size], y ∈ [0, size], z = 0) -> mundo con pitch X y yaw Y.
+        let rad_p = pitch_deg.to_radians();
+        let rad_y = yaw_deg.to_radians();
+        let (sp, cp) = (rad_p.sin(), rad_p.cos());
+        let (sy, cy) = (rad_y.sin(), rad_y.cos());
+        let transform = |lx: f32, ly: f32, lz: f32| -> [i16; 3] {
+            // Rotación Pitch (eje X) seguida de Yaw (eje Y), idéntica a `paintings.c:render_painting`.
+            let y1 = ly * cp - lz * sp;
+            let z1 = ly * sp + lz * cp;
+            let x2 = lx * cy + z1 * sy;
+            let z2 = -lx * sy + z1 * cy;
+            // Pequeño avance de +4 u sobre la normal para evitar Z-fighting con el marco del muro.
+            let nx = sy * cp * 4.0;
+            let ny = -sp * 4.0;
+            let nz = cy * cp * 4.0;
+            [
+                (pos_x + x2 + nx).round().clamp(-32760.0, 32760.0) as i16,
+                (pos_y + y1 + ny).round().clamp(-32760.0, 32760.0) as i16,
+                (pos_z + z2 + nz).round().clamp(-32760.0, 32760.0) as i16,
+            ]
+        };
+
+        let mut verts = Vec::with_capacity(image_count * 4);
+        let mut metas = Vec::with_capacity(image_count * 4);
+        let mut idxs = Vec::with_capacity(image_count * 6);
+
+        let strips = image_count.min(tex_syms.len());
+        for (s, tex_sym) in tex_syms.iter().enumerate().take(strips) {
+            let y0 = (size * s as f32) / strips as f32;
+            let y1 = (size * (s + 1) as f32) / strips as f32;
+            let base = verts.len() as u16;
+            let p0 = transform(0.0, y0, 0.0);
+            let p1 = transform(size, y0, 0.0);
+            let p2 = transform(size, y1, 0.0);
+            let p3 = transform(0.0, y1, 0.0);
+            let uvs = [[0, 992], [2012, 992], [2012, 0], [0, 0]];
+            for (pt, uv) in [p0, p1, p2, p3].into_iter().zip(uvs) {
+                verts.push(Vertex {
+                    pos: pt,
+                    uv,
+                    color: [0xEE, 0xEE, 0xEE, alpha],
+                    light: Vertex::SIN_LUZ,
+                });
+                metas.push(MetaVertice {
+                    iluminado: false,
+                    luz_apagada_explicita: true,
+                    luz: None,
+                    textura: Some(TexturaActiva {
+                        simbolo: tex_sym.clone(),
+                        formato: "RGBA".to_string(),
+                        bits: "16b".to_string(),
+                        ancho: 64,
+                        alto: 32,
+                        flags: tex_flags::CLAMP_S | tex_flags::CLAMP_T,
+                    }),
+                });
+            }
+            idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+
+        if !verts.is_empty() {
+            push_synthetic_mesh(
+                geo,
+                &dl_name,
+                verts,
+                metas,
+                idxs,
+                mesh_flags::TEXTURED | mesh_flags::TWO_SIDED,
+            );
+            por_area.entry((level_id, area)).or_default().push(Pieza {
+                display_list: dl_name,
+                capa: capa.to_string(),
+                offset: [0, 0, 0],
+                escala: 1.0,
+                rot_q14: ModelPart::IDENTIDAD_ROT_Q14,
+                billboard: false,
+                luz_heredada: None,
+                rama: None,
+            });
+        }
+    }
+}
+
+/// Genera la cascada animada `castle_grounds_movtex_tris_waterfall` (15 vértices, 17 triángulos).
+fn compile_castle_grounds_waterfall(
+    decomp: &Path,
+    por_area: &mut HashMap<(u8, u8), Vec<Pieza>>,
+    geo: &mut Geometria,
+) {
+    let path = decomp.join("levels/castle_grounds/areas/1/movtext.inc.c");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let clean = crate::sin_comentarios(&raw);
+    let Some(pos) = clean.find("castle_grounds_movtex_tris_waterfall") else {
+        return;
+    };
+    let rest = &clean[pos..];
+    let Some(open_b) = rest.find('{') else {
+        return;
+    };
+    let after = &rest[open_b + 1..];
+    let Some(close_b) = after.find('}') else {
+        return;
+    };
+
+    let mut verts = Vec::new();
+    let mut metas = Vec::new();
+    for line in after[..close_b].lines() {
+        let l = line.trim();
+        let Some(inner) = l
+            .strip_prefix("MOV_TEX_TRIS(")
+            .and_then(|s| s.find(')').map(|i| &s[..i]))
+        else {
+            continue;
+        };
+        let nums: Vec<i16> = inner
+            .split(',')
+            .filter_map(|t| parse_c_int(t).map(|v| v as i16))
+            .collect();
+        if nums.len() >= 5 {
+            verts.push(Vertex {
+                pos: [nums[0], nums[1], nums[2]],
+                uv: [nums[3].saturating_mul(512), nums[4].saturating_mul(340)],
+                color: [0xD8, 0xF0, 0xFF, 0xB4],
+                light: Vertex::SIN_LUZ,
+            });
+            metas.push(MetaVertice {
+                iluminado: false,
+                luz_apagada_explicita: true,
+                luz: None,
+                textura: Some(TexturaActiva {
+                    simbolo: "texture_waterbox_water".to_string(),
+                    formato: "RGBA".to_string(),
+                    bits: "16b".to_string(),
+                    ancho: 32,
+                    alto: 32,
+                    flags: 0,
+                }),
+            });
+        }
+    }
+    if verts.len() < 15 {
+        return;
+    }
+
+    let idxs: Vec<u16> = vec![
+        0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 6, 3, 7, 6, 4, 5, 9, 4, 9, 8, 5, 6, 9, 6, 10, 9,
+        6, 7, 10, 8, 9, 12, 8, 12, 11, 9, 10, 13, 9, 13, 12, 10, 7, 14, 10, 14, 13,
+    ];
+    let dl_name = format!("{PREFIJO_MOVTEX_DL}castle_grounds_waterfall");
+    push_synthetic_mesh(
+        geo,
+        &dl_name,
+        verts,
+        metas,
+        idxs,
+        mesh_flags::TEXTURED | mesh_flags::TWO_SIDED,
+    );
+    por_area
+        .entry((LevelId::CastleGrounds as u8, 1))
+        .or_default()
+        .push(Pieza {
+            display_list: dl_name,
+            capa: "LAYER_TRANSPARENT".to_string(),
+            offset: [0, 0, 0],
+            escala: 1.0,
+            rot_q14: ModelPart::IDENTIDAD_ROT_Q14,
+            billboard: false,
+            luz_heredada: None,
+            rama: None,
+        });
+}
+
+/// Genera láminas translúcidas animadas (`PART_UV_SCROLL`) para todas las `WATER_BOXES` de SM64.
+fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &mut Geometria) {
+    for raw_lvl in 1..=36_u8 {
+        let Some(lvl) = LevelId::from_u8(raw_lvl) else {
+            continue;
+        };
+        let Some(folder) = lvl.folder() else {
+            continue;
+        };
+        // `Sa` (The Secret Aquarium) es una pecera cerrada entera bajo el agua: su techo no es una
+        // lámina superficial visible.
+        if matches!(lvl, LevelId::Sa) {
+            continue;
+        }
+
+        for area in 1..=4_u8 {
+            let boxes: Vec<_> = rm64_assets::collision::WATER_BOXES
+                .iter()
+                .filter(|(f, a, ..)| *f == folder && *a == area)
+                .collect();
+            if boxes.is_empty() {
+                continue;
+            }
+
+            let (tex_sym, color) = match lvl {
+                LevelId::Lll | LevelId::Bitfs => {
+                    ("texture_waterbox_lava", [0xFF, 0x70, 0x20, 0xDC])
+                }
+                LevelId::Jrb | LevelId::Ddd => {
+                    ("texture_waterbox_jrb_water", [0x64, 0xC4, 0xDC, 0x9E])
+                }
+                _ => ("texture_waterbox_water", [0x74, 0xBC, 0xFF, 0x96]),
+            };
+
+            let mut verts = Vec::with_capacity(boxes.len() * 4);
+            let mut metas = Vec::with_capacity(boxes.len() * 4);
+            let mut idxs = Vec::with_capacity(boxes.len() * 6);
+
+            for &&(_, _, box_type, raw_x1, raw_z1, raw_x2, raw_z2, wb_y) in &boxes {
+                let x1 = raw_x1.min(raw_x2);
+                let x2 = raw_x1.max(raw_x2);
+                let z1 = raw_z1.min(raw_z2);
+                let z2 = raw_z1.max(raw_z2);
+                if x2 <= x1 || z2 <= z1 {
+                    continue;
+                }
+                let es_gas = box_type >= rm64_assets::collision::WATER_TYPE_LIMIT;
+                let (box_tex, box_col, fmt_tex) = if es_gas {
+                    ("texture_waterbox_mist", [0xD4, 0xDC, 0x58, 0x78], "IA")
+                } else {
+                    (tex_sym, color, "RGBA")
+                };
+
+                // Repetición UV proporcional al tamaño de la caja para ver las ondas del agua N64,
+                // acotada a `±8192` para no saturar `i16` al sumar `uv_scroll`.
+                let tiles_u = (((i32::from(x2) - i32::from(x1)) / 512).clamp(1, 6) * 1024) as i16;
+                let tiles_v = (((i32::from(z2) - i32::from(z1)) / 512).clamp(1, 6) * 1024) as i16;
+
+                let base = verts.len() as u16;
+                let pts = [
+                    ([x1, wb_y, z1], [0, 0]),
+                    ([x1, wb_y, z2], [0, tiles_v]),
+                    ([x2, wb_y, z2], [tiles_u, tiles_v]),
+                    ([x2, wb_y, z1], [tiles_u, 0]),
+                ];
+                for (pos, uv) in pts {
+                    verts.push(Vertex {
+                        pos,
+                        uv,
+                        color: box_col,
+                        light: Vertex::SIN_LUZ,
+                    });
+                    metas.push(MetaVertice {
+                        iluminado: false,
+                        luz_apagada_explicita: true,
+                        luz: None,
+                        textura: Some(TexturaActiva {
+                            simbolo: box_tex.to_string(),
+                            formato: fmt_tex.to_string(),
+                            bits: "16b".to_string(),
+                            ancho: 32,
+                            alto: 32,
+                            flags: 0,
+                        }),
+                    });
+                }
+                idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+
+            if !verts.is_empty() {
+                let dl_name = format!("{PREFIJO_MOVTEX_DL}water_{raw_lvl}_{area}");
+                push_synthetic_mesh(
+                    geo,
+                    &dl_name,
+                    verts,
+                    metas,
+                    idxs,
+                    mesh_flags::TEXTURED | mesh_flags::TWO_SIDED,
+                );
+                por_area.entry((raw_lvl, area)).or_default().push(Pieza {
+                    display_list: dl_name,
+                    capa: "LAYER_TRANSPARENT".to_string(),
+                    offset: [0, 0, 0],
+                    escala: 1.0,
+                    rot_q14: ModelPart::IDENTIDAD_ROT_Q14,
+                    billboard: false,
+                    luz_heredada: None,
+                    rama: None,
+                });
+            }
+        }
+    }
+}
+
+fn push_synthetic_mesh(
+    geo: &mut Geometria,
+    dl_name: &str,
+    verts: Vec<Vertex>,
+    metas: Vec<MetaVertice>,
+    idxs: Vec<u16>,
+    flags: u16,
+) {
+    let Ok(mesh_id) = u16::try_from(geo.meshes.len()) else {
+        return;
+    };
+    let vertex_start = geo.vertices.len() as u32;
+    let vertex_count = verts.len() as u32;
+    let index_start = geo.indices.len() as u32;
+    let index_count = idxs.len() as u32;
+
+    geo.vertices.extend(verts);
+    geo.meta_vertices.extend(metas);
+    geo.indices.extend(idxs);
+    geo.meshes.push(MeshHeader {
+        mesh_id,
+        flags,
+        light: MeshHeader::SIN_LUZ,
+        _pad: 0,
+        vertex_start,
+        vertex_count,
+        index_start,
+        index_count,
+    });
+    geo.luz_de_malla.push(None);
+    geo.origen_de_malla.push((None, 1));
+    geo.por_nombre.insert(dl_name.to_string(), mesh_id);
+}
+
+fn parse_c_int(s: &str) -> Option<i32> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<i32>().ok()
+    }
+}
+
+fn parse_c_float(s: &str) -> Option<f32> {
+    let t = s.trim().trim_end_matches('f').trim_end_matches('F');
+    t.parse::<f32>().ok()
+}

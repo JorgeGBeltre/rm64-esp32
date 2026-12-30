@@ -504,3 +504,41 @@ fn mario_gira_sobre_una_plataforma_con_ejecutor_propio() {
         "y su rumbo debía girar con la plataforma"
     );
 }
+
+/// **El motor de audio N64 decodifica en vivo las secuencias `.m64` y voces `VADPCM` del blob v3.**
+#[test]
+fn audio_vadpcm_y_secuencias_m64_producen_pcm_estable() {
+    use rm64_core::audio::{AudioEngine, MusicTrack, SoundEffect};
+
+    let Ok(bytes) = std::fs::read(BLOB) else {
+        return;
+    };
+    let leaked: &'static [u8] = bytes.leak();
+    let Some(archive) = rm64_assets::AssetArchive::parse(leaked) else {
+        return;
+    };
+    if archive.header().audio_tbl_size == 0 {
+        return;
+    }
+
+    let mut engine = AudioEngine::with_sample_rate(24_000);
+    engine.set_assets(archive);
+    engine.play_music(MusicTrack::FileSelect);
+    engine.play_sfx(SoundEffect::MarioItsAMe);
+
+    let mut energia: u64 = 0;
+    for i in 0..40 {
+        if i == 15 {
+            engine.play_music(MusicTrack::for_level(LevelId::CastleInside));
+            engine.play_sfx(SoundEffect::MarioLetsAGo);
+        }
+        let samples = engine.generate_samples();
+        for s in samples {
+            energia += u64::from(s.left.unsigned_abs()) + u64::from(s.right.unsigned_abs());
+        }
+    }
+    assert!(
+        energia > 10_000,
+        "las muestras VADPCM + .m64 deben sonar con amplitud real: energia={energia}"
+    );
+}

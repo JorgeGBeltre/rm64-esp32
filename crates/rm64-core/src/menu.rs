@@ -22,8 +22,8 @@ pub struct DestinoRapido {
     pub nodo: u8,
 }
 
-/// Catálogo completo de cursos y niveles emblemáticos de *Super Mario 64*.
-pub const DESTINOS_RAPIDOS: [DestinoRapido; 20] = [
+/// Catálogo completo de los 25 cursos y niveles de *Super Mario 64*.
+pub const DESTINOS_RAPIDOS: [DestinoRapido; 25] = [
     DestinoRapido {
         etiqueta: b"C01 BOB",
         nivel: LevelId::Bob,
@@ -117,6 +117,36 @@ pub const DESTINOS_RAPIDOS: [DestinoRapido; 20] = [
     DestinoRapido {
         etiqueta: b"PSS SLIDE",
         nivel: LevelId::Pss,
+        area: 1,
+        nodo: 0x0A,
+    },
+    DestinoRapido {
+        etiqueta: b"WING CAP",
+        nivel: LevelId::Totwc,
+        area: 1,
+        nodo: 0x0A,
+    },
+    DestinoRapido {
+        etiqueta: b"METAL CAP",
+        nivel: LevelId::Cotmc,
+        area: 1,
+        nodo: 0x0A,
+    },
+    DestinoRapido {
+        etiqueta: b"VANISH CAP",
+        nivel: LevelId::Vcutm,
+        area: 1,
+        nodo: 0x0A,
+    },
+    DestinoRapido {
+        etiqueta: b"AQUARIUM",
+        nivel: LevelId::Sa,
+        area: 1,
+        nodo: 0x0A,
+    },
+    DestinoRapido {
+        etiqueta: b"RAINBOW W",
+        nivel: LevelId::Wmotr,
         area: 1,
         nodo: 0x0A,
     },
@@ -336,13 +366,289 @@ pub enum SaveSlot {
     SlotD = 3,
 }
 
-/// Menú de selección de partida inicial.
+impl SaveSlot {
+    /// Convierte un índice `0..4` en [`SaveSlot`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v & 3 {
+            0 => Self::SlotA,
+            1 => Self::SlotB,
+            2 => Self::SlotC,
+            _ => Self::SlotD,
+        }
+    }
+
+    /// Índice `0..4` de la ranura.
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
+    /// Letra `'A'..'D'` de la ranura.
+    #[must_use]
+    pub const fn letter(self) -> u8 {
+        b'A' + (self as u8)
+    }
+}
+
+/// Menú de selección de partida inicial (`MARIO A / B / C / D` en 4 sectores Flash).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct SaveSelectMenu {
     /// Ranura de guardado resaltada.
     pub selected_slot: SaveSlot,
     /// Si el menú inicial está activo.
     pub active: bool,
+    /// Estrellas registradas en cada una de las 4 ranuras `[A, B, C, D]`.
+    pub slot_stars: [u8; 4],
+    stick_cooldown: u8,
+}
+
+impl SaveSelectMenu {
+    /// Crea el selector de archivos activo con el resumen de estrellas por ranura.
+    #[must_use]
+    pub const fn new_active(slot_stars: [u8; 4]) -> Self {
+        Self {
+            selected_slot: SaveSlot::SlotA,
+            active: true,
+            slot_stars,
+            stick_cooldown: 8,
+        }
+    }
+
+    /// Avanza un frame de entrada; devuelve `Some(SaveSlot)` cuando el jugador confirma con `A`/`START`.
+    pub fn step_input(&mut self, input: &ControllerState) -> Option<SaveSlot> {
+        if !self.active {
+            return None;
+        }
+        if self.stick_cooldown > 0 {
+            self.stick_cooldown -= 1;
+        }
+        if self.stick_cooldown == 0 {
+            if input.stick_y > 36 || input.stick_x < -36 {
+                self.selected_slot = SaveSlot::from_u8(self.selected_slot.index().wrapping_add(3));
+                self.stick_cooldown = 7;
+            } else if input.stick_y < -36 || input.stick_x > 36 {
+                self.selected_slot = SaveSlot::from_u8(self.selected_slot.index().wrapping_add(1));
+                self.stick_cooldown = 7;
+            }
+        }
+        if input.just_pressed(buttons::C_UP | buttons::C_LEFT) {
+            self.selected_slot = SaveSlot::from_u8(self.selected_slot.index().wrapping_add(3));
+        } else if input.just_pressed(buttons::C_DOWN | buttons::C_RIGHT) {
+            self.selected_slot = SaveSlot::from_u8(self.selected_slot.index().wrapping_add(1));
+        }
+
+        if input.just_pressed(buttons::A | buttons::START) {
+            self.active = false;
+            return Some(self.selected_slot);
+        }
+        None
+    }
+
+    /// Selecciona y confirma directamente una ranura `MARIO A..D` al tocar su fila en coordenadas
+    /// apaisadas `480×320` del panel táctil capacitivo.
+    pub fn tap_landscape(&mut self, xl: u16, yl: u16) -> Option<SaveSlot> {
+        if !self.active {
+            return None;
+        }
+        let x = xl / 2;
+        let y = yl / 2;
+        if (24..=216).contains(&x) && (86..=150).contains(&y) {
+            let row = ((y - 86) / 16).min(3) as u8;
+            let slot = SaveSlot::from_u8(row);
+            self.selected_slot = slot;
+            self.active = false;
+            return Some(slot);
+        }
+        None
+    }
+
+    /// Dibuja la pantalla `SUPER MARIO 64 - SELECT FILE` en la mitad inferior de `240×160`,
+    /// dejando visible en vivo el Castillo de Peach, la vidriera, las banderas y la cascada arriba.
+    pub fn emit_2d_elements(&self, list: &mut Hud2DList) {
+        if !self.active {
+            return;
+        }
+        list.push(DrawElement2D::Panel {
+            x: 24,
+            y: 68,
+            w: 192,
+            h: 86,
+        });
+        escribir_texto_compacto(list, 44, 74, b"SELECT FILE  A/B/C/D");
+
+        for i in 0..4_u8 {
+            let slot = SaveSlot::from_u8(i);
+            let y = 88 + i16::from(i) * 16;
+            if slot == self.selected_slot {
+                escribir_texto(list, 34, y, b">");
+            }
+            let etiqueta = [b'M', b'A', b'R', b'I', b'O', b' ', slot.letter()];
+            escribir_texto(list, 48, y, &etiqueta);
+
+            let stars = self.slot_stars[i as usize];
+            escribir_texto(list, 138, y, b"*");
+            let centenas = stars / 100;
+            let decenas = (stars / 10) % 10;
+            let unidades = stars % 10;
+            let mut x = 152_i16;
+            if centenas > 0 {
+                list.push(DrawElement2D::Text {
+                    x,
+                    y,
+                    char_code: centenas,
+                    scale: 1,
+                });
+                x += 9;
+            }
+            if centenas > 0 || decenas > 0 {
+                list.push(DrawElement2D::Text {
+                    x,
+                    y,
+                    char_code: decenas,
+                    scale: 1,
+                });
+                x += 9;
+            }
+            list.push(DrawElement2D::Text {
+                x,
+                y,
+                char_code: unidades,
+                scale: 1,
+            });
+        }
+    }
+}
+
+/// Pantalla de selección de estrella (`STAR 1..6`, `menu/star_select.c`) al entrar en los 15 cursos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ActSelectMenu {
+    /// Si el selector de acto está abierto.
+    pub active: bool,
+    /// Curso principal `0..15` (`COURSE_BOB - 1` .. `COURSE_RR - 1`).
+    pub course_idx: u8,
+    /// Índice de estrella seleccionada `0..6` (`Act 1..6`).
+    pub selected_act: u8,
+    /// Máscara de 7 bits de estrellas ya conseguidas en este curso.
+    pub star_flags: u8,
+    stick_cooldown: u8,
+}
+
+impl ActSelectMenu {
+    /// Abre el selector para `course_id` (`1..=15`) resaltando por defecto la primera estrella pendiente.
+    pub fn open(&mut self, course_id_1based: u8, star_flags: u8) {
+        if !(1..=15).contains(&course_id_1based) {
+            self.active = false;
+            return;
+        }
+        self.course_idx = course_id_1based - 1;
+        self.star_flags = star_flags;
+        let mut default_act = 0_u8;
+        for i in 0..6_u8 {
+            if (star_flags & (1 << i)) == 0 {
+                default_act = i;
+                break;
+            }
+        }
+        self.selected_act = default_act;
+        self.stick_cooldown = 8;
+        self.active = true;
+    }
+
+    /// Procesa el mando y devuelve `Some(act_1based)` (`1..=6`) al confirmar con `A` o `START`.
+    pub fn step_input(&mut self, input: &ControllerState) -> Option<u8> {
+        if !self.active {
+            return None;
+        }
+        if self.stick_cooldown > 0 {
+            self.stick_cooldown -= 1;
+        }
+        if self.stick_cooldown == 0 {
+            if input.stick_x < -36 || input.stick_y > 36 {
+                self.selected_act = (self.selected_act + 5) % 6;
+                self.stick_cooldown = 6;
+            } else if input.stick_x > 36 || input.stick_y < -36 {
+                self.selected_act = (self.selected_act + 1) % 6;
+                self.stick_cooldown = 6;
+            }
+        }
+        if input.just_pressed(buttons::C_LEFT | buttons::C_UP) {
+            self.selected_act = (self.selected_act + 5) % 6;
+        } else if input.just_pressed(buttons::C_RIGHT | buttons::C_DOWN) {
+            self.selected_act = (self.selected_act + 1) % 6;
+        }
+
+        if input.just_pressed(buttons::A | buttons::B | buttons::START) {
+            self.active = false;
+            return Some(self.selected_act + 1);
+        }
+        None
+    }
+
+    /// Dibuja la tarjeta pergamino del `Act Selector` con los títulos US reales de `courses.h`.
+    pub fn emit_2d_elements(
+        &self,
+        archive: Option<&rm64_assets::AssetArchive<'_>>,
+        list: &mut Hud2DList,
+    ) {
+        if !self.active {
+            return;
+        }
+        // `h | 0x80` selecciona el estilo pergamino claro en `hud2d::pinta_panel`.
+        list.push(DrawElement2D::Panel {
+            x: 12,
+            y: 24,
+            w: 216,
+            h: 112 | 0x80,
+        });
+
+        let c_idx = usize::from(self.course_idx.min(14));
+        if let Some(title) = archive.and_then(|a| a.course_title(c_idx)) {
+            escribir_texto_compacto(list, 20, 34, &title[..title.len().min(25)]);
+        } else {
+            escribir_texto(list, 48, 34, b"SELECT STAR");
+        }
+
+        // Fila de las 6 estrellas del curso (`*` obtenida, `O` pendiente, `>` bajo la activa).
+        for i in 0..6_u8 {
+            let x = 42 + i16::from(i) * 26;
+            let obtenida = (self.star_flags & (1 << i)) != 0;
+            if i == self.selected_act {
+                escribir_texto(list, x - 8, 60, b">");
+            }
+            escribir_texto(list, x, 60, if obtenida { b"*" } else { b"O" });
+            list.push(DrawElement2D::Text {
+                x,
+                y: 74,
+                char_code: i + 1,
+                scale: 1,
+            });
+        }
+
+        let act_idx = usize::from(self.selected_act.min(5));
+        if let Some(act_title) = archive.and_then(|a| a.act_title(c_idx, act_idx)) {
+            let n = act_title.len().min(25);
+            let x = (120 - (n as i16 * 4)).max(18);
+            escribir_texto_compacto(list, x, 102, &act_title[..n]);
+        }
+        escribir_texto_compacto(list, 72, 120, b"PRESS A TO START");
+    }
+}
+
+/// Emite texto compacto `1×` (`scale = 0`, avance de 8 px, respeta minúsculas/mayúsculas).
+pub fn escribir_texto_compacto(list: &mut Hud2DList, mut x: i16, y: i16, texto: &[u8]) -> i16 {
+    for &ch in texto {
+        if ch != b' ' {
+            list.push(DrawElement2D::Text {
+                x,
+                y,
+                char_code: ch,
+                scale: 0,
+            });
+        }
+        x += 8;
+    }
+    x
 }
 
 #[cfg(test)]

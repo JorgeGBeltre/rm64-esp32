@@ -236,6 +236,63 @@ impl CourseCompleteScreen {
         salida
     }
 
+    /// Emite en `Hud2DList` la tarjeta de curso completado (`COURSE CLEAR`, recuento de monedas y
+    /// opciones `SAVE & CONTINUE / SAVE & QUIT / CONTINUE, DON'T SAVE`).
+    pub fn emit_2d_elements(&self, list: &mut rm64_assets::Hud2DList) {
+        use crate::menu::{escribir_texto, escribir_texto_compacto};
+        use rm64_assets::DrawElement2D;
+
+        list.push(DrawElement2D::Panel {
+            x: 20,
+            y: 28,
+            w: 200,
+            h: 104,
+        });
+        escribir_texto(list, 66, 36, b"COURSE CLEAR");
+
+        escribir_texto(list, 72, 54, b"COINS *");
+        let c = self.coins_shown.clamp(0, 999) as u16;
+        let mut x = 140_i16;
+        if c >= 100 {
+            list.push(DrawElement2D::Text {
+                x,
+                y: 54,
+                char_code: (c / 100) as u8,
+                scale: 1,
+            });
+            x += 9;
+        }
+        if c >= 10 {
+            list.push(DrawElement2D::Text {
+                x,
+                y: 54,
+                char_code: ((c / 10) % 10) as u8,
+                scale: 1,
+            });
+            x += 9;
+        }
+        list.push(DrawElement2D::Text {
+            x,
+            y: 54,
+            char_code: (c % 10) as u8,
+            scale: 1,
+        });
+
+        if self.state == ScreenState::Open {
+            let opts: [(u8, i16, &[u8]); 3] = [
+                (1, 76, b"SAVE & CONTINUE"),
+                (2, 92, b"SAVE & QUIT"),
+                (3, 108, b"CONTINUE NO SAVE"),
+            ];
+            for (idx, y, txt) in opts {
+                if self.line == idx {
+                    escribir_texto(list, 30, y, b">");
+                }
+                escribir_texto_compacto(list, 44, y, txt);
+            }
+        }
+    }
+
     /// Sube el contador de monedas. Devuelve cuántas vidas regaló este frame.
     ///
     /// # La bandera se activa un frame después de llegar

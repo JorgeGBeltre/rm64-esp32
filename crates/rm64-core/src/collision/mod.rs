@@ -304,6 +304,11 @@ pub struct Surface {
     /// La referencia lo decide al cargar el nivel comparando `|nx|` contra `|nz|`, y lo
     /// guarda como flag. Determina cuál de los dos tests de contención se usa.
     pub x_projection: bool,
+    /// Habitación (`1..=32` de `room.inc.c`, o `0` si el área no particiona por habitaciones).
+    ///
+    /// Ocupa uno de los tres bytes de relleno posteriores a `x_projection`, manteniendo
+    /// `size_of::<Surface>() == 44` bytes exactos.
+    pub room: u8,
 }
 
 impl Surface {
@@ -322,6 +327,7 @@ impl Surface {
         lower_y: 0.0,
         upper_y: 0.0,
         x_projection: false,
+        room: 0,
     };
 
     /// Umbral por debajo del cual un triángulo no tiene plano.
@@ -411,6 +417,7 @@ impl Surface {
             upper_y: (max_y + 5) as f32,
             x_projection: normal.x < -Self::UMBRAL_PROYECCION_X
                 || normal.x > Self::UMBRAL_PROYECCION_X,
+            room: 0,
         })
     }
 
@@ -1286,9 +1293,10 @@ impl LevelSurfaces {
             };
 
             // Un triángulo degenerado no entra, igual que en la referencia. Ver `Surface::new`.
-            let Some(s) = Surface::new(a, b, c, SurfaceType(tipo)) else {
+            let Some(mut s) = Surface::new(a, b, c, SurfaceType(tipo)) else {
                 continue;
             };
+            s.room = geo.tri(i).map_or(0, |t| t.room);
 
             self.surfaces[self.count] = s;
             self.count += 1;
@@ -1363,6 +1371,17 @@ impl LevelSurfaces {
         self.surfaces[..self.count]
             .get(s.indice())
             .map(|sf| sf.surface_type.raw())
+    }
+
+    /// Devuelve el índice de habitación (`room.inc.c`, `1..=32` o `0`) de una superficie estática.
+    #[must_use]
+    pub fn surface_room(&self, s: SurfaceRef) -> Option<u8> {
+        if s.es_dinamica() {
+            return None;
+        }
+        self.surfaces[..self.count]
+            .get(s.indice())
+            .map(|sf| sf.room)
     }
 
     /// Lo mismo para el recorrido de techos. Ver [`LevelSurfaces::floor_order_at`].

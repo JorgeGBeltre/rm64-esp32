@@ -24,6 +24,8 @@
 //! está; y de todas formas separar simular de dibujar es lo que permite medir las dos fases por
 //! separado (ADR-017).
 
+#![allow(clippy::float_arithmetic)] // Coma flotante deliberada (CODING_GUIDELINES §12)
+
 use rm64_math::Vec3f;
 
 use crate::camera::Camera;
@@ -55,6 +57,18 @@ pub struct Simulacion {
     pub plataforma_de_mario: Option<ObjectId>,
     /// Nivel y área activos, con sus nodos de destino.
     pub level: ActiveLevel,
+    /// Temporizadores de Gorra Alada, Gorra Metálica y Gorra Invisible.
+    pub cap_state: crate::mario::caps::CapState,
+    /// Monedas rojas recogidas en la visita actual al área (`0..=8`).
+    pub red_coins: u8,
+    /// Si ya apareció la estrella de las 100 monedas en la visita actual.
+    pub hundred_coin_spawned: bool,
+    /// Estado de apuntado dentro de un cañón `(pos_cañon, yaw, pitch)`.
+    pub cannon_aim: Option<(Vec3f, i16, i16)>,
+    /// Cuadro de diálogo paginado activo (`170` diálogos US de `text/us/dialogs.h`).
+    pub dialog_box: crate::dialog::DialogBox,
+    /// Selector de acto (`STAR 1..6`) al entrar en los 15 cursos principales.
+    pub act_select: crate::menu::ActSelectMenu,
     /// Generador aleatorio del juego.
     ///
     /// En el estado y no en un global: es lo que decide hacia dónde gira un Goomba, así que sin
@@ -140,6 +154,12 @@ impl Simulacion {
             colision_dinamica: DynamicSurfaces::new(),
             plataforma_de_mario: None,
             level: ActiveLevel::new(crate::level::LevelId::CastleGrounds),
+            cap_state: crate::mario::caps::CapState::default(),
+            red_coins: 0,
+            hundred_coin_spawned: false,
+            cannon_aim: None,
+            dialog_box: crate::dialog::DialogBox::default(),
+            act_select: crate::menu::ActSelectMenu::default(),
             rng: crate::objects::random::Rng::new(0),
             frame: 0,
         }
@@ -184,6 +204,14 @@ impl Simulacion {
 
         self.mario.update_inputs(input, self.camera.yaw);
         self.mario.step(&grid);
+        if let Some(r) = self
+            .mario
+            .floor
+            .and_then(|s| self.level_surfaces.surface_room(s))
+            .filter(|&r| r > 0)
+        {
+            self.level.current_room = r;
+        }
         self.camera
             .update_with_collision(self.mario.pos, self.mario.face_angle.0, &grid);
         self.objects.step(&grid, self.mario.pos, &mut self.rng);
@@ -216,6 +244,10 @@ impl Simulacion {
     ) -> (usize, usize) {
         self.level = ActiveLevel::new(nivel);
         self.level.enter_area(nivel, area);
+        self.red_coins = 0;
+        self.hundred_coin_spawned = false;
+        self.cannon_aim = None;
+        self.dialog_box.close();
 
         let superficies = match nivel.folder() {
             Some(carpeta) => self.level_surfaces.load_area(carpeta, area),
@@ -238,6 +270,7 @@ impl Simulacion {
         area: u8,
     ) -> usize {
         self.objects = ObjectPool::VACIO;
+        let grid = self.level_surfaces.grid();
         let mut n = 0;
         for s in archivo.spawns_de(nivel, area) {
             let pos = Vec3f::new(
@@ -245,18 +278,33 @@ impl Simulacion {
                 f32::from(s.pos[1]),
                 f32::from(s.pos[2]),
             );
-            if self
+            let behavior = crate::objects::BehaviorType::from_u8(s.behavior);
+            // `bhv_init_room` (`object_helpers.c:199`): los objetos internos a una sala heredan
+            // `oRoom` de la superficie de suelo bajo su posición inicial; las puertas quedan en
+            // `room = 0` para verse desde ambas salas adyacentes.
+            let room = if behavior == crate::objects::BehaviorType::Door {
+                0
+            } else {
+                grid.find_floor(Vec3f::new(pos.x, pos.y + 80.0, pos.z))
+                    .and_then(|f| self.level_surfaces.surface_room(f.surface))
+                    .unwrap_or(0)
+            };
+            let bhv_name = rm64_assets::behaviors::BEHAVIORS
+                .get(s.bhv as usize)
+                .map(|(nm, _)| *nm)
+                .unwrap_or("");
+            let model = if bhv_name == "bhvHiddenBlueCoin" {
+                crate::objects::modelos::NONE
+            } else {
+                s.model
+            };
+            if let Some(id) = self
                 .objects
-                .spawn_del_nivel_con_param(
-                    pos,
-                    crate::objects::BehaviorType::from_u8(s.behavior),
-                    s.model,
-                    s.yaw,
-                    s.bhv,
-                    s.param,
-                )
-                .is_some()
+                .spawn_del_nivel_con_param(pos, behavior, model, s.yaw, s.bhv, s.param)
             {
+                if let Some(obj) = self.objects.get_mut(id) {
+                    obj.room = room;
+                }
                 n += 1;
             }
         }
@@ -279,12 +327,25 @@ impl Simulacion {
         let mut ev = EventosFrame::default();
 
         // 1. Pausa in-game y selector directo de cursos (`START`).
-        if pause.paused || input.just_pressed(crate::buttons::START) {
+        if (pause.paused || input.just_pressed(crate::buttons::START))
+            && !self.act_select.active
+            && !self.dialog_box.active
+        {
             if let Some((dest_nivel, dest_area, dest_nodo)) = pause.step_input(input) {
                 self.entrar_en_area(dest_nivel, dest_area, archivo);
                 self.colocar_a_mario(dest_nivel, dest_area, dest_nodo);
+                self.camera.mode = crate::camera::CameraMode::LakituRadial;
                 self.camera.manual_yaw = 0;
                 self.camera.update(self.mario.pos, self.mario.face_angle.0);
+                if let Some(course) = dest_nivel.course().filter(|c| c.is_main_course()) {
+                    let flags = save
+                        .file()
+                        .course_stars
+                        .get(course as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    self.act_select.open(course as u8, flags);
+                }
                 ev.cambio_de_area = true;
                 ev.sfx = Some(crate::audio::SoundEffect::PowerUp);
             }
@@ -293,21 +354,143 @@ impl Simulacion {
             }
         }
 
+        // 1b. Selector de estrella (`ActSelectMenu`: `COURSE 1..15`, `STAR 1..6`).
+        if self.act_select.active {
+            if let Some(act) = self.act_select.step_input(input) {
+                self.level.curr_act = act;
+                ev.sfx = Some(crate::audio::SoundEffect::MarioLetsAGo);
+                ev.cambio_de_area = true;
+            }
+            return ev;
+        }
+
+        // 1c. Cuadro de diálogo paginado (`170` diálogos US) cuando está abierto en pantalla.
+        if self.dialog_box.active {
+            if input.just_pressed(crate::buttons::A | crate::buttons::B | crate::buttons::START) {
+                if self.dialog_box.advance_page() {
+                    self.mario.dialog_id = crate::dialog::DIALOG_NONE;
+                    *dialog_timer = 0;
+                }
+                ev.sfx = Some(crate::audio::SoundEffect::Coin);
+            }
+            return ev;
+        }
+
+        // 1d. Apuntado en primera persona dentro de un cañón (`CameraMode::InsideCannon`).
+        if let Some((cpos, mut cyaw, mut cpitch)) = self.cannon_aim {
+            cyaw = cyaw.wrapping_sub(i16::from(input.stick_x) * 5);
+            cpitch =
+                (i32::from(cpitch) + i32::from(input.stick_y) * 4).clamp(0x0600, 0x3600) as i16;
+            self.mario.pos = cpos;
+            self.mario.vel = Vec3f::ZERO;
+            self.mario.forward_vel = 0.0;
+            self.mario.visible = false;
+            self.camera.mode = crate::camera::CameraMode::InsideCannon {
+                yaw: cyaw,
+                pitch: cpitch,
+            };
+            self.camera.update(cpos, rm64_math::Angle(cyaw));
+
+            if input.just_pressed(crate::buttons::A) {
+                self.cannon_aim = None;
+                self.mario.visible = true;
+                self.mario.pos = cpos + Vec3f::new(0.0, 140.0, 0.0);
+                self.mario.face_angle.0 = rm64_math::Angle(cyaw);
+                let speed = 72.0;
+                self.mario.forward_vel = speed * rm64_math::coss(cpitch);
+                self.mario.vel.y = speed * rm64_math::sins(cpitch);
+                if self.cap_state.is_wing_active() {
+                    self.mario.set_action(crate::mario::caps::ids::FLYING);
+                } else {
+                    self.mario.set_action(crate::mario::actions::ACT_JUMP);
+                }
+                self.camera.mode = crate::camera::CameraMode::LakituRadial;
+                ev.sfx = Some(crate::audio::SoundEffect::CannonFire);
+            } else if input.just_pressed(crate::buttons::Z | crate::buttons::B) {
+                self.cannon_aim = None;
+                self.mario.visible = true;
+                self.mario.pos = cpos + Vec3f::new(0.0, 110.0, 0.0);
+                self.camera.mode = crate::camera::CameraMode::LakituRadial;
+            } else {
+                self.cannon_aim = Some((cpos, cyaw, cpitch));
+            }
+            self.frame += 1;
+            return ev;
+        }
+
         let prev_coins = self.mario.num_coins;
         let prev_stars = self.mario.num_stars;
         let prev_health = self.mario.health;
         let prev_action = self.mario.action;
         let nivel_prev = (self.level.level, self.level.area_index);
 
-        // 2. Controles C de cámara Lakitu antes del paso físico.
+        // 2. Actualizar temporizadores de gorras especiales y cámara Lakitu antes del paso físico.
+        self.cap_state.update();
+        self.mario.metal_cap = self.cap_state.is_metal_active();
         self.camera.apply_c_buttons(input);
 
-        // 3. Paso determinista del motor (sirve `pending_warp` al principio del frame).
-        self.paso(input, save.file());
+        // Si Mario está en vuelo con Gorra Alada, avanzamos `caps::act_flying`; si hace un triple
+        // salto con Gorra Alada activa, entra automáticamente en `FLYING` (`mario_actions_airborne.c`).
+        if self.mario.action == crate::mario::caps::ids::FLYING {
+            self.level
+                .serve_warp(&mut self.mario, &mut self.level_surfaces);
+            let grid = self
+                .level_surfaces
+                .grid()
+                .con_dinamica(&self.colision_dinamica);
+            self.mario.update_inputs(input, self.camera.yaw);
+            self.mario.face_angle.0 .0 = self
+                .mario
+                .face_angle
+                .0
+                 .0
+                .wrapping_sub((self.mario.stick_x * 10.0) as i16);
+            self.mario.forward_vel = self.mario.forward_vel.clamp(24.0, 52.0);
+            let next_act = crate::mario::caps::act_flying(&mut self.mario, &self.cap_state);
+            if next_act != crate::mario::caps::ids::FLYING {
+                self.mario.set_action(next_act);
+            }
+            let pitch = ((self.mario.vel.y * 260.0).clamp(-10_000.0, 10_000.0)) as i16;
+            self.camera.mode = crate::camera::CameraMode::BehindMario { pitch };
+            self.camera
+                .update_with_collision(self.mario.pos, self.mario.face_angle.0, &grid);
+            self.objects.step(&grid, self.mario.pos, &mut self.rng);
+            self.frame += 1;
+        } else {
+            if matches!(
+                self.camera.mode,
+                crate::camera::CameraMode::BehindMario { .. }
+            ) {
+                self.camera.mode = crate::camera::CameraMode::LakituRadial;
+            }
+            // 3. Paso determinista del motor (sirve `pending_warp` al principio del frame).
+            self.paso(input, save.file());
+            if self.cap_state.is_wing_active()
+                && self.mario.action == crate::mario::actions::ACT_TRIPLE_JUMP
+                && self.mario.vel.y > 20.0
+            {
+                self.mario.forward_vel = self.mario.forward_vel.max(34.0);
+                self.mario.set_action(crate::mario::caps::ids::FLYING);
+                ev.sfx = Some(crate::audio::SoundEffect::MarioYahoo);
+            }
+        }
+
+        // Actualizar habitación activa (`room.inc.c`) a partir del suelo que pisa Mario.
+        if let Some(r) = self
+            .mario
+            .floor
+            .and_then(|s| self.level_surfaces.surface_room(s))
+            .filter(|&r| r > 0)
+        {
+            self.level.current_room = r;
+        }
 
         // Si `serve_warp` acaba de cambiar de nivel o área (p. ej. puertas del Castillo, salida
         // con Estrella o muerte), repoblamos los objetos del área nueva.
         if (self.level.level, self.level.area_index) != nivel_prev {
+            self.red_coins = 0;
+            self.hundred_coin_spawned = false;
+            self.cannon_aim = None;
             if let Some(a) = archivo {
                 self.poblar_area(a, self.level.level as u8, self.level.area_index);
             } else {
@@ -315,6 +498,61 @@ impl Simulacion {
             }
             self.camera.manual_yaw = 0;
             ev.cambio_de_area = true;
+        }
+
+        // 3b. Interacciones de mundo de las 120 estrellas (monedas, bloques `!`, gorras, cañones,
+        //     carteles/Toads/MIPS y jefes).
+        let world_ev = self.objects.process_world_gameplay(
+            &mut self.mario,
+            input,
+            save.file(),
+            self.level.level,
+            self.red_coins,
+            self.cap_state.is_metal_active(),
+        );
+        self.red_coins = self.red_coins.saturating_add(world_ev.red_coins_added);
+        if let Some((cap_kind, frames)) = world_ev.granted_cap {
+            match cap_kind {
+                0 => self.cap_state.wing_timer = frames,
+                1 => self.cap_state.metal_timer = frames,
+                _ => self.cap_state.vanish_timer = frames,
+            }
+        }
+        if world_ev.unlocked_save_flags != 0 {
+            save.apply_flags(world_ev.unlocked_save_flags, 0);
+            ev.guardar_partida = true;
+        }
+        if let Some(dlg_id) = world_ev.opened_dialog {
+            self.dialog_box.open_from_archive(dlg_id, archivo);
+        }
+        if let Some((c_idx, cyaw)) = world_ev.entered_cannon {
+            if let Some(cobj) = self.objects.get(ObjectId(c_idx)) {
+                self.cannon_aim = Some((cobj.pos, cyaw, 0x1800));
+                ev.sfx = Some(crate::audio::SoundEffect::DoorOpen);
+            }
+        }
+        if let Some(s) = world_ev.sfx {
+            ev.sfx = Some(s);
+        }
+
+        // Estrella de las 100 monedas en cualquiera de los 15 cursos principales.
+        if !self.hundred_coin_spawned
+            && self.mario.num_coins >= 100
+            && self.level.course_id.is_main_course()
+        {
+            self.hundred_coin_spawned = true;
+            self.objects
+                .spawn_power_star(self.mario.pos + Vec3f::new(0.0, 220.0, 0.0), 6);
+            ev.sfx = Some(crate::audio::SoundEffect::Star);
+        }
+
+        // Victoria final sobre Bowser 3: viajar a la escena final en el exterior del Castillo.
+        if world_ev.grand_star_victory {
+            self.entrar_en_area(crate::level::LevelId::CastleGrounds, 1, archivo);
+            self.colocar_a_mario(crate::level::LevelId::CastleGrounds, 1, 0x04);
+            self.dialog_box.open_from_archive(164, archivo);
+            ev.cambio_de_area = true;
+            ev.guardar_partida = true;
         }
 
         // 4. Pantalla de curso completado tras recoger una estrella.
@@ -357,15 +595,21 @@ impl Simulacion {
         }
         self.objects.refresh_used_door(&mut self.mario);
 
-        // 6. Cierre de diálogos automáticos (bienvenida al Castillo o puertas bloqueadas) al
-        //    pulsar A/B o tras 75 frames (2.5 s) para que Mario nunca quede bloqueado sin UI modal.
-        if self.mario.dialog_id != crate::dialog::DIALOG_NONE {
-            *dialog_timer = dialog_timer.saturating_add(1);
-            if input.just_pressed(crate::buttons::A | crate::buttons::B) || *dialog_timer >= 75 {
-                self.mario.dialog_id = crate::dialog::DIALOG_NONE;
-                *dialog_timer = 0;
+        // 6. Mostrar diálogos automáticos del motor (bienvenida al Castillo, puertas de estrella o
+        //    llaves de Bowser) en `DialogBox` paginado cuando hay blob disponible.
+        if self.mario.dialog_id != crate::dialog::DIALOG_NONE && !self.dialog_box.active {
+            if archivo.and_then(|a| a.dialogs()).is_some() {
+                self.dialog_box
+                    .open_from_archive(self.mario.dialog_id as u16, archivo);
+            } else {
+                *dialog_timer = dialog_timer.saturating_add(1);
+                if input.just_pressed(crate::buttons::A | crate::buttons::B) || *dialog_timer >= 75
+                {
+                    self.mario.dialog_id = crate::dialog::DIALOG_NONE;
+                    *dialog_timer = 0;
+                }
             }
-        } else {
+        } else if self.mario.dialog_id == crate::dialog::DIALOG_NONE {
             *dialog_timer = 0;
         }
 
@@ -391,6 +635,15 @@ impl Simulacion {
                 self.colocar_a_mario(dest_l, dest_a, dest_n);
                 self.camera.manual_yaw = 0;
                 self.camera.update(self.mario.pos, self.mario.face_angle.0);
+                if let Some(course) = dest_l.course().filter(|c| c.is_main_course()) {
+                    let flags = save
+                        .file()
+                        .course_stars
+                        .get(course as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    self.act_select.open(course as u8, flags);
+                }
                 ev.cambio_de_area = true;
                 ev.sfx = Some(crate::audio::SoundEffect::PowerUp);
             } else if let Some(node_id) = self.objects.find_touched_warp_node(&self.mario) {
@@ -410,21 +663,37 @@ impl Simulacion {
         // 8. Sincronizar estrellas recolectadas con `SaveSession` y disparar SFX reactivos.
         if self.mario.num_stars > prev_stars {
             if let Some(course) = self.level.level.course() {
-                let star_idx = (self.mario.num_stars - 1).clamp(0, 6) as usize;
-                save.collect_star(course as usize, star_idx);
+                if course as usize > 0 {
+                    let star_idx = usize::from(
+                        world_ev
+                            .collected_star_slot
+                            .unwrap_or_else(|| self.level.curr_act.saturating_sub(1))
+                            .min(6),
+                    );
+                    save.collect_star(course as usize, star_idx);
+                    self.mario.num_stars = i16::from(save.file().total_stars());
+                }
             }
             ev.guardar_partida = true;
             ev.sfx = Some(crate::audio::SoundEffect::Star);
-        } else if self.mario.num_coins > prev_coins {
-            ev.sfx = Some(crate::audio::SoundEffect::Coin);
-        } else if self.mario.health + 0x80 < prev_health {
-            ev.sfx = Some(crate::audio::SoundEffect::MarioDamage);
-        } else if self.mario.action != prev_action
-            && (self.mario.action & crate::mario::actions::ACT_GROUP_MASK)
-                == crate::mario::actions::ACT_GROUP_AIRBORNE
-            && self.mario.vel.y > 18.0
-        {
-            ev.sfx = Some(crate::audio::SoundEffect::MarioJump);
+        } else if ev.sfx.is_none() {
+            if self.mario.num_coins > prev_coins {
+                ev.sfx = Some(crate::audio::SoundEffect::Coin);
+            } else if self.mario.health + 0x80 < prev_health {
+                ev.sfx = Some(crate::audio::SoundEffect::MarioDamage);
+            } else if self.mario.action != prev_action
+                && (self.mario.action & crate::mario::actions::ACT_GROUP_MASK)
+                    == crate::mario::actions::ACT_GROUP_AIRBORNE
+                && self.mario.vel.y > 18.0
+            {
+                ev.sfx = if self.mario.action == crate::mario::actions::ACT_TRIPLE_JUMP
+                    || self.mario.action == crate::mario::actions::ACT_LONG_JUMP
+                {
+                    Some(crate::audio::SoundEffect::MarioYahoo)
+                } else {
+                    Some(crate::audio::SoundEffect::MarioJump)
+                };
+            }
         }
 
         ev

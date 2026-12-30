@@ -15,9 +15,23 @@ pub enum CameraMode {
     /// Modo Lakitu estándar (radial detrás de Mario).
     #[default]
     LakituRadial,
+    /// Modo radial cuantizado a 8 rumbos discretos de 45° (`CAMERA_MODE_8_DIRECTIONS`).
+    Radial8Dir,
+    /// Seguimiento tras la espalda e inclinación vertical de Mario (natación y Gorra Alada).
+    BehindMario {
+        /// Inclinación vertical en unidades binarias `s16`.
+        pitch: i16,
+    },
+    /// Apuntado en primera persona desde el interior de un cañón (`CAMERA_MODE_INSIDE_CANNON`).
+    InsideCannon {
+        /// Rumbo del cañón (`s16`).
+        yaw: i16,
+        /// Elevación del cañón (`s16`).
+        pitch: i16,
+    },
     /// Modo de cámara fija.
     Fixed,
-    /// Modo primera persona de Mario.
+    /// Modo primera persona de Mario (`C-Up` / mirada libre).
     FirstPerson,
     /// Modo de seguimiento rápido para niveles de tobogán.
     Slide,
@@ -56,6 +70,8 @@ pub struct Camera {
     pub mode: CameraMode,
     /// Desfase angular manual aplicado con `C_LEFT` / `C_RIGHT` (`0` = seguimiento puro).
     pub manual_yaw: i16,
+    /// Inclinación manual en modo mirada libre `FirstPerson` (`s16`).
+    pub manual_pitch: i16,
     /// Nivel de zoom (`0` = normal `800`, `1` = cercano `520`, `2` = amplio `1120`).
     pub zoom_mode: u8,
 }
@@ -67,13 +83,14 @@ impl Default for Camera {
         // guiñada cero, y eso no es una posición que el modo radial genere nunca: el primer
         // frame salía con los controles espejados respecto a todos los demás.
         Self {
-            pos: Vec3f::new(0.0, 280.0, -800.0),
+            pos: Vec3f::new(0.0, 195.0, -800.0),
             focus: Vec3f::new(0.0, 120.0, 0.0),
             yaw: Angle(HALF_TURN),
             pitch: Angle::ZERO,
             distance: 800.0,
             mode: CameraMode::LakituRadial,
             manual_yaw: 0,
+            manual_pitch: 0,
             zoom_mode: 0,
         }
     }
@@ -100,6 +117,17 @@ impl Camera {
     /// `C_UP`/`C_DOWN` alternan zoom cercano/normal/amplio). Cuando no se pulsan botones C, no
     /// altera ningún campo, conservando intactos los 8 golden traces.
     pub fn apply_c_buttons(&mut self, input: &crate::ControllerState) {
+        if matches!(self.mode, CameraMode::FirstPerson) {
+            self.manual_yaw = self.manual_yaw.wrapping_sub(i16::from(input.stick_x) * 6);
+            self.manual_pitch = (i32::from(self.manual_pitch) + i32::from(input.stick_y) * 5)
+                .clamp(-0x2E00, 0x2E00) as i16;
+            if input.just_pressed(crate::buttons::B | crate::buttons::A | crate::buttons::C_DOWN) {
+                self.mode = CameraMode::LakituRadial;
+                self.manual_pitch = 0;
+            }
+            return;
+        }
+
         if input.held(crate::buttons::C_LEFT) {
             self.manual_yaw = self.manual_yaw.wrapping_sub(0x0380);
         }
@@ -117,7 +145,10 @@ impl Camera {
                     self.distance = 520.0;
                 }
                 _ => {
+                    // Desde zoom cercano, `C-Up` entra en vista libre en primera persona (`camera.c`).
+                    self.mode = CameraMode::FirstPerson;
                     self.manual_yaw = 0;
+                    self.manual_pitch = 0x0600;
                 }
             }
         }
@@ -163,10 +194,46 @@ impl Camera {
                 let cos_y = coss(rumbo_orbita.0);
                 let cam_x = self.focus.x - self.distance * sin_y;
                 let cam_z = self.focus.z - self.distance * cos_y;
-                let cam_y = self.focus.y + 160.0;
+                let cam_y = self.focus.y + 75.0;
 
                 self.pos = Vec3f::new(cam_x, cam_y, cam_z);
                 self.yaw = rumbo_orbita.wrapping_add(Angle(HALF_TURN));
+            }
+            CameraMode::Radial8Dir => {
+                self.focus = mario_pos + Vec3f::new(0.0, 120.0, 0.0);
+                let bruto = mario_face_yaw.0.wrapping_add(self.manual_yaw);
+                // Cuantiza la órbita a múltiplos de 45° (`0x2000`).
+                let octante = ((i32::from(bruto) + 0x1000) & !0x1FFF) as i16;
+                let sin_y = sins(octante);
+                let cos_y = coss(octante);
+                self.pos = Vec3f::new(
+                    self.focus.x - self.distance * sin_y,
+                    self.focus.y + 85.0,
+                    self.focus.z - self.distance * cos_y,
+                );
+                self.yaw = Angle(octante).wrapping_add(Angle(HALF_TURN));
+            }
+            CameraMode::BehindMario { pitch } => {
+                self.focus = mario_pos + Vec3f::new(0.0, 95.0, 0.0);
+                let yaw = mario_face_yaw.0.wrapping_add(self.manual_yaw);
+                let cp = coss(pitch);
+                let sp = sins(pitch);
+                let dist = 620.0;
+                let horiz = dist * cp;
+                self.pos = Vec3f::new(
+                    self.focus.x - horiz * sins(yaw),
+                    self.focus.y - dist * sp + 70.0,
+                    self.focus.z - horiz * coss(yaw),
+                );
+                self.yaw = Angle(yaw).wrapping_add(Angle(HALF_TURN));
+            }
+            CameraMode::InsideCannon { yaw, pitch } => {
+                self.pos = mario_pos + Vec3f::new(0.0, 130.0, 0.0);
+                let cp = coss(pitch);
+                let sp = sins(pitch);
+                self.focus = self.pos
+                    + Vec3f::new(sins(yaw) * cp * 400.0, sp * 400.0, coss(yaw) * cp * 400.0);
+                self.yaw = Angle(yaw).wrapping_add(Angle(HALF_TURN));
             }
             CameraMode::Fixed => {
                 self.focus = mario_pos;
@@ -174,10 +241,16 @@ impl Camera {
             }
             CameraMode::FirstPerson => {
                 self.pos = mario_pos + Vec3f::new(0.0, 140.0, 0.0);
-                let sin_y = sins(mario_face_yaw.0);
-                let cos_y = coss(mario_face_yaw.0);
-                self.focus = self.pos + Vec3f::new(sin_y * 100.0, 0.0, cos_y * 100.0);
-                self.yaw = mario_face_yaw.wrapping_add(Angle(HALF_TURN));
+                let look_yaw = mario_face_yaw.0.wrapping_add(self.manual_yaw);
+                let cp = coss(self.manual_pitch);
+                let sp = sins(self.manual_pitch);
+                self.focus = self.pos
+                    + Vec3f::new(
+                        sins(look_yaw) * cp * 200.0,
+                        sp * 200.0,
+                        coss(look_yaw) * cp * 200.0,
+                    );
+                self.yaw = Angle(look_yaw).wrapping_add(Angle(HALF_TURN));
             }
             CameraMode::Slide => {
                 // Seguimiento cercano y bajo para alta velocidad en toboganes

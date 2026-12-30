@@ -422,14 +422,112 @@ impl SpawnCompiler {
         Some(match nombre {
             "macro_yellow_coin_1" => ("MODEL_YELLOW_COIN", "bhvYellowCoin", 0),
             "macro_yellow_coin_2" => ("MODEL_YELLOW_COIN", "bhvOneCoin", 0),
+            "macro_moving_blue_coin" | "macro_sliding_blue_coin" => {
+                ("MODEL_BLUE_COIN", "bhvMovingBlueCoin", 0)
+            }
             "macro_red_coin" => ("MODEL_RED_COIN", "bhvRedCoin", 0),
+            "macro_coin_line_horizontal" => ("MODEL_NONE", "bhvCoinFormation", 0),
+            "macro_coin_ring_horizontal" => ("MODEL_NONE", "bhvCoinFormation", 2),
+            "macro_coin_arrow" => ("MODEL_NONE", "bhvCoinFormation", 4),
+            "macro_coin_line_horizontal_flying" => ("MODEL_NONE", "bhvCoinFormation", 0x10),
+            "macro_coin_line_vertical_flying" => ("MODEL_NONE", "bhvCoinFormation", 0x11),
+            "macro_coin_ring_horizontal_flying" => ("MODEL_NONE", "bhvCoinFormation", 0x12),
+            "macro_coin_ring_vertical_flying" => ("MODEL_NONE", "bhvCoinFormation", 0x13),
+            "macro_hidden_star_trigger" => ("MODEL_NONE", "bhvHiddenStarTrigger", 0),
             "macro_wooden_signpost" => ("MODEL_WOODEN_SIGNPOST", "bhvMessagePanel", 0),
-            "macro_butterfly" => ("MODEL_BUTTERFLY", "bhvButterfly", 0),
+            "macro_cannon_closed" | "macro_cannon_open" => ("MODEL_CANNON_BASE", "bhvCannon", 0),
+            "macro_bobomb_buddy_opens_cannon_1" | "macro_bobomb_buddy_opens_cannon_2" => {
+                ("MODEL_BOBOMB_BUDDY", "bhvBobombBuddyOpensCannon", 0)
+            }
+            "macro_butterfly" | "macro_butterfly_triplet" | "macro_butterfly_triplet_no_bombs" => {
+                ("MODEL_BUTTERFLY", "bhvButterfly", 0)
+            }
             "macro_huge_goomba" => ("MODEL_GOOMBA", "bhvGoomba", 1),
             "macro_tiny_goomba" => ("MODEL_GOOMBA", "bhvGoomba", 2),
             "macro_goomba" => ("MODEL_GOOMBA", "bhvGoomba", 0),
+            "macro_goomba_triplet_spawner" => ("MODEL_NONE", "bhvGoombaTripletSpawner", 0),
+            "macro_chuckya" => ("MODEL_CHUCKYA", "bhvChuckya", 0),
+            "macro_homing_amp" => ("MODEL_AMP", "bhvHomingAmp", 0),
+            "macro_circling_amp" => ("MODEL_AMP", "bhvCirclingAmp", 0),
+            "macro_snufit" => ("MODEL_SNUFIT", "bhvSnufit", 0),
+            "macro_recovery_heart" => ("MODEL_HEART", "bhvRecoveryHeart", 0),
+            "macro_1up_sliding" => ("MODEL_1UP", "bhv1UpSliding", 0),
+            "macro_1up" | "macro_hidden_1up" => ("MODEL_1UP", "bhv1Up", 0),
+            "macro_blue_coin_switch" => ("MODEL_BLUE_COIN_SWITCH", "bhvBlueCoinSwitch", 0),
+            "macro_hidden_blue_coin" => ("MODEL_BLUE_COIN", "bhvHiddenBlueCoin", 0),
+            "macro_wing_cap_switch" => ("MODEL_CAP_SWITCH", "bhvCapSwitch", 0),
+            "macro_metal_cap_switch" => ("MODEL_CAP_SWITCH", "bhvCapSwitch", 1),
+            "macro_vanish_cap_switch" => ("MODEL_CAP_SWITCH", "bhvCapSwitch", 2),
+            "macro_box_wing_cap" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 0),
+            "macro_box_metal_cap" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 1),
+            "macro_box_vanish_cap" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 2),
+            "macro_box_koopa_shell" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 3),
+            "macro_box_one_coin" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 4),
+            "macro_box_three_coins" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 5),
+            "macro_box_ten_coins" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 6),
+            "macro_box_1up" | "macro_box_1up_running_away" => {
+                ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 7)
+            }
+            "macro_box_star_act_1" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 8),
+            "macro_box_star_act_2" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 10),
+            "macro_box_star_act_3" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 11),
+            "macro_box_star_act_4" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 12),
+            "macro_box_star_act_5" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 13),
+            "macro_box_star_act_6" => ("MODEL_EXCLAMATION_BOX", "bhvExclamationBox", 14),
+            "macro_breakable_box_no_coins" | "macro_breakable_box_giant" => {
+                ("MODEL_BREAKABLE_BOX", "bhvBreakableBox", 0)
+            }
+            "macro_breakable_box_three_coins" => ("MODEL_BREAKABLE_BOX", "bhvBreakableBox", 3),
+            "macro_pushable_metal_box" => ("MODEL_METAL_BOX", "bhvPushableMetalBox", 0),
+            "macro_breakable_box_small" => ("MODEL_BREAKABLE_BOX_SMALL", "bhvBreakableBoxSmall", 0),
+            "macro_floor_switch_hidden_objects" => {
+                ("MODEL_PURPLE_SWITCH", "bhvFloorSwitchHiddenObjects", 0)
+            }
+            "macro_hidden_breakable_box" => ("MODEL_BREAKABLE_BOX", "bhvHiddenObject", 0),
+            "macro_koopa_shell_underwater" => ("MODEL_KOOPA_SHELL", "bhvKoopaShellUnderwater", 0),
+            "macro_heave_ho" => ("MODEL_HEAVE_HO", "bhvHeaveHo", 0),
+            "macro_fire_spitter" => ("MODEL_BOWLING_BALL", "bhvFireSpitter", 0),
+            "macro_fire_fly_guy" | "macro_fly_guy" => ("MODEL_FLYGUY", "bhvFlyGuy", 0),
+            "macro_small_bully" => ("MODEL_BULLY", "bhvSmallBully", 0),
+            "macro_big_bully" => ("MODEL_BULLY_BOSS", "bhvBigBully", 0),
+            "macro_flamethrower" => ("MODEL_NONE", "bhvFlamethrower", 4),
+            "macro_wooden_post_1" | "macro_wooden_post_2" => {
+                ("MODEL_WOODEN_POST", "bhvWoodenPost", 0)
+            }
             "macro_bobomb" => ("MODEL_BLACK_BOBOMB", "bhvBobomb", 0),
             "macro_bobomb_stationary" => ("MODEL_BLACK_BOBOMB", "bhvBobomb", 1),
+            "macro_spindrift" => ("MODEL_SPINDRIFT", "bhvSpindrift", 0),
+            "macro_mr_blizzard_1" | "macro_mr_blizzard_2" => {
+                ("MODEL_MR_BLIZZARD", "bhvMrBlizzard", 0)
+            }
+            "macro_haunted_chair_2" => ("MODEL_HAUNTED_CHAIR", "bhvHauntedChair", 0),
+            "macro_skeeter" => ("MODEL_SKEETER", "bhvSkeeter", 0),
+            "macro_clam_shell" => ("MODEL_CLAM_SHELL", "bhvClamShell", 0),
+            "macro_whomp" => ("MODEL_WHOMP", "bhvSmallWhomp", 0),
+            "macro_chain_chomp" => ("MODEL_CHAIN_CHOMP", "bhvChainChomp", 0),
+            "macro_koopa" => ("MODEL_KOOPA_WITH_SHELL", "bhvKoopa", 1),
+            "macro_koopa_tiny" => ("MODEL_KOOPA_WITH_SHELL", "bhvKoopa", 0),
+            "macro_fire_piranha_plant_1" => ("MODEL_PIRANHA_PLANT", "bhvFirePiranhaPlant", 0),
+            "macro_swoop_1" | "macro_swoop_2" => ("MODEL_SWOOP", "bhvSwoop", 0),
+            "macro_scuttlebug" => ("MODEL_SCUTTLEBUG", "bhvScuttlebug", 0),
+            "macro_ttc_rotating_cube" => ("MODEL_TTC_ROTATING_CUBE", "bhvTTCRotatingSolid", 0),
+            "macro_ttc_rotating_prism" => ("MODEL_TTC_ROTATING_PRISM", "bhvTTCRotatingSolid", 1),
+            "macro_ttc_pendulum" => ("MODEL_TTC_PENDULUM", "bhvTTCPendulum", 0),
+            "macro_ttc_large_treadmill_1" | "macro_ttc_large_treadmill_2" => {
+                ("MODEL_TTC_LARGE_TREADMILL", "bhvTTCTreadmill", 0)
+            }
+            "macro_ttc_small_treadmill_1" | "macro_ttc_small_treadmill_2" => {
+                ("MODEL_TTC_SMALL_TREADMILL", "bhvTTCTreadmill", 1)
+            }
+            "macro_ttc_push_block" => ("MODEL_TTC_PUSH_BLOCK", "bhvTTCMovingBar", 0),
+            "macro_ttc_rotating_hexagon" => ("MODEL_TTC_ROTATING_HEXAGON", "bhvTTCCog", 0),
+            "macro_ttc_rotating_triangle" => ("MODEL_TTC_ROTATING_TRIANGLE", "bhvTTCCog", 2),
+            "macro_ttc_pit_block_1" => ("MODEL_TTC_PIT_BLOCK", "bhvTTCPitBlock", 0),
+            "macro_ttc_elevator_platform" => ("MODEL_TTC_ELEVATOR_PLATFORM", "bhvTTCElevator", 0),
+            "macro_ttc_clock_hand" => ("MODEL_TTC_CLOCK_HAND", "bhvTTC2DRotator", 0),
+            "macro_ttc_spinner" => ("MODEL_TTC_SPINNER", "bhvTTCSpinner", 0),
+            "macro_ttc_small_gear" => ("MODEL_TTC_SMALL_GEAR", "bhvTTC2DRotator", 1),
+            "macro_ttc_large_gear" => ("MODEL_TTC_LARGE_GEAR", "bhvTTC2DRotator", 1),
             _ => return None,
         })
     }

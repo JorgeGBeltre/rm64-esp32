@@ -122,6 +122,12 @@ impl RomTextureBuilder {
         Some(builder)
     }
 
+    /// Bytes de la ROM normalizada big-endian `.z64` ya cargada en memoria.
+    #[must_use]
+    pub fn rom_bytes(&self) -> &[u8] {
+        &self.rom
+    }
+
     /// Asegura que la textura identificada por su ruta `#include` (`"levels/bob/0.rgba16.inc.c"`)
     /// esté decodificada en el atlas y devuelve su índice [`TextureDef`] con `flags`.
     pub fn resolve_texture(&mut self, include_path: &str, flags: u16) -> Option<u16> {

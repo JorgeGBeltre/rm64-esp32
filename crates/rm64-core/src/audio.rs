@@ -1,8 +1,16 @@
-//! Motor de audio I2S PCM polifónico y sintetizador de efectos de sonido (M13).
+//! Motor de audio I2S PCM polifónico, decodificador N64 `VADPCM` de orden 2 y secuenciador `.m64`
+//! multipista (M13 / Fase 2).
 //!
-//! Reimplementación en `no_std` del subsistema musical y de SFX de *Super Mario 64* para I2S DMA
-//! (`22050 Hz` / `24000 Hz` / `32000 Hz`) con cero asignaciones y cero flotantes en el lazo de
-//! muestras por fase entera Q16.16.
+//! - Cuando se vincula un [`AssetArchive`] extraído con la ROM US (`Super Mario 64 (USA).z64`),
+//!   sintetiza en tiempo real las **34 secuencias musicales `.m64` originales** de Koji Kondo y las
+//!   **voces/efectos `VADPCM` originales** de Mario (Charles Martinet) y del mundo con fase entera
+//!   Q16.16, interpolación lineal y cero asignaciones dinámicas (`#![forbid(unsafe_code)]`).
+//! - Sin ROM (p. ej. en CI o tests sintéticos), recurre de forma transparente al sintetizador
+//!   procedural determinista para mantener 100 % de cobertura sin archivos externos.
+
+#![allow(clippy::float_arithmetic)] // Cálculo puntual de paso Q16.16 en `note_on`; lazo PCM 100 % entero.
+
+use rm64_assets::{AssetArchive, VadpcmInstrument};
 
 use crate::level::LevelId;
 
@@ -15,25 +23,47 @@ pub struct AudioSample {
     pub right: i16,
 }
 
-/// Efectos de sonido (SFX) principales de Mario y del mundo.
+/// Efectos de sonido (SFX) y voces de Mario y del mundo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundEffect {
-    /// Salto de Mario ("Yahoo! / Boing!")
+    /// Salto de Mario (*"Yah!" / "Wah!" / "Hoo!"*)
     MarioJump,
     /// Aterrizaje en el suelo
     MarioLand,
-    /// Recolección de moneda (`B5 -> E6`)
+    /// Recolección de moneda amarilla
     Coin,
-    /// Recolección de estrella (fanfarria ascendente)
+    /// Recolección de moneda roja (tono ascendente)
+    RedCoin,
+    /// Recolección de estrella
     Star,
-    /// Daño / Golpe recibido
+    /// Daño / Golpe recibido (*"Oof!" / "Attacked!"*)
     MarioDamage,
     /// Rugido grave de Bowser
     BowserRoar,
-    /// Hongo 1UP (arpegio clásico de 6 notas)
+    /// Champiñón 1-UP
     OneUp,
-    /// Conseguir gorra de poder / abrir puerta
+    /// Conseguir gorra de poder / activar warp
     PowerUp,
+    /// *"Yahoo!"* (triple salto / salto largo / estrella)
+    MarioYahoo,
+    /// *"It's-a me, Mario!"* (pantalla de título)
+    MarioItsAMe,
+    /// *"Here we go!"* (recoger estrella / entrar a curso)
+    MarioHereWeGo,
+    /// *"Let's-a go!"* (seleccionar acto en Act Select)
+    MarioLetsAGo,
+    /// *"So long-a Bowser!"* (lanzar a Bowser por la cola)
+    MarioSoLongBowser,
+    /// *"Oof!"* (chocar contra pared)
+    MarioOof,
+    /// *"Mamma mia!"* (perder vida / volver tras caída)
+    MarioMammaMia,
+    /// Disparo de cañón
+    CannonFire,
+    /// Apertura de puerta del Castillo
+    DoorOpen,
+    /// Obturador de pausa / cámara Lakitu
+    PauseOpen,
 }
 
 /// Temas musicales de fondo por nivel.
@@ -42,60 +72,1453 @@ pub enum MusicTrack {
     /// Sin música.
     #[default]
     None,
-    /// Tema principal de campo (*Bob-omb Battlefield*).
+    /// Tema de pantalla de título (*Title Theme*, `0x02`).
+    TitleTheme,
+    /// Selector de archivo (*File Select*, `0x21`).
+    FileSelect,
+    /// Selector de estrella (*Star Select*, `0x0D`).
+    StarSelect,
+    /// Tema principal de campo (*Bob-omb Battlefield*, `0x03`).
     MainTheme,
-    /// Interior y jardines del Castillo (*Inside the Castle Walls*).
+    /// Interior del Castillo (*Inside the Castle Walls*, `0x04`).
     CastleTheme,
-    /// Tema acuático (*Dire, Dire Docks* / *Jolly Roger Bay*).
+    /// Tema acuático (*Dire, Dire Docks* / *Jolly Roger Bay*, `0x05`).
     WaterTheme,
-    /// Tema de caverna / mansión (*Hazy Maze Cave* / *Big Boo's Haunt*).
+    /// Tema ardiente / desierto (*Lethal Lava Land* / *Shifting Sand Land*, `0x06`).
+    HotTheme,
+    /// Tema de nieve (*Cool, Cool Mountain* / *Snowman's Land*, `0x08`).
+    SnowTheme,
+    /// Tema de mansión encantada (*Big Boo's Haunt*, `0x0A`).
+    SpookyTheme,
+    /// Tema subterráneo (*Hazy Maze Cave* / *Wet-Dry World*, `0x0C`).
     CaveTheme,
-    /// Tema de niveles de Bowser (*Koopa's Road*).
+    /// Tema de niveles de Bowser (*Koopa's Road*, `0x11`).
     BowserTheme,
-    /// Tema de tobogán / gorra alada (*Slider* / *Wing Cap*).
+    /// Combate contra jefe de curso (*Stage Boss*, `0x16`).
+    BossTheme,
+    /// Combate contra Bowser 1/2 (`0x07`).
+    KoopaBossTheme,
+    /// Combate final contra Bowser 3 (*Ultimate Koopa*, `0x19`).
+    FinalBowserTheme,
+    /// Gorra Alada / Invisible (*Powerful Mario*, `0x0E`).
+    PowerCapTheme,
+    /// Gorra Metálica (*Metallic Mario*, `0x0F`).
+    MetalCapTheme,
+    /// Tema de tobogán / cielo (*Slider*, `0x09`).
     StarTheme,
+    /// Créditos finales (*Staff Roll*, `0x1A`).
+    CreditsTheme,
 }
 
 impl MusicTrack {
-    /// Selecciona la pista musical correspondiente a cada nivel de *Super Mario 64*.
+    /// Selecciona la pista musical exacta de *Super Mario 64* para cada [`LevelId`].
     #[must_use]
     pub const fn for_level(level: LevelId) -> Self {
         match level {
-            LevelId::CastleInside | LevelId::CastleGrounds | LevelId::Ending => Self::CastleTheme,
+            LevelId::CastleGrounds | LevelId::CastleCourtyard => Self::None,
+            LevelId::CastleInside => Self::CastleTheme,
             LevelId::Bob | LevelId::Wf | LevelId::Thi | LevelId::Ttm => Self::MainTheme,
-            LevelId::Jrb | LevelId::Ddd | LevelId::Wdw | LevelId::Sa => Self::WaterTheme,
-            LevelId::Hmc
-            | LevelId::Bbh
-            | LevelId::CastleCourtyard
-            | LevelId::Cotmc
-            | LevelId::Ssl
-            | LevelId::Lll => Self::CaveTheme,
-            LevelId::Bitdw
-            | LevelId::Bitfs
-            | LevelId::Bits
-            | LevelId::Bowser1
-            | LevelId::Bowser2
-            | LevelId::Bowser3 => Self::BowserTheme,
-            LevelId::Pss
-            | LevelId::Ccm
-            | LevelId::Sl
-            | LevelId::Ttc
-            | LevelId::Rr
-            | LevelId::Totwc
-            | LevelId::Vcutm
-            | LevelId::Wmotr => Self::StarTheme,
+            LevelId::Jrb | LevelId::Ddd | LevelId::Sa => Self::WaterTheme,
+            LevelId::Lll | LevelId::Ssl => Self::HotTheme,
+            LevelId::Ccm | LevelId::Sl => Self::SnowTheme,
+            LevelId::Bbh => Self::SpookyTheme,
+            LevelId::Hmc | LevelId::Wdw => Self::CaveTheme,
+            LevelId::Cotmc => Self::MetalCapTheme,
+            LevelId::Totwc | LevelId::Vcutm | LevelId::Wmotr => Self::PowerCapTheme,
+            LevelId::Pss | LevelId::Ttc | LevelId::Rr => Self::StarTheme,
+            LevelId::Bitdw | LevelId::Bitfs | LevelId::Bits => Self::BowserTheme,
+            LevelId::Bowser1 | LevelId::Bowser2 => Self::KoopaBossTheme,
+            LevelId::Bowser3 => Self::FinalBowserTheme,
+            LevelId::Ending => Self::CreditsTheme,
             _ => Self::None,
         }
+    }
+
+    /// Identificador de secuencia `.m64` (`include/seq_ids.h`) asociado a la pista.
+    #[must_use]
+    pub const fn seq_id(self) -> Option<u8> {
+        Some(match self {
+            Self::None => return None,
+            Self::TitleTheme => 0x02,
+            Self::MainTheme => 0x03,
+            Self::CastleTheme => 0x04,
+            Self::WaterTheme => 0x05,
+            Self::HotTheme => 0x06,
+            Self::KoopaBossTheme => 0x07,
+            Self::SnowTheme => 0x08,
+            Self::StarTheme => 0x09,
+            Self::SpookyTheme => 0x0A,
+            Self::CaveTheme => 0x0C,
+            Self::StarSelect => 0x0D,
+            Self::PowerCapTheme => 0x0E,
+            Self::MetalCapTheme => 0x0F,
+            Self::BowserTheme => 0x11,
+            Self::BossTheme => 0x16,
+            Self::FinalBowserTheme => 0x19,
+            Self::CreditsTheme => 0x1A,
+            Self::FileSelect => 0x21,
+        })
     }
 }
 
 /// Capacidad del buffer de audio por llamada (`512` muestras estéreo = ~21.3 ms a 24 kHz).
 pub const AUDIO_BUFFER_CAPACITY: usize = 512;
 
-/// Nota `(frecuencia_hz_melodia, frecuencia_hz_bajo)` (`0` = silencio).
+/// Frecuencia nativa de síntesis de `gAudioSessionPresets[0]` en SM64 US (`data.c:57`).
+const N64_BASE_RATE_HZ: f32 = 32_000.0;
+
+/// Frecuencia del tick del secuenciador `.m64` (`240 Hz`, igual que el hilo de audio de SM64).
+const SEQ_TICK_HZ: u32 = 240;
+
+/// Denominador interno `240 Hz * 60 s = 14 400` para acumular `tempo = bpm * 48`.
+const TEMPO_INTERNAL_TO_EXTERNAL: u32 = SEQ_TICK_HZ * 60;
+
+/// Voces hardware `VADPCM` totales (`0..10` música `.m64`, `10..12` reservadas a voz de Mario y SFX).
+const MAX_VADPCM_VOICES: usize = 12;
+const MUSIC_VOICE_COUNT: usize = 10;
+const VOICE_SLOT_MARIO: usize = 10;
+const VOICE_SLOT_SFX: usize = 11;
+
+const MAX_SEQ_CHANNELS: usize = 16;
+const LAYERS_PER_CHANNEL: usize = 2;
+
+/// Tablas por defecto de velocidad y duración de notas cortas (`src/audio/data.c:142-151`).
+const DEFAULT_VEL_TABLE: [u8; 16] = [
+    12, 25, 38, 51, 57, 64, 71, 76, 83, 89, 96, 102, 109, 115, 121, 127,
+];
+const DEFAULT_DUR_TABLE: [u8; 16] = [
+    0, 26, 51, 77, 102, 128, 153, 179, 204, 230, 255, 255, 255, 255, 255, 255,
+];
+
+/// Tabla exacta `gNoteFrequencies[128]` de `src/audio/data.c:127-139` (`note = 39` -> `1.0`).
+#[allow(clippy::approx_constant)]
+const NOTE_FREQUENCIES: [f32; 128] = [
+    0.105112, 0.111362, 0.117984, 0.125, 0.132433, 0.140308, 0.148651, 0.15749, 0.166855, 0.176777,
+    0.187288, 0.198425, 0.210224, 0.222725, 0.235969, 0.25, 0.264866, 0.280616, 0.297302, 0.31498,
+    0.33371, 0.353553, 0.374577, 0.39685, 0.420448, 0.445449, 0.471937, 0.5, 0.529732, 0.561231,
+    0.594604, 0.629961, 0.66742, 0.707107, 0.749154, 0.793701, 0.840897, 0.890899, 0.943875, 1.0,
+    1.059463, 1.122462, 1.189207, 1.259921, 1.33484, 1.414214, 1.498307, 1.587401, 1.681793,
+    1.781798, 1.887749, 2.0, 2.118926, 2.244924, 2.378414, 2.519842, 2.66968, 2.828428, 2.996615,
+    3.174803, 3.363586, 3.563596, 3.775498, 4.0, 4.237853, 4.489849, 4.756829, 5.039685, 5.33936,
+    5.656855, 5.993229, 6.349606, 6.727173, 7.127192, 7.550996, 8.0, 8.475705, 8.979697, 9.513658,
+    10.07937, 10.67872, 11.31371, 11.986459, 12.699211, 13.454346, 14.254383, 15.101993, 16.0,
+    16.95141, 17.959394, 19.027315, 20.15874, 21.35744, 22.62742, 23.972918, 25.398422, 26.908691,
+    28.508766, 30.203985, 32.0, 33.90282, 35.91879, 38.05463, 40.31748, 42.71488, 45.25484,
+    47.945835, 50.796844, 53.817383, 57.017532, 60.40797, 64.0, 67.80564, 71.83758, 76.10926,
+    80.63496, 85.42976, 45.25484, 47.945835, 50.796844, 53.817383, 57.017532, 60.40797, 64.0,
+    67.80564, 71.83758, 76.10926, 80.63496,
+];
+
+/// Decodifica una trama N64 `VADPCM` de 9 bytes (orden 2, 2 predictores) a 16 muestras PCM `i16`.
+///
+/// Reimplementación entera bit-exacta del microcódigo RSP `aADPCMdec` / `tools/aifc_decode.c:236-267`.
+pub fn decode_vadpcm_frame(
+    frame: &[u8; 9],
+    book: &[i16; 32],
+    hist: &mut [i32; 2],
+    out: &mut [i16; 16],
+) {
+    let header = frame[0];
+    let shift = (header >> 4).min(12);
+    let scale = 1_i32 << shift;
+    let pred = usize::from(header & 0x0F).min(1);
+    let base = pred * 16;
+
+    let mut ix = [0_i32; 16];
+    for i in 0..8 {
+        let c = frame[1 + i];
+        let hi = i32::from(c >> 4);
+        let lo = i32::from(c & 0x0F);
+        ix[i * 2] = (if hi >= 8 { hi - 16 } else { hi }) * scale;
+        ix[i * 2 + 1] = (if lo >= 8 { lo - 16 } else { lo }) * scale;
+    }
+
+    let mut s_m2 = hist[0];
+    let mut s_m1 = hist[1];
+
+    for half in 0..2 {
+        for i in 0..8 {
+            let ind = half * 8 + i;
+            let c0 = i32::from(book[base + i]);
+            let c1 = i32::from(book[base + 8 + i]);
+            let mut acc = c0 * s_m2 + c1 * s_m1;
+
+            for m in 0..i {
+                let d = i - m;
+                let diag = if d == 0 {
+                    2048
+                } else {
+                    i32::from(book[base + 8 + (d - 1)])
+                };
+                acc += diag * ix[half * 8 + m];
+            }
+
+            let sample = ((acc >> 11) + ix[ind]).clamp(-32_768, 32_767);
+            out[ind] = sample as i16;
+        }
+        s_m2 = i32::from(out[half * 8 + 6]);
+        s_m1 = i32::from(out[half * 8 + 7]);
+    }
+
+    hist[0] = s_m2;
+    hist[1] = s_m1;
+}
+
+/// Voz polifónica `VADPCM` en tiempo real (`0 B` de montón).
+#[derive(Clone, Copy)]
+struct VadpcmVoice {
+    active: bool,
+    releasing: bool,
+    inst_idx: u16,
+    /// Índice de trama de 9 bytes actualmente decodificada en `pcm`.
+    frame_idx: u32,
+    /// Número total de tramas de 9 bytes de la muestra.
+    total_frames: u32,
+    /// Posición fraccionaria Q16.16 dentro de `pcm[0..16]` (`0..16*65536`).
+    sub_pos_q16: u32,
+    /// Paso Q16.16 por muestra de salida.
+    step_q16: u32,
+    /// Historial de orden 2 `[s[-2], s[-1]]` del predictor VADPCM.
+    hist: [i32; 2],
+    /// Última muestra de la trama previa para interpolar el borde `idx == 0`.
+    prev_tail: i16,
+    /// Trama decodificada activa (`16` muestras PCM).
+    pcm: [i16; 16],
+    /// Ganancia izquierda/derecha en Q15 (`0..=32767`).
+    gain_l_q15: i32,
+    gain_r_q15: i32,
+    /// Envolvente actual en Q15 (`0..=32767`).
+    env_q15: i32,
+    /// Caída por muestra al entrar en `releasing`.
+    release_step_q15: i32,
+    /// Edad para robo de voz (`voice stealing`).
+    age: u32,
+}
+
+impl VadpcmVoice {
+    const INACTIVA: Self = Self {
+        active: false,
+        releasing: false,
+        inst_idx: 0,
+        frame_idx: 0,
+        total_frames: 0,
+        sub_pos_q16: 0,
+        step_q16: 65_536,
+        hist: [0, 0],
+        prev_tail: 0,
+        pcm: [0; 16],
+        gain_l_q15: 16_384,
+        gain_r_q15: 16_384,
+        env_q15: 32_767,
+        release_step_q15: 64,
+        age: 0,
+    };
+
+    fn trigger(
+        &mut self,
+        inst_idx: u16,
+        inst: &VadpcmInstrument,
+        tbl: &[u8],
+        step_q16: u32,
+        vol_q15: i32,
+        pan: u8,
+    ) {
+        let total_frames = inst.sample_bytes / 9;
+        if total_frames == 0 {
+            self.active = false;
+            return;
+        }
+        let off = inst.tbl_offset as usize;
+        let Some(first) = tbl.get(off..off + 9) else {
+            self.active = false;
+            return;
+        };
+        let mut frame = [0_u8; 9];
+        frame.copy_from_slice(first);
+
+        self.hist = [0, 0];
+        decode_vadpcm_frame(&frame, &inst.book, &mut self.hist, &mut self.pcm);
+        self.prev_tail = self.pcm[0];
+        self.inst_idx = inst_idx;
+        self.frame_idx = 0;
+        self.total_frames = total_frames;
+        self.sub_pos_q16 = 0;
+        self.step_q16 = step_q16.clamp(4_096, 524_288);
+        self.releasing = false;
+        self.env_q15 = 32_767;
+        // `release_rate` en N64 (`10..255`): mayor número = caída más rápida.
+        self.release_step_q15 = (i32::from(inst.release_rate.max(8)) * 3) / 2;
+        self.age = 0;
+
+        let p = i32::from(pan.min(127));
+        self.gain_l_q15 = (vol_q15 * (127 - p)) / 96;
+        self.gain_r_q15 = (vol_q15 * p) / 96;
+        self.active = true;
+    }
+
+    #[inline]
+    fn next_stereo(&mut self, insts: &[VadpcmInstrument], tbl: &[u8]) -> (i32, i32) {
+        if !self.active {
+            return (0, 0);
+        }
+        let Some(inst) = insts.get(self.inst_idx as usize) else {
+            self.active = false;
+            return (0, 0);
+        };
+
+        self.age = self.age.wrapping_add(1);
+        if self.releasing {
+            self.env_q15 -= self.release_step_q15;
+            if self.env_q15 <= 0 {
+                self.active = false;
+                return (0, 0);
+            }
+        }
+
+        let idx = (self.sub_pos_q16 >> 16) as usize;
+        let frac = (self.sub_pos_q16 & 0xFFFF) as i32;
+        let s0 = if idx == 0 {
+            i32::from(self.prev_tail)
+        } else {
+            i32::from(self.pcm[(idx - 1).min(15)])
+        };
+        let s1 = i32::from(self.pcm[idx.min(15)]);
+        let interp = s0 + (((s1 - s0) * frac) >> 16);
+
+        self.sub_pos_q16 += self.step_q16;
+        while (self.sub_pos_q16 >> 16) >= 16 {
+            self.sub_pos_q16 -= 16 << 16;
+            self.prev_tail = self.pcm[15];
+            self.frame_idx += 1;
+
+            let loop_end_frame = (inst.loop_end / 16).min(self.total_frames);
+            if inst.loop_count != 0 && loop_end_frame > 0 && self.frame_idx >= loop_end_frame {
+                let loop_start_frame = (inst.loop_start / 16).min(loop_end_frame.saturating_sub(1));
+                self.frame_idx = loop_start_frame;
+                if loop_start_frame == 0 {
+                    self.hist = [0, 0];
+                }
+            } else if self.frame_idx >= self.total_frames {
+                self.active = false;
+                break;
+            }
+
+            if self.active {
+                let byte_off = inst.tbl_offset as usize + (self.frame_idx as usize) * 9;
+                if let Some(raw) = tbl.get(byte_off..byte_off + 9) {
+                    let mut frame = [0_u8; 9];
+                    frame.copy_from_slice(raw);
+                    decode_vadpcm_frame(&frame, &inst.book, &mut self.hist, &mut self.pcm);
+                } else {
+                    self.active = false;
+                    break;
+                }
+            }
+        }
+
+        let env_scaled = (interp * self.env_q15) >> 15;
+        let l = (env_scaled * self.gain_l_q15) >> 15;
+        let r = (env_scaled * self.gain_r_q15) >> 15;
+        (l, r)
+    }
+}
+
+/// Pila de llamadas/bucles de bytecode `.m64` (`struct M64ScriptState` en `internal.h:229`).
+#[derive(Clone, Copy, Default)]
+struct ScriptState {
+    pc: u16,
+    stack: [u16; 4],
+    rem_loop: [u8; 4],
+    depth: u8,
+}
+
+impl ScriptState {
+    const INACTIVO: Self = Self {
+        pc: 0,
+        stack: [0; 4],
+        rem_loop: [0; 4],
+        depth: 0,
+    };
+
+    #[inline]
+    fn read_u8(&mut self, seq: &[u8]) -> Option<u8> {
+        let b = *seq.get(self.pc as usize)?;
+        self.pc = self.pc.wrapping_add(1);
+        Some(b)
+    }
+
+    #[inline]
+    fn read_u16(&mut self, seq: &[u8]) -> Option<u16> {
+        let hi = self.read_u8(seq)?;
+        let lo = self.read_u8(seq)?;
+        Some(u16::from_be_bytes([hi, lo]))
+    }
+
+    #[inline]
+    fn read_compressed_u16(&mut self, seq: &[u8]) -> Option<u16> {
+        let b0 = self.read_u8(seq)?;
+        if (b0 & 0x80) != 0 {
+            let b1 = self.read_u8(seq)?;
+            Some(((u16::from(b0) & 0x7F) << 8) | u16::from(b1))
+        } else {
+            Some(u16::from(b0))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct M64Layer {
+    enabled: bool,
+    finished: bool,
+    continuous: bool,
+    state: ScriptState,
+    delay: u16,
+    gate_rem: u16,
+    play_percentage: u16,
+    short_default_play_pct: u16,
+    note_duration: u8,
+    vel_q7: u8,
+    pan: u8,
+    transposition: i8,
+    inst_override: u8,
+    voice_slot: u8,
+}
+
+impl M64Layer {
+    const INACTIVA: Self = Self {
+        enabled: false,
+        finished: true,
+        continuous: false,
+        state: ScriptState::INACTIVO,
+        delay: 0,
+        gate_rem: 0,
+        play_percentage: 24,
+        short_default_play_pct: 24,
+        note_duration: 200,
+        vel_q7: 110,
+        pan: 64,
+        transposition: 0,
+        inst_override: 0xFF,
+        voice_slot: 0xFF,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct M64Channel {
+    enabled: bool,
+    finished: bool,
+    large_notes: bool,
+    bank_id: u8,
+    inst_id: u8,
+    vol_q7: u8,
+    vol_scale_q7: u8,
+    pan: u8,
+    transposition: i8,
+    freq_scale_q15: u16,
+    dyn_table: u16,
+    delay: u16,
+    state: ScriptState,
+    io: [i8; 8],
+    layers: [M64Layer; LAYERS_PER_CHANNEL],
+}
+
+impl M64Channel {
+    const INACTIVO: Self = Self {
+        enabled: false,
+        finished: true,
+        large_notes: false,
+        bank_id: 0,
+        inst_id: 0,
+        vol_q7: 127,
+        vol_scale_q7: 128,
+        pan: 64,
+        transposition: 0,
+        freq_scale_q15: 32_768,
+        dyn_table: 0,
+        delay: 0,
+        state: ScriptState::INACTIVO,
+        io: [-1; 8],
+        layers: [M64Layer::INACTIVA; LAYERS_PER_CHANNEL],
+    };
+}
+
+/// Intérprete `.m64` US en tiempo real (`src/audio/seqplayer.c`).
+#[derive(Clone, Copy)]
+struct M64Sequencer {
+    active_seq_id: u8,
+    enabled: bool,
+    primary_bank: u8,
+    secondary_bank: u8,
+    tempo: u16,
+    tempo_acc: u32,
+    delay: u16,
+    vol_q7: u8,
+    transposition: i8,
+    variation: i8,
+    short_vel_off: u16,
+    short_dur_off: u16,
+    tick_sample_acc: u32,
+    state: ScriptState,
+    channels: [M64Channel; MAX_SEQ_CHANNELS],
+}
+
+impl M64Sequencer {
+    const INACTIVO: Self = Self {
+        active_seq_id: 0xFF,
+        enabled: false,
+        primary_bank: 0,
+        secondary_bank: 0xFF,
+        tempo: 120 * 48,
+        tempo_acc: 0,
+        delay: 0,
+        vol_q7: 127,
+        transposition: 0,
+        variation: 0,
+        short_vel_off: u16::MAX,
+        short_dur_off: u16::MAX,
+        tick_sample_acc: 0,
+        state: ScriptState::INACTIVO,
+        channels: [M64Channel::INACTIVO; MAX_SEQ_CHANNELS],
+    };
+
+    fn start(
+        &mut self,
+        seq_id: u8,
+        primary_bank: u8,
+        secondary_bank: u8,
+        voices: &mut [VadpcmVoice; MAX_VADPCM_VOICES],
+    ) {
+        for v in voices.iter_mut().take(MUSIC_VOICE_COUNT) {
+            v.releasing = true;
+        }
+        *self = Self::INACTIVO;
+        self.active_seq_id = seq_id;
+        self.enabled = true;
+        self.primary_bank = primary_bank;
+        self.secondary_bank = secondary_bank;
+        self.delay = 1;
+    }
+
+    fn stop(&mut self, voices: &mut [VadpcmVoice; MAX_VADPCM_VOICES]) {
+        self.enabled = false;
+        self.active_seq_id = 0xFF;
+        for v in voices.iter_mut().take(MUSIC_VOICE_COUNT) {
+            v.releasing = true;
+        }
+    }
+
+    fn tick_240hz(
+        &mut self,
+        seq: &[u8],
+        insts: &[VadpcmInstrument],
+        tbl: &[u8],
+        voices: &mut [VadpcmVoice; MAX_VADPCM_VOICES],
+        sr: u32,
+    ) {
+        if !self.enabled || seq.is_empty() {
+            return;
+        }
+
+        self.tempo_acc += u32::from(self.tempo.max(48));
+        if self.tempo_acc < TEMPO_INTERNAL_TO_EXTERNAL {
+            return;
+        }
+        self.tempo_acc -= TEMPO_INTERNAL_TO_EXTERNAL;
+
+        // 1. Guion maestro del `SequencePlayer`.
+        if self.delay > 1 {
+            self.delay -= 1;
+        } else {
+            self.step_player_script(seq);
+        }
+
+        // 2. Canales activos (`0..16`) y sus capas (`0..2`).
+        for ch_idx in 0..MAX_SEQ_CHANNELS {
+            if self.channels[ch_idx].enabled {
+                self.step_channel(ch_idx, seq, insts, tbl, voices, sr);
+            }
+        }
+    }
+
+    fn step_player_script(&mut self, seq: &[u8]) {
+        let mut value: i32 = 0;
+        for _ in 0..96 {
+            let Some(cmd) = self.state.read_u8(seq) else {
+                self.enabled = false;
+                return;
+            };
+            match cmd {
+                0xFF => {
+                    if self.state.depth == 0 {
+                        // Las secuencias de nivel saltan con `0xFB`, pero si un jingle termina se detiene limpio.
+                        self.enabled = false;
+                        return;
+                    }
+                    self.state.depth -= 1;
+                    self.state.pc = self.state.stack[self.state.depth as usize];
+                }
+                0xFD => {
+                    self.delay = self.state.read_compressed_u16(seq).unwrap_or(1).max(1);
+                    return;
+                }
+                0xFE => {
+                    self.delay = 1;
+                    return;
+                }
+                0xFC => {
+                    let Some(dest) = self.state.read_u16(seq) else {
+                        return;
+                    };
+                    if (self.state.depth as usize) < 4 {
+                        self.state.stack[self.state.depth as usize] = self.state.pc;
+                        self.state.depth += 1;
+                        self.state.pc = dest;
+                    }
+                }
+                0xF8 => {
+                    let iters = self.state.read_u8(seq).unwrap_or(1);
+                    if (self.state.depth as usize) < 4 {
+                        let d = self.state.depth as usize;
+                        self.state.rem_loop[d] = iters;
+                        self.state.stack[d] = self.state.pc;
+                        self.state.depth += 1;
+                    }
+                }
+                0xF7 if self.state.depth > 0 => {
+                    let idx = (self.state.depth - 1) as usize;
+                    self.state.rem_loop[idx] = self.state.rem_loop[idx].wrapping_sub(1);
+                    if self.state.rem_loop[idx] != 0 {
+                        self.state.pc = self.state.stack[idx];
+                    } else {
+                        self.state.depth -= 1;
+                    }
+                }
+                0xFB | 0xFA | 0xF9 | 0xF5 => {
+                    let Some(dest) = self.state.read_u16(seq) else {
+                        return;
+                    };
+                    let take = match cmd {
+                        0xFB => true,
+                        0xFA => value == 0,
+                        0xF9 => value < 0,
+                        _ => value >= 0,
+                    };
+                    if take {
+                        self.state.pc = dest;
+                    }
+                }
+                0xF2 => {
+                    let _ = self.state.read_u8(seq);
+                }
+                0xF1 => {}
+                0xDF => {
+                    self.transposition = self.state.read_u8(seq).unwrap_or(0) as i8;
+                }
+                0xDE => {
+                    let d = self.state.read_u8(seq).unwrap_or(0) as i8;
+                    self.transposition = self.transposition.wrapping_add(d);
+                }
+                0xDD => {
+                    let bpm = u16::from(self.state.read_u8(seq).unwrap_or(120)).max(1);
+                    self.tempo = bpm
+                        .saturating_mul(48)
+                        .min(TEMPO_INTERNAL_TO_EXTERNAL as u16);
+                }
+                0xDC => {
+                    let d = i32::from(self.state.read_u8(seq).unwrap_or(0) as i8) * 48;
+                    self.tempo = (i32::from(self.tempo) + d)
+                        .clamp(48, TEMPO_INTERNAL_TO_EXTERNAL as i32)
+                        as u16;
+                }
+                0xDB => {
+                    self.vol_q7 = self.state.read_u8(seq).unwrap_or(127).min(127);
+                }
+                0xDA => {
+                    let dv = self.state.read_u8(seq).unwrap_or(0) as i8;
+                    self.vol_q7 = (i16::from(self.vol_q7) + i16::from(dv)).clamp(0, 127) as u8;
+                }
+                0xD7 => {
+                    let _mask = self.state.read_u16(seq);
+                }
+                0xD6 => {
+                    if let Some(mask) = self.state.read_u16(seq) {
+                        for (i, ch) in self.channels.iter_mut().enumerate().take(MAX_SEQ_CHANNELS) {
+                            if (mask & (1 << i)) != 0 {
+                                ch.enabled = false;
+                            }
+                        }
+                    }
+                }
+                0xD5 | 0xD3 | 0xD0 => {
+                    let _ = self.state.read_u8(seq);
+                }
+                0xD4 => {}
+                0xD2 => {
+                    if let Some(off) = self.state.read_u16(seq) {
+                        self.short_vel_off = off;
+                    }
+                }
+                0xD1 => {
+                    if let Some(off) = self.state.read_u16(seq) {
+                        self.short_dur_off = off;
+                    }
+                }
+                0xCC => {
+                    value = i32::from(self.state.read_u8(seq).unwrap_or(0));
+                }
+                0xC9 => {
+                    value &= i32::from(self.state.read_u8(seq).unwrap_or(0));
+                }
+                0xC8 => {
+                    value -= i32::from(self.state.read_u8(seq).unwrap_or(0));
+                }
+                c if c < 0xC0 => {
+                    let lo = usize::from(c & 0x0F);
+                    match c & 0xF0 {
+                        0x00 => {
+                            value = i32::from(self.channels[lo].finished);
+                        }
+                        0x50 => {
+                            value -= i32::from(self.variation);
+                        }
+                        0x70 => {
+                            self.variation = value as i8;
+                        }
+                        0x80 => {
+                            value = i32::from(self.variation);
+                        }
+                        0x90 => {
+                            if let Some(off) = self.state.read_u16(seq) {
+                                let mut ch = M64Channel::INACTIVO;
+                                ch.enabled = true;
+                                ch.finished = false;
+                                ch.bank_id = self.primary_bank;
+                                ch.state.pc = off;
+                                ch.delay = 1;
+                                self.channels[lo] = ch;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn step_channel(
+        &mut self,
+        ch_idx: usize,
+        seq: &[u8],
+        insts: &[VadpcmInstrument],
+        tbl: &[u8],
+        voices: &mut [VadpcmVoice; MAX_VADPCM_VOICES],
+        sr: u32,
+    ) {
+        if self.channels[ch_idx].delay > 1 {
+            self.channels[ch_idx].delay -= 1;
+        } else {
+            let mut value: i32 = 0;
+            for _ in 0..96 {
+                let Some(cmd) = self.channels[ch_idx].state.read_u8(seq) else {
+                    self.channels[ch_idx].enabled = false;
+                    self.channels[ch_idx].finished = true;
+                    break;
+                };
+                match cmd {
+                    0xFF => {
+                        let d = self.channels[ch_idx].state.depth;
+                        if d == 0 {
+                            self.channels[ch_idx].enabled = false;
+                            self.channels[ch_idx].finished = true;
+                            break;
+                        }
+                        let nd = d - 1;
+                        self.channels[ch_idx].state.depth = nd;
+                        self.channels[ch_idx].state.pc =
+                            self.channels[ch_idx].state.stack[nd as usize];
+                    }
+                    0xFD => {
+                        self.channels[ch_idx].delay = self.channels[ch_idx]
+                            .state
+                            .read_compressed_u16(seq)
+                            .unwrap_or(1)
+                            .max(1);
+                        break;
+                    }
+                    0xFE => {
+                        self.channels[ch_idx].delay = 1;
+                        break;
+                    }
+                    0xFC => {
+                        let Some(dest) = self.channels[ch_idx].state.read_u16(seq) else {
+                            break;
+                        };
+                        let d = self.channels[ch_idx].state.depth as usize;
+                        if d < 4 {
+                            self.channels[ch_idx].state.stack[d] = self.channels[ch_idx].state.pc;
+                            self.channels[ch_idx].state.depth += 1;
+                            self.channels[ch_idx].state.pc = dest;
+                        }
+                    }
+                    0xF8 => {
+                        let iters = self.channels[ch_idx].state.read_u8(seq).unwrap_or(1);
+                        let d = self.channels[ch_idx].state.depth as usize;
+                        if d < 4 {
+                            self.channels[ch_idx].state.rem_loop[d] = iters;
+                            self.channels[ch_idx].state.stack[d] = self.channels[ch_idx].state.pc;
+                            self.channels[ch_idx].state.depth += 1;
+                        }
+                    }
+                    0xF7 => {
+                        let d = self.channels[ch_idx].state.depth;
+                        if d > 0 {
+                            let idx = (d - 1) as usize;
+                            let rem = self.channels[ch_idx].state.rem_loop[idx].wrapping_sub(1);
+                            self.channels[ch_idx].state.rem_loop[idx] = rem;
+                            if rem != 0 {
+                                self.channels[ch_idx].state.pc =
+                                    self.channels[ch_idx].state.stack[idx];
+                            } else {
+                                self.channels[ch_idx].state.depth -= 1;
+                            }
+                        }
+                    }
+                    0xF6 => {
+                        self.channels[ch_idx].state.depth =
+                            self.channels[ch_idx].state.depth.saturating_sub(1);
+                    }
+                    0xFB | 0xFA | 0xF9 | 0xF5 => {
+                        let Some(dest) = self.channels[ch_idx].state.read_u16(seq) else {
+                            break;
+                        };
+                        let take = match cmd {
+                            0xFB => true,
+                            0xFA => value == 0,
+                            0xF9 => value < 0,
+                            _ => value >= 0,
+                        };
+                        if take {
+                            self.channels[ch_idx].state.pc = dest;
+                        }
+                    }
+                    0xF2 => {
+                        let _ = self.channels[ch_idx].state.read_u8(seq);
+                    }
+                    0xF1 => {}
+                    0xE4 if value >= 0 => {
+                        let off = self.channels[ch_idx]
+                            .dyn_table
+                            .saturating_add((value as u16) * 2)
+                            as usize;
+                        if let Some(bytes) = seq.get(off..off + 2) {
+                            let dest = u16::from_be_bytes([bytes[0], bytes[1]]);
+                            let d = self.channels[ch_idx].state.depth as usize;
+                            if d < 4 {
+                                self.channels[ch_idx].state.stack[d] =
+                                    self.channels[ch_idx].state.pc;
+                                self.channels[ch_idx].state.depth += 1;
+                                self.channels[ch_idx].state.pc = dest;
+                            }
+                        }
+                    }
+                    0xE3 | 0xD9 | 0xD8 | 0xD7 | 0xD6 | 0xD4 | 0xD3 | 0xD2 | 0xD1 | 0xD0 | 0xCA => {
+                        let _ = self.channels[ch_idx].state.read_u8(seq);
+                    }
+                    0xE2 | 0xE1 => {
+                        let _ = self.channels[ch_idx].state.read_u8(seq);
+                        let _ = self.channels[ch_idx].state.read_u8(seq);
+                        let _ = self.channels[ch_idx].state.read_u8(seq);
+                    }
+                    0xE0 => {
+                        self.channels[ch_idx].vol_scale_q7 =
+                            self.channels[ch_idx].state.read_u8(seq).unwrap_or(128);
+                    }
+                    0xDF => {
+                        self.channels[ch_idx].vol_q7 = self.channels[ch_idx]
+                            .state
+                            .read_u8(seq)
+                            .unwrap_or(127)
+                            .min(127);
+                    }
+                    0xDE => {
+                        self.channels[ch_idx].freq_scale_q15 =
+                            self.channels[ch_idx].state.read_u16(seq).unwrap_or(32_768);
+                    }
+                    0xDD => {
+                        self.channels[ch_idx].pan = self.channels[ch_idx]
+                            .state
+                            .read_u8(seq)
+                            .unwrap_or(64)
+                            .min(127);
+                    }
+                    0xDC => {
+                        let _ = self.channels[ch_idx].state.read_u8(seq);
+                    }
+                    0xDB => {
+                        self.channels[ch_idx].transposition =
+                            self.channels[ch_idx].state.read_u8(seq).unwrap_or(0) as i8;
+                    }
+                    0xDA => {
+                        let _ = self.channels[ch_idx].state.read_u16(seq);
+                    }
+                    0xCC => {
+                        value = i32::from(self.channels[ch_idx].state.read_u8(seq).unwrap_or(0));
+                    }
+                    0xCB => {
+                        if let Some(base) = self.channels[ch_idx].state.read_u16(seq) {
+                            let idx = (i32::from(base) + value).max(0) as usize;
+                            value = i32::from(seq.get(idx).copied().unwrap_or(0));
+                        }
+                    }
+                    0xC9 => {
+                        value &= i32::from(self.channels[ch_idx].state.read_u8(seq).unwrap_or(0));
+                    }
+                    0xC8 => {
+                        value -= i32::from(self.channels[ch_idx].state.read_u8(seq).unwrap_or(0));
+                    }
+                    0xC7 => {
+                        let _ = self.channels[ch_idx].state.read_u8(seq);
+                        let _ = self.channels[ch_idx].state.read_u16(seq);
+                    }
+                    0xC6 => {
+                        let idx = self.channels[ch_idx].state.read_u8(seq).unwrap_or(0);
+                        self.channels[ch_idx].bank_id = if idx > 0 && self.secondary_bank != 0xFF {
+                            self.secondary_bank
+                        } else {
+                            self.primary_bank
+                        };
+                    }
+                    0xC5 if value >= 0 => {
+                        let off = self.channels[ch_idx]
+                            .dyn_table
+                            .saturating_add((value as u16) * 2)
+                            as usize;
+                        if let Some(bytes) = seq.get(off..off + 2) {
+                            self.channels[ch_idx].dyn_table =
+                                u16::from_be_bytes([bytes[0], bytes[1]]);
+                        }
+                    }
+                    0xC4 => self.channels[ch_idx].large_notes = true,
+                    0xC3 => self.channels[ch_idx].large_notes = false,
+                    0xC2 => {
+                        if let Some(off) = self.channels[ch_idx].state.read_u16(seq) {
+                            self.channels[ch_idx].dyn_table = off;
+                        }
+                    }
+                    0xC1 => {
+                        self.channels[ch_idx].inst_id =
+                            self.channels[ch_idx].state.read_u8(seq).unwrap_or(0);
+                    }
+                    c if c < 0xC0 => {
+                        let lo = usize::from(c & 0x0F);
+                        match c & 0xF0 {
+                            0x00 if lo < LAYERS_PER_CHANNEL => {
+                                value = i32::from(self.channels[ch_idx].layers[lo].finished);
+                            }
+                            0x10 => {
+                                if let Some(off) = self.channels[ch_idx].state.read_u16(seq) {
+                                    let mut ch = M64Channel::INACTIVO;
+                                    ch.enabled = true;
+                                    ch.finished = false;
+                                    ch.bank_id = self.channels[ch_idx].bank_id;
+                                    ch.state.pc = off;
+                                    ch.delay = 1;
+                                    self.channels[lo] = ch;
+                                }
+                            }
+                            0x20 => {
+                                self.channels[lo].enabled = false;
+                            }
+                            0x30 => {
+                                let idx = usize::from(
+                                    self.channels[ch_idx].state.read_u8(seq).unwrap_or(0),
+                                ) & 7;
+                                self.channels[lo].io[idx] = value as i8;
+                            }
+                            0x40 => {
+                                let idx = usize::from(
+                                    self.channels[ch_idx].state.read_u8(seq).unwrap_or(0),
+                                ) & 7;
+                                value = i32::from(self.channels[lo].io[idx]);
+                            }
+                            0x50 => {
+                                value -= i32::from(self.channels[ch_idx].io[lo & 7]);
+                            }
+                            0x60 => {}
+                            0x70 => {
+                                self.channels[ch_idx].io[lo & 7] = value as i8;
+                            }
+                            0x80 => {
+                                value = i32::from(self.channels[ch_idx].io[lo & 7]);
+                                if lo < 4 {
+                                    self.channels[ch_idx].io[lo] = -1;
+                                }
+                            }
+                            0x90 => {
+                                if let Some(off) = self.channels[ch_idx].state.read_u16(seq) {
+                                    if lo < LAYERS_PER_CHANNEL {
+                                        let prev_voice =
+                                            self.channels[ch_idx].layers[lo].voice_slot;
+                                        if (prev_voice as usize) < MUSIC_VOICE_COUNT {
+                                            voices[prev_voice as usize].releasing = true;
+                                        }
+                                        let mut ly = M64Layer::INACTIVA;
+                                        ly.enabled = true;
+                                        ly.finished = false;
+                                        ly.pan = self.channels[ch_idx].pan;
+                                        ly.state.pc = off;
+                                        ly.delay = 1;
+                                        self.channels[ch_idx].layers[lo] = ly;
+                                    }
+                                }
+                            }
+                            0xA0 if lo < LAYERS_PER_CHANNEL => {
+                                let v = self.channels[ch_idx].layers[lo].voice_slot;
+                                if (v as usize) < MUSIC_VOICE_COUNT {
+                                    voices[v as usize].releasing = true;
+                                }
+                                self.channels[ch_idx].layers[lo].enabled = false;
+                                self.channels[ch_idx].layers[lo].finished = true;
+                            }
+                            0xB0 if value >= 0 && lo < LAYERS_PER_CHANNEL => {
+                                let off = self.channels[ch_idx]
+                                    .dyn_table
+                                    .saturating_add((value as u16) * 2)
+                                    as usize;
+                                if let Some(bytes) = seq.get(off..off + 2) {
+                                    let dest = u16::from_be_bytes([bytes[0], bytes[1]]);
+                                    let mut ly = M64Layer::INACTIVA;
+                                    ly.enabled = true;
+                                    ly.finished = false;
+                                    ly.pan = self.channels[ch_idx].pan;
+                                    ly.state.pc = dest;
+                                    ly.delay = 1;
+                                    self.channels[ch_idx].layers[lo] = ly;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for ly_idx in 0..LAYERS_PER_CHANNEL {
+            if self.channels[ch_idx].layers[ly_idx].enabled {
+                self.step_layer(ch_idx, ly_idx, seq, insts, tbl, voices, sr);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_layer(
+        &mut self,
+        ch_idx: usize,
+        ly_idx: usize,
+        seq: &[u8],
+        insts: &[VadpcmInstrument],
+        tbl: &[u8],
+        voices: &mut [VadpcmVoice; MAX_VADPCM_VOICES],
+        sr: u32,
+    ) {
+        if self.channels[ch_idx].layers[ly_idx].gate_rem > 0 {
+            self.channels[ch_idx].layers[ly_idx].gate_rem -= 1;
+            if self.channels[ch_idx].layers[ly_idx].gate_rem == 0
+                && !self.channels[ch_idx].layers[ly_idx].continuous
+            {
+                let v = self.channels[ch_idx].layers[ly_idx].voice_slot as usize;
+                if v < MUSIC_VOICE_COUNT {
+                    voices[v].releasing = true;
+                }
+            }
+        }
+
+        if self.channels[ch_idx].layers[ly_idx].delay > 1 {
+            self.channels[ch_idx].layers[ly_idx].delay -= 1;
+            return;
+        }
+
+        let large_notes = self.channels[ch_idx].large_notes;
+        let mut note_cmd: Option<u8> = None;
+
+        for _ in 0..64 {
+            let Some(cmd) = self.channels[ch_idx].layers[ly_idx].state.read_u8(seq) else {
+                self.channels[ch_idx].layers[ly_idx].enabled = false;
+                self.channels[ch_idx].layers[ly_idx].finished = true;
+                return;
+            };
+            if cmd <= 0xC0 {
+                note_cmd = Some(cmd);
+                break;
+            }
+            match cmd {
+                0xFF => {
+                    let d = self.channels[ch_idx].layers[ly_idx].state.depth;
+                    if d == 0 {
+                        let v = self.channels[ch_idx].layers[ly_idx].voice_slot as usize;
+                        if v < MUSIC_VOICE_COUNT {
+                            voices[v].releasing = true;
+                        }
+                        self.channels[ch_idx].layers[ly_idx].enabled = false;
+                        self.channels[ch_idx].layers[ly_idx].finished = true;
+                        return;
+                    }
+                    let nd = d - 1;
+                    self.channels[ch_idx].layers[ly_idx].state.depth = nd;
+                    self.channels[ch_idx].layers[ly_idx].state.pc =
+                        self.channels[ch_idx].layers[ly_idx].state.stack[nd as usize];
+                }
+                0xFC => {
+                    let Some(dest) = self.channels[ch_idx].layers[ly_idx].state.read_u16(seq)
+                    else {
+                        return;
+                    };
+                    let d = self.channels[ch_idx].layers[ly_idx].state.depth as usize;
+                    if d < 4 {
+                        self.channels[ch_idx].layers[ly_idx].state.stack[d] =
+                            self.channels[ch_idx].layers[ly_idx].state.pc;
+                        self.channels[ch_idx].layers[ly_idx].state.depth += 1;
+                        self.channels[ch_idx].layers[ly_idx].state.pc = dest;
+                    }
+                }
+                0xFB => {
+                    if let Some(dest) = self.channels[ch_idx].layers[ly_idx].state.read_u16(seq) {
+                        self.channels[ch_idx].layers[ly_idx].state.pc = dest;
+                    }
+                }
+                0xF8 => {
+                    let iters = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(1);
+                    let d = self.channels[ch_idx].layers[ly_idx].state.depth as usize;
+                    if d < 4 {
+                        self.channels[ch_idx].layers[ly_idx].state.rem_loop[d] = iters;
+                        self.channels[ch_idx].layers[ly_idx].state.stack[d] =
+                            self.channels[ch_idx].layers[ly_idx].state.pc;
+                        self.channels[ch_idx].layers[ly_idx].state.depth += 1;
+                    }
+                }
+                0xF7 => {
+                    let d = self.channels[ch_idx].layers[ly_idx].state.depth;
+                    if d > 0 {
+                        let idx = (d - 1) as usize;
+                        let rem = self.channels[ch_idx].layers[ly_idx].state.rem_loop[idx]
+                            .wrapping_sub(1);
+                        self.channels[ch_idx].layers[ly_idx].state.rem_loop[idx] = rem;
+                        if rem != 0 {
+                            self.channels[ch_idx].layers[ly_idx].state.pc =
+                                self.channels[ch_idx].layers[ly_idx].state.stack[idx];
+                        } else {
+                            self.channels[ch_idx].layers[ly_idx].state.depth -= 1;
+                        }
+                    }
+                }
+                0xF4 => {
+                    let rel = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(0) as i8;
+                    self.channels[ch_idx].layers[ly_idx].state.pc =
+                        (i32::from(self.channels[ch_idx].layers[ly_idx].state.pc) + i32::from(rel))
+                            .max(0) as u16;
+                }
+                0xC1 => {
+                    self.channels[ch_idx].layers[ly_idx].vel_q7 = self.channels[ch_idx].layers
+                        [ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(110)
+                        .min(127);
+                }
+                0xC2 => {
+                    self.channels[ch_idx].layers[ly_idx].transposition =
+                        self.channels[ch_idx].layers[ly_idx]
+                            .state
+                            .read_u8(seq)
+                            .unwrap_or(0) as i8;
+                }
+                0xC3 => {
+                    self.channels[ch_idx].layers[ly_idx].short_default_play_pct =
+                        self.channels[ch_idx].layers[ly_idx]
+                            .state
+                            .read_compressed_u16(seq)
+                            .unwrap_or(24);
+                }
+                0xC4 => self.channels[ch_idx].layers[ly_idx].continuous = true,
+                0xC5 => self.channels[ch_idx].layers[ly_idx].continuous = false,
+                0xC6 => {
+                    self.channels[ch_idx].layers[ly_idx].inst_override = self.channels[ch_idx]
+                        .layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(0xFF);
+                }
+                0xC7 => {
+                    let mode = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(0);
+                    let _target = self.channels[ch_idx].layers[ly_idx].state.read_u8(seq);
+                    if (mode & 0x80) != 0 {
+                        let _ = self.channels[ch_idx].layers[ly_idx].state.read_u8(seq);
+                    } else {
+                        let _ = self.channels[ch_idx].layers[ly_idx]
+                            .state
+                            .read_compressed_u16(seq);
+                    }
+                }
+                0xC8 | 0xCC => {}
+                0xC9 => {
+                    self.channels[ch_idx].layers[ly_idx].note_duration = self.channels[ch_idx]
+                        .layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(200);
+                }
+                0xCA => {
+                    self.channels[ch_idx].layers[ly_idx].pan = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(64)
+                        .min(127);
+                }
+                0xCB => {
+                    let _ = self.channels[ch_idx].layers[ly_idx].state.read_u16(seq);
+                    let _ = self.channels[ch_idx].layers[ly_idx].state.read_u8(seq);
+                }
+                0xCD | 0xCE => {
+                    let _ = self.channels[ch_idx].layers[ly_idx].state.read_u8(seq);
+                }
+                c if (c & 0xF0) == 0xD0 => {
+                    let idx = usize::from(c & 0x0F);
+                    let v = if self.short_vel_off != u16::MAX {
+                        seq.get(self.short_vel_off as usize + idx)
+                            .copied()
+                            .unwrap_or(DEFAULT_VEL_TABLE[idx])
+                    } else {
+                        DEFAULT_VEL_TABLE[idx]
+                    };
+                    self.channels[ch_idx].layers[ly_idx].vel_q7 = v.min(127);
+                }
+                c if (c & 0xF0) == 0xE0 => {
+                    let idx = usize::from(c & 0x0F);
+                    let d = if self.short_dur_off != u16::MAX {
+                        seq.get(self.short_dur_off as usize + idx)
+                            .copied()
+                            .unwrap_or(DEFAULT_DUR_TABLE[idx])
+                    } else {
+                        DEFAULT_DUR_TABLE[idx]
+                    };
+                    self.channels[ch_idx].layers[ly_idx].note_duration = d;
+                }
+                _ => {}
+            }
+        }
+
+        let Some(cmd) = note_cmd else {
+            return;
+        };
+        if cmd == 0xC0 {
+            let d = self.channels[ch_idx].layers[ly_idx]
+                .state
+                .read_compressed_u16(seq)
+                .unwrap_or(1)
+                .max(1);
+            self.channels[ch_idx].layers[ly_idx].delay = d;
+            let v = self.channels[ch_idx].layers[ly_idx].voice_slot as usize;
+            if v < MUSIC_VOICE_COUNT {
+                voices[v].releasing = true;
+            }
+            return;
+        }
+
+        let semitone_raw = cmd & 0x3F;
+        let play_pct = if large_notes {
+            match cmd & 0xC0 {
+                0x00 => {
+                    let p = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_compressed_u16(seq)
+                        .unwrap_or(24);
+                    let vel = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(110)
+                        .min(127);
+                    let dur = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(200);
+                    self.channels[ch_idx].layers[ly_idx].vel_q7 = vel;
+                    self.channels[ch_idx].layers[ly_idx].note_duration = dur;
+                    self.channels[ch_idx].layers[ly_idx].play_percentage = p;
+                    p
+                }
+                0x40 => {
+                    let p = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_compressed_u16(seq)
+                        .unwrap_or(24);
+                    let vel = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(110)
+                        .min(127);
+                    self.channels[ch_idx].layers[ly_idx].vel_q7 = vel;
+                    self.channels[ch_idx].layers[ly_idx].note_duration = 255;
+                    self.channels[ch_idx].layers[ly_idx].play_percentage = p;
+                    p
+                }
+                _ => {
+                    let p = self.channels[ch_idx].layers[ly_idx].play_percentage;
+                    let vel = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(110)
+                        .min(127);
+                    let dur = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_u8(seq)
+                        .unwrap_or(200);
+                    self.channels[ch_idx].layers[ly_idx].vel_q7 = vel;
+                    self.channels[ch_idx].layers[ly_idx].note_duration = dur;
+                    p
+                }
+            }
+        } else {
+            match cmd & 0xC0 {
+                0x00 => {
+                    let p = self.channels[ch_idx].layers[ly_idx]
+                        .state
+                        .read_compressed_u16(seq)
+                        .unwrap_or(24);
+                    self.channels[ch_idx].layers[ly_idx].play_percentage = p;
+                    p
+                }
+                0x40 => self.channels[ch_idx].layers[ly_idx].short_default_play_pct,
+                _ => self.channels[ch_idx].layers[ly_idx].play_percentage,
+            }
+        };
+
+        let delay = play_pct.max(1);
+        let dur_u32 = u32::from(self.channels[ch_idx].layers[ly_idx].note_duration);
+        let gate = if dur_u32 == 0 {
+            delay
+        } else {
+            ((dur_u32 * u32::from(delay)) >> 8).max(1) as u16
+        };
+        self.channels[ch_idx].layers[ly_idx].delay = delay;
+        self.channels[ch_idx].layers[ly_idx].gate_rem = gate;
+
+        let eff_inst = if self.channels[ch_idx].layers[ly_idx].inst_override != 0xFF {
+            self.channels[ch_idx].layers[ly_idx].inst_override
+        } else {
+            self.channels[ch_idx].inst_id
+        };
+        let bank_id = self.channels[ch_idx].bank_id;
+
+        let (lookup_inst, note_idx, is_drum) = if eff_inst == 0x7F {
+            let d = (i16::from(semitone_raw)
+                + i16::from(self.channels[ch_idx].transposition)
+                + i16::from(self.channels[ch_idx].layers[ly_idx].transposition))
+            .clamp(0, 63) as u8;
+            (0x80 | d, d, true)
+        } else {
+            let n = (i16::from(semitone_raw)
+                + i16::from(self.transposition)
+                + i16::from(self.channels[ch_idx].transposition)
+                + i16::from(self.channels[ch_idx].layers[ly_idx].transposition))
+            .clamp(0, 127) as u8;
+            (eff_inst, n, false)
+        };
+
+        let Some((inst_idx, inst)) = find_vadpcm_zone(insts, bank_id, lookup_inst, note_idx) else {
+            return;
+        };
+
+        let freq_note = if is_drum {
+            1.0
+        } else {
+            NOTE_FREQUENCIES[note_idx as usize]
+        };
+        let ch_fscale = f32::from(self.channels[ch_idx].freq_scale_q15) / 32_768.0;
+        let rate_scale = N64_BASE_RATE_HZ / (sr.max(8_000) as f32);
+        let step_q16 = ((inst.tuning_q16 as f32) * freq_note * ch_fscale * rate_scale) as u32;
+
+        let vel = i32::from(self.channels[ch_idx].layers[ly_idx].vel_q7);
+        let ch_vol = (i32::from(self.channels[ch_idx].vol_q7)
+            * i32::from(self.channels[ch_idx].vol_scale_q7))
+            >> 7;
+        let master = i32::from(self.vol_q7);
+        // Ganancia musical equilibrada para dejar margen limpio a voces de Mario y percusión.
+        let vol_q15 = (((vel * ch_vol) >> 7) * master * 17) >> 7;
+        let pan = if is_drum {
+            inst.pan
+        } else {
+            self.channels[ch_idx].layers[ly_idx].pan
+        };
+
+        let prev_slot = self.channels[ch_idx].layers[ly_idx].voice_slot as usize;
+        let slot =
+            if prev_slot < MUSIC_VOICE_COUNT && self.channels[ch_idx].layers[ly_idx].continuous {
+                prev_slot
+            } else {
+                if prev_slot < MUSIC_VOICE_COUNT {
+                    voices[prev_slot].releasing = true;
+                }
+                alloc_music_voice(voices)
+            };
+        voices[slot].trigger(inst_idx, inst, tbl, step_q16, vol_q15.clamp(0, 24_576), pan);
+        self.channels[ch_idx].layers[ly_idx].voice_slot = slot as u8;
+    }
+}
+
+fn find_vadpcm_zone(
+    insts: &[VadpcmInstrument],
+    bank_id: u8,
+    inst_id: u8,
+    note: u8,
+) -> Option<(u16, &VadpcmInstrument)> {
+    // La tabla está ordenada por `(bank_id, inst_id, key_lo)`.
+    let start = insts.partition_point(|z| (z.bank_id, z.inst_id) < (bank_id, inst_id));
+    for (rel, z) in insts.get(start..)?.iter().enumerate() {
+        if z.bank_id != bank_id || z.inst_id != inst_id {
+            break;
+        }
+        if note >= z.key_lo && note <= z.key_hi {
+            let idx = u16::try_from(start + rel).ok()?;
+            return Some((idx, z));
+        }
+    }
+    None
+}
+
+fn alloc_music_voice(voices: &[VadpcmVoice; MAX_VADPCM_VOICES]) -> usize {
+    for (i, v) in voices.iter().take(MUSIC_VOICE_COUNT).enumerate() {
+        if !v.active {
+            return i;
+        }
+    }
+    let mut best = 0;
+    let mut best_score = 0_u32;
+    for (i, v) in voices.iter().take(MUSIC_VOICE_COUNT).enumerate() {
+        let score = v
+            .age
+            .saturating_add(if v.releasing { 0x1000_0000 } else { 0 });
+        if score >= best_score {
+            best_score = score;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Nota procedural de respaldo `(frecuencia_hz_melodia, frecuencia_hz_bajo)`.
 type PasoMusical = (u16, u16);
 
-// *Bob-omb Battlefield* — melodía de metales alegre + bajo caminante.
 const SEQ_MAIN_THEME: [PasoMusical; 16] = [
     (523, 131),
     (659, 131),
@@ -115,7 +1538,6 @@ const SEQ_MAIN_THEME: [PasoMusical; 16] = [
     (0, 98),
 ];
 
-// *Inside the Castle Walls* — arpegio pastoral luminoso en compás ternario.
 const SEQ_CASTLE_THEME: [PasoMusical; 18] = [
     (523, 131),
     (659, 196),
@@ -137,7 +1559,6 @@ const SEQ_CASTLE_THEME: [PasoMusical; 18] = [
     (494, 196),
 ];
 
-// *Dire, Dire Docks* — piano eléctrico sereno sobre pedal acuático.
 const SEQ_WATER_THEME: [PasoMusical; 16] = [
     (440, 110),
     (554, 110),
@@ -157,7 +1578,6 @@ const SEQ_WATER_THEME: [PasoMusical; 16] = [
     (330, 110),
 ];
 
-// *Hazy Maze Cave* — ostinato grave misterioso.
 const SEQ_CAVE_THEME: [PasoMusical; 16] = [
     (220, 110),
     (0, 110),
@@ -177,7 +1597,6 @@ const SEQ_CAVE_THEME: [PasoMusical; 16] = [
     (0, 110),
 ];
 
-// *Koopa's Road* — marcha épica de Bowser.
 const SEQ_BOWSER_THEME: [PasoMusical; 16] = [
     (294, 147),
     (294, 147),
@@ -197,7 +1616,6 @@ const SEQ_BOWSER_THEME: [PasoMusical; 16] = [
     (0, 147),
 ];
 
-// *Slider / Wing Cap* — melodía veloz y brillante.
 const SEQ_STAR_THEME: [PasoMusical; 16] = [
     (659, 165),
     (784, 196),
@@ -212,30 +1630,35 @@ const SEQ_STAR_THEME: [PasoMusical; 16] = [
     (1047, 262),
     (880, 220),
     (784, 196),
-    (698, 175),
+    (659, 165),
     (659, 196),
     (587, 147),
 ];
 
-/// Motor de audio PCM estéreo `no_std`.
+/// Motor de audio PCM estéreo `no_std` con soporte `VADPCM` + `.m64` N64 original.
 pub struct AudioEngine {
     /// Buffer de muestras PCM para DMA.
     buffer: [AudioSample; AUDIO_BUFFER_CAPACITY],
     /// Frecuencia de muestreo en Hz (`22050` por defecto, `24000` en `ES8311`).
     sample_rate: u32,
-    /// SFX activo en reproducción.
+    /// Archivo zero-copy con los bancos `@sound ctl/tbl us` y secuencias `.m64`.
+    assets: Option<AssetArchive<'static>>,
+    /// Voces `VADPCM` activas (`10` música + `2` voz/SFX de primer plano).
+    voices: [VadpcmVoice; MAX_VADPCM_VOICES],
+    /// Secuenciador `.m64` multipista.
+    seq: M64Sequencer,
+    /// Rotación `0..3` de gritos de salto de Mario (*"Hoo!" / "Wah!" / "Yah!"*).
+    jump_voice_cycle: u8,
+    /// Contador `0..8` de tono ascendente para monedas rojas.
+    red_coin_pitch: u8,
+    /// SFX procedural de respaldo cuando no hay ROM cargada.
     active_sfx: Option<SoundEffect>,
-    /// Contador de muestras transcurridas del SFX actual.
     sfx_sample: u32,
-    /// Acumulador de fase Q16 del oscilador de SFX.
     sfx_osc: u32,
     /// Tema musical de fondo activo.
     pub current_track: MusicTrack,
-    /// Contador de muestras dentro del paso musical actual.
     track_step_sample: u32,
-    /// Índice de nota actual en la partitura.
     track_note_idx: u16,
-    /// Acumuladores de fase Q16 de voz principal y bajo.
     lead_osc: u32,
     bass_osc: u32,
 }
@@ -263,6 +1686,11 @@ impl AudioEngine {
             } else {
                 sample_rate
             },
+            assets: None,
+            voices: [VadpcmVoice::INACTIVA; MAX_VADPCM_VOICES],
+            seq: M64Sequencer::INACTIVO,
+            jump_voice_cycle: 0,
+            red_coin_pitch: 0,
             active_sfx: None,
             sfx_sample: 0,
             sfx_osc: 0,
@@ -274,22 +1702,129 @@ impl AudioEngine {
         }
     }
 
-    /// Dispara la reproducción de un efecto de sonido.
+    /// Vincula el blob de assets con bancos `VADPCM` y secuencias `.m64` reales de la ROM US.
+    pub fn set_assets(&mut self, archive: AssetArchive<'static>) {
+        self.assets = Some(archive);
+        let track = self.current_track;
+        self.current_track = MusicTrack::None;
+        if track != MusicTrack::None {
+            self.play_music(track);
+        }
+    }
+
+    /// Indica si el motor dispone de bancos `VADPCM` reales de N64 en el blob activo.
+    #[must_use]
+    pub fn has_n64_rom_audio(&self) -> bool {
+        self.assets
+            .and_then(|a| a.audio_tbl())
+            .is_some_and(|t| !t.is_empty())
+    }
+
+    /// Reinicia la escala ascendente de monedas rojas al cambiar de área.
+    pub fn reset_red_coin_pitch(&mut self) {
+        self.red_coin_pitch = 0;
+    }
+
+    /// Dispara directamente una secuencia `.m64` por su `seq_id` (`0x01..=0x22`).
+    pub fn play_seq_id(&mut self, seq_id: u8) {
+        let Some(archive) = self.assets else {
+            return;
+        };
+        let Some((entry, _)) = archive.audio_sequence_bytes(seq_id) else {
+            return;
+        };
+        if self.seq.enabled && self.seq.active_seq_id == seq_id {
+            return;
+        }
+        self.seq.start(
+            seq_id,
+            entry.primary_bank,
+            entry.secondary_bank,
+            &mut self.voices,
+        );
+    }
+
+    /// Cambia el tema musical de fondo sólo si difiere del actual.
+    pub fn play_music(&mut self, track: MusicTrack) {
+        if self.current_track == track {
+            return;
+        }
+        self.current_track = track;
+        self.track_step_sample = 0;
+        self.track_note_idx = 0;
+        self.lead_osc = 0;
+        self.bass_osc = 0;
+
+        if self.has_n64_rom_audio() {
+            match track.seq_id() {
+                Some(id) => self.play_seq_id(id),
+                None => self.seq.stop(&mut self.voices),
+            }
+        }
+    }
+
+    /// Dispara una voz de Mario o un efecto de sonido (usando `VADPCM` N64 real si hay ROM).
     pub fn play_sfx(&mut self, sfx: SoundEffect) {
+        if self.try_play_vadpcm_sfx(sfx) {
+            return;
+        }
         self.active_sfx = Some(sfx);
         self.sfx_sample = 0;
         self.sfx_osc = 0;
     }
 
-    /// Cambia el tema musical de fondo sólo si difiere del actual.
-    pub fn play_music(&mut self, track: MusicTrack) {
-        if self.current_track != track {
-            self.current_track = track;
-            self.track_step_sample = 0;
-            self.track_note_idx = 0;
-            self.lead_osc = 0;
-            self.bass_osc = 0;
-        }
+    fn try_play_vadpcm_sfx(&mut self, sfx: SoundEffect) -> bool {
+        let Some(archive) = self.assets else {
+            return false;
+        };
+        let (Some(insts), Some(tbl)) = (archive.audio_instruments(), archive.audio_tbl()) else {
+            return false;
+        };
+
+        // `(slot_voz, bank_id, inst_id, pitch_mult)` verificado sobre `08_mario.json`,
+        // `0A_mario_peach.json`, `01_terrain.json`, `05..09.json`.
+        let (slot, bank_id, inst_id, pitch_mul): (usize, u8, u8, f32) = match sfx {
+            SoundEffect::MarioJump => {
+                let c = self.jump_voice_cycle % 3;
+                self.jump_voice_cycle = self.jump_voice_cycle.wrapping_add(1);
+                // `08_mario`: 0 = Hoo, 1 = Wah, 2 = Yah.
+                (VOICE_SLOT_MARIO, 0x08, c, 1.0)
+            }
+            SoundEffect::MarioYahoo => (VOICE_SLOT_MARIO, 0x08, 4, 1.0),
+            SoundEffect::MarioItsAMe => (VOICE_SLOT_MARIO, 0x0A, 8, 1.0),
+            SoundEffect::MarioHereWeGo => (VOICE_SLOT_MARIO, 0x08, 12, 1.0),
+            SoundEffect::MarioLetsAGo => (VOICE_SLOT_MARIO, 0x08, 26, 1.0),
+            SoundEffect::MarioSoLongBowser => (VOICE_SLOT_MARIO, 0x08, 22, 1.0),
+            SoundEffect::MarioOof => (VOICE_SLOT_MARIO, 0x08, 11, 1.0),
+            SoundEffect::MarioMammaMia => (VOICE_SLOT_MARIO, 0x0A, 11, 1.0),
+            SoundEffect::MarioDamage => (VOICE_SLOT_MARIO, 0x08, 10, 1.0),
+            SoundEffect::Star => {
+                // Voz *"Here we go!"* + fanfarria `.m64` `01_cutscene_collect_star` si no suena ya.
+                (VOICE_SLOT_MARIO, 0x08, 12, 1.0)
+            }
+            SoundEffect::MarioLand => (VOICE_SLOT_SFX, 0x01, 1, 1.0),
+            SoundEffect::Coin => (VOICE_SLOT_SFX, 0x05, 17, 1.0),
+            SoundEffect::RedCoin => {
+                let semitones = self.red_coin_pitch.min(7);
+                self.red_coin_pitch = (self.red_coin_pitch + 1).min(8);
+                let mul = NOTE_FREQUENCIES[(39 + semitones) as usize];
+                (VOICE_SLOT_SFX, 0x05, 17, mul)
+            }
+            SoundEffect::OneUp => (VOICE_SLOT_MARIO, 0x08, 25, 1.0), // *"Yippee!"*
+            SoundEffect::PowerUp => (VOICE_SLOT_MARIO, 0x08, 24, 1.0), // *"Waha!"*
+            SoundEffect::BowserRoar => (VOICE_SLOT_SFX, 0x06, 4, 0.85),
+            SoundEffect::CannonFire => (VOICE_SLOT_SFX, 0x05, 2, 0.9),
+            SoundEffect::DoorOpen => (VOICE_SLOT_SFX, 0x05, 4, 1.0),
+            SoundEffect::PauseOpen => (VOICE_SLOT_SFX, 0x09, 5, 1.0),
+        };
+
+        let Some((inst_idx, inst)) = find_vadpcm_zone(insts, bank_id, inst_id, 39) else {
+            return false;
+        };
+        let rate_scale = N64_BASE_RATE_HZ / (self.sample_rate.max(8_000) as f32);
+        let step_q16 = ((inst.tuning_q16 as f32) * pitch_mul * rate_scale) as u32;
+        self.voices[slot].trigger(inst_idx, inst, tbl, step_q16, 26_000, 64);
+        true
     }
 
     /// Rellena `out` con muestras estéreo intercaladas `[L, R, L, R, ...]` listas para I2S DMA.
@@ -312,8 +1847,14 @@ impl AudioEngine {
     }
 
     fn next_sample(&mut self, sr: u32) -> AudioSample {
-        let musica = self.sample_music(sr);
-        let sfx = self.sample_sfx(sr);
+        if let Some(archive) = self.assets {
+            if let (Some(insts), Some(tbl)) = (archive.audio_instruments(), archive.audio_tbl()) {
+                return self.next_n64_sample(archive, insts, tbl, sr);
+            }
+        }
+
+        let musica = self.sample_music_procedural(sr);
+        let sfx = self.sample_sfx_procedural(sr);
         let mix = (i32::from(musica) + i32::from(sfx)).clamp(-28_000, 28_000) as i16;
         AudioSample {
             left: mix,
@@ -321,15 +1862,65 @@ impl AudioEngine {
         }
     }
 
-    fn sample_music(&mut self, sr: u32) -> i16 {
+    fn next_n64_sample(
+        &mut self,
+        archive: AssetArchive<'static>,
+        insts: &[VadpcmInstrument],
+        tbl: &[u8],
+        sr: u32,
+    ) -> AudioSample {
+        self.seq.tick_sample_acc += SEQ_TICK_HZ;
+        if self.seq.tick_sample_acc >= sr {
+            self.seq.tick_sample_acc -= sr;
+            if self.seq.enabled {
+                if let Some((_, seq_bytes)) = archive.audio_sequence_bytes(self.seq.active_seq_id) {
+                    self.seq
+                        .tick_240hz(seq_bytes, insts, tbl, &mut self.voices, sr);
+                }
+            }
+        }
+
+        let mut mix_l = 0_i32;
+        let mut mix_r = 0_i32;
+        for v in &mut self.voices {
+            if v.active {
+                let (l, r) = v.next_stereo(insts, tbl);
+                mix_l += l;
+                mix_r += r;
+            }
+        }
+
+        if self.active_sfx.is_some() {
+            let p = i32::from(self.sample_sfx_procedural(sr));
+            mix_l += p;
+            mix_r += p;
+        }
+
+        AudioSample {
+            left: mix_l.clamp(-30_000, 30_000) as i16,
+            right: mix_r.clamp(-30_000, 30_000) as i16,
+        }
+    }
+
+    fn sample_music_procedural(&mut self, sr: u32) -> i16 {
         let (seq, dur_divisor): (&[PasoMusical], u32) = match self.current_track {
             MusicTrack::None => return 0,
-            MusicTrack::MainTheme => (&SEQ_MAIN_THEME, 6),
-            MusicTrack::CastleTheme => (&SEQ_CASTLE_THEME, 5),
-            MusicTrack::WaterTheme => (&SEQ_WATER_THEME, 4),
-            MusicTrack::CaveTheme => (&SEQ_CAVE_THEME, 5),
-            MusicTrack::BowserTheme => (&SEQ_BOWSER_THEME, 5),
-            MusicTrack::StarTheme => (&SEQ_STAR_THEME, 8),
+            MusicTrack::MainTheme | MusicTrack::TitleTheme => (&SEQ_MAIN_THEME, 6),
+            MusicTrack::CastleTheme | MusicTrack::FileSelect | MusicTrack::CreditsTheme => {
+                (&SEQ_CASTLE_THEME, 5)
+            }
+            MusicTrack::WaterTheme | MusicTrack::SnowTheme => (&SEQ_WATER_THEME, 4),
+            MusicTrack::CaveTheme | MusicTrack::SpookyTheme | MusicTrack::HotTheme => {
+                (&SEQ_CAVE_THEME, 5)
+            }
+            MusicTrack::BowserTheme
+            | MusicTrack::BossTheme
+            | MusicTrack::KoopaBossTheme
+            | MusicTrack::FinalBowserTheme => (&SEQ_BOWSER_THEME, 5),
+            MusicTrack::StarTheme
+            | MusicTrack::StarSelect
+            | MusicTrack::PowerCapTheme
+            | MusicTrack::MetalCapTheme => (&SEQ_STAR_THEME, 8),
         };
 
         let step_len = (sr / dur_divisor).max(1);
@@ -346,14 +1937,12 @@ impl AudioEngine {
             let inc = ((u64::from(f_lead) << 16) / u64::from(sr)) as u32;
             self.lead_osc = self.lead_osc.wrapping_add(inc);
             let fase = (self.lead_osc >> 8) & 0xFF;
-            // Onda pulso 25 % suave con envolvente decreciente para timbre tipo N64/FM.
             let onda: i32 = if fase < 64 { 2_200 } else { -750 };
             out += (onda * (env_decay as i32)) / (step_len as i32);
         }
         if f_bass > 0 {
             let inc = ((u64::from(f_bass) << 16) / u64::from(sr)) as u32;
             self.bass_osc = self.bass_osc.wrapping_add(inc);
-            // Onda triangular suave para el bajo.
             let t = ((self.bass_osc >> 8) & 0xFF) as i32;
             let tri = if t < 128 {
                 t * 24 - 1_536
@@ -366,17 +1955,25 @@ impl AudioEngine {
         out.clamp(-12_000, 12_000) as i16
     }
 
-    fn sample_sfx(&mut self, sr: u32) -> i16 {
+    fn sample_sfx_procedural(&mut self, sr: u32) -> i16 {
         let Some(sfx) = self.active_sfx else {
             return 0;
         };
 
         let t_ms = (self.sfx_sample.saturating_mul(1_000)) / sr;
         let (freq_hz, max_ms, amp): (u32, u32, i32) = match sfx {
-            SoundEffect::MarioJump => (320 + t_ms * 3, 160, 4_800),
-            SoundEffect::MarioLand => (150_u32.saturating_sub(t_ms), 65, 3_000),
-            SoundEffect::Coin => (if t_ms < 70 { 988 } else { 1_319 }, 220, 6_000),
-            SoundEffect::Star => {
+            SoundEffect::MarioJump | SoundEffect::MarioYahoo => (320 + t_ms * 3, 160, 4_800),
+            SoundEffect::MarioLand | SoundEffect::DoorOpen => {
+                (150_u32.saturating_sub(t_ms), 65, 3_000)
+            }
+            SoundEffect::Coin | SoundEffect::RedCoin | SoundEffect::PauseOpen => {
+                (if t_ms < 70 { 988 } else { 1_319 }, 220, 6_000)
+            }
+            SoundEffect::Star
+            | SoundEffect::MarioItsAMe
+            | SoundEffect::MarioHereWeGo
+            | SoundEffect::MarioLetsAGo
+            | SoundEffect::MarioSoLongBowser => {
                 let notas = [523_u32, 659, 784, 1_047, 1_319, 1_568];
                 (notas[((t_ms / 85) as usize).min(5)], 520, 6_200)
             }
@@ -385,8 +1982,12 @@ impl AudioEngine {
                 (notas[((t_ms / 75) as usize).min(5)], 450, 5_800)
             }
             SoundEffect::PowerUp => (440 + (t_ms % 90) * 6, 270, 5_000),
-            SoundEffect::MarioDamage => (420_u32.saturating_sub(t_ms * 2).max(110), 200, 5_500),
-            SoundEffect::BowserRoar => (95 + ((self.sfx_sample * 17) & 31), 360, 5_500),
+            SoundEffect::MarioDamage | SoundEffect::MarioOof | SoundEffect::MarioMammaMia => {
+                (420_u32.saturating_sub(t_ms * 2).max(110), 200, 5_500)
+            }
+            SoundEffect::BowserRoar | SoundEffect::CannonFire => {
+                (95 + ((self.sfx_sample * 17) & 31), 360, 5_500)
+            }
         };
 
         self.sfx_sample += 1;
@@ -466,5 +2067,24 @@ mod tests {
         let mut pcm = [0_i16; 256];
         audio.fill_interleaved_i16(&mut pcm);
         assert!(pcm.iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn vadpcm_orden_2_decodifica_residuales_y_mantiene_historial() {
+        let mut book = [0_i16; 32];
+        // Predictor 0: s[n] = 1.0 * s[n-1] + ix[n] (`2048` en Q11 = `1.0`).
+        for k in 0..8 {
+            book[8 + k] = 2048;
+        }
+        // `scale_shift = 4` (`scale = 16`), `pred = 0`, primer par de nibbles `0x21` -> `+2*16=32`, `+1*16=16`.
+        let frame = [0x40, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let mut hist = [0_i32, 100_i32];
+        let mut out = [0_i16; 16];
+
+        decode_vadpcm_frame(&frame, &book, &mut hist, &mut out);
+        assert_eq!(out[0], 132);
+        assert_eq!(out[1], 148);
+        assert_eq!(out[15], 148);
+        assert_eq!(hist, [148, 148]);
     }
 }

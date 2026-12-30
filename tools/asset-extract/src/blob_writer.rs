@@ -15,22 +15,30 @@
 
 use bytemuck::bytes_of;
 use rm64_assets::{
-    AreaHeader, BlobHeader, LightDef, MeshHeader, ModelHeader, ModelPart, Spawn, TextureDef,
-    Vertex, BLOB_MAGIC,
+    AreaHeader, BlobHeader, LightDef, MeshHeader, ModelHeader, ModelPart, SeqEntry, Spawn,
+    TextSpan, TextureDef, VadpcmInstrument, Vertex, BLOB_MAGIC,
 };
 use std::fs::File;
 use std::io::{Result, Write};
 use std::path::Path;
 
+/// Secciones extendidas v3 del blob zero-copy (diálogos, nombres de cursos y audio N64 VADPCM/M64).
+#[derive(Clone, Copy, Default)]
+pub struct ExtraSections<'a> {
+    pub dialogs: &'a [TextSpan],
+    pub course_names: &'a [TextSpan],
+    pub text_pool: &'a [u8],
+    pub audio_insts: &'a [VadpcmInstrument],
+    pub audio_seqs: &'a [SeqEntry],
+    pub audio_seq_data: &'a [u8],
+    pub audio_tbl: &'a [u8],
+}
+
 /// Serializador del blob de assets zero-copy.
 pub struct BlobWriter;
 
 impl BlobWriter {
-    /// Escribe los datos extraídos a un archivo binario `assets.bin`.
-    // Ocho secciones, ocho parámetros. Agruparlos en una estructura «Blob» solo movería la
-    // lista de sitio: cada sección es independiente y se escribe una vez, así que un tipo
-    // intermedio añadiría una capa que nadie más usa. Silenciado por ítem y con motivo, como
-    // pide CODING_GUIDELINES §12.
+    /// Escribe los datos extraídos a un archivo binario `assets.bin` (retrocompatible con tests).
     #[allow(clippy::too_many_arguments)]
     pub fn write_archive(
         path: &Path,
@@ -46,6 +54,42 @@ impl BlobWriter {
         tex_defs: &[TextureDef],
         vertex_tex: &[u16],
         skyboxes: &[u16],
+    ) -> Result<()> {
+        Self::write_archive_v3(
+            path,
+            vertices,
+            indices,
+            meshes,
+            models,
+            parts,
+            areas,
+            spawns,
+            lights,
+            textures,
+            tex_defs,
+            vertex_tex,
+            skyboxes,
+            ExtraSections::default(),
+        )
+    }
+
+    /// Escribe el blob zero-copy `assets.bin` completo (`BlobHeader` v3 con texto y audio N64).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_archive_v3(
+        path: &Path,
+        vertices: &[Vertex],
+        indices: &[u16],
+        meshes: &[MeshHeader],
+        models: &[ModelHeader],
+        parts: &[ModelPart],
+        areas: &[AreaHeader],
+        spawns: &[Spawn],
+        lights: &[LightDef],
+        textures: &[u8],
+        tex_defs: &[TextureDef],
+        vertex_tex: &[u16],
+        skyboxes: &[u16],
+        extra: ExtraSections<'_>,
     ) -> Result<()> {
         let mut file = File::create(path)?;
 
@@ -91,11 +135,28 @@ impl BlobWriter {
         let vertex_tex_offset = alinea(tex_defs_offset + tex_def_bytes_size);
         let skyboxes_offset = alinea(vertex_tex_offset + vertex_tex_bytes_size);
         let skybox_count = (skyboxes.len() / rm64_assets::SKYBOX_PIXELS) as u32;
+        let skybox_bytes_size = std::mem::size_of_val(skyboxes) as u32;
+
+        let dialogs_bytes_size = std::mem::size_of_val(extra.dialogs) as u32;
+        let course_names_bytes_size = std::mem::size_of_val(extra.course_names) as u32;
+        let text_pool_bytes_size = extra.text_pool.len() as u32;
+        let audio_insts_bytes_size = std::mem::size_of_val(extra.audio_insts) as u32;
+        let audio_seqs_bytes_size = std::mem::size_of_val(extra.audio_seqs) as u32;
+        let audio_seq_data_bytes_size = extra.audio_seq_data.len() as u32;
+        let audio_tbl_bytes_size = extra.audio_tbl.len() as u32;
+
+        let dialogs_offset = alinea(skyboxes_offset + skybox_bytes_size);
+        let course_names_offset = alinea(dialogs_offset + dialogs_bytes_size);
+        let text_pool_offset = alinea(course_names_offset + course_names_bytes_size);
+        let audio_insts_offset = alinea(text_pool_offset + text_pool_bytes_size);
+        let audio_seqs_offset = alinea(audio_insts_offset + audio_insts_bytes_size);
+        let audio_seq_data_offset = alinea(audio_seqs_offset + audio_seqs_bytes_size);
+        let audio_tbl_offset = alinea(audio_seq_data_offset + audio_seq_data_bytes_size);
 
         let header = BlobHeader {
             magic: BLOB_MAGIC,
-            // Versión 2: mallas indexadas + extensiones retrocompatibles al final de cabecera.
-            version: 2,
+            // Versión 3: mallas indexadas + atlas ROM + diálogos/cursos + audio N64 VADPCM/M64.
+            version: 3,
             vertices_offset,
             vertices_count: vertices.len() as u32,
             indices_offset,
@@ -122,6 +183,20 @@ impl BlobWriter {
             vertex_tex_count: vertex_tex.len() as u32,
             skyboxes_offset,
             skyboxes_count: skybox_count,
+            dialogs_offset,
+            dialogs_count: extra.dialogs.len() as u32,
+            course_names_offset,
+            course_names_count: extra.course_names.len() as u32,
+            text_pool_offset,
+            text_pool_size: text_pool_bytes_size,
+            audio_insts_offset,
+            audio_insts_count: extra.audio_insts.len() as u32,
+            audio_seqs_offset,
+            audio_seqs_count: extra.audio_seqs.len() as u32,
+            audio_seq_data_offset,
+            audio_seq_data_size: audio_seq_data_bytes_size,
+            audio_tbl_offset,
+            audio_tbl_size: audio_tbl_bytes_size,
         };
 
         // Cuántos bytes hay que rellenar para llegar al siguiente offset declarado.
@@ -228,7 +303,65 @@ impl BlobWriter {
                 escrito += 2;
             }
         }
-        let _ = escrito;
+
+        // 15. Diálogos US (`TextSpan`).
+        if !extra.dialogs.is_empty() {
+            hasta(&mut file, dialogs_offset, &mut escrito)?;
+            for d in extra.dialogs {
+                file.write_all(bytes_of(d))?;
+                escrito += std::mem::size_of::<TextSpan>() as u32;
+            }
+        }
+
+        // 16. Nombres de cursos y estrellas (`TextSpan`).
+        if !extra.course_names.is_empty() {
+            hasta(&mut file, course_names_offset, &mut escrito)?;
+            for c in extra.course_names {
+                file.write_all(bytes_of(c))?;
+                escrito += std::mem::size_of::<TextSpan>() as u32;
+            }
+        }
+
+        // 17. Pool de texto ASCII compartido.
+        if !extra.text_pool.is_empty() {
+            hasta(&mut file, text_pool_offset, &mut escrito)?;
+            file.write_all(extra.text_pool)?;
+            escrito += text_pool_bytes_size;
+        }
+
+        // 18. Tabla de instrumentos y efectos VADPCM (`VadpcmInstrument`).
+        if !extra.audio_insts.is_empty() {
+            hasta(&mut file, audio_insts_offset, &mut escrito)?;
+            for inst in extra.audio_insts {
+                file.write_all(bytes_of(inst))?;
+                escrito += std::mem::size_of::<VadpcmInstrument>() as u32;
+            }
+        }
+
+        // 19. Tabla de secuencias musicales `.m64` (`SeqEntry`).
+        if !extra.audio_seqs.is_empty() {
+            hasta(&mut file, audio_seqs_offset, &mut escrito)?;
+            for seq in extra.audio_seqs {
+                file.write_all(bytes_of(seq))?;
+                escrito += std::mem::size_of::<SeqEntry>() as u32;
+            }
+        }
+
+        // 20. Bytecodes `.m64` concatenados.
+        if !extra.audio_seq_data.is_empty() {
+            hasta(&mut file, audio_seq_data_offset, &mut escrito)?;
+            file.write_all(extra.audio_seq_data)?;
+            escrito += audio_seq_data_bytes_size;
+        }
+
+        // 21. Banco deduplicado de tramas VADPCM de 9 bytes (`@sound tbl us`).
+        if !extra.audio_tbl.is_empty() {
+            hasta(&mut file, audio_tbl_offset, &mut escrito)?;
+            file.write_all(extra.audio_tbl)?;
+            escrito += audio_tbl_bytes_size;
+        }
+        // Alinear la longitud total del fichero a 4 bytes para `include_bytes!` en `#[repr(align(4))]`.
+        hasta(&mut file, alinea(escrito), &mut escrito)?;
 
         file.flush()?;
         Ok(())

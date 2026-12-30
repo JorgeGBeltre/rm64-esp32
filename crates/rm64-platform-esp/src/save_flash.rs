@@ -51,9 +51,28 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use esp_bootloader_esp_idf::partitions::{read_partition_table, PARTITION_TABLE_MAX_LEN};
 use esp_hal::peripherals::FLASH;
+use esp_hal::ram;
 use esp_storage::FlashStorage;
 use rm64_core::save::journal::{RECORD_SIZE, SECTOR_SIZE};
 use rm64_core::save::store::SaveStorage;
+
+/// Vuelca todas las líneas sucias de la DCache (PSRAM Octal de 8 MB) desde IRAM antes de que
+/// las rutinas en ROM `esp_rom_spiflash_*` tomen el controlador MSPI compartido (`SPI0`/`SPI1`).
+///
+/// Técnica idéntica a `EspressoOS` (`kernel/src/drivers/flash.rs:132`): sin este vaciado previo,
+/// una expulsión tardía de línea sucia de PSRAM mientras la ROM opera sobre la NOR Flash bloquea
+/// el bus MSPI en chips `ESP32-S3-N16R8`.
+#[ram]
+fn sincronizar_dcache_psram() {
+    unsafe extern "C" {
+        fn Cache_WriteBack_All();
+    }
+    // SAFETY: `Cache_WriteBack_All` (`0x4000_16F8` en la ROM del ESP32-S3) se invoca desde IRAM
+    // (`.rwtext`) con la pila en SRAM interna (`dram_seg`), vaciando de forma síncrona la DCache.
+    unsafe {
+        Cache_WriteBack_All();
+    }
+}
 
 /// Cómo se llama la partición de la partida en `partitions.csv`.
 ///
@@ -179,9 +198,13 @@ pub enum SetupError {
 /// sector».
 pub struct FlashSave<'d> {
     flash: FlashStorage<'d>,
-    /// Dónde empieza la partición, leído de la tabla en arranque.
+    /// Dónde empieza la partición `savegame`, leído de la tabla en arranque (`0x9000`).
+    base_addr: u32,
+    /// Dirección del sector activo (`base_addr + slot * 4096`).
     addr: u32,
-    /// Cuánto ocupa. Solo se usa para enseñarlo: el cuaderno vive en el primer sector.
+    /// Ranura activa `0..4` (`MARIO A..D`).
+    slot: u8,
+    /// Cuánto ocupa la partición completa (`28 672 B` = 7 sectores).
     len: u32,
 }
 
@@ -230,6 +253,7 @@ impl<'d> FlashSave<'d> {
             return Err(SetupError::PartitionTable);
         }
 
+        sincronizar_dcache_psram();
         let mut flash = FlashStorage::new(flash).multicore_auto_park();
 
         // SAFETY: `FLASH_TOMADA.swap(true, AcqRel)` garantiza que ninguna otra instancia de
@@ -261,7 +285,30 @@ impl<'d> FlashSave<'d> {
         // tienen por qué sobrevivir al arranque.
         let (addr, len) = (entrada.offset(), entrada.len());
 
-        Ok(Self { flash, addr, len })
+        Ok(Self {
+            flash,
+            base_addr: addr,
+            addr,
+            slot: 0,
+            len,
+        })
+    }
+
+    /// Cambia la ranura de guardado activa (`0..4` -> `MARIO A..D`), siempre dentro de `savegame`.
+    pub fn set_slot(&mut self, slot: u8) -> bool {
+        let offset_bytes = u32::from(slot).saturating_mul(SECTOR_SIZE as u32);
+        if offset_bytes.saturating_add(SECTOR_SIZE as u32) > self.len {
+            return false;
+        }
+        self.slot = slot;
+        self.addr = self.base_addr + offset_bytes;
+        true
+    }
+
+    /// Ranura activa `0..4` (`MARIO A..D`).
+    #[must_use]
+    pub const fn slot(&self) -> u8 {
+        self.slot
     }
 
     /// Dónde quedó la partición. Útil para enseñarlo al arrancar.
@@ -315,6 +362,7 @@ impl SaveStorage for FlashSave<'_> {
     type Error = esp_storage::FlashStorageError;
 
     fn read_sector(&mut self, out: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        sincronizar_dcache_psram();
         if (out.as_ptr() as usize).is_multiple_of(4) {
             return self.flash.read(self.addr, out);
         }
@@ -327,6 +375,7 @@ impl SaveStorage for FlashSave<'_> {
     }
 
     fn erase_sector(&mut self) -> Result<(), Self::Error> {
+        sincronizar_dcache_psram();
         self.flash.erase(self.addr, self.addr + SECTOR_SIZE as u32)
     }
 
@@ -348,6 +397,7 @@ impl SaveStorage for FlashSave<'_> {
         buf.0[..n].copy_from_slice(&bytes[..n]);
 
         let n = n.next_multiple_of(4);
+        sincronizar_dcache_psram();
         self.flash.write(self.addr + offset as u32, &buf.0[..n])
     }
 }

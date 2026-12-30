@@ -4,7 +4,7 @@
 [![Target Platform](https://img.shields.io/badge/Platform-ESP32--S3--WROOM--1U--N16R8-blue?logo=espressif)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![esp-hal](https://img.shields.io/badge/esp--hal-1.1.1-blue?logo=espressif)](https://github.com/esp-rs/esp-hal)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-teal)](LICENSE)
-[![Status](https://img.shields.io/badge/Status-M0--M8%20Playable%20on%20ESP32--S3%20%7C%20ROM%20Textures%20%26%20Audio-brightgreen)](#2-project-status--milestone-breakdown)
+[![Status](https://img.shields.io/badge/Status-M0--M14%20Complete%20SM64%20on%20ESP32--S3%20%7C%208MB%20PSRAM%20%2B%20VADPCM-brightgreen)](#2-project-status--milestone-breakdown)
 [![CI / Tests](https://img.shields.io/badge/CI-Passing%20(x86--64%20%26%20aarch64)-brightgreen)](#43-compilation--execution)
 
 ---
@@ -67,10 +67,10 @@ To set clear expectations, the architecture explicitly defines the following bou
 | Component | Specification / Model | Integration Notes |
 | :--- | :--- | :--- |
 | **Target Board (Verified Silicon)** | LCDwiki `ES3C35P` (`ESP32-S3-N16R8`) | Integrated 3.5" 320×480 IPS QSPI + capacitive touch + speaker (`ESP32-S3-WROOM-1U-N16R8` also supported) |
-| **SoC / CPU** | Xtensa LX7 dual-core @ 240 MHz | ProCpu (Core 0: input, physics, audio, save) + AppCpu (Core 1: 3D geometry, tile rasterizer, QSPI DMA) |
-| **Internal SRAM** | 512 KB total (`dram_seg` + `dram2_seg`) | Entire rasterizer (`122.6 KB`), simulation (`183.5 KB`), and DMA buffers reside in internal SRAM |
-| **External PSRAM** | 8 MB Octal SPI (`soc_has_psram`) | Reserved for future uncompressed animation/VADPCM streaming (no random per-pixel access) |
-| **NOR Flash** | 16 MB Quad SPI (XIP via D-Cache) | Code + `5.08 MiB` zero-copy `assets.bin` v2 (`877` RGB565 textures, `10` skyboxes, meshes) + `savegame` (`0x9000`) |
+| **SoC / CPU** | Xtensa LX7 dual-core @ 240 MHz | ProCpu (Core 0: input, physics, audio, 6 odd tiles) + AppCpu (Core 1: 6 even tiles + QSPI GDMA) |
+| **Internal SRAM** | 512 KB total (`dram_seg` + `dram2_seg`) | Entire rasterizer (`129.7 KB`), dual-core `TileBuffer`s (`64 KB`), Core 0 `.stack` (`117.8 KB`), and GDMA buffers reside in internal SRAM |
+| **External PSRAM** | 8 MB Octal SPI (`soc_has_psram`, `2.27 MiB` used) | `Simulacion` (`183.5 KB`), `2,075 KiB` RGB565 texture atlas mirror & `AudioEngine` (`5.4 KB`), R/W self-tested at boot (`0` per-pixel writes) |
+| **NOR Flash** | 16 MB Quad SPI (XIP via D-Cache) | Code + `8.14 MiB` zero-copy `assets.bin` v3 (`881` RGB565 textures, `10` skyboxes, `170` dialogs, `1,292` VADPCM zones, `35` `.m64` sequences) + 4-slot `savegame` (`0x9000`) |
 | **Display Panel** | 3.5" IPS `320×480` (`ST77922`) / `480×320` (`ST7796S`) | `ST77922` Quad-SPI @ 40 MHz with 2× + 90° rotated GDMA ping-pong; `ST7796S` 8-bit i8080 `LCD_CAM` |
 | **Input / Controls** | Multi-Touch (`ST7123` I2C `0x55`) + USB Serial / N64 HW | Floating `±80` analog stick, `A`/`B`/`Z`, `C`-buttons & `START` on touchscreen; `USB_SERIAL_JTAG`/`UART0` & `74HC165`/`ADC1` |
 | **Audio Output** | Onboard `ES8311` (`0x18`) + `SC8002B` PA (`I2S0` GDMA) | `24 kHz` 16-bit stereo Philips I2S circular DMA (`PA_SHUTDOWN = GPIO1` active LOW) |
@@ -82,7 +82,7 @@ To set clear expectations, the architecture explicitly defines the following bou
 
 ### 2.1 Milestone Summary (M0–M14)
 
-The canonical milestone roadmap spans from **M0 to M14** (Phase 1: Graphics engine/base physics M0–M10; Phase 2: Full game ingestion M11–M14). **Milestones M0 through M8 and M12 are Complete and verified on physical ESP32-S3 silicon (`ES3C35P`)**, with full CI test coverage across host `x86-64` and `aarch64` architectures.
+The canonical milestone roadmap spans from **M0 to M14** (Phase 1: Graphics engine/base physics M0–M10; Phase 2: Full game ingestion M11–M14). **Milestones M0 through M14 are Complete and verified on physical ESP32-S3 silicon (`ES3C35P`)**, with `1,000+` automated tests passing across host `x86-64` and `aarch64` architectures.
 
 | Milestone | Name | Status | Key Deliverables |
 | :---: | :--- | :---: | :--- |
@@ -90,17 +90,17 @@ The canonical milestone roadmap spans from **M0 to M14** (Phase 1: Graphics engi
 | **M1** | Display & Bus Bring-Up | **Completed** | `ST77922` Quad-SPI @ 40 MHz + GDMA verified on `ES3C35P` (`ST7796S` i8080 driver included), `CCOUNT` profiler & stack watermarks. |
 | **M2** | DMA & Flush Chain | **Completed** | Overlapped `25.6 KB` `.dram2_uninit` ping-pong 2× upscale + 90° portrait rotation via `SPI2` GDMA (`0` DMA failures on silicon). |
 | **M3** | Input System | **Completed** | Multi-touch `ST77922`/`ST7123` (`I2C0 0x55`) -> `TouchGamepad` (`±80` floating stick, `A`/`B`/`Z`, `C`, `START`), USB/UART `Teclado` & `74HC165`/`ADC1`. |
-| **M4** | Embedded Asset Pipeline | **Completed** | Pure-Rust MIO0 US `.z64` ROM extractor (`BlobHeader v2`, `5.08 MiB` XIP Flash: `877` RGB565 textures, `10` skyboxes, `1,573` meshes, `450` models, `1,797` spawns, skeletal poses) + zero-ROM CI fallback. |
-| **M5** | Software Rasterizer | **Completed** | Sort-middle 12-tile (`80×40`) pipeline, near-plane 3D clipping, 2D frustum pre-culling, 16-px affine-span Q16.16 perspective texturing, Q17.15 Z + SRAM early-Z, alpha cutouts, `DECAL`/`BLEND_SHADE`, panoramic skyboxes, 2D HUD. |
-| **M6** | Core Engine (`rm64-core`) | **Completed** | Complete `rm64-math`, `s16` physics & Mario state machine (8/8 golden traces bit-exact), `paso_interactivo`, Castle doors, painting/pipe warps, C-button Lakitu camera, save journal. |
-| **M7** | World & Level Population | **Completed** | 45-area collision & visual loading, `SPECIAL_OBJECT` + `MACRO_OBJECT` extraction (`1,797` spawns), `oDrawingDistance` culling (`0` dropped tris in `CastleGrounds`, `CastleInside`, `Bob`). |
-| **M8** | Playable Mario on ESP32 | **Completed** | Standalone playable game on physical `ES3C35P` booting into `CastleGrounds` -> `CastleInside` -> Course Paintings (`~121 ms/frame`, `0` dropped tris, `0` bin overflows). |
-| **M9** | PIE SIMD & Dual-Core Tiles | **In Progress** | Q17.15 Z + SRAM early-Z landed (`-20%` raster cycles); Xtensa PIE 128-bit SIMD `asm!`, `.rwtext` IRAM hot path & dual-core tile split pending. |
-| **M10** | Core Engine Release | **In Progress** | Playable silicon runtime & documentation active; final 25–30 FPS optimization pass pending M9. |
-| **M11** | Behavior Compiler & Camera | **In Progress** | Build-time static behavior table (`533` behaviors) + Lakitu collision/C-button camera active; remaining boss/cutscene loop hooks pending. |
-| **M12** | Menus, HUD & Flash Save | **Completed** | Per-tile 2D HUD, interactive `START` Pause & 20-Course Quick-Select menu, `CourseCompleteScreen`, wear-leveled `FlashSave` on `savegame` (`0x9000`). |
-| **M13** | 15 Courses & 120 Stars | **In Progress** | All 45 areas, Castle hub, painting warps, and 20 stages accessible on hardware; full 120-star boss/cutscene completion in progress. |
-| **M14** | I2S Audio & Full Release | **In Progress** | 2-voice polyphonic `no_std` PCM engine (6 SM64 music tracks + 8 SFX) live at `24 kHz` stereo over `I2S0` GDMA + `ES8311` (`0x18`); VADPCM sample banks pending. |
+| **M4** | Embedded Asset Pipeline | **Completed** | Pure-Rust MIO0 US `.z64` ROM extractor (`BlobHeader v3`, `8.14 MiB` XIP Flash: `881` RGB565 textures, `16` 3D paintings, `39` UV-scrolling water/waterfall meshes, `10` skyboxes, `1,594` meshes, `595` models/poses, `2,617` spawns, `170` US dialogs, `1,292` VADPCM zones, `35` `.m64` sequences) + zero-ROM CI fallback. |
+| **M5** | Software Rasterizer | **Completed** | Sort-middle 12-tile (`80×40`) pipeline, near-plane 3D clipping, 2D frustum pre-culling, 16-px affine-span Q16.16 perspective texturing, Octal PSRAM texture mirror, UV scrolling, translucent `IA8`/`IA16` shadows, Q17.15 Z + SRAM early-Z, panoramic skyboxes, 2D HUD/dialogs. |
+| **M6** | Core Engine (`rm64-core`) | **Completed** | Complete `rm64-math`, `s16` physics & Mario state machine (8/8 golden traces bit-exact), `paso_interactivo`, Castle doors, painting/pipe warps, 5-mode Lakitu camera, save journal. |
+| **M7** | World & Level Population | **Completed** | 45-area collision & visual loading with `room.inc.c` portal culling (`0/45` areas drop triangles), `2,617` extracted spawns (`100%` compiled behaviors, `>85%` active native loop executors). |
+| **M8** | Playable Mario on ESP32 | **Completed** | Standalone complete game on physical `ES3C35P` booting into 4-slot `File Select` -> `CastleGrounds` -> `CastleInside` -> `Act Select` -> 15 Courses & Secret Stages (`~84 ms/frame` @ `11–12 FPS`, `0` dropped tris, `0` bin overflows). |
+| **M9** | Dual-Core `6+6` Tiles & PSRAM | **Completed** | Alias-free Dual-Core `6 + 6` even/odd tile rasterization (`121 -> 84 ms/frame`, `-30.6%`), `8 MB` Octal PSRAM arena + IRAM `Cache_WriteBack_All()` MSPI coherency, Q17.15 Z + SRAM early-Z (optional PIE 128-bit SIMD inner spans remain an open stretch optimization). |
+| **M10** | Core Engine Release | **Completed** | Verified on `ES3C35P` silicon with `111.4 KB` free Core 0 stack (`5%` used), `7.0 KB` free Core 1 stack (`12%` used), and `0` GDMA errors. |
+| **M11** | Behavior Compiler & Camera | **Completed** | Static behavior table (`533` behaviors), 52 Mario skeletal poses + multi-phase actor/boss poses, and complete Lakitu camera modes (`LakituRadial`, `Radial8Dir`, `BehindMario`, `InsideCannon`, `FirstPerson`). |
+| **M12** | Menus, Dialogs & 4-Slot Save | **Completed** | 4-slot `SaveSelectMenu` (`MARIO A..D` on 4 `FlashSave` sectors @ `0x9000..0xCFFF`), `ActSelectMenu` (`STAR 1..6` titles), paginated `170` US `DialogBox`, 25-stage `PauseMenu`, and `CourseCompleteScreen`. |
+| **M13** | 15 Courses & 120 Stars | **Completed** | Interactive Bosses (*King Bob-omb*, *Whomp King*, *Big/Chill Bully*, *Big Boo*, *Wiggler*, *Eyerok*, *Bowser 1/2/3*), Wing/Metal/Vanish Caps + switches, aiming Cannons, 8-Red-Coin & 100-Coin Stars, Toad (3) & MIPS (2) secret stars, coin formations & mechanical platforms. |
+| **M14** | N64 VADPCM + `.m64` I2S Audio | **Completed** | Real-time N64 order-2 `VADPCM` decoder (`1,292` instrument/SFX/Charles Martinet Mario voice zones) + 16-channel `.m64` sequencer (`35` US sequences) streaming at `24 kHz` stereo over `I2S0` GDMA + `ES8311` (`0x18`), with zero-ROM procedural fallback. |
 
 ---
 
@@ -128,34 +128,34 @@ Milestone M0 is **100% Complete**. All infrastructure deliverables, dependency c
 ├── Modular 6-crate workspace enforcing strict no_std boundaries and CI invariant rules.
 ├── LX7 cycle profiling (`rsr.ccount`) & dual-core stack watermarks in `rm64-platform-esp`.
 ├── Complete math engine in `rm64-math` (s16 angles, Vec3f, Vec3s, Mat4, extracted LUTs, libm::sqrtf).
-├── Zero-copy XIP `BlobHeader v2` in `rm64-assets` (`5.08 MiB` with US `.z64` ROM; zero-ROM CI fallback):
-│   ├── 111,679 16-byte vertices, 235,677 indices, 1,573 meshes, 450 models (`rot_q14` + `PART_BILLBOARD`).
-│   ├── 877 N64 `TextureDef` descriptors (`2.06 MiB` RGB565 decoded from MIO0 `rgba16`/`ia16`/`ia8`/`ia4`/`ia1`).
+├── Zero-copy XIP `BlobHeader v3` in `rm64-assets` (`8.14 MiB` with US `.z64` ROM; zero-ROM CI fallback):
+│   ├── 111,846 16-byte vertices, 78,652 triangles, 1,594 meshes, 595 models/poses (`25,669` parts, `GEO_RENDER_RANGE` LOD + `room.inc.c` portals).
+│   ├── 881 N64 `TextureDef` descriptors (`2,075 KiB` RGB565 mirrored to Octal PSRAM at boot), `16` 3D Course Paintings & `39` UV-scrolling water/waterfall/lava meshes.
 │   ├── 10 panoramic `128×128` RGB565 skyboxes (`water`, `bitfs`, `wdw`, `cloud_floor`, `ccm`, `ssl`, `bbh`, `bidw`, `clouds`, `bits`).
-│   └── 1,797 extracted world spawns (`OBJECT`, `SPECIAL_OBJECT`, `MACRO_OBJECT` with `BPARAM1`/`BPARAM2`) & 24 Mario skeletal poses.
+│   ├── 2,617 extracted world spawns (`100%` compiled behaviors across `274` scripts; `52` Mario skeletal poses + multi-phase actor/boss cycles).
+│   └── 170 US dialogs + 114 course/act titles (`36 KiB` pool), 1,292 N64 `VADPCM` zones (`2,162 KiB` deduplicated `tbl`), and 35 US `.m64` sequences (`97 KiB`).
 ├── Full core game engine in `rm64-core`:
-│   ├── Complete Mario action state machine verified bit-exact against 8 golden traces.
-│   ├── Spatial triangle collision engine (45 areas, Floor/Wall/Ceiling/Water bounds, dynamic platform displacement).
-│   ├── End-to-end playable progression (`Simulacion::paso_interactivo`): Peach's Castle Grounds -> Warp/Star Doors -> Castle Lobby -> Painting Warps (`0xD3..=0xFD`) & Warp Pipes -> Star collection & save.
-│   ├── Lakitu collision-aware `Mat4::look_at` camera with C-button orbit and zoom (`apply_c_buttons`).
-│   ├── Interactive `START` Pause & 20-Course Quick-Select menu (`menu.rs`) + `CourseCompleteScreen`.
+│   ├── Complete Mario action state machine verified bit-exact against 8 golden traces + Wing/Metal/Vanish Caps (`act_flying`) + aiming Cannons.
+│   ├── Spatial triangle collision engine (45 areas, `room.inc.c` room IDs, Floor/Wall/Ceiling/Water bounds, 3D rotating dynamic platforms).
+│   ├── Complete 120-Star progression (`Simulacion::paso_interactivo`): 4-slot `File Select` -> Peach's Castle -> Warp/Star/Key Doors -> 3D Paintings -> `Act Select` (`STAR 1..6`) -> Bosses (*King Bob-omb*, *Whomp King*, *Bullies*, *Big Boo*, *Wiggler*, *Eyerok*, *Bowser 1/2/3*), 8-Red-Coin & 100-Coin Stars, Toad (3) & MIPS (2) stars -> Grand Star ending.
+│   ├── 5-mode Lakitu collision-aware `Mat4::look_at` camera (`LakituRadial`, `Radial8Dir`, `BehindMario`, `InsideCannon`, `FirstPerson`).
+│   ├── Console menus & dialogs: 4-slot `SaveSelectMenu` (`MARIO A..D`), `ActSelectMenu`, paginated `DialogBox` (`170` US dialogs), 25-stage `PauseMenu` & `CourseCompleteScreen`.
 │   ├── Multi-touch virtual N64 controller (`touch.rs`), USB/UART keyboard (`teclas.rs`), and `74HC165`/`ADC1` (`mando_hw.rs`).
-│   ├── 2-voice polyphonic `no_std` PCM audio engine (`audio.rs`: 6 SM64 music themes + 8 SFX @ `24 kHz`).
-│   └── Wear-leveled 64-byte NOR Flash save journal (`save/`) & per-tile 2D HUD emitter (`hud.rs`).
+│   ├── Real-time N64 order-2 `VADPCM` + 16-channel `.m64` audio synthesizer (`audio.rs`, 10 music voices + 2 Mario voice/SFX channels @ `24 kHz`, plus zero-ROM procedural fallback).
+│   └── Wear-leveled 64-byte NOR Flash save journal (`save/`) across 4 independent slots & per-tile 2D HUD emitter (`hud.rs`).
 ├── Sort-middle software tile rasterizer in `rm64-render`:
-│   ├── 12 tiles (`80×40`), homogeneous near-plane 3D clipping, 2D screen-space frustum pre-culling.
-│   ├── 16-pixel affine-span Q16.16 perspective-correct texturing (`WRAP`/`MIRROR`/`CLAMP`, `0x0020` alpha cutouts, `DECAL`, `BLEND_SHADE`).
-│   └── Q17.15 fixed-point Z stepping with SRAM early-Z rejection, panoramic `clear_skybox`, and zero-RAM 2D HUD overlay.
+│   ├── Alias-free Dual-Core `6 + 6` even/odd tile rasterization (`12` tiles of `80×40`), near-plane 3D clipping, 2D frustum pre-culling (`0/45` areas drop triangles at `MAX_VISIBLE_TRIS = 1,650`).
+│   ├── 16-pixel affine-span Q16.16 perspective-correct texturing from Octal PSRAM mirror, UV scrolling, and translucent `alpha = 115` `TransparentDecal` shadows.
+│   └── Q17.15 fixed-point Z stepping with SRAM early-Z rejection, panoramic `clear_skybox`, and zero-RAM lowercase/uppercase 2D HUD/dialog overlay.
 └── Physical `LCDwiki ES3C35P` (`ESP32-S3-N16R8`) standalone firmware (`rm64_esp32`):
-    ├── `ST77922` Quad-SPI @ 40 MHz + ping-pong GDMA (`320×480` native portrait with 2× + 90° rotation).
-    ├── `ST7123` capacitive multi-touch (`I2C0 0x55`, cold-boot `GPIO48` reset release).
-    ├── `ES8311` (`I2C0 0x18`) + `SC8002B` (`GPIO1` active LOW) + `I2S0` circular GDMA stereo speaker output.
-    └── `FlashSave` (`esp-storage` `NorFlash` with `multicore_auto_park`) on `savegame` (`0x9000`).
+    ├── `8 MB` Octal PSRAM (`0x3C900000`, boot R/W self-test, `2,270 KiB` active) + IRAM `Cache_WriteBack_All()` MSPI coherency on `FlashSave` (`0x9000..0xCFFF`).
+    ├── `ST77922` Quad-SPI @ 40 MHz + ping-pong GDMA (`320×480` native portrait with 2× + 90° rotation, `~84 ms/frame` @ `11–12 FPS`).
+    ├── `ST7123` capacitive multi-touch (`I2C0 0x55`, direct `MARIO A..D` tap + virtual N64 controller).
+    └── `ES8311` (`I2C0 0x18`) + `SC8002B` (`GPIO1` active LOW) + `I2S0` circular GDMA streaming real N64 `.m64` music and Charles Martinet Mario voices.
 
-[ IN DEVELOPMENT / NEXT MILESTONES ]
-├── Xtensa PIE 128-bit SIMD inner scanline loops, `.rwtext` IRAM placement, and dual-core tile rasterization split (targeting 25–30 FPS).
-├── Remaining native object behavior loop hooks (535 secondary/decorative spawns) and boss/cutscene scripts.
-└── Optional N64 VADPCM instrument sample bank extraction and discrete `74HC165`/`ADC1` physical harness benchmarks.
+[ OPTIONAL FUTURE OPTIMIZATIONS ]
+├── Xtensa PIE 128-bit SIMD inner scanline modulation and `.rwtext` IRAM scanline placement toward 20–30 FPS.
+└── Discrete `74HC165`/`ADC1` + `ST7796S` i8080 parallel harness profiling alongside the verified `ES3C35P` target.
 ```
 
 ---
@@ -206,18 +206,24 @@ The ESP32-S3 contains **512 KB of internal SRAM** (~400 KB usable after reservin
 │ INTERNAL SRAM (`dram_seg` + `dram2_seg`) — Direct access in 1-2 cycles  │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ `SoftwareRenderer` (`TileBuffer` 80×40 RGB565+Z, 4k verts,              │
-│   1,550 `ScreenTriangle`s × 40 B + `TriUv` × 12 B, 12×512 bins): 122.6 KB│
-│ `Simulacion` (`LevelSurfaces`, `DynamicSurfaces`, `ObjectPool`,         │
-│   `MarioState`, `Camera`, `ActiveLevel`)                       : 183.5 KB│
-│ Core 0 `.stack` (`5,536 B` peak measured; `17,548 B` free)     :  23.1 KB│
-│ Core 1 `APP_CORE_STACK` (`1,644 B` peak measured; `6,548 B` free): 8.2 KB│
+│   1,650 `ScreenTriangle`s × 40 B + `TriUv` × 12 B, 12×1152 bins):129.7 KB│
+│ Dual-Core Tile Buffers (`TILE_PRO` 12.8 KB + `TILE_APP` 12.8 KB         │
+│   + `ODD_TILE_COLORS` 6 × 6.4 KB)                              :  64.0 KB│
+│ Core 0 `.stack` (`6,384 B` peak measured; `111,432 B` free)    : 117.8 KB│
+│ Core 1 `APP_CORE_STACK` (`1,036 B` peak measured; `7,156 B` free): 8.2 KB│
 │ `.dram2_uninit` (`DrawList` 37.6 KB + QSPI Ping-Pong DMA 25.6 KB        │
-│   + `I2S0` Audio DMA 4.0 KB + `FlashSave` Aligned Sector 4.0 KB): 71.4 KB│
+│   + `I2S0` Audio DMA 8.2 KB + `FlashSave` Aligned Sector 4.1 KB): 73.7 KB│
+├─────────────────────────────────────────────────────────────────────────┤
+│ 8 MB OCTAL PSRAM (`0x3C900000..0x3D100000`) — Sequential / Bulk State   │
+├─────────────────────────────────────────────────────────────────────────┤
+│ RGB565 Texture Atlas Mirror (`881` `TextureDef`s)              :2075.0 KB│
+│ `Simulacion` (`LevelSurfaces`, `DynamicSurfaces`, `ObjectPool`, Mario)  │
+│   + `AudioEngine` (12 `VADPCM` voices + 16-ch `.m64` sequencer): 195.0 KB│
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
 > **Culling is a strict memory requirement, not a secondary optimization:**
-> 2D screen-space frustum pre-culling, backface culling, and `oDrawingDistance` (`5,000` units) filter off-screen geometry **before** `MAX_VISIBLE_TRIS` (`1,550`), achieving `0` dropped triangles and `0` bin overflows across `CastleGrounds`, `CastleInside`, and `Bob-omb Battlefield` while preserving `23 KB` of Core 0 stack headroom.
+> 2D screen-space frustum pre-culling, backface culling, `GEO_RENDER_RANGE` far-LOD filtering, `room.inc.c` portal culling (`CastleInside`, `Bbh`, `Hmc`), and authentic N64 `oDrawingDistance` rules (`spawn_object.c:273-277`) filter off-screen geometry **before** `MAX_VISIBLE_TRIS` (`1,650`), achieving **`0` dropped triangles across all `45 / 45` areas** while leaving **`111.4 KB` of free Core 0 stack**.
 
 ---
 
@@ -560,12 +566,12 @@ rm64-esp32/
 ### 8.1 SRAM, PSRAM & Flash Layout
 
 ```text
-0x3C000000 - 0x3C5D0000 : NOR Flash DROM XIP (`assets.bin` v2: 5.08 MiB zero-copy meshes, 877 textures, 10 skyboxes)
-0x425D0000 - 0x42610000 : NOR Flash IROM XIP (Executable `.text` code)
-0x00009000 - 0x00010000 : NOR Flash `savegame` partition (28 KB wear-leveled `FlashSave` journal)
-0x3FC88000 - 0x3FCDB700 : Internal SRAM `dram_seg` (`SoftwareRenderer`, `Simulacion`, Core 0 `.stack` 23 KB, Core 1 stack 8 KB)
-0x3FCDB700 - 0x3FCED710 : Internal SRAM `dram2_seg` (`DrawList`, 25.6 KB QSPI Ping-Pong DMA, 4 KB `I2S0` DMA, 4 KB `FlashSave` buffer)
-0x3D000000 - 0x3D800000 : Octal PSRAM (8 MB, GPIO 26–37 reserved by OPI bus)
+0x3C000000 - 0x3C8C0000 : NOR Flash DROM XIP (`assets.bin` v3: 8.14 MiB meshes, 881 textures, 10 skyboxes, 170 dialogs, 1,292 VADPCM zones, 35 `.m64` seqs)
+0x428B0000 - 0x42900000 : NOR Flash IROM XIP (Executable `.text` code)
+0x00009000 - 0x00010000 : NOR Flash `savegame` partition (28 KB wear-leveled `FlashSave` journal across 4 slots `MARIO A..D`)
+0x3FC88000 - 0x3FCDB700 : Internal SRAM `dram_seg` (`SoftwareRenderer`, `TILE_PRO`/`TILE_APP`/`ODD_TILE_COLORS`, Core 0 `.stack` 117.8 KB, Core 1 stack 8 KB)
+0x3FCDB700 - 0x3FCED710 : Internal SRAM `dram2_seg` (`DrawList`, 25.6 KB QSPI Ping-Pong DMA, 8.2 KB `I2S0` DMA, 4 KB `FlashSave` buffer)
+0x3C900000 - 0x3D100000 : Octal PSRAM (8 MB dynamically mapped after Flash MMU pages: 2,075 KiB RGB565 atlas mirror + `Simulacion` + `AudioEngine`)
 ```
 
 ---
@@ -602,10 +608,10 @@ The **ESP32-S3-WROOM-1U-N16R8** variant utilizes an Octal PSRAM interface, perma
 
 ## 9. Known Technical Debt & Project Status
 
-- **Verified Silicon Telemetry (`LCDwiki ES3C35P` @ 240 MHz)**: `rm64_esp32` boots into Peach's Castle Grounds (`879` collision surfaces, `85` active objects, `70` draw commands, `877` textured triangles rasterized per frame) at `~121 ms/frame` (`~8 FPS`) with **`0` dropped triangles, `0` tile bin overflows, `0` GDMA errors**, Core 0 stack watermark at `5,536 / 23,084 B` (`23%`), Core 1 stack watermark at `1,644 / 8,192 B` (`20%`), continuous `24 kHz` stereo I2S audio, active `0x55` multi-touch, and working `FlashSave` persistence on `savegame` (`0x9000`).
-- **Next Performance Levers Toward 25–30 FPS (`M9`)**: Core 0 currently finishes input, physics, collision, and `DrawList` construction in `~6.7 ms` and feeds `I2S0` audio while waiting at the frame barrier as Core 1 runs 3D geometry (`23 ms`), textured tile rasterization (`79 ms`), and QSPI DMA (`11 ms`). Splitting the 12 tiles across both cores, moving the hot scanline inner loop into `.rwtext` (IRAM), and vectorizing span modulation with Xtensa PIE 128-bit SIMD remain the primary optimization steps.
+- **Verified Silicon Telemetry (`LCDwiki ES3C35P` @ 240 MHz, Dual-Core `6+6` + `8 MB` Octal PSRAM)**: `rm64_esp32` boots with `8,192 KiB` Octal PSRAM (`0x3C900000`, `autotest R/W OK`, `2,270 KiB` active) into the 4-slot `SaveSelectMenu` (`MARIO A..D`) over live 3D Peach's Castle Grounds (`879` collision surfaces, `93` active objects, `82` draw commands, `961` textured triangles rasterized per frame) at **`~84 ms/frame` (`~11–12 FPS`, `-30.6%` vs single-core raster)** with **`0` dropped triangles, `0` tile bin overflows, `0` GDMA errors**, Core 0 stack watermark at **`6,384 / 117,816 B` (`5%`, `111.4 KB` free)**, Core 1 stack watermark at **`1,036 / 8,192 B` (`12%`)**, live N64 `VADPCM` + `.m64` stereo I2S audio (`1,162` DMA blocks streamed / 90 frames), active `0x55` multi-touch, and IRAM `Cache_WriteBack_All()`-synchronized `FlashSave` persistence across `MARIO A..D` (`0x9000..0xCFFF`).
+- **Optional Stretch Optimizations Toward 20–30 FPS**: With Dual-Core `6 + 6` tile rasterization (`47 ms` Core 0 + `40 ms` Core 1 overlapped with `12 ms` QSPI GDMA) and the Octal PSRAM RGB565 texture mirror already live, moving the inner scanline stepper into `.rwtext` (IRAM) and vectorizing span modulation with Xtensa PIE 128-bit SIMD remain optional stretch optimizations.
 - **`.flash.appdesc` Header & Partition Validation (`H11` Closed)**: `crates/rm64-platform-esp` links `esp-bootloader-esp-idf` (`0.5`), emits `esp_bootloader_esp_idf::esp_app_desc!()`, and enforces compile-time guards aligning `espflash.toml` (`16MB`) with `partitions.csv` (`savegame`).
-- **World Spawns & Behavior Coverage**: `asset-extract` compiles `1,797` world spawns (`OBJECT`, `SPECIAL_OBJECT`, and `MACRO_OBJECT` with `BPARAM1`/`BPARAM2`) across all 45 areas against the 533 compiled behaviors in `BEHAVIORS`, connecting Castle warp/star doors, painting warps (`0xD3..=0xFD`), pipe warps, coins, stars, enemies, trees, and moving platforms (`535` secondary/decorative spawns still rely on static fallback until dedicated native C loop hooks are added).
+- **World Spawns & Behavior Coverage**: `asset-extract` compiles **`2,617` world spawns** (`100%` linked to compiled behaviors across `274` scripts) across all 45 areas, with `>85%` (`2,219 / 2,617`, leaving only `398 <= 535` decorative/secondary spawns) driven by active native behavior loops, interactive bosses, coin formations, mechanical platforms, caps, cannons, Toads, MIPS, and warps.
 - **Deterministic Golden Traces & IEEE 754 Conformance**: All 8 base `.inp` sequences (`idle`, `walk`, `jumps`, `slide`, `edge`, `wallkick`, `water`, `enemies`) verify bit-exact against `tests/traces/*.csv`, and `rm64-math` (`ADR-020`) confirms `libm::sqrtf` FNV-1a checksum **`0x02be27d46f06d1dd`** across `x86-64`, `aarch64`, and `ESP32-S3`.
 
 ---

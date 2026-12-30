@@ -124,7 +124,7 @@ fn celda_baja(coord: i32) -> usize {
         i -= 1;
     }
 
-    i.max(0) as usize
+    i.clamp(0, NUM_CELLS as i32 - 1) as usize
 }
 
 /// La última celda que toca un triángulo por este eje. Ver [`celda_baja`].

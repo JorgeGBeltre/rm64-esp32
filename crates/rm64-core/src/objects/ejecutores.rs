@@ -66,10 +66,83 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
         "bhv_collect_star_loop"
         | "bhv_yellow_coin_loop"
         | "bhv_red_coin_loop"
+        | "bhv_moving_blue_coin_loop"
+        | "bhv_hidden_blue_coin_loop"
+        | "bhv_blue_coin_switch_loop"
+        | "bhv_coin_formation_loop"
+        | "bhv_1up_common_init"
+        | "bhv_1up_loop"
+        | "bhv_1up_walking_loop"
+        | "bhv_1up_sliding_loop"
+        | "bhv_hidden_1up_loop"
+        | "bhv_recovery_heart_loop"
+        | "bhv_exclamation_box_loop"
+        | "bhv_hidden_object_loop"
+        | "bhv_breakable_box_loop"
+        | "bhv_breakable_box_small_loop"
+        | "bhv_jumping_box_loop"
+        | "bhv_cap_switch_loop"
+        | "bhv_pushable_loop"
+        | "bhv_warp_loop"
+        | "bhv_fading_warp_loop"
+        | "bhv_hidden_red_coin_star_loop"
+        | "bhv_bowser_course_red_coin_star_loop"
+        | "bhv_hidden_star_trigger_loop"
+        | "bhv_cannon_base_loop"
+        | "bhv_cannon_closed_loop"
+        | "bhv_bobomb_buddy_loop"
+        | "bhv_toad_message_loop"
+        | "bhv_mips_loop"
+        | "bhv_fire_spitter_update"
+        | "bhv_flamethrower_loop"
+        | "bhv_circling_amp_loop"
+        | "bhv_homing_amp_loop"
+        | "bhv_koopa_update"
+        | "bhv_scuttlebug_loop"
+        | "bhv_swoop_update"
+        | "bhv_fly_guy_update"
+        | "bhv_spindrift_loop"
+        | "bhv_bully_loop"
+        | "bhv_big_bully_with_minions_loop"
+        | "bhv_whomp_loop"
+        | "bhv_piranha_plant_loop"
+        | "bhv_fire_piranha_plant_update"
+        | "bhv_snufit_loop"
+        | "bhv_skeeter_update"
+        | "bhv_chuckya_loop"
+        | "bhv_heave_ho_loop"
+        | "bhv_mr_blizzard_loop"
+        | "bhv_chain_chomp_update"
+        | "bhv_wooden_post_update"
+        | "bhv_haunted_chair_loop"
+        | "bhv_mad_piano_update"
+        | "bhv_king_bobomb_loop"
+        | "bhv_bowser_loop"
+        | "bhv_bowser_bomb_loop"
         | "bhv_pole_base_loop"
         | "bhv_wf_rotating_wooden_platform_loop"
+        | "bhv_rotating_platform_loop"
         | "bhv_merry_go_round_loop"
         | "bhv_bitfs_sinking_platform_loop"
+        | "bhv_seesaw_platform_update"
+        | "bhv_tilting_inverted_pyramid_loop"
+        | "bhv_falling_bowser_platform_loop"
+        | "bhv_sliding_plat_2_loop"
+        | "bhv_platform_on_track_update"
+        | "bhv_elevator_loop"
+        | "bhv_hmc_elevator_platform_loop"
+        | "bhv_wdw_express_elevator_loop"
+        | "bhv_ttc_rotating_solid_update"
+        | "bhv_ttc_pendulum_update"
+        | "bhv_ttc_cog_update"
+        | "bhv_ttc_2d_rotator_update"
+        | "bhv_ttc_spinner_update"
+        | "bhv_ttc_pit_block_update"
+        | "bhv_ttc_elevator_update"
+        | "bhv_ttc_moving_bar_update"
+        | "bhv_ttc_treadmill_update"
+        | "bhv_lll_sinking_rock_block_loop"
+        | "bhv_lll_rotating_hex_flame_loop"
         | "bhv_butterfly_loop" => true,
         _ => false,
     }
@@ -129,10 +202,290 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
                 obj.face_angle.y = obj.face_angle.y.wrapping_add(0x80);
                 toco_script = true;
             }
-            "bhv_bitfs_sinking_platform_loop" => {
-                // `falling_rising_platform.inc.c:8-12`: oscilación vertical sinusoidal en BitFS.
-                obj.pos.y -= sins(sc.sub_timer) * 0.58;
-                sc.sub_timer = sc.sub_timer.wrapping_add(0x100);
+            "bhv_bitfs_sinking_platform_loop" | "bhv_lll_sinking_rock_block_loop" => {
+                // `falling_rising_platform.inc.c:8-12`: oscilación vertical sinusoidal en BitFS/LLL.
+                obj.pos.y = obj.home.y - sins(sc.sub_timer) * 28.0;
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x140);
+                toco_script = true;
+            }
+            "bhv_rotating_platform_loop" | "bhv_lll_rotating_hex_flame_loop" => {
+                obj.angle_vel.y = 0x100;
+                rotar_cara_con_vel(obj);
+                toco_script = true;
+            }
+            "bhv_recovery_heart_loop" => {
+                obj.face_angle.y = obj.face_angle.y.wrapping_add(0x400);
+                toco_script = true;
+            }
+            "bhv_moving_blue_coin_loop"
+            | "bhv_hidden_blue_coin_loop"
+            | "bhv_blue_coin_switch_loop"
+            | "bhv_coin_formation_loop"
+            | "bhv_1up_walking_loop"
+            | "bhv_1up_sliding_loop"
+            | "bhv_hidden_1up_loop"
+            | "bhv_exclamation_box_loop"
+            | "bhv_hidden_object_loop"
+            | "bhv_breakable_box_loop"
+            | "bhv_breakable_box_small_loop"
+            | "bhv_cap_switch_loop"
+            | "bhv_pushable_loop"
+            | "bhv_warp_loop"
+            | "bhv_fading_warp_loop"
+            | "bhv_hidden_red_coin_star_loop"
+            | "bhv_bowser_course_red_coin_star_loop"
+            | "bhv_hidden_star_trigger_loop"
+            | "bhv_cannon_base_loop"
+            | "bhv_cannon_closed_loop"
+            | "bhv_wooden_post_update"
+            | "bhv_bowser_bomb_loop" => {
+                if obj.model == 0x76 {
+                    obj.face_angle.y = obj.face_angle.y.wrapping_add(0x600);
+                }
+                toco_script = true;
+            }
+            "bhv_1up_loop" => {
+                // `mushroom_1up.inc.c`: desliza suavemente el champiñón 1-UP cuando Mario se acerca.
+                let d = mario_pos - obj.pos;
+                if d.x * d.x + d.z * d.z < 650.0 * 650.0 {
+                    let h = atan2s(d.z, d.x);
+                    obj.move_yaw = approach_yaw(obj.move_yaw, h, 0x300);
+                    obj.pos.x += sins(obj.move_yaw) * 4.0;
+                    obj.pos.z += coss(obj.move_yaw) * 4.0;
+                    if let Some(suelo) =
+                        grid.find_floor(Vec3f::new(obj.pos.x, obj.pos.y + 50.0, obj.pos.z))
+                    {
+                        obj.pos.y = suelo.height;
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_jumping_box_loop" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0380);
+                obj.pos.y = obj.home.y + sins(sc.sub_timer).max(0.0) * 65.0;
+                toco_script = true;
+            }
+            "bhv_bobomb_buddy_loop"
+            | "bhv_toad_message_loop"
+            | "bhv_piranha_plant_loop"
+            | "bhv_fire_piranha_plant_update"
+            | "bhv_mr_blizzard_loop"
+            | "bhv_king_bobomb_loop"
+            | "bhv_bowser_loop" => {
+                let d = mario_pos - obj.pos;
+                if d.x * d.x + d.z * d.z < 1_000.0 * 1_000.0 {
+                    let yaw_to_mario = atan2s(d.z, d.x);
+                    obj.face_angle.y = approach_yaw(obj.face_angle.y, yaw_to_mario, 0x240);
+                }
+                toco_script = true;
+            }
+            "bhv_mips_loop" => {
+                // `mips.inc.c`: MIPS se aleja dando saltitos en los sótanos del Castillo.
+                let d = obj.pos - mario_pos;
+                let dist_sq = d.x * d.x + d.z * d.z;
+                if dist_sq < 650.0 * 650.0 && dist_sq > 1.0 {
+                    let away = atan2s(d.z, d.x);
+                    obj.move_yaw = approach_yaw(obj.move_yaw, away, 0x400);
+                    obj.face_angle.y = obj.move_yaw;
+                    let nx = obj.pos.x + sins(obj.move_yaw) * 6.5;
+                    let nz = obj.pos.z + coss(obj.move_yaw) * 6.5;
+                    if let Some(suelo) = grid.find_floor(Vec3f::new(nx, obj.pos.y + 80.0, nz)) {
+                        if (suelo.height - obj.pos.y).abs() < 120.0 {
+                            obj.pos.x = nx;
+                            obj.pos.z = nz;
+                            obj.pos.y = suelo.height;
+                        }
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_fire_spitter_update" | "bhv_flamethrower_loop" => {
+                let d = mario_pos - obj.pos;
+                if d.x * d.x + d.z * d.z < 1_200.0 * 1_200.0 {
+                    obj.face_angle.y = atan2s(d.z, d.x);
+                }
+                toco_script = true;
+            }
+            "bhv_circling_amp_loop" => {
+                // `amp.inc.c:130-154`: órbita circular constante alrededor de `home`.
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0400);
+                let r = if obj.behavior_param == 0 {
+                    200.0
+                } else {
+                    f32::from(obj.behavior_param) * 100.0
+                };
+                obj.pos.x = obj.home.x + sins(sc.sub_timer) * r;
+                obj.pos.z = obj.home.z + coss(sc.sub_timer) * r;
+                obj.move_yaw = sc.sub_timer.wrapping_add(0x4000);
+                obj.face_angle.y = obj.move_yaw;
+                toco_script = true;
+            }
+            "bhv_homing_amp_loop"
+            | "bhv_swoop_update"
+            | "bhv_fly_guy_update"
+            | "bhv_snufit_loop"
+            | "bhv_haunted_chair_loop" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0320);
+                obj.pos.y = obj.home.y + sins(sc.sub_timer) * 36.0;
+                let d = mario_pos - obj.pos;
+                if d.x * d.x + d.z * d.z < 950.0 * 950.0 {
+                    let h = atan2s(d.z, d.x);
+                    obj.move_yaw = approach_yaw(obj.move_yaw, h, 0x240);
+                    obj.face_angle.y = obj.move_yaw;
+                }
+                toco_script = true;
+            }
+            "bhv_koopa_update"
+            | "bhv_scuttlebug_loop"
+            | "bhv_spindrift_loop"
+            | "bhv_bully_loop"
+            | "bhv_big_bully_with_minions_loop"
+            | "bhv_whomp_loop"
+            | "bhv_skeeter_update"
+            | "bhv_chuckya_loop"
+            | "bhv_heave_ho_loop"
+            | "bhv_chain_chomp_update"
+            | "bhv_mad_piano_update" => {
+                // Patrulla terrestre acotada a `home` con persecución local de Mario.
+                let a_mario = mario_pos - obj.pos;
+                let a_casa = obj.home - obj.pos;
+                let objetivo = if a_casa.x * a_casa.x + a_casa.z * a_casa.z > 620.0 * 620.0 {
+                    atan2s(a_casa.z, a_casa.x)
+                } else if a_mario.x * a_mario.x + a_mario.z * a_mario.z < 750.0 * 750.0 {
+                    atan2s(a_mario.z, a_mario.x)
+                } else {
+                    obj.move_yaw.wrapping_add(0x0120)
+                };
+                obj.move_yaw = approach_yaw(obj.move_yaw, objetivo, 0x260);
+                obj.face_angle.y = obj.move_yaw;
+                let speed = if fn_name == "bhv_chain_chomp_update" {
+                    0.0
+                } else {
+                    3.2
+                };
+                if speed > 0.0 {
+                    let nx = obj.pos.x + sins(obj.move_yaw) * speed;
+                    let nz = obj.pos.z + coss(obj.move_yaw) * speed;
+                    if let Some(suelo) = grid.find_floor(Vec3f::new(nx, obj.pos.y + 80.0, nz)) {
+                        if (suelo.height - obj.pos.y).abs() < 110.0 {
+                            obj.pos.x = nx;
+                            obj.pos.z = nz;
+                            obj.pos.y = suelo.height;
+                        }
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_seesaw_platform_update" => {
+                // `seesaw_platform.inc.c`: inclina `face_angle.x` según la posición longitudinal de Mario.
+                let d = mario_pos - obj.pos;
+                let cerca = d.x * d.x + d.z * d.z < 550.0 * 550.0 && (d.y).abs() < 260.0;
+                let target_pitch = if cerca {
+                    let along = d.x * sins(obj.face_angle.y) + d.z * coss(obj.face_angle.y);
+                    (along * 5.0).clamp(-1_800.0, 1_800.0) as i16
+                } else {
+                    0
+                };
+                let nuevo = approach_yaw(obj.face_angle.x, target_pitch, 0x70);
+                obj.angle_vel.x = nuevo.wrapping_sub(obj.face_angle.x);
+                obj.face_angle.x = nuevo;
+                toco_script = true;
+            }
+            "bhv_tilting_inverted_pyramid_loop" => {
+                let d = mario_pos - obj.pos;
+                let cerca = d.x * d.x + d.z * d.z < 480.0 * 480.0 && d.y.abs() < 260.0;
+                let (tx, tz) = if cerca {
+                    (
+                        (d.z * 4.0).clamp(-1_500.0, 1_500.0) as i16,
+                        (-d.x * 4.0).clamp(-1_500.0, 1_500.0) as i16,
+                    )
+                } else {
+                    (0, 0)
+                };
+                obj.face_angle.x = approach_yaw(obj.face_angle.x, tx, 0x60);
+                obj.face_angle.z = approach_yaw(obj.face_angle.z, tz, 0x60);
+                toco_script = true;
+            }
+            "bhv_falling_bowser_platform_loop" => {
+                // `falling_bowser_platform.inc.c`: cae tras pisarla Mario en Bowser 3.
+                if sc.action == 0 {
+                    let d = mario_pos - obj.pos;
+                    if d.x * d.x + d.z * d.z < 360.0 * 360.0 && (d.y).abs() < 200.0 {
+                        sc.action = 1;
+                    }
+                } else if sc.timer > 35 {
+                    obj.vel.y -= 1.5;
+                    obj.pos.y += obj.vel.y;
+                    if obj.pos.y < obj.home.y - 3_000.0 {
+                        obj.active = false;
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_sliding_plat_2_loop" | "bhv_platform_on_track_update" => {
+                // Traslación horizontal periódica suave sobre el rumbo inicial del objeto.
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0180);
+                let desp = sins(sc.sub_timer) * 320.0;
+                obj.pos.x = obj.home.x + desp * sins(obj.move_yaw);
+                obj.pos.z = obj.home.z + desp * coss(obj.move_yaw);
+                toco_script = true;
+            }
+            "bhv_elevator_loop"
+            | "bhv_hmc_elevator_platform_loop"
+            | "bhv_wdw_express_elevator_loop"
+            | "bhv_ttc_elevator_update" => {
+                // Ascensor vertical periódico de recorrido amplio.
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0110);
+                obj.pos.y = obj.home.y + (sins(sc.sub_timer) - 1.0) * 380.0;
+                toco_script = true;
+            }
+            "bhv_ttc_rotating_solid_update" => {
+                obj.angle_vel.z = 0x120;
+                rotar_cara_con_vel(obj);
+                toco_script = true;
+            }
+            "bhv_ttc_pendulum_update" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x01E0);
+                let target = (sins(sc.sub_timer) * 7_168.0) as i16;
+                obj.angle_vel.z = target.wrapping_sub(obj.face_angle.z);
+                obj.face_angle.z = target;
+                toco_script = true;
+            }
+            "bhv_ttc_cog_update" | "bhv_ttc_treadmill_update" => {
+                let vel = if (obj.behavior_param & 0x02) != 0 {
+                    -0x180
+                } else {
+                    0x180
+                };
+                obj.angle_vel.y = vel;
+                rotar_cara_con_vel(obj);
+                toco_script = true;
+            }
+            "bhv_ttc_2d_rotator_update" => {
+                let vel = if obj.behavior_param == 0 {
+                    -0x0C0
+                } else {
+                    0x1A0
+                };
+                obj.angle_vel.y = vel;
+                rotar_cara_con_vel(obj);
+                toco_script = true;
+            }
+            "bhv_ttc_spinner_update" => {
+                obj.angle_vel.x = 0x200;
+                rotar_cara_con_vel(obj);
+                toco_script = true;
+            }
+            "bhv_ttc_pit_block_update" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0180);
+                obj.pos.y = obj.home.y + (sins(sc.sub_timer) + 1.0) * 165.0;
+                toco_script = true;
+            }
+            "bhv_ttc_moving_bar_update" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0200);
+                let ext = sins(sc.sub_timer).max(0.0) * 240.0;
+                obj.pos.x = obj.home.x + ext * sins(obj.move_yaw);
+                obj.pos.z = obj.home.z + ext * coss(obj.move_yaw);
                 toco_script = true;
             }
             "bhv_butterfly_loop" => {
