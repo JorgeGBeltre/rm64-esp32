@@ -280,22 +280,58 @@ pub fn step_transpiled_behavior(
         return;
     }
 
+    // `SET_OBJ_PHYSICS` guarda `oGravity` negativa hacia abajo (`-4.0`), mientras que
+    // `resolve_vertical` (`step.rs:164`) RESTA `st.gravity` (`st.vel.y -= st.gravity`, positivo
+    // hacia abajo). Además se excluyen los comportamientos cinemáticos/anclados que en C solo
+    // activan gravedad en sub-estados de caída tardía.
+    let nombre_bhv = rm64_assets::behaviors::BEHAVIORS
+        .get(obj.bhv as usize)
+        .map_or("", |(n, _)| *n);
+    let usa_gravedad_libre = !matches!(
+        nombre_bhv,
+        "bhvPlatformOnTrack"
+            | "bhvUkikiCage"
+            | "bhvWoodenPost"
+            | "bhvChainChompChainPart"
+            | "bhvBooCage"
+            | "bhvHorizontalGrindel"
+            | "bhvAnimatedTexture"
+            | "bhvWaterBomb"
+            | "bhvFlyguyFlame"
+            | "bhvUnusedParticleSpawn"
+            | "bhvTweester"
+    );
+    let gravedad_efectiva = if usa_gravedad_libre {
+        -obj.gravity
+    } else {
+        0.0
+    };
+
     let mut st = ObjectStepState {
         pos: obj.pos,
         vel: obj.vel,
         forward_vel: obj.forward_vel,
         move_yaw: obj.move_yaw,
-        gravity: obj.gravity,
+        gravity: gravedad_efectiva,
         friction: obj.friction,
     };
 
-    if obj.gravity != 0.0 || obj.forward_vel != 0.0 {
-        if let Some(floor) = grid.find_floor(st.pos) {
-            resolve_vertical(&mut st, floor.height, floor.normal);
-            obj.pos = st.pos;
-            obj.vel = st.vel;
-            obj.forward_vel = st.forward_vel;
-            obj.move_yaw = st.move_yaw;
+    if gravedad_efectiva != 0.0 || obj.forward_vel != 0.0 {
+        // Consultar desde `pos.y + 120` para cubrir aleros inclinados (ej. tejado de Tuxie en CCM)
+        // y no desplomar actores estacionarios miles de unidades a una ladera inferior si su soporte
+        // dinámico está fuera de `oCollisionDistance` de Mario.
+        let probe = Vec3f::new(st.pos.x, st.pos.y + 120.0, st.pos.z);
+        if let Some(floor) = grid.find_floor(probe).or_else(|| grid.find_floor(st.pos)) {
+            let vacio_bajo_soporte = obj.forward_vel == 0.0
+                && floor.height < obj.home.y - 320.0
+                && st.pos.y >= obj.home.y - 16.0;
+            if !vacio_bajo_soporte {
+                resolve_vertical(&mut st, floor.height, floor.normal);
+                obj.pos = st.pos;
+                obj.vel = st.vel;
+                obj.forward_vel = st.forward_vel;
+                obj.move_yaw = st.move_yaw;
+            }
         }
     }
 

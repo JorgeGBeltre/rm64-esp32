@@ -261,6 +261,12 @@ impl Simulacion {
             }
             self.camera.mode = crate::camera::CameraMode::BossFight { boss_pos };
         }
+        self.camera
+            .set_indoor_room(if self.level.level == crate::level::LevelId::Bbh {
+                self.level.current_room
+            } else {
+                0
+            });
         self.camera.set_mario_motion(
             self.mario.forward_vel,
             self.mario.stick_x != 0.0 || self.mario.stick_y != 0.0,

@@ -2575,6 +2575,8 @@ pub mod behaviors {
         pub interact_type: u32,
         /// Escala uniforme.
         pub scale: f32,
+        /// Radio `oCollisionDistance` dentro del cual el objeto carga su colisión (`1000.0` por defecto).
+        pub collision_distance: f32,
         /// Si se dibuja de cara a la cámara.
         pub billboard: bool,
         /// Si se pega al suelo al aparecer.
@@ -2630,6 +2632,15 @@ pub mod behaviors {
             .binary_search_by_key(&name, |(n, _)| n)
             .ok()
             .map(|i| &BEHAVIORS[i].1)
+    }
+
+    /// Busca una malla de colisión de objeto por su símbolo C (`const Collision <name>[]`).
+    #[must_use]
+    pub fn collision_mesh(name: &str) -> Option<&'static ObjectCollisionMesh> {
+        OBJECT_COLLISION
+            .binary_search_by_key(&name, |(n, _)| n)
+            .ok()
+            .map(|i| &OBJECT_COLLISION[i].1)
     }
 }
 
@@ -2734,6 +2745,23 @@ pub mod collision {
             }
         }
 
+        FLOOR_LOWER_LIMIT
+    }
+
+    /// La altura superior de una nube de gas tóxico (`tipo >= WATER_TYPE_LIMIT`, p. ej. `HMC` `50`)
+    /// en el punto `(x, z)`, o [`FLOOR_LOWER_LIMIT`] si no hay gas.
+    #[must_use]
+    pub fn find_gas_level(level: &str, area: u8, x: f32, z: f32) -> f32 {
+        for (l, a, tipo, x1, z1, x2, z2, y) in WATER_BOXES {
+            if l != level || a != area || tipo < WATER_TYPE_LIMIT || !tipo.is_multiple_of(10) {
+                continue;
+            }
+            let (lo_x, lo_z) = (f32::from(x1), f32::from(z1));
+            let (hi_x, hi_z) = (f32::from(x2), f32::from(z2));
+            if lo_x < x && x < hi_x && lo_z < z && z < hi_z {
+                return f32::from(y);
+            }
+        }
         FLOOR_LOWER_LIMIT
     }
 

@@ -33,6 +33,89 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Símbolos `const Collision` que los 19 comportamientos dinámicos asignan desde tablas C
+/// (`o->collisionData` / `obj_set_collision_data` en `src/game/behaviors/*.inc.c`).
+const COLISIONES_TABLA_C: &[&str] = &[
+    // `platform_on_track.inc.c` (`sPlatformOnTrackCollisionModels`)
+    "rr_seg7_collision_07029038",
+    "ccm_seg7_collision_070163F8",
+    "checkerboard_platform_seg8_collision_0800D710",
+    "bitfs_seg7_collision_070157E0",
+    // `seesaw_platform.inc.c` (`sSeesawPlatformCollisionModels`)
+    "bitdw_seg7_collision_0700F70C",
+    "bits_seg7_collision_0701ADD8",
+    "bits_seg7_collision_0701AE5C",
+    "bob_seg7_collision_bridge",
+    "bitfs_seg7_collision_07015928",
+    "rr_seg7_collision_07029750",
+    "rr_seg7_collision_07029858",
+    "vcutm_seg7_collision_0700AC44",
+    // `rotating_platform.inc.c` (`sRotatingPlatformData`)
+    "wf_seg7_collision_rotating_platform",
+    "wdw_seg7_collision_070186B4",
+    // `bowser_falling_platform.inc.c` (`sBowserFallingPlatform`)
+    "bowser_3_seg7_collision_07004B94",
+    "bowser_3_seg7_collision_07004C18",
+    "bowser_3_seg7_collision_07004C9C",
+    "bowser_3_seg7_collision_07004D20",
+    "bowser_3_seg7_collision_07004DA4",
+    "bowser_3_seg7_collision_07004E28",
+    "bowser_3_seg7_collision_07004EAC",
+    "bowser_3_seg7_collision_07004F30",
+    "bowser_3_seg7_collision_07004FB4",
+    "bowser_3_seg7_collision_07005038",
+    // `ttc_cog.inc.c`, `ttc_treadmill.inc.c`, `ttc_pit_block.inc.c`, `ttc_rotating_solid.inc.c`
+    "ttc_seg7_collision_07015584",
+    "ttc_seg7_collision_07015650",
+    "ttc_seg7_collision_070152B4",
+    "ttc_seg7_collision_070153E0",
+    "ttc_seg7_collision_07015754",
+    "ttc_seg7_collision_070157D8",
+    "ttc_seg7_collision_07014F70",
+    "ttc_seg7_collision_07015008",
+    // `rotating_octagonal_plat.inc.c` (`sOctagonalPlatformCollision`)
+    "bits_seg7_collision_0701AA84",
+    "rr_seg7_collision_07029508",
+    // `sliding_platform_2.inc.c` (`sSlidingPlatform2CollisionData`)
+    "bits_seg7_collision_0701A9A0",
+    "bits_seg7_collision_0701AA0C",
+    "bitfs_seg7_collision_07015714",
+    "bitfs_seg7_collision_07015768",
+    "rr_seg7_collision_070295F8",
+    "rr_seg7_collision_0702967C",
+    "bitdw_seg7_collision_0700F688",
+    // `activated_bf_plat.inc.c` (`sActivatedBackAndForthPlatformCollisionModels`)
+    "bits_seg7_collision_0701AD54",
+    "bitfs_seg7_collision_07015124",
+    // `ferris_wheel.inc.c` (`sFerrisWheelProperties`)
+    "bits_seg7_collision_0701ACAC",
+    "bits_seg7_collision_0701AC28",
+    "bitdw_seg7_collision_0700F7F0",
+    "bitdw_seg7_collision_0700F898",
+    // `animated_floor_switch.inc.c` (`D_80331A54`)
+    "bits_seg7_collision_0701B734",
+    "bits_seg7_collision_0701B0D4",
+    "bitdw_seg7_collision_0700FD9C",
+    "bitdw_seg7_collision_0700F91C",
+    "rr_seg7_collision_0702A6B4",
+    "rr_seg7_collision_07029924",
+    // `tumbling_bridge.inc.c` (`sTumblingBridgeData`)
+    "wf_seg7_collision_tumbling_bridge",
+    "bbh_seg7_collision_07026B1C",
+    "lll_seg7_collision_0701D21C",
+    "bitfs_seg7_collision_07015288",
+    // `grill_door.inc.c`, `ddd_warp.inc.c`, `dorrie.inc.c`, `eyerok.inc.c`, `switch_hidden_objects.inc.c`
+    "bob_seg7_collision_gate",
+    "hmc_seg7_collision_0702B65C",
+    "inside_castle_seg7_collision_ddd_warp",
+    "inside_castle_seg7_collision_ddd_warp_2",
+    "dorrie_seg6_collision_0600F644",
+    "dorrie_seg6_collision_0600FBB8",
+    "ssl_seg7_collision_07028274",
+    "wdw_seg7_collision_07018528",
+    "breakable_box_seg8_collision_08012D70",
+];
+
 /// Cuántas animaciones tiene Mario. `include/mario_animation_ids.h`.
 const ANIM_COUNT: usize = 209;
 
@@ -66,10 +149,13 @@ fn main() {
     // `LOAD_COLLISION_DATA` nombra, no una lista escrita a mano. El árbol tiene 226 arrays
     // `const Collision` y los comportamientos usan 99; extraer los 226 metería en el binario la
     // colisión de objetos que no aparecen en ningún nivel.
-    let usados: BTreeSet<String> = scripts
+    let mut usados: BTreeSet<String> = scripts
         .values()
         .filter_map(|s| s.collision.clone())
         .collect();
+    for extra in COLISIONES_TABLA_C {
+        usados.insert((*extra).to_string());
+    }
     let tipos = leer_tipos_superficie(Path::new(&decomp));
     let col_objeto = extraer_colisiones_de_objeto(Path::new(&decomp), &usados, &tipos);
 
@@ -287,6 +373,7 @@ struct Script {
     physics: Option<(f32, f32, f32, f32, f32)>,
     interact_type: u32,
     scale: f32,
+    collision_distance: f32,
     billboard: bool,
     drop_to_floor: bool,
     init_calls: Vec<String>,
@@ -336,7 +423,11 @@ fn compilar_comportamientos(decomp: &Path) -> (BTreeMap<String, Script>, usize) 
         };
         let cuerpo = &cuerpo_todo[..cierre];
 
-        salida.insert(nombre, parsear_script(cuerpo, &flags));
+        let mut parsed = parsear_script(cuerpo, &flags);
+        if nombre == "bhvLLLHexagonalMesh" {
+            parsed.collision_distance = 4_000.0;
+        }
+        salida.insert(nombre, parsed);
         resto = &tras[llave..];
     }
 
@@ -349,6 +440,8 @@ fn parsear_script(cuerpo: &str, flags: &BTreeMap<String, u32>) -> Script {
     let mut s = Script {
         // Uno y no cero: un objeto sin comando de escala se dibuja a tamaño natural.
         scale: 1.0,
+        // `spawn_object.c:272`: radio `oCollisionDistance` por defecto en SM64.
+        collision_distance: 1_000.0,
         // Ocho es `OBJ_LIST_DEFAULT`.
         list: 8,
         ..Script::default()
@@ -416,6 +509,12 @@ fn parsear_script(cuerpo: &str, flags: &BTreeMap<String, u32>) -> Script {
             // nativo, que no sale de aquí.
             "OR_INT" | "SET_INT" if args.first() == Some(&"oFlags") => {
                 s.flags |= resolver_flags(args.get(1).copied().unwrap_or(""), flags);
+            }
+            "SET_FLOAT" | "SET_INT" if args.first() == Some(&"oCollisionDistance") => {
+                let d = parse_num(args.get(1).copied().unwrap_or("1000"));
+                if d > 0.0 {
+                    s.collision_distance = d;
+                }
             }
             // Lo que hace sólido a un objeto. Ver `Script::collision`.
             "LOAD_COLLISION_DATA" => {
@@ -652,8 +751,8 @@ fn emitir_comportamientos(
 
         let _ = writeln!(
             src,
-            "    (\"{nombre}\", CompiledBehavior {{ list: {}, flags: {}, hitbox: {hitbox}, physics: {physics}, interact_type: {}, scale: {:?}, billboard: {}, drop_to_floor: {}, init: {init}, loop_fn: {bucle}, collision: {colision}, skip: {skip} }}),",
-            s2.list, s2.flags, s2.interact_type, s2.scale, s2.billboard, s2.drop_to_floor
+            "    (\"{nombre}\", CompiledBehavior {{ list: {}, flags: {}, hitbox: {hitbox}, physics: {physics}, interact_type: {}, scale: {:?}, collision_distance: {:?}, billboard: {}, drop_to_floor: {}, init: {init}, loop_fn: {bucle}, collision: {colision}, skip: {skip} }}),",
+            s2.list, s2.flags, s2.interact_type, s2.scale, s2.collision_distance, s2.billboard, s2.drop_to_floor
         );
     }
     src.push_str(
@@ -1166,7 +1265,10 @@ fn parsear_rooms(texto: &str) -> Vec<u8> {
 
 /// Lee los enteros de una lista separada por comas.
 fn leer_enteros(s: &str) -> Vec<i32> {
-    s.trim_end_matches([')', ',', ' '])
+    let sin_com = s.split("//").next().unwrap_or(s);
+    let hasta_cierre = sin_com.split(')').next().unwrap_or(sin_com);
+    hasta_cierre
+        .trim_end_matches([',', ' '])
         .split(',')
         .filter_map(|p| {
             let t = p.trim();

@@ -127,6 +127,10 @@ pub struct Camera {
     mario_stick_nonzero: bool,
     /// Elevación extra del modo `CAMERA_MODE_FREE_ROAM` (`+100 u` frente a `CAMERA_MODE_CLOSE`, `camera.c:2316`).
     free_roam_extra_y: f32,
+    /// Si el área arranca/opera con `CAM_MOVE_ZOOMED_OUT` (`+575 u` dist, `+392 u` altura en `CCM`, `LLL`, `8-Dir`).
+    zoomed_out: bool,
+    /// Habitación interior activa en `Big Boo's Haunt` (`>= 2` = interior de la mansión).
+    indoor_bbh_room: u8,
     /// Si el estado visual amortiguado ya fue alineado con el fotograma inicial del área.
     initialized: bool,
 }
@@ -159,6 +163,8 @@ impl Default for Camera {
             mario_forward_vel: 0.0,
             mario_stick_nonzero: false,
             free_roam_extra_y: 100.0,
+            zoomed_out: false,
+            indoor_bbh_room: 0,
             initialized: false,
         }
     }
@@ -249,6 +255,24 @@ impl Camera {
             | (crate::level::LevelId::Ssl, 2 | 3) => 0.0,
             _ => 100.0,
         };
+        // `camera.c:1156, 1185, 3378-3411`: `CAM_MOVE_ZOOMED_OUT` (`lakitu_zoom(400.f, 0x900)`)
+        // en `CCM 1`, `LLL 1` y los cursos `CAMERA_MODE_8_DIRECTIONS`.
+        self.zoomed_out = matches!(
+            (level, area),
+            (
+                crate::level::LevelId::Ccm
+                    | crate::level::LevelId::Lll
+                    | crate::level::LevelId::Rr
+                    | crate::level::LevelId::Vcutm
+                    | crate::level::LevelId::Bitdw
+                    | crate::level::LevelId::Bitfs
+                    | crate::level::LevelId::Bits,
+                1
+            )
+        );
+        self.zoom_mode = 0;
+        self.distance = 800.0;
+        self.indoor_bbh_room = 0;
         self.wall_clamp_dist = self.distance;
         self.wall_hold_frames = 0;
         self.sync_submerged_mode(mario);
@@ -260,6 +284,11 @@ impl Camera {
     pub fn set_mario_motion(&mut self, forward_vel: f32, stick_nonzero: bool) {
         self.mario_forward_vel = forward_vel;
         self.mario_stick_nonzero = stick_nonzero;
+    }
+
+    /// Informa a la cámara de la sala interior activa en `Big Boo's Haunt` (`room >= 2`).
+    pub fn set_indoor_room(&mut self, room: u8) {
+        self.indoor_bbh_room = room;
     }
 
     /// Conmuta automáticamente entre `WaterSurface`, `BehindMario` y el modo terrestre del área
@@ -480,10 +509,20 @@ impl Camera {
                     .0
                     .wrapping_add(self.manual_yaw)
                     .wrapping_add(HALF_TURN);
-                let goal_y = self.focus.y + 5.0 + self.free_roam_extra_y;
+                let en_sala_bbh = self.indoor_bbh_room >= 2;
+                let goal_dist = if en_sala_bbh {
+                    self.distance.min(460.0)
+                } else {
+                    self.distance
+                };
+                let goal_y = if en_sala_bbh {
+                    self.focus.y + 95.0
+                } else {
+                    self.focus.y + 5.0 + self.free_roam_extra_y
+                };
                 if !self.initialized {
                     let (_, dist, pos_y, _) =
-                        self.step_smooth(behind_yaw, 0x0240, 1, self.distance, goal_y, 0);
+                        self.step_smooth(behind_yaw, 0x0240, 1, goal_dist, goal_y, 0);
                     self.pos = Vec3f::new(
                         self.focus.x + dist * sins(behind_yaw),
                         pos_y,
@@ -523,7 +562,7 @@ impl Camera {
                 }
 
                 let (cam_yaw, dist, pos_y, _) =
-                    self.step_smooth(tether_yaw, 0x0600, 3, self.distance, goal_y, 0);
+                    self.step_smooth(tether_yaw, 0x1000, 1, goal_dist, goal_y, 0);
                 self.pos = Vec3f::new(
                     self.focus.x + dist * sins(cam_yaw),
                     pos_y,
@@ -563,8 +602,13 @@ impl Camera {
                 let goal_cam_yaw = base_yaw
                     .wrapping_add(self.mode_offset_yaw)
                     .wrapping_add(self.manual_yaw);
-                let goal_dist = 1_000.0 + (self.distance - 800.0);
-                let goal_y = self.focus.y + 150.0;
+                let (extra_dist, extra_y) = if self.zoomed_out && self.zoom_mode == 0 {
+                    (575.0, 392.0)
+                } else {
+                    (0.0, 0.0)
+                };
+                let goal_dist = 1_000.0 + (self.distance - 800.0) + extra_dist;
+                let goal_y = self.focus.y + 150.0 + extra_y;
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) =
                         self.step_smooth(goal_cam_yaw, 0x0600, 1, goal_dist, goal_y, 0);
@@ -584,8 +628,13 @@ impl Camera {
                 // rotada en escalones de 45° (`0x2000`) mediante `C_LEFT` / `C_RIGHT`.
                 self.focus = mario_pos + Vec3f::new(0.0, 125.0, 0.0);
                 let octante = ((i32::from(self.manual_yaw) + 0x1000) & !0x1FFF) as i16;
-                let goal_dist = self.distance + 150.0;
-                let goal_y = self.focus.y + 115.0;
+                let (extra_dist, extra_y) = if self.zoomed_out && self.zoom_mode == 0 {
+                    (425.0, 392.0)
+                } else {
+                    (0.0, 0.0)
+                };
+                let goal_dist = self.distance + 150.0 + extra_dist;
+                let goal_y = self.focus.y + 115.0 + extra_y;
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) = self.step_smooth(octante, 0x0400, 4, goal_dist, goal_y, 0);
                     (cy, d, py)
@@ -652,17 +701,20 @@ impl Camera {
                 self.yaw = Angle(look_yaw).wrapping_add(Angle(HALF_TURN));
             }
             CameraMode::Slide => {
-                // Seguimiento cercano y rápido para niveles de tobogán (`mode_slide_camera`, `camera.c:2507`).
-                self.focus = mario_pos + Vec3f::new(0.0, 100.0, 0.0);
+                // `update_slide_camera` (`camera.c:1950-1990`): foco `+50`, distancia `800`,
+                // elevación `0x1555` (`~30°`) y giro suave a `0x80`/frame para no desviar a Mario
+                // fuera del tobogán de la princesa (`PSS`).
+                self.focus = mario_pos + Vec3f::new(0.0, 50.0, 0.0);
                 let goal_cam_yaw = mario_face_yaw
                     .0
                     .wrapping_add(self.manual_yaw)
                     .wrapping_add(HALF_TURN);
-                let goal_dist = 640.0;
-                let goal_y = self.focus.y + 155.0;
+                let goal_dist = 800.0;
+                let horiz_goal = goal_dist * coss(0x1555);
+                let goal_y = self.focus.y + goal_dist * sins(0x1555);
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) =
-                        self.step_smooth(goal_cam_yaw, 0x0600, 4, goal_dist, goal_y, 0);
+                        self.step_smooth(goal_cam_yaw, 0x0080, 1, horiz_goal, goal_y, 0);
                     (cy, d, py)
                 } else {
                     (goal_cam_yaw, 500.0, mario_pos.y + 230.0)
@@ -815,84 +867,127 @@ impl Camera {
         }
 
         const PASOS: usize = 12;
-        let delta = deseado - self.focus;
-        let punto_es_libre = |t: f32| -> Option<Vec3f> {
-            let cand = self.focus + Vec3f::new(delta.x * t, delta.y * t, delta.z * t);
-            let consulta_suelo = Vec3f::new(cand.x, cand.y.max(self.focus.y) + 250.0, cand.z);
-            let suelo = grid.find_camera_floor(consulta_suelo)?;
-            if suelo.surface_type == SurfaceType::DEATH_PLANE
-                || suelo.surface_type == SurfaceType::CAMERA_BOUNDARY
-                || suelo.height > self.focus.y + 140.0
-            {
-                return None;
-            }
-            if t >= 0.42
-                && suelo.surface_type == SurfaceType::CLOSE_CAMERA
-                && matches!(
-                    self.mode,
-                    CameraMode::LakituRadial
-                        | CameraMode::AreaRadial { .. }
-                        | CameraMode::OutwardRadial { .. }
-                )
-            {
-                return None;
-            }
-            if let Some(techo) =
-                grid.find_camera_ceil(Vec3f::new(cand.x, suelo.height + 10.0, cand.z))
-            {
-                if techo.height < cand.y + 120.0 {
+        let eval_ray = |ray_delta: Vec3f| -> (f32, Vec3f, bool) {
+            let punto_es_libre = |t: f32| -> Option<Vec3f> {
+                let cand =
+                    self.focus + Vec3f::new(ray_delta.x * t, ray_delta.y * t, ray_delta.z * t);
+                let consulta_suelo = Vec3f::new(cand.x, cand.y.max(self.focus.y) + 250.0, cand.z);
+                let suelo = grid.find_camera_floor(consulta_suelo)?;
+                if suelo.surface_type == SurfaceType::DEATH_PLANE
+                    || suelo.surface_type == SurfaceType::CAMERA_BOUNDARY
+                    || suelo.height > self.focus.y + 140.0
+                {
                     return None;
                 }
-            }
-            let sonda_baja = Vec3f::new(cand.x, self.focus.y + 30.0, cand.z);
-            if grid
-                .find_camera_wall_collisions(sonda_baja, 0.0, 110.0)
-                .num_collisions
-                > 0
-            {
-                return None;
-            }
-            let sonda_alta = Vec3f::new(cand.x, cand.y, cand.z);
-            if grid
-                .find_camera_wall_collisions(sonda_alta, 0.0, 110.0)
-                .num_collisions
-                > 0
-            {
-                return None;
-            }
-            Some(cand)
-        };
-
-        let mut t_libre = 1.0_f32 / PASOS as f32;
-        let mut segura =
-            self.focus + Vec3f::new(delta.x * t_libre, delta.y * t_libre, delta.z * t_libre);
-        let mut choco = false;
-
-        for paso in 1..=PASOS {
-            let t = paso as f32 / PASOS as f32;
-            if let Some(cand) = punto_es_libre(t) {
-                t_libre = t;
-                segura = cand;
-            } else {
-                // Refinar con 4 bisecciones binarias (`~4 u` de precisión continua en vez de 12
-                // escalones discretos de `67 u`) para erradicar el vaivén junto a muros.
-                let mut lo = if paso == 1 { 0.05 } else { t_libre };
-                let mut hi = t;
-                for _ in 0..4 {
-                    let mid = (lo + hi) * 0.5;
-                    if let Some(cand) = punto_es_libre(mid) {
-                        lo = mid;
-                        segura = cand;
-                    } else {
-                        hi = mid;
+                if t >= 0.42
+                    && suelo.surface_type == SurfaceType::CLOSE_CAMERA
+                    && matches!(
+                        self.mode,
+                        CameraMode::LakituRadial
+                            | CameraMode::AreaRadial { .. }
+                            | CameraMode::OutwardRadial { .. }
+                    )
+                {
+                    return None;
+                }
+                if let Some(techo) =
+                    grid.find_camera_ceil(Vec3f::new(cand.x, suelo.height + 10.0, cand.z))
+                {
+                    if techo.height < cand.y + 120.0 {
+                        return None;
                     }
                 }
-                t_libre = lo;
-                segura.y += (1.0 - t_libre) * 60.0;
-                choco = true;
-                break;
+                let sonda_baja = Vec3f::new(cand.x, self.focus.y + 30.0, cand.z);
+                if grid
+                    .find_camera_wall_collisions(sonda_baja, 0.0, 110.0)
+                    .num_collisions
+                    > 0
+                {
+                    return None;
+                }
+                let sonda_alta = Vec3f::new(cand.x, cand.y, cand.z);
+                if grid
+                    .find_camera_wall_collisions(sonda_alta, 0.0, 110.0)
+                    .num_collisions
+                    > 0
+                {
+                    return None;
+                }
+                Some(cand)
+            };
+
+            let mut t_l = 1.0_f32 / PASOS as f32;
+            let mut seg =
+                self.focus + Vec3f::new(ray_delta.x * t_l, ray_delta.y * t_l, ray_delta.z * t_l);
+            let mut hit = false;
+            for paso in 1..=PASOS {
+                let t = paso as f32 / PASOS as f32;
+                if let Some(cand) = punto_es_libre(t) {
+                    t_l = t;
+                    seg = cand;
+                } else {
+                    let mut lo = if paso == 1 { 0.05 } else { t_l };
+                    let mut hi = t;
+                    for _ in 0..4 {
+                        let mid = (lo + hi) * 0.5;
+                        if let Some(cand) = punto_es_libre(mid) {
+                            lo = mid;
+                            seg = cand;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    t_l = lo;
+                    seg.y += (1.0 - t_l) * 60.0;
+                    hit = true;
+                    break;
+                }
+            }
+            (t_l, seg, hit)
+        };
+
+        let delta = deseado - self.focus;
+        let (mut t_libre, mut segura, mut choco) = eval_ray(delta);
+
+        // `rotate_camera_around_walls` (`camera.c:3040-3140`): si una pared bloquea el rayo
+        // frontal en seguimiento suave, probar desvíos laterales para rodear la esquina en vez
+        // de pegar un tirón brusco hacia adelante.
+        if self.smooth_follow
+            && choco
+            && t_libre < 0.85
+            && matches!(
+                self.mode,
+                CameraMode::LakituRadial | CameraMode::AreaRadial { .. }
+            )
+        {
+            let horiz_len = libm::sqrtf(delta.x * delta.x + delta.z * delta.z);
+            if horiz_len > 120.0 {
+                let base_a = atan2s(delta.z, delta.x);
+                let mut mejor_t = t_libre;
+                let mut mejor_off = 0_i16;
+                let mut mejor_seg = segura;
+                let mut mejor_hit = choco;
+                for off in [0x0380_i16, -0x0380, 0x0700, -0x0700] {
+                    let a = base_a.wrapping_add(off);
+                    let rd = Vec3f::new(horiz_len * sins(a), delta.y, horiz_len * coss(a));
+                    let (ts, ss, hs) = eval_ray(rd);
+                    if ts > mejor_t + 0.14 {
+                        mejor_t = ts;
+                        mejor_off = off;
+                        mejor_seg = ss;
+                        mejor_hit = hs;
+                    }
+                }
+                if mejor_off != 0 {
+                    let nudge = i32::from(mejor_off).clamp(-0x0240, 0x0240) as i16;
+                    self.visual_cam_yaw = self.visual_cam_yaw.wrapping_add(nudge);
+                    t_libre = mejor_t;
+                    segura = mejor_seg;
+                    choco = mejor_hit;
+                }
             }
         }
+        let _ = t_libre;
 
         if let Some(floor) = grid.find_floor(Vec3f::new(segura.x, segura.y + 160.0, segura.z)) {
             if segura.y < floor.height + 80.0 {
@@ -909,18 +1004,17 @@ impl Camera {
                 let wall_horiz = (libm::sqrtf(horiz_sq) - 8.0).max(125.0);
                 self.wall_clamp_dist = wall_horiz;
                 self.wall_hold_frames = 10;
-                // Acercamiento amortiguado (sin latigazo instantáneo salvo oclusión severa `> 200 u`).
-                let target_d = if self.visual_dist - wall_horiz > 200.0 {
-                    wall_horiz + 25.0
-                } else {
-                    self.visual_dist + (wall_horiz - self.visual_dist) * 0.48
-                };
+                // Acercamiento continuo amortiguado y acotado (`<= 75 u/frame`, eliminando el
+                // salto instantáneo de hasta `626 u` en 1 cuadro junto a paredes).
+                let diff_d = wall_horiz - self.visual_dist;
+                let step_d = (diff_d * 0.35).clamp(-75.0, 18.0);
+                let target_d = (self.visual_dist + step_d).max(wall_horiz);
                 let cur_h = libm::sqrtf(horiz_sq).max(1.0);
-                let scale = (target_d.min(cur_h + 18.0)) / cur_h;
+                let scale = target_d / cur_h;
                 self.visual_dist = target_d;
                 self.pos = Vec3f::new(
                     self.focus.x + dx * scale,
-                    self.visual_pos_y + (segura.y - self.visual_pos_y) * 0.45,
+                    self.visual_pos_y + (segura.y - self.visual_pos_y) * 0.38,
                     self.focus.z + dz * scale,
                 );
                 self.visual_pos_y = self.pos.y;

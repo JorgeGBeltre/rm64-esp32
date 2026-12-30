@@ -37,7 +37,7 @@ default-members = [
 
 [workspace.package]
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 rm64-math = { path = "crates/rm64-math" }

@@ -190,7 +190,11 @@ fn perform_air_quarter_step(
             st.ceil = ceil_ref;
             st.ceil_height = ceil_height;
 
-            if step_arg & air_step_flags::CHECK_HANG != 0 && st.ceil_hangable {
+            let es_colgable = st.ceil_hangable
+                || ceil_ref
+                    .and_then(|r| grid.surface(r))
+                    .is_some_and(|s| s.surface_type == crate::collision::SurfaceType::HANGABLE);
+            if step_arg & air_step_flags::CHECK_HANG != 0 && es_colgable {
                 return AirStep::GrabbedCeiling;
             }
             return AirStep::None;

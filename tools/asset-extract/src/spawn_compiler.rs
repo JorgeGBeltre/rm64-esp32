@@ -91,9 +91,11 @@ impl SpawnCompiler {
         fuera
     }
 
-    /// Expande controladores `MODEL_NONE` que instancian en `init` los 4 cofres submarinos
-    /// (`treasure_chest.inc.c:112-186`: `bhvTreasureChestsJRB`, `bhvTreasureChestsShip`,
-    /// `bhvTreasureChestsDDD` / `bhvTreasureChests`).
+    /// Expande controladores que instancian en `init` o `act_1` plataformas o cofres hijos:
+    /// - los 4 cofres submarinos (`treasure_chest.inc.c:112-186`);
+    /// - los 9 tramos de puente desplomable (`tumbling_bridge.inc.c:66-100`);
+    /// - las 4 plataformas de noria (`ferris_wheel.inc.c:29-46`);
+    /// - las 2 hojas de verja abrible (`grill_door.inc.c:28-45`).
     fn emite_o_expande_spawn(s: Spawn, out: &mut Vec<Spawn>) {
         let cofres: Option<[([i16; 3], i16, u8); 4]> = match s.comportamiento.as_str() {
             "bhvTreasureChestsJRB" => Some([
@@ -129,9 +131,122 @@ impl SpawnCompiler {
                     actos: s.actos,
                 });
             }
-        } else {
-            out.push(s);
+            return;
         }
+
+        let puente_id = match s.comportamiento.as_str() {
+            "bhvWfTumblingBridge" => Some(0_u8),
+            "bhvBBHTumblingBridge" | "bhvBbhTumblingBridge" => Some(1_u8),
+            "bhvLLLTumblingBridge" | "bhvLllTumblingBridge" => Some(2_u8),
+            "bhvTumblingBridge" => Some(s.param & 0x03),
+            _ => None,
+        };
+        if let Some(bid) = puente_id {
+            let (start_off, width, eje_x, modelo) = match bid {
+                0 => (-512_i32, 128_i32, false, "MODEL_WF_TUMBLING_BRIDGE_PART"),
+                1 => (-412_i32, 103_i32, false, "MODEL_BBH_TUMBLING_PLATFORM_PART"),
+                2 => (-512_i32, 128_i32, false, "MODEL_LLL_FALLING_PLATFORM"),
+                _ => (
+                    -512_i32,
+                    128_i32,
+                    true,
+                    "MODEL_BITFS_TUMBLING_PLATFORM_PART",
+                ),
+            };
+            let es_lll = s.comportamiento == "bhvLLLTumblingBridge" || bid == 2;
+            let mut rel_y = 0_i32;
+            let init_y = if es_lll { 450_i32 } else { 0_i32 };
+            let rad = (f64::from(s.yaw) * std::f64::consts::PI) / 180.0;
+            let (sy, cy) = (rad.sin(), rad.cos());
+            for i in 0..9_i32 {
+                let d = start_off + width * i;
+                let (lx, lz) = if eje_x {
+                    (f64::from(d), 0.0)
+                } else {
+                    (0.0, f64::from(d))
+                };
+                if es_lll && i % 3 == 0 {
+                    rel_y -= 150;
+                }
+                let wx = i32::from(s.pos[0]) + (lx * cy + lz * sy).round() as i32;
+                let wy = i32::from(s.pos[1]) + rel_y + init_y;
+                let wz = i32::from(s.pos[2]) + (-lx * sy + lz * cy).round() as i32;
+                out.push(Spawn {
+                    modelo: modelo.to_string(),
+                    pos: [
+                        wx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                        wy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                        wz.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                    ],
+                    yaw: s.yaw,
+                    yaw_s16: s.yaw_s16,
+                    comportamiento: "bhvTumblingBridgePlatform".to_string(),
+                    param: bid,
+                    actos: s.actos,
+                });
+            }
+            return;
+        }
+
+        if s.comportamiento == "bhvFerrisWheelAxle" {
+            let tipo = s.param & 0x01;
+            let plat_model = if tipo == 0 {
+                "MODEL_BITS_BLUE_PLATFORM"
+            } else {
+                "MODEL_BITDW_BLUE_PLATFORM"
+            };
+            let rad = (f64::from(s.yaw) * std::f64::consts::PI) / 180.0;
+            let (sy, cy) = (rad.sin(), rad.cos());
+            let base = s.clone();
+            out.push(s);
+            for (i, (off_xz, off_y)) in [(400.0, 0.0), (0.0, 400.0), (-400.0, 0.0), (0.0, -400.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let wx = f64::from(base.pos[0]) + off_xz * sy + 300.0 * cy;
+                let wy = f64::from(base.pos[1]) + off_y;
+                let wz = f64::from(base.pos[2]) + off_xz * cy + 300.0 * sy;
+                out.push(Spawn {
+                    modelo: plat_model.to_string(),
+                    pos: [wx.round() as i16, wy.round() as i16, wz.round() as i16],
+                    yaw: base.yaw,
+                    yaw_s16: base.yaw_s16,
+                    comportamiento: "bhvFerrisWheelPlatform".to_string(),
+                    param: tipo | ((i as u8) << 2),
+                    actos: base.actos,
+                });
+            }
+            return;
+        }
+
+        if s.comportamiento == "bhvOpenableGrill" {
+            let idx = s.param & 0x01;
+            let (half_w, modelo) = if idx == 0 {
+                (320.0, "MODEL_BOB_BARS_GRILLS")
+            } else {
+                (410.0, "MODEL_HMC_RED_GRILLS")
+            };
+            let rad = (f64::from(s.yaw) * std::f64::consts::PI) / 180.0;
+            let (sy, cy) = (rad.sin(), rad.cos());
+            for (signo, extra_yaw, extra_s16) in [(1.0, 180_i16, -0x8000_i16), (-1.0, 0_i16, 0_i16)]
+            {
+                let lx = signo * half_w;
+                let wx = f64::from(s.pos[0]) + lx * cy;
+                let wz = f64::from(s.pos[2]) - lx * sy;
+                out.push(Spawn {
+                    modelo: modelo.to_string(),
+                    pos: [wx.round() as i16, s.pos[1], wz.round() as i16],
+                    yaw: (s.yaw + extra_yaw).rem_euclid(360),
+                    yaw_s16: s.yaw_s16.wrapping_add(extra_s16),
+                    comportamiento: "bhvOpenableCageDoor".to_string(),
+                    param: idx,
+                    actos: s.actos,
+                });
+            }
+            return;
+        }
+
+        out.push(s);
     }
 
     /// Los `static const LevelScript <nombre>[] = { ... }` del fichero.
@@ -415,12 +530,12 @@ impl SpawnCompiler {
         let (modelo, bhv, def_param) = Self::preset_macro(p[0])?;
         let num = |s: &str| Self::entero_literal(s).unwrap_or(0) as i16;
         let yaw_deg = num(p[1]);
-        let param = if tiene_param {
-            p.get(5)
-                .map(|s| Self::parse_bhv_param(s, bhv))
-                .unwrap_or(def_param)
-        } else {
+        let param = if def_param != 0 {
             def_param
+        } else if tiene_param {
+            p.get(5).map(|s| Self::parse_bhv_param(s, bhv)).unwrap_or(0)
+        } else {
+            0
         };
 
         Some(Spawn {
@@ -650,6 +765,13 @@ impl SpawnCompiler {
             let n = bp2.unwrap_or(0) & 0x3F;
             return (k << 6) | n;
         }
+        if bhv == "bhvSlidingPlatform2" {
+            let u16_param = (u16::from(bp1.unwrap_or(0)) << 8) | u16::from(bp2.unwrap_or(0));
+            return (((u16_param & 0x0380) >> 7) as u8) | ((u16_param & 0x0040) as u8);
+        }
+        if bhv == "bhvActivatedBackAndForthPlatform" {
+            return bp1.unwrap_or(0) & 0x03;
+        }
         if matches!(
             bhv,
             "bhvStarDoor"
@@ -673,6 +795,42 @@ impl SpawnCompiler {
         }
         if let Some(dec) = t.strip_prefix("DIALOG_") {
             return dec.parse::<i32>().ok();
+        }
+        match t {
+            "ROTATING_PLATFORM_BP_WF"
+            | "TUMBLING_BRIDGE_BP_WF"
+            | "OPENABLE_GRILL_BP_BOB"
+            | "HIDDEN_OBJECT_BP_BREAKABLE_BOX"
+            | "ACTIVATED_BF_PLAT_TYPE_BITS_ARROW_PLAT"
+            | "TTC_ROTATING_SOLID_BP_CUBE"
+            | "BOWSER_BP_BITDW"
+            | "RACING_PENGUIN_BP_THIN"
+            | "WHOMP_BP_SMALL"
+            | "UKIKI_BP_CAGE"
+            | "STAR_INDEX_ACT_1" => return Some(0),
+            "ROTATING_PLATFORM_BP_WDW"
+            | "TUMBLING_BRIDGE_BP_BBH"
+            | "OPENABLE_GRILL_BP_HMC"
+            | "HIDDEN_OBJECT_BP_WDW_PLATFORM"
+            | "ACTIVATED_BF_PLAT_TYPE_BITFS_MESH_PLAT"
+            | "TTC_ROTATING_SOLID_BP_TRIANGULAR_PRISM"
+            | "BOWSER_BP_BITFS"
+            | "RACING_PENGUIN_BP_FAT"
+            | "WHOMP_BP_KING"
+            | "UKIKI_BP_CAP"
+            | "AMP_BP_ROT_RADIUS_300"
+            | "STAR_INDEX_ACT_2" => return Some(1),
+            "TUMBLING_BRIDGE_BP_LLL"
+            | "ACTIVATED_BF_PLAT_TYPE_BITFS_ELEVATOR"
+            | "BOWSER_BP_BITS"
+            | "AMP_BP_ROT_RADIUS_400"
+            | "STAR_INDEX_ACT_3" => return Some(2),
+            "TUMBLING_BRIDGE_BP_BITFS" | "AMP_BP_ROT_RADIUS_0" | "STAR_INDEX_ACT_4" => {
+                return Some(3)
+            }
+            "STAR_INDEX_ACT_5" => return Some(4),
+            "STAR_INDEX_ACT_6" => return Some(5),
+            _ => {}
         }
         Self::entero_literal(t)
     }
