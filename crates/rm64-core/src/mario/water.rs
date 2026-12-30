@@ -441,7 +441,21 @@ pub fn perform_water_step(
     grid: &crate::collision::SpatialCollisionGrid,
     water_level: f32,
 ) -> WaterStep {
-    let mut next = st.pos + st.vel;
+    let mut step = st.vel;
+    // `apply_water_current` (`mario_actions_submerged.c:150-160`): `SURFACE_FLOWING_WATER`
+    // empuja a Mario según la pendiente horizontal del triángulo de cauce cuando no hay `force`
+    // explícito horneado, usando la velocidad nominal de corriente (`12.0 u/frame`).
+    if let Some(surf) = st.floor.and_then(|r| grid.surface(r)) {
+        if surf.surface_type == crate::collision::SurfaceType::FLOWING_WATER {
+            let horiz = libm::sqrtf(surf.normal.x * surf.normal.x + surf.normal.z * surf.normal.z);
+            if horiz > 1e-4 {
+                let inv = 12.0 / horiz;
+                step.x += surf.normal.x * inv;
+                step.z += surf.normal.z * inv;
+            }
+        }
+    }
+    let mut next = st.pos + step;
 
     // Tope en la superficie: no se puede nadar por encima de ella.
     let (y, tope) = clamp_to_surface(next.y, water_level);
@@ -495,6 +509,32 @@ pub fn perform_water_step(
         st.floor = Some(suelo.surface);
         st.floor_height = floor_height;
         WaterStep::HitFloor
+    }
+}
+
+/// Equivalente exacto a `find_floor_slope` (`src/game/mario.c:689-711`).
+#[must_use]
+pub fn find_floor_slope(
+    pos: rm64_math::Vec3f,
+    face_yaw: i16,
+    yaw_offset: i16,
+    grid: &crate::collision::SpatialCollisionGrid,
+) -> i16 {
+    let yaw = face_yaw.wrapping_add(yaw_offset);
+    let x = sins(yaw) * 5.0;
+    let z = coss(yaw) * 5.0;
+    let forward_y = grid
+        .find_floor(rm64_math::Vec3f::new(pos.x + x, pos.y + 100.0, pos.z + z))
+        .map_or(-11_000.0, |f| f.height);
+    let backward_y = grid
+        .find_floor(rm64_math::Vec3f::new(pos.x - x, pos.y + 100.0, pos.z - z))
+        .map_or(-11_000.0, |f| f.height);
+    let fwd_delta = forward_y - pos.y;
+    let bwd_delta = pos.y - backward_y;
+    if fwd_delta * fwd_delta < bwd_delta * bwd_delta {
+        rm64_math::atan2s(5.0, fwd_delta)
+    } else {
+        rm64_math::atan2s(5.0, bwd_delta)
     }
 }
 
@@ -636,7 +676,7 @@ pub fn breaststroke(
     }
 
     st.timer += 1;
-    if st.timer == BREASTSTROKE_END {
+    if st.timer >= BREASTSTROKE_END {
         return WaterOutcome::To(ids::FLUTTER_KICK);
     }
 
@@ -1716,5 +1756,139 @@ mod tests {
         let (y, tope) = clamp_to_surface(500.0, nivel);
         assert_eq!(y, 500.0);
         assert!(!tope, "por debajo no hay tope");
+    }
+
+    #[test]
+    fn dos_brazadas_seguidas_terminan_ambas_en_catorce_frames() {
+        use crate::{collision::*, mario::MarioState, ControllerState};
+
+        let piso = [Surface::new(
+            [-4_000, -1_000, -4_000],
+            [-4_000, -1_000, 4_000],
+            [4_000, -1_000, 4_000],
+            SurfaceType::DEFAULT,
+        )
+        .unwrap()];
+        let grid = SpatialCollisionGrid::new(&piso);
+
+        let mut mario = MarioState {
+            pos: rm64_math::Vec3f::new(0.0, 0.0, 0.0),
+            water_level: 1_000.0,
+            ..MarioState::default()
+        };
+        mario.set_action(ids::WATER_IDLE);
+
+        // 1ª brazada: pulsar A 1 frame y soltar -> BREASTSTROKE (13 frames) -> FLUTTER_KICK -> SWIMMING_END -> WATER_ACTION_END.
+        let pulsar_a = ControllerState {
+            buttons: crate::buttons::A,
+            buttons_pressed: crate::buttons::A,
+            ..ControllerState::NEUTRAL
+        };
+        mario.update_inputs(&pulsar_a, rm64_math::Angle(0));
+        mario.step(&grid);
+        assert_eq!(mario.action, ids::BREASTSTROKE);
+
+        for _ in 0..40 {
+            mario.update_inputs(&ControllerState::NEUTRAL, rm64_math::Angle(0));
+            mario.step(&grid);
+        }
+        assert_ne!(
+            mario.action,
+            ids::BREASTSTROKE,
+            "la primera brazada debe terminar"
+        );
+
+        // 2ª brazada desde WATER_IDLE / WATER_ACTION_END: `set_action` debe haber reiniciado `stroke.timer = 0`
+        // y `swim_strength = MIN_SWIM_STRENGTH`, por lo que también dura 14 frames en vez de quedar infinita.
+        mario.swim_strength = SwimStrength(MAX_SWIM_STRENGTH);
+        mario.update_inputs(&pulsar_a, rm64_math::Angle(0));
+        mario.step(&grid);
+        assert_eq!(mario.action, ids::BREASTSTROKE);
+        assert_eq!(
+            mario.swim_strength.0, MIN_SWIM_STRENGTH,
+            "una brazada nueva sin encadenar reinicia la fuerza a 160"
+        );
+
+        let mut frames_brazada_2 = 0;
+        for _ in 0..25 {
+            if mario.action == ids::BREASTSTROKE {
+                frames_brazada_2 += 1;
+            }
+            mario.update_inputs(&ControllerState::NEUTRAL, rm64_math::Angle(0));
+            mario.step(&grid);
+        }
+        assert!(
+            frames_brazada_2 <= 14 && mario.action != ids::BREASTSTROKE,
+            "la segunda brazada debe terminar en <=14 frames (duró {frames_brazada_2}, acción={:#x})",
+            mario.action
+        );
+    }
+
+    #[test]
+    fn flotando_en_water_idle_responde_al_stick_sale_en_orilla_y_se_ahoga_sin_salud() {
+        use crate::{collision::*, mario::MarioState, ControllerState};
+
+        let orilla = [Surface::new(
+            [-2_000, 960, -2_000],
+            [-2_000, 960, 2_000],
+            [2_000, 960, 2_000],
+            SurfaceType::DEFAULT,
+        )
+        .unwrap()];
+        let grid_hondo_piso = [Surface::new(
+            [-2_000, -500, -2_000],
+            [-2_000, -500, 2_000],
+            [2_000, -500, 2_000],
+            SurfaceType::DEFAULT,
+        )
+        .unwrap()];
+        let grid_hondo = SpatialCollisionGrid::new(&grid_hondo_piso);
+
+        let mut mario = MarioState {
+            pos: rm64_math::Vec3f::new(0.0, 400.0, 0.0),
+            water_level: 1_000.0,
+            ..MarioState::default()
+        };
+        mario.set_action(ids::WATER_IDLE);
+        let girar = ControllerState {
+            stick_x: 60,
+            stick_y: -60,
+            ..ControllerState::NEUTRAL
+        };
+        for _ in 0..8 {
+            mario.update_inputs(&girar, rm64_math::Angle(0));
+            mario.step(&grid_hondo);
+        }
+        assert_ne!(
+            mario.face_angle.0 .0, 0,
+            "en WATER_IDLE el stick horizontal debe girar a Mario (common_idle_step)"
+        );
+        assert!(
+            mario.face_angle.1 .0 > 0,
+            "en WATER_IDLE tirar del stick hacia abajo debe elevar el cabeceo"
+        );
+
+        // Quedarse sin salud bajo el agua entra automáticamente en ACT_DROWNING.
+        mario.health = 0x80;
+        mario.update_inputs(&ControllerState::NEUTRAL, rm64_math::Angle(0));
+        mario.step(&grid_hondo);
+        assert_eq!(mario.action, ids::DROWNING);
+
+        // En agua somera (`water_level - 80 <= floor_height` y `pos.y > water_level - 80`), pasa a ACT_WALKING.
+        let grid_orilla = SpatialCollisionGrid::new(&orilla);
+        let mut en_playa = MarioState {
+            pos: rm64_math::Vec3f::new(0.0, 960.0, 0.0),
+            floor_height: 960.0,
+            water_level: 1_000.0,
+            ..MarioState::default()
+        };
+        en_playa.set_action(ids::WATER_IDLE);
+        en_playa.update_inputs(&ControllerState::NEUTRAL, rm64_math::Angle(0));
+        en_playa.step(&grid_orilla);
+        assert_eq!(
+            en_playa.action,
+            crate::mario::actions::ACT_WALKING,
+            "en la orilla somera debe pasar de nadar a caminar"
+        );
     }
 }

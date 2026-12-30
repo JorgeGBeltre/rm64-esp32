@@ -143,9 +143,9 @@ const PIXELES_POR_TILE: usize = TILE_WIDTH * TILE_HEIGHT;
 const ALL_TILES_MASK: u32 = (1_u32 << TILE_COUNT) - 1;
 /// Máscara de las 24 mitades de tile enviadas por QSPI GDMA (`0x00FF_FFFF`).
 const ALL_HALVES_MASK: u32 = (1_u32 << (TILE_COUNT * 2)) - 1;
-/// Presupuesto objetivo de reloj de pared por fotograma para sostener `>= 30 FPS` reales sin
-/// acelerar la física N64 de 30 Hz (`7 800 000` ciclos a `240 MHz` = `32,50 ms` = `30,77 FPS`).
-const CICLOS_META_30FPS: u32 = 7_800_000;
+/// Presupuesto exacto de reloj de pared N64 (`30,00 Hz` = `33,333 ms` = `8 000 000` ciclos a
+/// `240 MHz`, múltiplo exacto `2×` del refresco de `60 Hz` del panel ST77922).
+const CICLOS_META_30FPS: u32 = 8_000_000;
 
 /// Framebuffer completo de 12 tiles RGB565 (`76.8 KiB` en SRAM interna) que desacopla el
 /// rasterizado paralelo Dual-Core (`RENDER`) del volcado QSPI GDMA (`LCD_DRIVER`):
@@ -637,35 +637,29 @@ fn pila_app_usada() -> u32 {
 
 /// Selecciona la próxima mitad de tile (`(tile_idx, mitad)`) ya rasterizada y pendiente de envío
 /// por QSPI GDMA, priorizando la misma fila apaisada (`pref_row`, `3` tiles = `6` mitades) para
-/// maximizar los aciertos de caché `CASET` en [`rm64_platform_esp::display::St77922QspiDma`].
+/// Selecciona la siguiente mitad de tile lista siguiendo el barrido físico vertical `yp = 0..479`
+/// del panel retrato ST77922 (`col = 0..3`, `mitad = 0..2`) para adelantarse monótonamente al haz
+/// de refresco y minimizar cortes de imagen (*tearing*), desempatando con `pref_row` (`CASET`).
 #[inline]
 fn siguiente_mitad_lista(
     ready_tiles: u32,
     half_sent_mask: u32,
     pref_row: usize,
 ) -> Option<(usize, usize)> {
-    let row_start = (pref_row.min(3)) * 3;
-    for t in row_start..(row_start + 3) {
-        if (ready_tiles & (1_u32 << t)) != 0 {
-            let b0 = 1_u32 << (t * 2);
-            if (half_sent_mask & b0) == 0 {
-                return Some((t, 0));
+    let pref = pref_row.min(3);
+    for col in 0..3_usize {
+        for mitad in 0..2_usize {
+            let t_pref = pref * 3 + col;
+            let bit_pref = 1_u32 << (t_pref * 2 + mitad);
+            if (ready_tiles & (1_u32 << t_pref)) != 0 && (half_sent_mask & bit_pref) == 0 {
+                return Some((t_pref, mitad));
             }
-            let b1 = b0 << 1;
-            if (half_sent_mask & b1) == 0 {
-                return Some((t, 1));
-            }
-        }
-    }
-    for t in 0..TILE_COUNT {
-        if (ready_tiles & (1_u32 << t)) != 0 {
-            let b0 = 1_u32 << (t * 2);
-            if (half_sent_mask & b0) == 0 {
-                return Some((t, 0));
-            }
-            let b1 = b0 << 1;
-            if (half_sent_mask & b1) == 0 {
-                return Some((t, 1));
+            for row in 0..4_usize {
+                let t = row * 3 + col;
+                let bit = 1_u32 << (t * 2 + mitad);
+                if (ready_tiles & (1_u32 << t)) != 0 && (half_sent_mask & bit) == 0 {
+                    return Some((t, mitad));
+                }
             }
         }
     }
@@ -1129,6 +1123,9 @@ fn main() -> ! {
         esp_hal::gpio::Level::Low,
         esp_hal::gpio::OutputConfig::default(),
     );
+    // Señal `QSPI_TE` (`Tearing Effect`, salida `VBLANK` de 60 Hz del ST77922 en `GPIO42`).
+    let lcd_te =
+        esp_hal::gpio::Input::new(peripherals.GPIO42, esp_hal::gpio::InputConfig::default());
 
     let spi = match Spi::new(
         peripherals.SPI2,
@@ -1685,6 +1682,15 @@ fn main() -> ! {
     let mut buzon = [0_u8; 32];
     let mut bytes_entrados = 0_u32;
     let mut ultimo_byte = 0_u8;
+    let mut telemetria_activa = true;
+    let mut refrescar_pilas = true;
+    let mut cached_pila_c0: (usize, usize) = (0, 1);
+    let mut area_stats_key: (u8, u8) = (0xFF, 0xFF);
+    let mut area_frames: u32 = 0;
+    let mut area_act_sum: u64 = 0;
+    let mut area_act_worst: u32 = 0;
+    let mut area_act_p99: u32 = 0;
+    let mut te_pulsos: u32 = 0;
 
     let mut en_vuelo = false;
     let mut marca_vuelo: u32 = 0;
@@ -1708,7 +1714,14 @@ fn main() -> ! {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
             let n = uart0.lee_no_bloqueante(&mut buzon);
             for &b in &buzon[..n] {
-                teclado.tecla(b);
+                if b == b'v' || b == b'V' {
+                    telemetria_activa = !telemetria_activa;
+                    if telemetria_activa {
+                        refrescar_pilas = true;
+                    }
+                } else {
+                    teclado.tecla(b);
+                }
                 bytes_entrados += 1;
                 ultimo_byte = b;
             }
@@ -1939,7 +1952,25 @@ fn main() -> ! {
                 }
 
                 let t_pacer0 = profiler::ccount();
+                let mut te_prev = lcd_te.is_high();
+                let mut te_ajustado = false;
                 while (pacer_deadline.wrapping_sub(profiler::ccount()) as i32) > 0 {
+                    let te_now = lcd_te.is_high();
+                    if !te_prev && te_now {
+                        te_pulsos = te_pulsos.wrapping_add(1);
+                        if !te_ajustado {
+                            te_ajustado = true;
+                            let rem = pacer_deadline.wrapping_sub(profiler::ccount());
+                            if rem <= 360_000 {
+                                // El flanco ascendente de `TE` (`VBLANK` del ST77922) llegó en los
+                                // últimos 1,5 ms de holgura: liberar en fase con `VBLANK` y ajustar
+                                // suavemente el reloj de 30 Hz (`±0,5 ms` máx.) al múltiplo `2×60 Hz`.
+                                pacer_deadline = pacer_deadline.wrapping_sub(rem.min(120_000));
+                                break;
+                            }
+                        }
+                    }
+                    te_prev = te_now;
                     core::hint::spin_loop();
                 }
                 let ciclos_pacer = profiler::cycles_since(t_pacer0);
@@ -1954,6 +1985,22 @@ fn main() -> ! {
 
                 let el = profiler::cycles_since(t0_vuelo);
                 let el_act = el.saturating_sub(ciclos_pacer);
+                let cur_key = (j.level.level as u8, j.level.area_index);
+                if cur_key != area_stats_key {
+                    area_stats_key = cur_key;
+                    area_frames = 0;
+                    area_act_sum = 0;
+                    area_act_worst = 0;
+                    area_act_p99 = 0;
+                }
+                area_frames = area_frames.saturating_add(1);
+                area_act_sum = area_act_sum.saturating_add(u64::from(el_act));
+                if el_act > area_act_worst {
+                    area_act_p99 = area_act_worst.max(area_act_p99);
+                    area_act_worst = el_act;
+                } else if el_act > area_act_p99 {
+                    area_act_p99 = el_act;
+                }
                 frame_count = marca_vuelo;
                 t0_vuelo = profiler::ccount();
                 (el, el_act, true)
@@ -2016,7 +2063,7 @@ fn main() -> ! {
 
         let t1 = profiler::ccount();
         #[allow(clippy::manual_is_multiple_of)]
-        if emitir_telemetria && (frame_count == 1 || frame_count % 30 == 0) {
+        if emitir_telemetria && telemetria_activa && (frame_count == 1 || frame_count % 30 == 0) {
             uart0.rearmar_usb();
             let _mario_c = profiler::get_subsystem_cycles(profiler::Subsystem::Mario);
             let _objects_c = profiler::get_subsystem_cycles(profiler::Subsystem::Objects);
@@ -2054,9 +2101,21 @@ fn main() -> ! {
             let act_ms_x10 = elapsed_activo / 24_000;
             let act_fps_x10 = (2_400_000_000_u64 / u64::from(elapsed_activo.max(1))) as u32;
 
+            let area_mean_x10 = if area_frames > 0 {
+                ((area_act_sum * 10) / (u64::from(area_frames) * 240_000)) as u32
+            } else {
+                act_ms_x10
+            };
+            let area_p99_x10 = (if area_act_p99 > 0 {
+                area_act_p99
+            } else {
+                area_act_worst
+            }) / 24_000;
+            let area_worst_x10 = area_act_worst / 24_000;
+
             let _ = writeln!(
                 uart0,
-                "[FRAME {}] Core 0: {} c (activo {} c) | Core 1: {} c | Worst Tile #{}: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta30: {} c\r\n  FRAME: {}.{} ms ({}.{} FPS reales) | Trabajo activo: {}.{} ms (techo {}.{} FPS)",
+                "[FRAME {}] Core 0: {} c (activo {} c) | Core 1: {} c | Worst Tile #{}: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta30: {} c\r\n  FRAME: {}.{} ms ({}.{} FPS reales) | Trabajo activo: {}.{} ms (techo {}.{} FPS) | Area(n={}): media {}.{} ms, p99 {}.{} ms, peor {}.{} ms | TE: {}",
                 frame_count,
                 elapsed,
                 elapsed_activo,
@@ -2078,6 +2137,14 @@ fn main() -> ! {
                 act_ms_x10 % 10,
                 act_fps_x10 / 10,
                 act_fps_x10 % 10,
+                area_frames,
+                area_mean_x10 / 10,
+                area_mean_x10 % 10,
+                area_p99_x10 / 10,
+                area_p99_x10 % 10,
+                area_worst_x10 / 10,
+                area_worst_x10 % 10,
+                te_pulsos,
             );
 
             // **Dónde está Mario y qué está haciendo.**
@@ -2109,7 +2176,22 @@ fn main() -> ! {
             // Contando todas las palabras teñidas da igual dónde escriba nadie: los bytes que
             // esp-hal usa cuentan como usados, que es lo que son.
             //
-            PILA_APP_USADA.store(pila_app_usada(), Ordering::Relaxed);
+            // El barrido `read_volatile` de 38,4 KiB de pilas de ambos núcleos costaba ~2,9 ms;
+            // se mide una vez estabilizado el arranque (`frame_count <= 30`) o al reactivar `'v'`.
+            if frame_count <= 30 || refrescar_pilas {
+                refrescar_pilas = false;
+                PILA_APP_USADA.store(pila_app_usada(), Ordering::Relaxed);
+                cached_pila_c0 = unsafe {
+                    let base = core::ptr::addr_of!(__stack_chk_guard).add(1);
+                    let palabras = PALABRAS_TENIDAS_CORE0.load(Ordering::Relaxed) as usize;
+                    let tenidas = (0..palabras)
+                        .filter(|&i| base.add(i).read_volatile() == PATRON_PILA)
+                        .count();
+                    let cima = core::ptr::addr_of!(_stack_start_cpu0) as usize;
+                    let total = cima - base as usize;
+                    (total - tenidas * 4, total)
+                };
+            }
 
             if let Some(juego) = juego() {
                 let p = juego.mario.pos;
@@ -2192,23 +2274,7 @@ fn main() -> ! {
                         .unwrap_or(0),
                 );
 
-                // La pila del núcleo 0, medida igual que la del 1: cuántas palabras siguen
-                // teñidas, estén donde estén. Es el número que decide cuánto puede subir
-                // `MAX_VISIBLE_TRIS`, porque lo que ese array crece sale justamente de aquí.
-                //
-                // SAFETY: solo se lee, y solo la parte que se tiñó al arrancar.
-                let (usada0, total0) = unsafe {
-                    // El mismo origen y el mismo número de palabras que se escribieron. Contar
-                    // sobre un rango distinto del que se tiñó daría una marca de agua inventada.
-                    let base = core::ptr::addr_of!(__stack_chk_guard).add(1);
-                    let palabras = PALABRAS_TENIDAS_CORE0.load(Ordering::Relaxed) as usize;
-                    let tenidas = (0..palabras)
-                        .filter(|&i| base.add(i).read_volatile() == PATRON_PILA)
-                        .count();
-                    let cima = core::ptr::addr_of!(_stack_start_cpu0) as usize;
-                    let total = cima - base as usize;
-                    (total - tenidas * 4, total)
-                };
+                let (usada0, total0) = cached_pila_c0;
                 let _ = writeln!(
                     uart0,
                     "  Pila Core 0: {usada0} B de {total0} usados ({}%) | libres {}",

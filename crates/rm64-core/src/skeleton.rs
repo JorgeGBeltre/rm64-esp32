@@ -212,12 +212,9 @@ pub fn try_push_mario_realtime_ov(
         extra_flags |= draw_flags::TRANSLUCENT_ALPHA;
     }
 
-    let root_rot = Vec3s::new(
-        mario.face_angle.1 .0.wrapping_add(mario.walking_pitch),
-        mario.face_angle.0 .0,
-        mario.face_angle.2 .0,
-    );
-    let world_root = Mat4::rotate_zxy_and_translate(mario.pos, root_rot);
+    let (gfx_pos, visual_pitch) = mario_visual_root_pos_and_pitch(mario);
+    let root_rot = Vec3s::new(visual_pitch, mario.face_angle.0 .0, mario.face_angle.2 .0);
+    let world_root = Mat4::rotate_zxy_and_translate(gfx_pos, root_rot);
 
     let hooks = EvalHooks {
         is_mario: true,
@@ -754,6 +751,37 @@ const fn skel_layer(n: u8) -> Layer {
     }
 }
 
+/// Calcula `(gfx.pos, gfx.angle[0])` de Mario fiel a `mario_actions_submerged.c:218-235` y
+/// `mario_actions_airborne.c:1820`: en nado y vuelo la física usa `+faceAngle[0]` para subir
+/// (`vel.y > 0`), mientras que `mtxf_rotate_zxy_and_translate` inclina `+Z` hacia `-Y` con `+rx`,
+/// por lo que el original niega `header.gfx.angle[0] = -m->faceAngle[0]` (y aplica `update_water_pitch`).
+fn mario_visual_root_pos_and_pitch(mario: &MarioState) -> (Vec3f, i16) {
+    let nadando = (mario.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_SUBMERGED
+        && (mario.action & crate::mario::water::action_flags::METAL_WATER) == 0;
+    if nadando {
+        let mut gfx_pitch = -i32::from(mario.face_angle.1 .0);
+        let mut pos = mario.pos;
+        if gfx_pitch > 0 {
+            let sp = sins(gfx_pitch.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+            pos.y += 60.0 * sp * sp;
+            gfx_pitch = (gfx_pitch * 10) / 8;
+        } else if gfx_pitch < 0 {
+            gfx_pitch = (gfx_pitch * 6) / 10;
+        }
+        (
+            pos,
+            gfx_pitch.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        )
+    } else if mario.action == actions::ACT_FLYING {
+        (mario.pos, mario.face_angle.1 .0.wrapping_neg())
+    } else {
+        (
+            mario.pos,
+            mario.face_angle.1 .0.wrapping_add(mario.walking_pitch),
+        )
+    }
+}
+
 fn effective_mario_anim_id(mario: &MarioState) -> u16 {
     if let Some(id) = mario.active_visual_anim().id {
         return id;
@@ -1118,5 +1146,23 @@ mod tests {
             (escala_pie - 0.375).abs() < 1e-3,
             "el pie 3D hermano conserva GEO_SCALE=0.375 (fue {escala_pie})"
         );
+    }
+
+    #[test]
+    fn cabeceo_visual_en_nado_y_vuelo_apunta_hacia_arriba_al_ascender() {
+        let mut mario = MarioState::default();
+        mario.face_angle.1 = rm64_math::Angle(0x2000); // subiendo (+45° en física: vel.y > 0)
+
+        for accion in [crate::mario::water::ids::BREASTSTROKE, actions::ACT_FLYING] {
+            mario.action = accion;
+            let (pos, pitch) = mario_visual_root_pos_and_pitch(&mario);
+            let m = Mat4::rotate_zxy_and_translate(pos, Vec3s::new(pitch, 0, 0));
+            // Un punto delante de la cabeza de Mario (`+Z = 100` en espacio raíz) debe elevarse en `+Y` (`> 0`).
+            let head_y = 100.0 * m.0[2][1];
+            assert!(
+                head_y > 30.0,
+                "al subir (acción {accion:#x}) el modelo debe apuntar hacia arriba (+Y), dio {head_y}"
+            );
+        }
     }
 }

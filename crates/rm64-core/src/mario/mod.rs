@@ -890,6 +890,7 @@ impl MarioState {
             self.action = action;
             self.action_timer = 0;
             self.action_state = 0;
+            self.stroke = water::StrokeState::default();
             self.walk_anim_state = 0;
             self.idle_anim_phase = 0;
 
@@ -3346,6 +3347,32 @@ impl MarioState {
     /// profundidad, la velocidad se reparte en **tres** ejes usando el cabeceo, y el giro
     /// pasa por una velocidad angular con inercia.
     fn step_submerged(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        // `check_common_submerged_cancels` (`mario_actions_submerged.c:1501-1524`):
+        // 1. Transición a caminar en la orilla cuando la lámina `water_level - 80` toca el suelo,
+        //    o recorte a la superficie si aún hay profundidad.
+        if self.pos.y > self.water_level - water::SURFACE_DEPTH {
+            if self.water_level - water::SURFACE_DEPTH > self.floor_height {
+                self.pos.y = self.water_level - water::SURFACE_DEPTH;
+            } else {
+                self.angle_vel_pitch = 0;
+                self.angle_vel_yaw = 0;
+                self.face_angle.1 = Angle::ZERO;
+                self.face_angle.2 = Angle::ZERO;
+                self.set_action(actions::ACT_WALKING);
+                return true;
+            }
+        }
+
+        // 2. Entrada automática en ahogamiento (`ACT_DROWNING`, `0x3000_32C4`, que ya porta
+        //    `ACT_FLAG_INTANGIBLE`) al agotar el oxígeno/salud.
+        if self.health < 0x100
+            && (self.action & (step::action_flags::INTANGIBLE | step::action_flags::INVULNERABLE))
+                == 0
+        {
+            self.set_action(water::ids::DROWNING);
+            return true;
+        }
+
         if let Some(cancel) = full_actions::try_step_extended_submerged(self, grid) {
             return cancel;
         }
@@ -3384,10 +3411,16 @@ impl MarioState {
             self.particle_flags |= particulas::flags::PLUNGE_BUBBLE;
         }
 
-        // Las acciones quietas frenan; las de nado se controlan.
+        // `act_water_plunge` frena con `stationary_slow_down`, mientras que `act_water_idle` y
+        // `act_water_action_end` ejecutan `common_idle_step` (`mario_actions_submerged.c:308-385`),
+        // permitiendo girar y cabecear con el stick mientras Mario flota.
         let quieta = self.action & water::action_flags::STATIONARY != 0;
-        if quieta {
+        if zambullendose {
             water::stationary_slow_down(&mut sw, buoyancy);
+        } else if quieta {
+            water::update_swimming_yaw(&mut sw, self.stick_x);
+            water::update_swimming_pitch(&mut sw, self.stick_y);
+            water::update_swimming_speed(&mut sw, self.action, buoyancy, water::MIN_SWIM_SPEED);
         } else {
             water::update_swimming_yaw(&mut sw, self.stick_x);
             water::update_swimming_pitch(&mut sw, self.stick_y);
@@ -3414,9 +3447,9 @@ impl MarioState {
 
         if !quieta {
             let mut sw = self.to_swim_state();
-            // La inclinación del suelo pide consultar la pendiente bajo Mario; sin ella se
-            // usa el plano, que es el caso de casi todos los fondos.
-            water::adjust_pitch_after_step(&mut sw, resultado, 0, self.stick_y);
+            let floor_pitch =
+                water::find_floor_slope(self.pos, sw.yaw, -0x8000, grid).wrapping_neg();
+            water::adjust_pitch_after_step(&mut sw, resultado, floor_pitch, self.stick_y);
             self.apply_swim_state(sw);
         }
 
@@ -3747,7 +3780,14 @@ impl MarioState {
                 }
                 None
             }
-            water::WaterOutcome::To(a) => Some(a),
+            water::WaterOutcome::To(a) => {
+                // `act_breaststroke` (`mario_actions_submerged.c:525`): cuando empieza una brazada
+                // nueva sin encadenar (`actionArg == 0`), `sSwimStrength` vuelve a `MIN_SWIM_STRENGTH`.
+                if a == water::ids::BREASTSTROKE {
+                    self.swim_strength.reset();
+                }
+                Some(a)
+            }
             water::WaterOutcome::ChainStroke => {
                 // Encadenar NO pasa por `set_action`: la brazada se reinicia en caliente y
                 // el temporizador ya lo dejó el ritmo. Pasar por la acción lo pondría a cero
