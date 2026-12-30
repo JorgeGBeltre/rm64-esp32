@@ -8,6 +8,10 @@ use crate::geometry::{TILE_HEIGHT, TILE_WIDTH};
 ///
 /// Memoria fija en SRAM interna: 80 × 40 × 2 B = 6 400 B de color más otros 6 400 de
 /// profundidad, **12 800 B en total** por búfer de tile.
+///
+/// `#[repr(C)]` garantiza que `depth` resida exactamente `6 400` bytes (`+0x1900`) después de
+/// `color`, permitiendo direccionar ambos planos desde un solo registro puntero en Xtensa LX7.
+#[repr(C)]
 pub struct TileBuffer {
     /// Buffer de color en formato RGB565 (16 bits).
     pub color: [u16; TILE_WIDTH * TILE_HEIGHT],
@@ -68,6 +72,7 @@ impl TileBuffer {
     ///
     /// Cuando ambos colores coinciden cae directamente a [`TileBuffer::clear_color`], conservando
     /// cero sobrecoste y los checksums exactos de todos los bancos sintéticos.
+    #[inline]
     pub fn clear_sky_gradient(&mut self, ty: usize, top_rgb565: u16, bottom_rgb565: u16) {
         if top_rgb565 == bottom_rgb565 {
             self.clear_color(top_rgb565);
@@ -100,6 +105,11 @@ impl TileBuffer {
     /// Limpia el buffer de color proyectando la ventana panorámica de `90°` de un skybox `128×128`
     /// RGB565 de SM64 (`src/game/skybox.c:127-177`: `SKYBOX_WIDTH = 4 * SCREEN_WIDTH`, por lo que
     /// la pantalla abarca `32×32` téxeles del panorama completo de `128×128`).
+    #[cfg_attr(
+        target_arch = "xtensa",
+        unsafe(link_section = ".rwtext"),
+        inline(never)
+    )]
     pub fn clear_skybox(
         &mut self,
         tx: usize,
@@ -145,8 +155,138 @@ impl TileBuffer {
         }
     }
 
+    /// Rellena con el panorama skybox únicamente los píxeles descubiertos (`depth == u16::MAX`),
+    /// saltando por completo las filas `100 %` cubiertas por geometría opaca (`row_opaque == 80`).
+    #[cfg_attr(
+        target_arch = "xtensa",
+        unsafe(link_section = ".rwtext"),
+        inline(never)
+    )]
+    pub fn fill_skybox_uncovered(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        skybox: &[u16],
+        cam_yaw: i16,
+        cam_pitch: i16,
+        row_opaque: &[u8; TILE_HEIGHT],
+    ) {
+        use rm64_assets::{SKYBOX_DIM, SKYBOX_PIXELS};
+        if skybox.len() < SKYBOX_PIXELS || self.opaque_pixels >= (TILE_WIDTH * TILE_HEIGHT) as u16 {
+            return;
+        }
+
+        const VENTANA_Q16: i32 = 32 << 16;
+        const PASO_X_Q16: i32 = VENTANA_Q16 / (crate::geometry::WIDTH as i32);
+        const PASO_Y_Q16: i32 = VENTANA_Q16 / (crate::geometry::HEIGHT as i32);
+
+        let yaw_u = u32::from(cam_yaw as u16);
+        let x_izq_q16 = ((128 << 16) - ((yaw_u * 128) as i32)) & ((128 << 16) - 1);
+        let pitch_q16 = i32::from(cam_pitch) * 128;
+        let v_top_q16 = ((48 << 16) - pitch_q16).clamp(0, 96 << 16);
+
+        let mut u_cols = [0_usize; TILE_WIDTH];
+        let mut u_q16 = x_izq_q16 + (tx as i32) * PASO_X_Q16;
+        for col in &mut u_cols {
+            *col = ((u_q16 >> 16) as usize) & (SKYBOX_DIM - 1);
+            u_q16 += PASO_X_Q16;
+        }
+
+        let mut v_q16 = v_top_q16 + (ty as i32) * PASO_Y_Q16;
+        for (fila, &op_cnt) in row_opaque.iter().enumerate() {
+            if op_cnt < TILE_WIDTH as u8 {
+                let v = ((v_q16 >> 16).clamp(0, (SKYBOX_DIM - 1) as i32)) as usize;
+                let fila_sky = &skybox[v * SKYBOX_DIM..(v + 1) * SKYBOX_DIM];
+                let base = fila * TILE_WIDTH;
+                let dst_c = &mut self.color[base..base + TILE_WIDTH];
+                let dst_d = &self.depth[base..base + TILE_WIDTH];
+                for ((c_slot, &d_val), &u) in dst_c.iter_mut().zip(dst_d).zip(&u_cols) {
+                    if d_val == u16::MAX {
+                        *c_slot = fila_sky[u];
+                    }
+                }
+            }
+            v_q16 += PASO_Y_Q16;
+        }
+    }
+
+    /// Rellena con color plano únicamente los píxeles descubiertos (`depth == u16::MAX`).
+    #[inline]
+    pub fn fill_color_uncovered(&mut self, clear_color: u16, row_opaque: &[u8; TILE_HEIGHT]) {
+        if self.opaque_pixels >= (TILE_WIDTH * TILE_HEIGHT) as u16 {
+            return;
+        }
+        for (fila, &op_cnt) in row_opaque.iter().enumerate() {
+            if op_cnt >= TILE_WIDTH as u8 {
+                continue;
+            }
+            let base = fila * TILE_WIDTH;
+            for (c_slot, &d_val) in self.color[base..base + TILE_WIDTH]
+                .iter_mut()
+                .zip(&self.depth[base..base + TILE_WIDTH])
+            {
+                if d_val == u16::MAX {
+                    *c_slot = clear_color;
+                }
+            }
+        }
+    }
+
+    /// Rellena con degradado vertical de cielo únicamente los píxeles descubiertos (`depth == u16::MAX`).
+    #[inline]
+    pub fn fill_sky_gradient_uncovered(
+        &mut self,
+        ty: usize,
+        top_rgb565: u16,
+        bottom_rgb565: u16,
+        row_opaque: &[u8; TILE_HEIGHT],
+    ) {
+        if self.opaque_pixels >= (TILE_WIDTH * TILE_HEIGHT) as u16 {
+            return;
+        }
+        if top_rgb565 == bottom_rgb565 {
+            self.fill_color_uncovered(top_rgb565, row_opaque);
+            return;
+        }
+        let r0 = u32::from((top_rgb565 >> 11) & 0x1F);
+        let g0 = u32::from((top_rgb565 >> 5) & 0x3F);
+        let b0 = u32::from(top_rgb565 & 0x1F);
+        let r1 = u32::from((bottom_rgb565 >> 11) & 0x1F);
+        let g1 = u32::from((bottom_rgb565 >> 5) & 0x3F);
+        let b1 = u32::from(bottom_rgb565 & 0x1F);
+        let max_y = (crate::geometry::HEIGHT.saturating_sub(1)).max(1) as u32;
+        let half = max_y / 2;
+
+        for (fila, &op_cnt) in row_opaque.iter().enumerate() {
+            if op_cnt >= TILE_WIDTH as u8 {
+                continue;
+            }
+            let t = ((ty + fila) as u32).min(max_y);
+            let inv_t = max_y - t;
+            let r = ((r0 * inv_t + r1 * t + half) / max_y) as u16;
+            let g = ((g0 * inv_t + g1 * t + half) / max_y) as u16;
+            let b = ((b0 * inv_t + b1 * t + half) / max_y) as u16;
+            let color_fila = (r << 11) | (g << 5) | b;
+            let base = fila * TILE_WIDTH;
+            for (c_slot, &d_val) in self.color[base..base + TILE_WIDTH]
+                .iter_mut()
+                .zip(&self.depth[base..base + TILE_WIDTH])
+            {
+                if d_val == u16::MAX {
+                    *c_slot = color_fila;
+                }
+            }
+        }
+    }
+
     /// Limpia el tile con la cuadrícula `4×3` de 12 mosaicos `80×80` de portada (`"SUPER MARIO 64"`
-    /// y `"GAME OVER"`, `src/menu/intro_geo.c:218-268`), remuestreando `320×240` a `240×160`.
+    /// y `"GAME OVER"`, `src/menu/intro_geo.c:218-268`), remuestreando `320×240` a `240×160` en IRAM
+    /// sin divisiones enteras por píxel.
+    #[cfg_attr(
+        target_arch = "xtensa",
+        unsafe(link_section = ".rwtext"),
+        inline(never)
+    )]
     pub fn clear_title_backdrop(
         &mut self,
         tx: usize,
@@ -160,27 +300,36 @@ impl TileBuffer {
             sm64_tile.filter(|s| s.len() >= TITLE_BG_TILE_PIXELS),
             gameover_tile.filter(|s| s.len() >= TITLE_BG_TILE_PIXELS),
         ) else {
-            // Respaldo cromático determinista sin ROM (azul oscuro para SM64, carmesí para Game Over).
             let es_go = cells_12.iter().filter(|&&c| c != 0).count() > 6;
             self.clear_sky_gradient(ty, if es_go { 0x3000 } else { 0x0010 }, 0x0004);
             return;
         };
 
+        let t0 = &t0[..TITLE_BG_TILE_PIXELS];
+        let t1 = &t1[..TITLE_BG_TILE_PIXELS];
+
+        // Precalcular las 80 columnas una sola vez por tile (`320 / 240 == 4 / 3`).
+        let mut col_cell = [0_u8; TILE_WIDTH];
+        let mut col_lx = [0_u8; TILE_WIDTH];
+        for fx in 0..TILE_WIDTH {
+            let sx = tx + fx;
+            let nx = ((sx * 4) / 3).min(319);
+            col_cell[fx] = (nx / TITLE_BG_TILE_DIM).min(3) as u8;
+            col_lx[fx] = (nx % TITLE_BG_TILE_DIM) as u8;
+        }
+
         for fila in 0..TILE_HEIGHT {
             let sy = ty + fila;
-            let ny = ((sy * 240) / crate::geometry::HEIGHT).min(239);
+            // `240 / 160 == 3 / 2`: exacto con desplazamiento, cero divisiones.
+            let ny = ((sy * 3) >> 1).min(239);
             let cell_row = (ny / TITLE_BG_TILE_DIM).min(2);
-            let local_y = ny % TITLE_BG_TILE_DIM;
+            let row_base = (ny % TITLE_BG_TILE_DIM) * TITLE_BG_TILE_DIM;
             let dst = &mut self.color[fila * TILE_WIDTH..(fila + 1) * TILE_WIDTH];
 
-            for (fx, px) in dst.iter_mut().enumerate() {
-                let sx = tx + fx;
-                let nx = ((sx * 320) / crate::geometry::WIDTH).min(319);
-                let cell_col = (nx / TITLE_BG_TILE_DIM).min(3);
-                let local_x = nx % TITLE_BG_TILE_DIM;
-                let kind = cells_12[cell_row * 4 + cell_col];
-                let src_tile = if kind == 0 { t0 } else { t1 };
-                *px = src_tile[local_y * TITLE_BG_TILE_DIM + local_x];
+            for fx in 0..TILE_WIDTH {
+                let kind = cells_12[cell_row * 4 + usize::from(col_cell[fx])];
+                let idx = (row_base + usize::from(col_lx[fx])) & (TITLE_BG_TILE_PIXELS - 1);
+                dst[fx] = if kind == 0 { t0[idx] } else { t1[idx] };
             }
         }
     }
@@ -340,6 +489,14 @@ pub const fn ventana_mitad_retrato_320x480(tile_idx: usize, mitad: usize) -> Opt
 /// Expande 2× y rota 90° (`xp = 319 - yl`, `yp = xl`) la mitad horizontal `mitad` (`0` o `1`) de
 /// un tile `80×40` hacia un búfer DMA de `80×80` píxeles RGB565 big-endian (`12 800 B`) para un
 /// panel nativo en retrato `320×480` (`MADCTL = 0x00`).
+///
+/// Cuando `destino` está alineado a 4 bytes (`DMA_BUFFER_ALINEADO`), escribe palabras `u32`
+/// completas (2 píxeles big-endian por instrucción `s32i`) desde IRAM (`.rwtext`).
+#[cfg_attr(
+    target_arch = "xtensa",
+    unsafe(link_section = ".rwtext"),
+    inline(never)
+)]
 pub fn expande_mitad_retrato_320x480(
     destino: &mut [u8],
     src: &[u16; TILE_WIDTH * TILE_HEIGHT],
@@ -350,9 +507,39 @@ pub fn expande_mitad_retrato_320x480(
     }
 
     let mitad_cols = TILE_WIDTH / 2; // 40 columnas de origen -> 80 filas de retrato
-    let fila_retrato_bytes = (TILE_HEIGHT * crate::geometry::UPSCALE) * 2; // 80 px * 2 B = 160 B
     let sx_base = mitad * mitad_cols;
 
+    if (destino.as_ptr() as usize).is_multiple_of(core::mem::align_of::<u32>()) {
+        // SAFETY: `destino.len() >= MITAD_TILE_BYTES` (3 200 palabras `u32`) y su puntero está
+        // alineado a `align_of::<u32>()`. Procesar parejas de columnas `(sx, sx + 1)` escribiendo
+        // directamente las 4 filas de retrato (`+0`, `+160`, `+320`, `+480` B) con `s32i` elimina
+        // las 960 copias `memcpy` intermedias por fotograma conservando salida idéntica bit a bit.
+        unsafe {
+            let dst_ptr = destino.as_mut_ptr().cast::<u32>();
+            let src_ptr = src.as_ptr();
+            let fila_words = TILE_HEIGHT; // 40 u32 por fila de retrato (160 B)
+            for pair in 0..(mitad_cols / 2) {
+                let sx = sx_base + pair * 2;
+                let row0_ptr = dst_ptr.add(pair * 4 * fila_words);
+                for ky in 0..TILE_HEIGHT {
+                    let sy = (TILE_HEIGHT - 1) - ky;
+                    let s = src_ptr.add(sy * TILE_WIDTH + sx);
+                    let [h0, l0] = s.read().to_be_bytes();
+                    let [h1, l1] = s.add(1).read().to_be_bytes();
+                    let w0 = u32::from_ne_bytes([h0, l0, h0, l0]);
+                    let w1 = u32::from_ne_bytes([h1, l1, h1, l1]);
+                    let p = row0_ptr.add(ky);
+                    p.write(w0);
+                    p.add(fila_words).write(w0);
+                    p.add(fila_words * 2).write(w1);
+                    p.add(fila_words * 3).write(w1);
+                }
+            }
+        }
+        return true;
+    }
+
+    let fila_retrato_bytes = (TILE_HEIGHT * crate::geometry::UPSCALE) * 2; // 80 px * 2 B = 160 B
     for kx in 0..mitad_cols {
         let sx = sx_base + kx;
         let base = kx * 2 * fila_retrato_bytes;
@@ -367,7 +554,6 @@ pub fn expande_mitad_retrato_320x480(
             destino[o + 3] = bajo;
         }
 
-        // Duplicación 2× a lo largo de yp (equivalente al eje horizontal xl apaisado).
         let (arriba, abajo) = destino.split_at_mut(base + fila_retrato_bytes);
         abajo[..fila_retrato_bytes].copy_from_slice(&arriba[base..base + fila_retrato_bytes]);
     }

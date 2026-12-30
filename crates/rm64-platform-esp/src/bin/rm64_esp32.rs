@@ -22,21 +22,16 @@ use esp_hal::usb_serial_jtag::UsbSerialJtag;
 use rm64_platform_esp::profiler;
 use rm64_render::geometry::{TILE_COUNT, TILE_HEIGHT, TILE_WIDTH};
 use rm64_render::tile::TileBuffer;
-use rm64_render::{Renderer, SoftwareRenderer, RENDERIZADOR_INICIAL};
+use rm64_render::{
+    GeometryMirror, MeshBounds, PreparaDibujo, Renderer, SoftwareRenderer, TmemCache,
+    RENDERIZADOR_INICIAL,
+};
 
 // Descriptor de aplicación de ESP-IDF.
 esp_bootloader_esp_idf::esp_app_desc!();
 
-/// Tamaño de la pila del Core 1.
-///
-/// # Medido: usa 1 152 bytes
-///
-/// El núcleo 1 corre la geometría del mundo —mil sesenta triángulos por `draw_mesh`— y el
-/// rasterizado de los doce tiles. La marca de agua dice **1 152 bytes**, así que ocho kilobytes
-/// dan siete veces de margen.
-///
-/// Ese número costó dos mediciones falsas antes de salir. Ver [`PATRON_PILA`].
-const APP_CORE_STACK_SIZE: usize = 8192;
+/// Tamaño de la pila del Core 1 (`8 KiB`: aloja `finaliza_bins_opacos` + rasterizado + audio con `> 3.5 KiB` libres).
+const APP_CORE_STACK_SIZE: usize = 8_192;
 
 /// Pila estática para el Core 1 (AppCpu).
 static mut APP_CORE_STACK: Stack<APP_CORE_STACK_SIZE> = Stack::new();
@@ -132,27 +127,77 @@ static PILA_APP_USADA: AtomicU32 = AtomicU32::new(0);
 /// Renderizador global en SRAM interna (1 ciclo de latencia para Z-buffer y binning).
 static mut RENDER: SoftwareRenderer = RENDERIZADOR_INICIAL;
 
-/// Búfer de tile privado del Core 0 (`12.8 KiB` en SRAM interna) para rasterizar los 6 tiles impares.
+/// Búfer de tile privado del Core 0 (`12.8 KiB` en SRAM interna) para robo dinámico de tiles.
 static mut TILE_PRO: TileBuffer = TileBuffer::const_new();
-/// Búfer de tile privado del Core 1 (`12.8 KiB` en SRAM interna) para rasterizar los 6 tiles pares.
+/// Búfer de tile privado del Core 1 (`12.8 KiB` en SRAM interna) para robo dinámico de tiles.
 static mut TILE_APP: TileBuffer = TileBuffer::const_new();
+/// Caché `TMEM` (`4 KiB` en SRAM interna de 1 ciclo) privada del Core 0 para muestreo de texturas.
+static mut TMEM_PRO: TmemCache = TmemCache::const_new();
+/// Caché `TMEM` (`4 KiB` en SRAM interna de 1 ciclo) privada del Core 1 para muestreo de texturas.
+static mut TMEM_APP: TmemCache = TmemCache::const_new();
 
 /// Píxeles por tile `80×40` (`3 200` muestras RGB565).
 const PIXELES_POR_TILE: usize = TILE_WIDTH * TILE_HEIGHT;
 
-/// Píxeles RGB565 ya rasterizados por Core 0 para los 6 tiles impares (`1, 3, 5, 7, 9, 11`).
+/// Máscara de los 12 tiles completados (`0x0FFF`).
+const ALL_TILES_MASK: u32 = (1_u32 << TILE_COUNT) - 1;
+/// Máscara de las 24 mitades de tile enviadas por QSPI GDMA (`0x00FF_FFFF`).
+const ALL_HALVES_MASK: u32 = (1_u32 << (TILE_COUNT * 2)) - 1;
+/// Presupuesto objetivo de reloj de pared por fotograma para sostener `>= 30 FPS` reales sin
+/// acelerar la física N64 de 30 Hz (`7 800 000` ciclos a `240 MHz` = `32,50 ms` = `30,77 FPS`).
+const CICLOS_META_30FPS: u32 = 7_800_000;
+
+/// Framebuffer completo de 12 tiles RGB565 (`76.8 KiB` en SRAM interna) que desacopla el
+/// rasterizado paralelo Dual-Core (`RENDER`) del volcado QSPI GDMA (`LCD_DRIVER`):
 ///
-/// Core 0 escribe `ODD_TILE_COLORS[pair]` antes de activar el bit `1 << pair` en
-/// [`ODD_TILE_READY`] con `Ordering::Release`; Core 1 lee `ODD_TILE_COLORS[pair]` únicamente tras
-/// observar dicho bit con `Ordering::Acquire`.
-static mut ODD_TILE_COLORS: [[u16; PIXELES_POR_TILE]; TILE_COUNT / 2] =
-    [[0; PIXELES_POR_TILE]; TILE_COUNT / 2];
+/// 1. Cada tile `t` (`0..12`) es reclamado en exclusiva por un único núcleo mediante
+///    `NEXT_RASTER_TILE.fetch_add(1)` y escrito en `TILE_COLORS[t]` antes de publicar `1 << t` en
+///    [`TILE_READY_MASK`] (`Release`).
+/// 2. En cuanto `TILE_READY_MASK == ALL_TILES_MASK`, Core 1 publica [`RASTER_HECHO`] y deja de
+///    tocar `RENDER`, permitiendo que Core 0 solape inmediatamente la entrada, física, esqueletos
+///    y `dibuja_el_mundo` del frame `N + 1` mientras Core 1 termina el volcado QSPI GDMA de
+///    `TILE_COLORS` del frame `N`.
+static mut TILE_COLORS: [[u16; PIXELES_POR_TILE]; TILE_COUNT] = [[0; PIXELES_POR_TILE]; TILE_COUNT];
 
-/// Máscara atómica de 6 bits que indica qué tiles impares (`1, 3, 5, 7, 9, 11`) ya terminó Core 0.
-static ODD_TILE_READY: AtomicU32 = AtomicU32::new(0);
+/// Índice atómico del próximo slot `0..12` en [`TILE_WORK_ORDER`] para robo dinámico Dual-Core.
+static NEXT_RASTER_TILE: AtomicU32 = AtomicU32::new(0);
+/// Orden de robo de tiles ordenado de mayor a menor carga (`LPT`) en Core 1 antes de `BINS_LISTOS`.
+static mut TILE_WORK_ORDER: [u8; TILE_COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+/// Máscara atómica de 12 bits (`0x0FFF`) que indica qué ranuras de [`TILE_COLORS`] ya están listas.
+static TILE_READY_MASK: AtomicU32 = AtomicU32::new(0);
+/// Número de frame cuyos bins opacos y orden `TILE_WORK_ORDER` ya fueron ordenados por Core 1.
+static BINS_LISTOS: AtomicU32 = AtomicU32::new(0);
+/// Número de frame cuyo rasterizado de los 12 tiles ya concluyó (`RENDER` libre para el frame `N + 1`).
+static RASTER_HECHO: AtomicU32 = AtomicU32::new(0);
 
-/// Ciclos de rasterizado de los 6 tiles impares en Core 0 durante el último frame.
+/// Subsistema de salida `I2S0` + `ES8311` propiedad exclusiva de Core 1 tras `start_app_core`.
+static mut AUDIO_HW_C1: Option<rm64_platform_esp::audio_es8311::AudioEs8311> = None;
+/// Puntero a `AudioEngine` en PSRAM Octal propiedad exclusiva de Core 1 tras `start_app_core`.
+static AUDIO_ENGINE_PTR: AtomicPtr<rm64_core::audio::AudioEngine> =
+    AtomicPtr::new(core::ptr::null_mut());
+/// Buzón SPSC de órdenes de audio enviadas por Core 0 a Core 1 (`Release`/`Acquire` sobre `AUDIO_CMD_PENDING`).
+static mut AUDIO_MAILBOX: (
+    Option<rm64_core::audio::SoundMode>,
+    Option<rm64_core::audio::MusicTrack>,
+    Option<rm64_core::audio::SoundEffect>,
+) = (None, None, None);
+static AUDIO_CMD_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static AUDIO_PAUSE_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static AUDIO_PAUSED_ACK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static AUDIO_PUSHED_CHUNKS: AtomicU32 = AtomicU32::new(0);
+
+/// Ciclos de rasterizado de tiles robados por Core 0 durante el último frame.
 static CORE0_SOLO_RASTER: AtomicU32 = AtomicU32::new(0);
+/// Cantidad de tiles rasterizados por Core 0 en el último frame.
+static CORE0_TILES_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Píxeles escritos por Core 0 en el último frame.
+static CORE0_WRITTEN_PIXELS: AtomicU32 = AtomicU32::new(0);
+/// Píxeles cubiertos por Core 0 en el último frame.
+static CORE0_COVERED_PIXELS: AtomicU32 = AtomicU32::new(0);
+/// Cantidad de tiles rasterizados por Core 1 en el último frame.
+static CORE1_TILES_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// La lista de órdenes de dibujo del frame, que el núcleo 0 escribe y consume antes de `FRAME_LISTO`.
 #[unsafe(link_section = ".dram2_uninit")]
@@ -195,6 +240,21 @@ impl PsramArena {
     fn alloc_uninit<T>(&mut self) -> Option<*mut T> {
         self.alloc_raw(core::mem::size_of::<T>(), core::mem::align_of::<T>())
             .map(<*mut u8>::cast::<T>)
+    }
+
+    fn mirror_slice<T: Copy>(&mut self, src: &[T]) -> Option<&'static [T]> {
+        if src.is_empty() {
+            return Some(&[]);
+        }
+        let byte_len = core::mem::size_of_val(src);
+        let align = core::mem::align_of::<T>().max(16);
+        let dst = self.alloc_raw(byte_len, align)?.cast::<T>();
+        // SAFETY: `dst` es una región exclusiva de `byte_len` bytes en la ventana estática de
+        // PSRAM Octal, alineada a `>= align_of::<T>()` y disjunta de `src` en Flash DROM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+            Some(core::slice::from_raw_parts(dst, src.len()))
+        }
     }
 
     fn used_bytes(&self, base: *mut u8) -> usize {
@@ -536,29 +596,17 @@ const CICLOS_ESPERA_BARRERA: u32 = 480_000_000;
 ///
 /// Lo que se dibuja mientras tanto es la colisión, que va compilada dentro del binario y no es lo
 /// mismo que el juego — ver `rm64_core::simulacion::color_de_superficie`.
-fn dibuja_el_mundo(
+fn dibuja_el_mundo_preparado(
     r: &mut SoftwareRenderer,
-    vista: rm64_math::Mat4,
-    proy: rm64_math::Mat4,
+    prep: &PreparaDibujo,
     lista: &rm64_assets::DrawList,
     dyn_mesh: Option<(&[rm64_assets::Vertex], &[u16])>,
 ) {
-    r.set_view_and_projection(vista, proy);
-
     let t_dibujo = profiler::ccount();
     r.begin_frame();
-    r.draw_with_dynamic(lista, dyn_mesh);
+    r.draw_con_preparado_sin_ordenar_bins(lista, prep, dyn_mesh);
     GEOM_DIBUJO.store(profiler::cycles_since(t_dibujo), Ordering::Relaxed);
 
-    // **Perdidos son los que la lista no admitió, no los que se descartaron.**
-    //
-    // Esto contaba `enviados − entraron`, y dio 507 sobre 1 060: parecía que la mitad del mundo
-    // no cabía. No era eso. La resta incluía los 503 triángulos que el descarte de caras traseras
-    // había tirado a propósito, que es trabajo ahorrado y no geometría perdida.
-    //
-    // Lo que de verdad es una pérdida lo cuenta el renderizador en `dropped`: triángulos que
-    // llegaron a `push_triangle` con la lista llena. Eso sí son agujeros, y **hoy son muchos**:
-    // medido en PC, Bob área 1 pide 5 831 triángulos contra los que caben. Ver `medir-dibujo`.
     TRIS_PERDIDOS.store(r.stats().dropped as u32, Ordering::Relaxed);
     ORDENES.store(lista.cmds().len() as u32, Ordering::Relaxed);
     BINS_DESBORDADOS.store(r.stats().bins_desbordados, Ordering::Relaxed);
@@ -587,11 +635,89 @@ fn pila_app_usada() -> u32 {
     (APP_CORE_STACK_SIZE - libre) as u32
 }
 
-/// Función de entrada principal del Core 1 (AppCpu): rasteriza los 6 tiles pares (`0, 2, 4, 6, 8, 10`)
-/// en paralelo con los 6 tiles impares de Core 0 y vuelca los 12 tiles por QSPI + GDMA al ST77922.
+/// Selecciona la próxima mitad de tile (`(tile_idx, mitad)`) ya rasterizada y pendiente de envío
+/// por QSPI GDMA, priorizando la misma fila apaisada (`pref_row`, `3` tiles = `6` mitades) para
+/// maximizar los aciertos de caché `CASET` en [`rm64_platform_esp::display::St77922QspiDma`].
+#[inline]
+fn siguiente_mitad_lista(
+    ready_tiles: u32,
+    half_sent_mask: u32,
+    pref_row: usize,
+) -> Option<(usize, usize)> {
+    let row_start = (pref_row.min(3)) * 3;
+    for t in row_start..(row_start + 3) {
+        if (ready_tiles & (1_u32 << t)) != 0 {
+            let b0 = 1_u32 << (t * 2);
+            if (half_sent_mask & b0) == 0 {
+                return Some((t, 0));
+            }
+            let b1 = b0 << 1;
+            if (half_sent_mask & b1) == 0 {
+                return Some((t, 1));
+            }
+        }
+    }
+    for t in 0..TILE_COUNT {
+        if (ready_tiles & (1_u32 << t)) != 0 {
+            let b0 = 1_u32 << (t * 2);
+            if (half_sent_mask & b0) == 0 {
+                return Some((t, 0));
+            }
+            let b1 = b0 << 1;
+            if (half_sent_mask & b1) == 0 {
+                return Some((t, 1));
+            }
+        }
+    }
+    None
+}
+
+/// Drena comandos SPSC de audio y sintetiza lotes PCM estéreo `24 kHz` en Core 1 (aprovechando los
+/// tiempos de transferencia QSPI GDMA y espera de `FRAME_LISTO` sin bloquear Core 0).
+#[inline]
+fn pump_audio_c1() {
+    if AUDIO_PAUSE_REQ.load(Ordering::Acquire) {
+        AUDIO_PAUSED_ACK.store(true, Ordering::Release);
+        return;
+    }
+    AUDIO_PAUSED_ACK.store(false, Ordering::Relaxed);
+
+    let eng_ptr = AUDIO_ENGINE_PTR.load(Ordering::Acquire);
+    if eng_ptr.is_null() {
+        return;
+    }
+    // SAFETY: tras `start_app_core`, únicamente Core 1 accede a `AUDIO_HW_C1` y `AUDIO_ENGINE_PTR`;
+    // `AUDIO_MAILBOX` se lee bajo `AUDIO_CMD_PENDING` (`Acquire`) y se libera con `Release`.
+    unsafe {
+        let eng = &mut *eng_ptr;
+        if AUDIO_CMD_PENDING.load(Ordering::Acquire) {
+            let (m_opt, tr_opt, sfx_opt) = *core::ptr::addr_of!(AUDIO_MAILBOX);
+            *core::ptr::addr_of_mut!(AUDIO_MAILBOX) = (None, None, None);
+            AUDIO_CMD_PENDING.store(false, Ordering::Release);
+            if let Some(mode) = m_opt {
+                eng.set_sound_mode(mode);
+            }
+            if let Some(track) = tr_opt {
+                eng.play_music(track);
+            }
+            if let Some(sfx) = sfx_opt {
+                eng.play_sfx(sfx);
+            }
+        }
+        if let Some(hw) = (*core::ptr::addr_of_mut!(AUDIO_HW_C1)).as_mut() {
+            hw.pump(eng);
+            AUDIO_PUSHED_CHUNKS.store(hw.pushed_chunks(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Función de entrada principal del Core 1 (AppCpu): roba dinámicamente tiles `0..12` en paralelo
+/// con Core 0, alimenta QSPI GDMA sin esperas entre tiles, libera `RENDER` (`RASTER_HECHO`) apenas
+/// concluyen los 12 tiles, cierra QSPI GDMA y sintetiza el audio `VADPCM` de `24 kHz`.
 fn app_core_main() {
-    // SAFETY: `TILE_APP` es exclusivo del Core 1; Core 0 usa únicamente `TILE_PRO`.
+    // SAFETY: `TILE_APP` y `TMEM_APP` son exclusivos del Core 1; Core 0 usa únicamente `TILE_PRO` y `TMEM_PRO`.
     let tile_app = unsafe { &mut *core::ptr::addr_of_mut!(TILE_APP) };
+    let tmem_app = unsafe { &mut *core::ptr::addr_of_mut!(TMEM_APP) };
     let mut ultimo = 0_u32;
     CORE1_ETAPA.store(1, Ordering::Relaxed);
 
@@ -601,10 +727,35 @@ fn app_core_main() {
             CORE1_ETAPA.store(2, Ordering::Relaxed);
             let t0 = profiler::ccount();
 
-            // SAFETY: entre `FRAME_LISTO == marca` (`Acquire`) y `FRAME_HECHO = marca` (`Release`),
-            // Core 0 no muta `RENDER` (ambos núcleos mantienen únicamente `&SoftwareRenderer`), y
-            // `LCD_DRIVER` solo lo toca Core 1.
-            let render_ref = unsafe { &*core::ptr::addr_of!(RENDER) };
+            // Etapa exclusiva `[FRAME_LISTO == marca .. BINS_LISTOS == marca]` sobre `&mut RENDER`:
+            // mientras Core 0 ejecuta `step_and_build` del siguiente frame (`~8 ms`), Core 1 ordena
+            // los bins opacos frente-a-fondo + `tex_id` y calcula `TILE_WORK_ORDER` (`LPT`).
+            CORE1_ETAPA.store(3, Ordering::Relaxed);
+            unsafe {
+                let render_mut = &mut *core::ptr::addr_of_mut!(RENDER);
+                render_mut.finaliza_bins_opacos();
+
+                let mut ord = [0_u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+                let mut cargas = [0_u16; TILE_COUNT];
+                for (t, dst) in cargas.iter_mut().enumerate() {
+                    *dst = render_mut.tile_triangle_count(t) as u16;
+                }
+                for i in 1..TILE_COUNT {
+                    let id_v = ord[i];
+                    let c_v = cargas[id_v as usize];
+                    let mut j = i;
+                    while j > 0 && cargas[ord[j - 1] as usize] < c_v {
+                        ord[j] = ord[j - 1];
+                        j -= 1;
+                    }
+                    ord[j] = id_v;
+                }
+                *core::ptr::addr_of_mut!(TILE_WORK_ORDER) = ord;
+            }
+            NEXT_RASTER_TILE.store(0, Ordering::Relaxed);
+            BINS_LISTOS.store(marca, Ordering::Release);
+
+            // SAFETY: `LCD_DRIVER` solo lo toca Core 1.
             let lcd_ref = unsafe { &mut *core::ptr::addr_of_mut!(LCD_DRIVER) };
 
             if let Some(lcd) = lcd_ref.as_mut() {
@@ -615,52 +766,142 @@ fn app_core_main() {
                 let mut ciclos_panel = 0_u32;
                 let mut px_written = 0_u32;
                 let mut px_covered = 0_u32;
+                let mut tiles_c1 = 0_u32;
+                let mut half_sent_mask = 0_u32;
+                let mut pref_row = 0_usize;
 
-                for pair in 0..(TILE_COUNT / 2) {
-                    let even_idx = pair * 2;
-                    let odd_idx = even_idx + 1;
+                let stats = {
+                    // SAFETY: entre `FRAME_LISTO == marca` (`Acquire`) y `RASTER_HECHO = marca`
+                    // (`Release`), Core 0 no muta `RENDER` (ambos núcleos mantienen solo
+                    // `&SoftwareRenderer` compartido inmutable).
+                    let render_ref = unsafe { &*core::ptr::addr_of!(RENDER) };
 
-                    // 1. Core 1 rasteriza su tile par en `TILE_APP` mientras Core 0 rasteriza `odd_idx`.
-                    let tile_t0 = profiler::ccount();
-                    let st_even = render_ref.rasteriza_tile_en(even_idx, tile_app);
-                    let r_even = profiler::cycles_since(tile_t0);
-                    ciclos_raster = ciclos_raster.saturating_add(r_even);
-                    px_written = px_written.saturating_add(st_even.written as u32);
-                    px_covered = px_covered.saturating_add(st_even.covered as u32);
-                    if r_even > worst_c {
-                        worst_c = r_even;
-                        worst_idx = even_idx as u8;
+                    loop {
+                        if half_sent_mask != ALL_HALVES_MASK && lcd.puede_enviar_sin_esperar() {
+                            let ready = TILE_READY_MASK.load(Ordering::Acquire);
+                            if let Some((t_dma, mitad)) =
+                                siguiente_mitad_lista(ready, half_sent_mask, pref_row)
+                            {
+                                let t_p = profiler::ccount();
+                                // SAFETY: el bit `1 << t_dma` observado con `Acquire` ordena la
+                                // escritura completa de `TILE_COLORS[t_dma]` por su único productor.
+                                let src_colors =
+                                    unsafe { &(*core::ptr::addr_of!(TILE_COLORS))[t_dma] };
+                                if !lcd.submit_half_tile(t_dma, mitad, src_colors) {
+                                    DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
+                                }
+                                ciclos_panel =
+                                    ciclos_panel.saturating_add(profiler::cycles_since(t_p));
+                                half_sent_mask |= 1_u32 << (t_dma * 2 + mitad);
+                                pref_row = t_dma / 3;
+                            }
+                        }
+
+                        let slot = NEXT_RASTER_TILE.fetch_add(1, Ordering::Relaxed) as usize;
+                        if slot >= TILE_COUNT {
+                            break;
+                        }
+                        let t_idx =
+                            unsafe { (*core::ptr::addr_of!(TILE_WORK_ORDER))[slot] as usize };
+
+                        let tile_t0 = profiler::ccount();
+                        let mut dma_en_tile = 0_u32;
+                        let mut empuja_dma = || {
+                            if half_sent_mask != ALL_HALVES_MASK && lcd.puede_enviar_sin_esperar() {
+                                let ready = TILE_READY_MASK.load(Ordering::Acquire);
+                                if let Some((t_dma, mitad)) =
+                                    siguiente_mitad_lista(ready, half_sent_mask, pref_row)
+                                {
+                                    let t_p = profiler::ccount();
+                                    let src_colors =
+                                        unsafe { &(*core::ptr::addr_of!(TILE_COLORS))[t_dma] };
+                                    if !lcd.submit_half_tile(t_dma, mitad, src_colors) {
+                                        DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    let dt = profiler::cycles_since(t_p);
+                                    dma_en_tile = dma_en_tile.saturating_add(dt);
+                                    ciclos_panel = ciclos_panel.saturating_add(dt);
+                                    half_sent_mask |= 1_u32 << (t_dma * 2 + mitad);
+                                    pref_row = t_dma / 3;
+                                }
+                            }
+                        };
+                        let st = render_ref.rasteriza_tile_en_tmem_progreso(
+                            t_idx,
+                            tile_app,
+                            Some(tmem_app),
+                            Some(&mut empuja_dma),
+                        );
+                        let r_c = profiler::cycles_since(tile_t0).saturating_sub(dma_en_tile);
+                        ciclos_raster = ciclos_raster.saturating_add(r_c);
+                        px_written = px_written.saturating_add(st.written as u32);
+                        px_covered = px_covered.saturating_add(st.covered as u32);
+                        tiles_c1 += 1;
+                        if r_c > worst_c {
+                            worst_c = r_c;
+                            worst_idx = t_idx as u8;
+                        }
+
+                        // SAFETY: `t_idx` proviene de `fetch_add(1)` único por frame, por lo que
+                        // ningún otro núcleo escribe `TILE_COLORS[t_idx]` en este frame.
+                        unsafe {
+                            (*core::ptr::addr_of_mut!(TILE_COLORS))[t_idx] = tile_app.color;
+                        }
+                        TILE_READY_MASK.fetch_or(1_u32 << t_idx, Ordering::Release);
                     }
 
-                    // 2. Enviar `even_idx` al panel QSPI + GDMA (solapa con el trabajo de Core 0).
-                    let t_panel_even = profiler::ccount();
-                    if !lcd.draw_tile_2x(even_idx, &tile_app.color) {
-                        DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    ciclos_panel =
-                        ciclos_panel.saturating_add(profiler::cycles_since(t_panel_even));
-
-                    // 3. Esperar a que Core 0 haya publicado el tile impar `odd_idx` (`1 << pair`).
-                    let bit = 1_u32 << pair;
                     let t_wait = profiler::ccount();
-                    while (ODD_TILE_READY.load(Ordering::Acquire) & bit) == 0 {
+                    while TILE_READY_MASK.load(Ordering::Acquire) != ALL_TILES_MASK {
+                        if half_sent_mask != ALL_HALVES_MASK && lcd.puede_enviar_sin_esperar() {
+                            let ready = TILE_READY_MASK.load(Ordering::Acquire);
+                            if let Some((t_dma, mitad)) =
+                                siguiente_mitad_lista(ready, half_sent_mask, pref_row)
+                            {
+                                let t_p = profiler::ccount();
+                                let src_colors =
+                                    unsafe { &(*core::ptr::addr_of!(TILE_COLORS))[t_dma] };
+                                if !lcd.submit_half_tile(t_dma, mitad, src_colors) {
+                                    DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
+                                }
+                                ciclos_panel =
+                                    ciclos_panel.saturating_add(profiler::cycles_since(t_p));
+                                half_sent_mask |= 1_u32 << (t_dma * 2 + mitad);
+                                pref_row = t_dma / 3;
+                            }
+                        }
                         if profiler::cycles_since(t_wait) > CICLOS_ESPERA_BARRERA / 2 {
                             break;
                         }
                         core::hint::spin_loop();
                     }
 
-                    // SAFETY: el `Acquire` sobre `ODD_TILE_READY` ordena la escritura completa de
-                    // `ODD_TILE_COLORS[pair]` hecha por Core 0 antes de `fetch_or(bit, Release)`.
-                    let odd_colors = unsafe { &(*core::ptr::addr_of!(ODD_TILE_COLORS))[pair] };
-                    let t_panel_odd = profiler::ccount();
-                    if !lcd.draw_tile_2x(odd_idx, odd_colors) {
-                        DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    ciclos_panel = ciclos_panel.saturating_add(profiler::cycles_since(t_panel_odd));
-                }
+                    render_ref.stats()
+                };
+
+                // `render_ref` ya se soltó al cerrar el bloque: Core 0 empieza de inmediato
+                // `dibuja_el_mundo` del siguiente frame mientras Core 1 drena QSPI GDMA + audio.
+                RASTER_HECHO.store(marca, Ordering::Release);
 
                 CORE1_ETAPA.store(5, Ordering::Relaxed);
+                while half_sent_mask != ALL_HALVES_MASK {
+                    let ready = TILE_READY_MASK.load(Ordering::Acquire);
+                    let Some((t_dma, mitad)) =
+                        siguiente_mitad_lista(ready, half_sent_mask, pref_row)
+                    else {
+                        break;
+                    };
+                    let t_p = profiler::ccount();
+                    // SAFETY: todos los bits `0..12` de `TILE_READY_MASK` ya fueron adquiridos.
+                    let src_colors = unsafe { &(*core::ptr::addr_of!(TILE_COLORS))[t_dma] };
+                    if !lcd.submit_half_tile(t_dma, mitad, src_colors) {
+                        DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ciclos_panel = ciclos_panel.saturating_add(profiler::cycles_since(t_p));
+                    half_sent_mask |= 1_u32 << (t_dma * 2 + mitad);
+                    pref_row = t_dma / 3;
+                }
+                // Sintetizar audio VADPCM en paralelo con los últimos 0,64 ms de desplazamiento SPI2.
+                pump_audio_c1();
                 let t_ultimo_panel = profiler::ccount();
                 if !lcd.termina() {
                     DMA_FALLIDOS.fetch_add(1, Ordering::Relaxed);
@@ -668,11 +909,11 @@ fn app_core_main() {
                 ciclos_panel = ciclos_panel.saturating_add(profiler::cycles_since(t_ultimo_panel));
 
                 let elapsed = profiler::cycles_since(t0);
-                let stats = render_ref.stats();
 
                 CORE1_RASTER_CYCLES.store(elapsed, Ordering::Relaxed);
                 CORE1_WRITTEN_PIXELS.store(px_written, Ordering::Relaxed);
                 CORE1_COVERED_PIXELS.store(px_covered, Ordering::Relaxed);
+                CORE1_TILES_COUNT.store(tiles_c1, Ordering::Relaxed);
                 CORE1_RASTERIZED_TRIS.store(stats.triangles as u32, Ordering::Relaxed);
                 CORE1_CULLED_TRIS.store(stats.culled_backface as u32, Ordering::Relaxed);
                 CORE1_FRUSTUM_TRIS.store(stats.culled_frustum as u32, Ordering::Relaxed);
@@ -680,12 +921,16 @@ fn app_core_main() {
                 CORE1_SOLO_RASTER.store(ciclos_raster, Ordering::Relaxed);
                 CORE1_PANEL.store(ciclos_panel, Ordering::Relaxed);
                 CORE1_WORST_TILE_IDX.store(worst_idx, Ordering::Relaxed);
+            } else {
+                RASTER_HECHO.store(marca, Ordering::Release);
             }
 
             CORE1_ETAPA.store(6, Ordering::Relaxed);
             ultimo = marca;
             FRAME_HECHO.store(marca, Ordering::Release);
+            pump_audio_c1();
         } else {
+            pump_audio_c1();
             core::hint::spin_loop();
         }
         compiler_fence(Ordering::SeqCst);
@@ -701,6 +946,7 @@ struct ConsolaSerie<'d> {
     uart0: Uart<'d, esp_hal::Blocking>,
     usb: UsbSerialJtag<'d, esp_hal::Blocking>,
     usb_activo: bool,
+    en_juego: bool,
 }
 
 impl ConsolaSerie<'_> {
@@ -731,8 +977,26 @@ impl core::fmt::Write for ConsolaSerie<'_> {
         /// paquete CDC de 64 B. Si expira, no hay monitor abierto y se desactiva `usb_activo` en
         /// el resto de la ráfaga para no frenar el bucle de juego.
         const TOPE_CICLOS_USB: u32 = 480_000;
+        const UART0_FIFO: *mut u32 = 0x6000_0000 as *mut u32;
+        const UART0_STATUS: *const u32 = 0x6000_001C as *const u32;
 
-        let _ = self.uart0.write_str(s);
+        if !self.en_juego {
+            let _ = self.uart0.write_str(s);
+        } else {
+            // Durante el bucle de 30 FPS no se bloquea 60 ms esperando la FIFO de `UART0` en GPIO43
+            // (desconectado en ES3C35P): se empuja sin espera lo que admita la FIFO a 921 600 baudios
+            // mientras `USB_SERIAL_JTAG` (`COM10`, 12 Mbps) entrega la telemetría íntegra.
+            for &b in s.as_bytes() {
+                // SAFETY: `UART0` ya fue inicializado; escritura no bloqueante a FIFO MMIO si `< 126`.
+                unsafe {
+                    if ((core::ptr::read_volatile(UART0_STATUS) >> 16) & 0x3FF) < 126 {
+                        core::ptr::write_volatile(UART0_FIFO, u32::from(b));
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         if !self.usb_activo {
             return Ok(());
         }
@@ -764,16 +1028,20 @@ fn main() -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    // 2. Consola dual: UART0 (GPIO43/GPIO44) + USB_SERIAL_JTAG nativo (conector USB-C de ES3C35P).
-    let uart0 = Uart::new(peripherals.UART0, UartConfig::default())
-        .expect("la configuración por defecto de UART siempre es válida")
-        .with_tx(peripherals.GPIO43)
-        .with_rx(peripherals.GPIO44);
+    // 2. Consola dual: UART0 (GPIO43/GPIO44 a 921 600 baudios) + USB_SERIAL_JTAG nativo (`COM10`).
+    let uart0 = Uart::new(
+        peripherals.UART0,
+        UartConfig::default().with_baudrate(921_600),
+    )
+    .expect("la configuración de UART0 a 921 600 baudios siempre es válida")
+    .with_tx(peripherals.GPIO43)
+    .with_rx(peripherals.GPIO44);
     let usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
     let mut uart0 = ConsolaSerie {
         uart0,
         usb,
         usb_activo: true,
+        en_juego: false,
     };
     let _ = writeln!(
         uart0,
@@ -955,21 +1223,17 @@ fn main() -> ! {
         );
     }
 
-    // Conectar recursos al renderizador y espejar el atlas RGB565 (`~2.08 MiB`) en PSRAM Octal
-    // para que Core 0 y Core 1 lean téxeles a 160 MB/s sin contención con la caché de Flash QSPI.
+    // Conectar recursos al renderizador y espejar datos calientes (atlas RGB565, geometría 3D y
+    // skyboxes) en PSRAM Octal a 160 MB/s para eliminar fallos de caché sobre Flash QSPI XIP.
+    let mut meshes_psram_opt: Option<&'static [rm64_assets::MeshHeader]> = None;
+    let mut bounds_psram_opt: Option<&'static [MeshBounds]> = None;
     if let Some(a) = archivo {
         unsafe {
             (*core::ptr::addr_of_mut!(RENDER)).set_assets(a);
         }
         if let Some(src_tex) = a.textures() {
-            if !src_tex.is_empty() {
-                if let Some(dst_ptr) = psram_arena.alloc_raw(src_tex.len(), 16) {
-                    // SAFETY: `dst_ptr` es una región exclusiva de `src_tex.len()` bytes en PSRAM Octal
-                    // que no solapa con `src_tex` en Flash DROM y vive durante todo el programa.
-                    let tex_psram: &'static [u8] = unsafe {
-                        core::ptr::copy_nonoverlapping(src_tex.as_ptr(), dst_ptr, src_tex.len());
-                        core::slice::from_raw_parts(dst_ptr, src_tex.len())
-                    };
+            if let Some(tex_psram) = psram_arena.mirror_slice(src_tex) {
+                if !tex_psram.is_empty() {
                     unsafe {
                         (*core::ptr::addr_of_mut!(RENDER)).set_texture_override(tex_psram);
                     }
@@ -982,7 +1246,141 @@ fn main() -> ! {
                 }
             }
         }
+
+        if let (Some(v_src), Some(i_src), Some(m_src), Some(l_src)) =
+            (a.vertices(), a.indices(), a.meshes(), a.lights())
+        {
+            if let (Some(v_p), Some(i_p), Some(m_p), Some(l_p)) = (
+                psram_arena.mirror_slice(v_src),
+                psram_arena.mirror_slice(i_src),
+                psram_arena.mirror_slice(m_src),
+                psram_arena.mirror_slice(l_src),
+            ) {
+                let td_p = a.tex_defs().and_then(|td| psram_arena.mirror_slice(td));
+                let vt_p = a
+                    .vertex_textures()
+                    .and_then(|vt| psram_arena.mirror_slice(vt));
+
+                let sky_cnt = a.header().skyboxes_count as usize;
+                let (sky_p, sky_cnt_u8) = if sky_cnt > 0 {
+                    let total_u16 = sky_cnt * rm64_assets::SKYBOX_PIXELS;
+                    if let Some(ptr) = psram_arena.alloc_raw(total_u16 * 2, 16) {
+                        let dst = ptr.cast::<u16>();
+                        let mut ok = true;
+                        for id in 0..sky_cnt {
+                            if let Some(src_sky) = a.skybox(id as u8) {
+                                // SAFETY: `dst` dispone de `sky_cnt * SKYBOX_PIXELS` elementos `u16`
+                                // exclusivos en PSRAM Octal y disjuntos de `src_sky`.
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        src_sky.as_ptr(),
+                                        dst.add(id * rm64_assets::SKYBOX_PIXELS),
+                                        rm64_assets::SKYBOX_PIXELS,
+                                    );
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            // SAFETY: las `sky_cnt` páginas fueron inicializadas íntegramente.
+                            let slice = unsafe { core::slice::from_raw_parts(dst, total_u16) };
+                            (slice, sky_cnt as u8)
+                        } else {
+                            (&[][..], 0)
+                        }
+                    } else {
+                        (&[][..], 0)
+                    }
+                } else {
+                    (&[][..], 0)
+                };
+
+                let mb_p: Option<&'static [MeshBounds]> = psram_arena
+                    .alloc_raw(
+                        m_p.len() * core::mem::size_of::<MeshBounds>(),
+                        core::mem::align_of::<MeshBounds>().max(16),
+                    )
+                    .map(|ptr| {
+                        let dst = ptr.cast::<MeshBounds>();
+                        for (idx_m, cab) in m_p.iter().enumerate() {
+                            let vs = cab.vertex_start as usize;
+                            let ve = vs.saturating_add(cab.vertex_count as usize);
+                            let b = if let Some(vs_slice) = v_p.get(vs..ve) {
+                                if let Some(first) = vs_slice.first() {
+                                    let mut mn = first.pos;
+                                    let mut mx = first.pos;
+                                    for v in &vs_slice[1..] {
+                                        for c in 0..3 {
+                                            if v.pos[c] < mn[c] {
+                                                mn[c] = v.pos[c];
+                                            }
+                                            if v.pos[c] > mx[c] {
+                                                mx[c] = v.pos[c];
+                                            }
+                                        }
+                                    }
+                                    MeshBounds { min: mn, max: mx }
+                                } else {
+                                    MeshBounds::default()
+                                }
+                            } else {
+                                MeshBounds::default()
+                            };
+                            // SAFETY: `dst` dispone de `m_p.len()` ranuras exclusivas en PSRAM.
+                            unsafe {
+                                dst.add(idx_m).write(b);
+                            }
+                        }
+                        // SAFETY: los `m_p.len()` elementos fueron inicializados arriba.
+                        unsafe { core::slice::from_raw_parts(dst, m_p.len()) }
+                    });
+
+                meshes_psram_opt = Some(m_p);
+                bounds_psram_opt = mb_p;
+
+                unsafe {
+                    (*core::ptr::addr_of_mut!(RENDER)).set_geometry_override(GeometryMirror {
+                        vertices: v_p,
+                        indices: i_p,
+                        meshes: m_p,
+                        mesh_bounds: mb_p,
+                        lights: l_p,
+                        tex_defs: td_p,
+                        vertex_tex: vt_p,
+                        skyboxes: (!sky_p.is_empty()).then_some(sky_p),
+                        skyboxes_count: sky_cnt_u8,
+                    });
+                }
+                let geom_kib = (core::mem::size_of_val(v_p)
+                    + core::mem::size_of_val(i_p)
+                    + core::mem::size_of_val(m_p)
+                    + mb_p.map_or(0, core::mem::size_of_val)
+                    + core::mem::size_of_val(l_p)
+                    + vt_p.map_or(0, core::mem::size_of_val)
+                    + core::mem::size_of_val(sky_p))
+                    / 1024;
+                let _ = writeln!(
+                    uart0,
+                    "Geometria 3D + {} skyboxes espejados en PSRAM Octal: {} KiB",
+                    sky_cnt_u8, geom_kib
+                );
+            }
+        }
     }
+
+    let Some(prepara_ptr) = psram_arena.alloc_uninit::<PreparaDibujo>() else {
+        let _ = writeln!(uart0, "FALLO: sin espacio en PSRAM para PreparaDibujo.");
+        loop {
+            core::hint::spin_loop();
+        }
+    };
+    // SAFETY: `prepara_ptr` es memoria exclusiva recién reservada en `psram_arena` para Core 0.
+    let prepara = unsafe {
+        PreparaDibujo::init_en(prepara_ptr);
+        &mut *prepara_ptr
+    };
 
     // 3 ter. **El mundo (`Simulacion`, `183.5 KiB`) en PSRAM Octal.**
     let Some(juego_ptr) = psram_arena.alloc_uninit::<rm64_core::simulacion::Simulacion>() else {
@@ -1124,8 +1522,29 @@ fn main() -> ! {
     };
     if let Some(a) = archivo {
         audio_engine.set_assets(a);
+        let insts_p = a
+            .audio_instruments()
+            .and_then(|s| psram_arena.mirror_slice(s));
+        let tbl_p = a.audio_tbl().and_then(|s| psram_arena.mirror_slice(s));
+        if insts_p.is_some() || tbl_p.is_some() {
+            audio_engine.set_audio_overrides(insts_p, tbl_p);
+            let audio_kib = (insts_p.map_or(0, core::mem::size_of_val)
+                + tbl_p.map_or(0, core::mem::size_of_val))
+                / 1024;
+            let _ = writeln!(
+                uart0,
+                "Banco de audio VADPCM espejado en PSRAM Octal: {} KiB",
+                audio_kib
+            );
+        }
     }
     audio_engine.set_sound_mode(save_session.file().sound_mode());
+    // SAFETY: inicialización monohilo previa a `start_app_core`; a partir de aquí Core 1 es el
+    // único propietario de `AUDIO_HW_C1` y `AUDIO_ENGINE_PTR`.
+    unsafe {
+        AUDIO_HW_C1 = audio_hw.take();
+    }
+    AUDIO_ENGINE_PTR.store(audio_ptr, Ordering::Release);
 
     // Director de flujo completo N64 (`ConsolaN64`, ~15 KiB con la malla Goddard) alojado en
     // PSRAM Octal con `0 B` en la pila de Core 0.
@@ -1144,6 +1563,35 @@ fn main() -> ! {
         &mut *consola_ptr
     };
     consola.sync_boot_slots(slot_files, 0);
+    if let Some(a) = archivo {
+        let sk_p = a
+            .skeleton_models()
+            .and_then(|s| psram_arena.mirror_slice(s));
+        let sn_p = a
+            .all_skeleton_nodes()
+            .and_then(|s| psram_arena.mirror_slice(s));
+        let ac_p = a.anim_clips().and_then(|s| psram_arena.mirror_slice(s));
+        let ai_p = a.anim_indices().and_then(|s| psram_arena.mirror_slice(s));
+        let av_p = a.anim_values().and_then(|s| psram_arena.mirror_slice(s));
+        consola.set_anim_overrides(rm64_core::skeleton::AnimOverrides {
+            skeletons: sk_p,
+            skel_nodes: sn_p,
+            anim_clips: ac_p,
+            anim_indices: ai_p,
+            anim_values: av_p,
+        });
+        let anim_kib = (sk_p.map_or(0, core::mem::size_of_val)
+            + sn_p.map_or(0, core::mem::size_of_val)
+            + ac_p.map_or(0, core::mem::size_of_val)
+            + ai_p.map_or(0, core::mem::size_of_val)
+            + av_p.map_or(0, core::mem::size_of_val))
+            / 1024;
+        let _ = writeln!(
+            uart0,
+            "Banco de esqueletos y animaciones espejado en PSRAM Octal: {} KiB",
+            anim_kib
+        );
+    }
 
     if let Some(a) = audio_hw.as_mut() {
         a.pump(audio_engine);
@@ -1221,9 +1669,16 @@ fn main() -> ! {
         );
     }
 
-    // 5. Bucle principal de Core 0 (ProCpu): Entrada táctil+serie, Lógica SM64, Audio I2S y Guardado
+    // 5. Bucle principal de Core 0 (ProCpu): tubería Dual-Core solapada con Core 1
+    //    Mientras Core 1 rasteriza y envía por QSPI GDMA los tiles pesados del frame `marca_vuelo`,
+    //    Core 0 ejecuta en paralelo `Mando + step_and_build` del siguiente frame sobre estructuras
+    //    100 % disjuntas (`Simulacion` en PSRAM + `LISTA` en `.dram2_uninit`), se incorpora luego a
+    //    `NEXT_RASTER_TILE` para rematar los tiles restantes y proyecta la geometría nueva mientras
+    //    Core 1 cierra la cola GDMA del panel.
     let mut frame_count: u32 = 0;
+    let mut last_frame_count: u32 = 0;
     let mut last_ccount = profiler::ccount();
+    let mut pacer_deadline = last_ccount.wrapping_add(CICLOS_META_30FPS);
     let mut guardados_ok: u32 = 0;
 
     let mut teclado = rm64_core::teclas::Teclado::nuevo();
@@ -1231,10 +1686,24 @@ fn main() -> ! {
     let mut bytes_entrados = 0_u32;
     let mut ultimo_byte = 0_u8;
 
+    let mut en_vuelo = false;
+    let mut marca_vuelo: u32 = 0;
+    let mut t0_vuelo = last_ccount;
+    let mut touch_cooldown: u8 = 0;
+    let mut touch_skip_odd = false;
+    let mut cached_touch = (
+        rm64_core::ControllerState::NEUTRAL,
+        [(0_u16, 0_u16); 2],
+        0_usize,
+    );
+
+    uart0.en_juego = true;
+
     loop {
         profiler::reset_subsystem_cycles();
-        let t0 = profiler::ccount();
 
+        // Etapa 1: Entrada + Simulación N64 + Construcción de `LISTA` (disjunta de `&RENDER` y
+        // `TILE_COLORS`, ejecutada en paralelo con el rasterizado + QSPI GDMA de `marca_vuelo` en Core 1).
         let (input, tap_xy, raw_touch_pts, raw_touch_len) = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
             let n = uart0.lee_no_bloqueante(&mut buzon);
@@ -1244,17 +1713,20 @@ fn main() -> ! {
                 ultimo_byte = b;
             }
             let serial_input = teclado.frame();
-            let (touch_input, tap, pts_arr, pts_n) = touch_hw.as_mut().map_or(
-                (
-                    rm64_core::ControllerState::NEUTRAL,
-                    None,
-                    [(0_u16, 0_u16); 2],
-                    0_usize,
-                ),
-                |t| {
+            let debe_leer_i2c = touch_cooldown > 0 || !touch_skip_odd;
+            touch_skip_odd = !touch_skip_odd;
+
+            let (touch_input, tap, pts_arr, pts_n) = if let Some(t) = touch_hw.as_mut() {
+                if debe_leer_i2c {
                     let prev_pts = t.active_points();
                     let st = t.poll();
-                    let nuevo_toque = if prev_pts == 0 && t.active_points() > 0 {
+                    let cur_pts = t.active_points();
+                    if cur_pts > 0 {
+                        touch_cooldown = 16;
+                    } else {
+                        touch_cooldown = touch_cooldown.saturating_sub(1);
+                    }
+                    let nuevo_toque = if prev_pts == 0 && cur_pts > 0 {
                         Some(t.last_landscape())
                     } else {
                         None
@@ -1263,9 +1735,19 @@ fn main() -> ! {
                     let slice = t.active_landscape_points();
                     let count = slice.len().min(2);
                     buf[..count].copy_from_slice(&slice[..count]);
+                    cached_touch = (st, buf, count);
                     (st, nuevo_toque, buf, count)
-                },
-            );
+                } else {
+                    (cached_touch.0, None, cached_touch.1, cached_touch.2)
+                }
+            } else {
+                (
+                    rm64_core::ControllerState::NEUTRAL,
+                    None,
+                    [(0_u16, 0_u16); 2],
+                    0_usize,
+                )
+            };
             (
                 rm64_core::touch::merge_controllers(touch_input, serial_input),
                 tap,
@@ -1274,14 +1756,13 @@ fn main() -> ! {
             )
         };
 
-        let save_op = {
+        let step_out = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Mario);
-            // SAFETY: Core 1 está parado esperando `FRAME_LISTO`, por lo que Core 0 tiene acceso
-            // exclusivo a `Simulacion`, `LISTA` y `RENDER` durante la fase de simulación y binning.
+            // SAFETY: `Simulacion` y `LISTA` pertenecen exclusivamente a Core 0; Core 1 jamás los lee.
             let j = unsafe { &mut *JUEGO_PTR.load(Ordering::Relaxed) };
             let lista = unsafe { (*core::ptr::addr_of_mut!(LISTA)).assume_init_mut() };
 
-            let step_out = consola.step_and_build(
+            let out = consola.step_and_build(
                 j,
                 &mut save_session,
                 archivo.as_ref(),
@@ -1291,19 +1772,137 @@ fn main() -> ! {
                 lista,
             );
 
-            if let Some(mode) = step_out.sound_mode {
-                audio_engine.set_sound_mode(mode);
+            if out.sound_mode.is_some() || out.music.is_some() || out.sfx.is_some() {
+                let t_aud = profiler::ccount();
+                while AUDIO_CMD_PENDING.load(Ordering::Acquire) {
+                    if profiler::cycles_since(t_aud) > 240_000 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                // SAFETY: `AUDIO_CMD_PENDING == false` adquirido garantiza acceso exclusivo SPSC.
+                unsafe {
+                    let cur = &mut *core::ptr::addr_of_mut!(AUDIO_MAILBOX);
+                    if let Some(m) = out.sound_mode {
+                        cur.0 = Some(m);
+                    }
+                    if let Some(tr) = out.music {
+                        cur.1 = Some(tr);
+                    }
+                    if let Some(s) = out.sfx {
+                        cur.2 = Some(s);
+                    }
+                }
+                AUDIO_CMD_PENDING.store(true, Ordering::Release);
             }
-            if let Some(track) = step_out.music {
-                audio_engine.play_music(track);
-            }
-            if let Some(sfx) = step_out.sfx {
-                audio_engine.play_sfx(sfx);
+            out
+        };
+
+        // Etapa 2: Incorporarse a `NEXT_RASTER_TILE` tras `BINS_LISTOS`, dejar los últimos 1..2
+        // tiles ligeros a Core 1 para solapar `PreparaDibujo::construir` + `dynamic_mesh`, y
+        // esperar `RASTER_HECHO == marca_vuelo` (liberación de `&RENDER`).
+        let (dyn_mesh, t_prep_ciclos) = if en_vuelo {
+            let t_wait_bins = profiler::ccount();
+            while BINS_LISTOS.load(Ordering::Acquire) != marca_vuelo {
+                if profiler::cycles_since(t_wait_bins) > CICLOS_ESPERA_BARRERA {
+                    break;
+                }
+                core::hint::spin_loop();
             }
 
-            // Transformación 3D, recorte, descarte de caras y clasificación por tiles (Binning)
-            // ANTES de despertar a Core 1: así durante el rasterizado paralelo `6 + 6` ambos
-            // núcleos solo mantienen `&SoftwareRenderer` compartido inmutable.
+            {
+                // SAFETY: entre `BINS_LISTOS == marca_vuelo` (`Acquire`) y `RASTER_HECHO == marca_vuelo`,
+                // `RENDER` es 100 % inmutable en ambos núcleos (`&SoftwareRenderer`), `TILE_PRO`
+                // es privado de Core 0, y cada `TILE_COLORS[t_idx]` tiene un único escritor.
+                let render_shared = unsafe { &*core::ptr::addr_of!(RENDER) };
+                let tile_pro = unsafe { &mut *core::ptr::addr_of_mut!(TILE_PRO) };
+                let tmem_pro = unsafe { &mut *core::ptr::addr_of_mut!(TMEM_PRO) };
+                let mut c0_raster = 0_u32;
+                let mut c0_tiles = 0_u32;
+                let mut c0_written = 0_u32;
+                let mut c0_covered = 0_u32;
+
+                loop {
+                    let slot = NEXT_RASTER_TILE.fetch_add(1, Ordering::Relaxed) as usize;
+                    if slot >= TILE_COUNT {
+                        break;
+                    }
+                    let t_idx = unsafe { (*core::ptr::addr_of!(TILE_WORK_ORDER))[slot] as usize };
+                    let tr = profiler::ccount();
+                    let st = render_shared.rasteriza_tile_en_tmem(t_idx, tile_pro, Some(tmem_pro));
+                    c0_raster = c0_raster.saturating_add(profiler::cycles_since(tr));
+                    c0_tiles += 1;
+                    c0_written = c0_written.saturating_add(st.written as u32);
+                    c0_covered = c0_covered.saturating_add(st.covered as u32);
+
+                    unsafe {
+                        (*core::ptr::addr_of_mut!(TILE_COLORS))[t_idx] = tile_pro.color;
+                    }
+                    TILE_READY_MASK.fetch_or(1_u32 << t_idx, Ordering::Release);
+                }
+
+                CORE0_SOLO_RASTER.store(c0_raster, Ordering::Relaxed);
+                CORE0_TILES_COUNT.store(c0_tiles, Ordering::Relaxed);
+                CORE0_WRITTEN_PIXELS.store(c0_written, Ordering::Relaxed);
+                CORE0_COVERED_PIXELS.store(c0_covered, Ordering::Relaxed);
+            }
+
+            // `&RENDER` ya se soltó en Core 0: precalcular `view × proj`, orden 3-bandas, `mvp` y
+            // `aabb_fuera_de_frustum` mientras Core 1 termina el último tile LPT.
+            let dm = consola.dynamic_mesh(archivo.as_ref());
+            let tp0 = profiler::ccount();
+            let lista_ref = unsafe { (*core::ptr::addr_of!(LISTA)).assume_init_ref() };
+            prepara.construir(
+                step_out.view,
+                step_out.proj,
+                lista_ref,
+                meshes_psram_opt.or_else(|| archivo.and_then(|a| a.meshes())),
+                bounds_psram_opt,
+            );
+            let t_prep = profiler::cycles_since(tp0);
+
+            let t_espera = profiler::ccount();
+            while RASTER_HECHO.load(Ordering::Acquire) != marca_vuelo {
+                if profiler::cycles_since(t_espera) > CICLOS_ESPERA_BARRERA {
+                    let e = CORE1_ETAPA.load(Ordering::Relaxed);
+                    let _ = writeln!(
+                        uart0,
+                        "\r\nBARRERA RASTER AGOTADA en el frame {marca_vuelo}: el nucleo 1 esta en la etapa {e} ({})",
+                        etapa(e)
+                    );
+                    let _ = writeln!(
+                        uart0,
+                        "  FRAME_LISTO={} BINS_LISTOS={} RASTER_HECHO={} FRAME_HECHO={} | pila del nucleo 1: {} B de {APP_CORE_STACK_SIZE}",
+                        FRAME_LISTO.load(Ordering::Relaxed),
+                        BINS_LISTOS.load(Ordering::Relaxed),
+                        RASTER_HECHO.load(Ordering::Relaxed),
+                        FRAME_HECHO.load(Ordering::Relaxed),
+                        pila_app_usada()
+                    );
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            (dm, t_prep)
+        } else {
+            let dm = consola.dynamic_mesh(archivo.as_ref());
+            let tp0 = profiler::ccount();
+            let lista_ref = unsafe { (*core::ptr::addr_of!(LISTA)).assume_init_ref() };
+            prepara.construir(
+                step_out.view,
+                step_out.proj,
+                lista_ref,
+                meshes_psram_opt.or_else(|| archivo.and_then(|a| a.meshes())),
+                bounds_psram_opt,
+            );
+            (dm, profiler::cycles_since(tp0))
+        };
+
+        // Etapa 3: Proyección 3D, iluminación entera, recorte y Binning del nuevo frame sobre
+        // `&mut RENDER` en paralelo con la cola QSPI GDMA + VADPCM audio (`TILE_COLORS` -> `SPI2`) en Core 1.
+        let (elapsed, elapsed_activo, emitir_telemetria) = {
+            let j = unsafe { &*JUEGO_PTR.load(Ordering::Relaxed) };
+            let lista = unsafe { (*core::ptr::addr_of!(LISTA)).assume_init_ref() };
             let render_mut = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
             render_mut.set_backface_culling(true);
             render_mut.set_early_z(true);
@@ -1316,135 +1915,151 @@ fn main() -> ! {
             );
             let uv_scroll = ((j.frame.wrapping_mul(2)) & 0x7FF) as i16;
             render_mut.set_uv_scroll(uv_scroll, uv_scroll);
-            let dyn_mesh = consola.dynamic_mesh(archivo.as_ref());
             let t_geom = profiler::ccount();
-            dibuja_el_mundo(render_mut, step_out.view, step_out.proj, lista, dyn_mesh);
-            GEOM_TOTAL.store(profiler::cycles_since(t_geom), Ordering::Relaxed);
-            step_out.save_op
+            dibuja_el_mundo_preparado(render_mut, prepara, lista, dyn_mesh);
+            GEOM_TOTAL.store(
+                t_prep_ciclos.saturating_add(profiler::cycles_since(t_geom)),
+                Ordering::Relaxed,
+            );
+
+            // Etapa 4: Retirar `marca_vuelo` (`FRAME_HECHO`) y regular cadencia N64 (`32,50 ms`).
+            if en_vuelo {
+                let t_espera_gdma = profiler::ccount();
+                while FRAME_HECHO.load(Ordering::Acquire) != marca_vuelo {
+                    if profiler::cycles_since(t_espera_gdma) > CICLOS_ESPERA_BARRERA {
+                        let e = CORE1_ETAPA.load(Ordering::Relaxed);
+                        let _ = writeln!(
+                            uart0,
+                            "\r\nBARRERA GDMA AGOTADA en el frame {marca_vuelo}: Core 1 en etapa {e} ({})",
+                            etapa(e)
+                        );
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+
+                let t_pacer0 = profiler::ccount();
+                while (pacer_deadline.wrapping_sub(profiler::ccount()) as i32) > 0 {
+                    core::hint::spin_loop();
+                }
+                let ciclos_pacer = profiler::cycles_since(t_pacer0);
+                let ahora = profiler::ccount();
+                let siguiente = pacer_deadline.wrapping_add(CICLOS_META_30FPS);
+                pacer_deadline =
+                    if (ahora.wrapping_sub(siguiente) as i32) > (CICLOS_META_30FPS as i32) {
+                        ahora.wrapping_add(CICLOS_META_30FPS)
+                    } else {
+                        siguiente
+                    };
+
+                let el = profiler::cycles_since(t0_vuelo);
+                let el_act = el.saturating_sub(ciclos_pacer);
+                frame_count = marca_vuelo;
+                t0_vuelo = profiler::ccount();
+                (el, el_act, true)
+            } else {
+                t0_vuelo = profiler::ccount();
+                pacer_deadline = t0_vuelo.wrapping_add(CICLOS_META_30FPS);
+                (0, 0, false)
+            }
         };
 
-        if let Some(a) = audio_hw.as_mut() {
-            a.pump(audio_engine);
-        }
-
-        // Publicar el frame ya clasificado en 12 bins y repartir los tiles `6 + 6`:
-        // - Core 1 rasteriza los 6 pares (`0, 2, 4, 6, 8, 10`) y envía los 12 tiles por QSPI GDMA.
-        // - Core 0 rasteriza en paralelo los 6 impares (`1, 3, 5, 7, 9, 11`) en `TILE_PRO`.
-        ODD_TILE_READY.store(0, Ordering::Relaxed);
-        let marca = frame_count.wrapping_add(1);
-        FRAME_LISTO.store(marca, Ordering::Release);
-
-        {
-            // SAFETY: entre `FRAME_LISTO` y `FRAME_HECHO`, `RENDER` es 100 % inmutable en ambos
-            // núcleos (`&SoftwareRenderer`), `TILE_PRO` es privado de Core 0, y cada ranura
-            // `ODD_TILE_COLORS[pair]` solo la lee Core 1 después de ver su bit en `ODD_TILE_READY`.
-            let render_shared = unsafe { &*core::ptr::addr_of!(RENDER) };
-            let tile_pro = unsafe { &mut *core::ptr::addr_of_mut!(TILE_PRO) };
-            let mut c0_raster = 0_u32;
-            for pair in 0..(TILE_COUNT / 2) {
-                let odd_idx = pair * 2 + 1;
-                let tr = profiler::ccount();
-                let _ = render_shared.rasteriza_tile_en(odd_idx, tile_pro);
-                c0_raster = c0_raster.saturating_add(profiler::cycles_since(tr));
-                unsafe {
-                    (*core::ptr::addr_of_mut!(ODD_TILE_COLORS))[pair] = tile_pro.color;
+        // Etapa 5: Operaciones de `FlashSave` con Core 1 garantizado en reposo (`FRAME_HECHO` adquirido).
+        let save_op = step_out.save_op;
+        if !matches!(save_op, rm64_core::console_flow::ConsoleSaveOp::None) {
+            AUDIO_PAUSE_REQ.store(true, Ordering::Release);
+            let t_ack = profiler::ccount();
+            while !AUDIO_PAUSED_ACK.load(Ordering::Acquire) {
+                if profiler::cycles_since(t_ack) > 1_200_000 {
+                    break;
                 }
-                ODD_TILE_READY.fetch_or(1_u32 << pair, Ordering::Release);
-                if (pair & 1) == 1 {
-                    if let Some(a) = audio_hw.as_mut() {
-                        a.pump(audio_engine);
+                core::hint::spin_loop();
+            }
+            match save_op {
+                rm64_core::console_flow::ConsoleSaveOp::None => {}
+                rm64_core::console_flow::ConsoleSaveOp::SelectAndLoadSlot(slot) => {
+                    apuntar_ranura_guardado(&mut flash_save, slot);
+                }
+                rm64_core::console_flow::ConsoleSaveOp::FlushActiveSlot => {
+                    if let Some(Err(e)) =
+                        volcar_guardado(&mut flash_save, &mut save_session, &mut guardados_ok)
+                    {
+                        let _ = writeln!(uart0, "AVISO: fallo al guardar en flash: {e:?}");
                     }
                 }
-            }
-            CORE0_SOLO_RASTER.store(c0_raster, Ordering::Relaxed);
-        }
-
-        let t_espera = profiler::ccount();
-        while FRAME_HECHO.load(Ordering::Acquire) != marca {
-            if let Some(a) = audio_hw.as_mut() {
-                a.pump(audio_engine);
-            }
-            if profiler::cycles_since(t_espera) > CICLOS_ESPERA_BARRERA {
-                let e = CORE1_ETAPA.load(Ordering::Relaxed);
-                let _ = writeln!(
-                    uart0,
-                    "\r\nBARRERA AGOTADA en el frame {marca}: el nucleo 1 esta en la etapa {e} ({})",
-                    etapa(e)
-                );
-                let _ = writeln!(
-                    uart0,
-                    "  FRAME_LISTO={} FRAME_HECHO={} | pila del nucleo 1: {} B de {APP_CORE_STACK_SIZE}",
-                    FRAME_LISTO.load(Ordering::Relaxed),
-                    FRAME_HECHO.load(Ordering::Relaxed),
-                    pila_app_usada()
-                );
-                break;
-            }
-            core::hint::spin_loop();
-        }
-
-        match save_op {
-            rm64_core::console_flow::ConsoleSaveOp::None => {}
-            rm64_core::console_flow::ConsoleSaveOp::SelectAndLoadSlot(slot) => {
-                apuntar_ranura_guardado(&mut flash_save, slot);
-            }
-            rm64_core::console_flow::ConsoleSaveOp::FlushActiveSlot => {
-                if let Some(Err(e)) =
-                    volcar_guardado(&mut flash_save, &mut save_session, &mut guardados_ok)
-                {
-                    let _ = writeln!(uart0, "AVISO: fallo al guardar en flash: {e:?}");
+                rm64_core::console_flow::ConsoleSaveOp::CopySlot { src, dst } => {
+                    let datos = consola.slot_files[src as usize];
+                    copiar_ranura_guardado(
+                        &mut flash_save,
+                        dst,
+                        &datos,
+                        consola.active_slot,
+                        &mut guardados_ok,
+                    );
+                }
+                rm64_core::console_flow::ConsoleSaveOp::EraseSlot(slot) => {
+                    borrar_ranura_guardado(&mut flash_save, slot, consola.active_slot);
                 }
             }
-            rm64_core::console_flow::ConsoleSaveOp::CopySlot { src, dst } => {
-                let datos = consola.slot_files[src as usize];
-                copiar_ranura_guardado(
-                    &mut flash_save,
-                    dst,
-                    &datos,
-                    consola.active_slot,
-                    &mut guardados_ok,
-                );
-            }
-            rm64_core::console_flow::ConsoleSaveOp::EraseSlot(slot) => {
-                borrar_ranura_guardado(&mut flash_save, slot, consola.active_slot);
-            }
+            AUDIO_PAUSE_REQ.store(false, Ordering::Release);
+            t0_vuelo = profiler::ccount();
+            pacer_deadline = t0_vuelo.wrapping_add(CICLOS_META_30FPS);
         }
 
-        // Medición de rendimiento CCOUNT
-        let t1 = profiler::ccount();
-        let elapsed = profiler::cycles_since(t0);
+        // Etapa 6: Lanzar `FRAME_LISTO` para que Core 1 ordene los bins opacos + `TILE_WORK_ORDER`
+        // (`BINS_LISTOS`) y arranque el rasterizado + QSPI GDMA mientras Core 0 vuelve a Etapa 1.
+        NEXT_RASTER_TILE.store(TILE_COUNT as u32, Ordering::Relaxed);
+        TILE_READY_MASK.store(0, Ordering::Relaxed);
+        marca_vuelo = frame_count.wrapping_add(1);
+        en_vuelo = true;
+        FRAME_LISTO.store(marca_vuelo, Ordering::Release);
 
-        frame_count = frame_count.wrapping_add(1);
+        let t1 = profiler::ccount();
         #[allow(clippy::manual_is_multiple_of)]
-        // **Cada 30 frames, y el primero enseguida.**
-        //
-        // Eran 300, un número elegido cuando un frame costaba milisegundos. Con el juego dentro
-        // el frame va a unos 200 ms, así que la primera línea tardaba **más de un minuto** en
-        // salir — y un minuto de silencio en una UART es indistinguible de un cuelgue. Se
-        // reflashea, se vuelve a esperar, y se acaba depurando un problema que no existe.
-        //
-        // El primer frame sale solo para decir «estoy vivo»; después, cada treinta.
-        if frame_count == 1 || frame_count % 30 == 0 {
+        if emitir_telemetria && (frame_count == 1 || frame_count % 30 == 0) {
             uart0.rearmar_usb();
             let _mario_c = profiler::get_subsystem_cycles(profiler::Subsystem::Mario);
             let _objects_c = profiler::get_subsystem_cycles(profiler::Subsystem::Objects);
 
             let raster_c = CORE1_RASTER_CYCLES.load(Ordering::Relaxed);
-            let written_px = CORE1_WRITTEN_PIXELS.load(Ordering::Relaxed);
-            let covered_px = CORE1_COVERED_PIXELS.load(Ordering::Relaxed);
+            let written_px = CORE0_WRITTEN_PIXELS
+                .load(Ordering::Relaxed)
+                .saturating_add(CORE1_WRITTEN_PIXELS.load(Ordering::Relaxed));
+            let covered_px = CORE0_COVERED_PIXELS
+                .load(Ordering::Relaxed)
+                .saturating_add(CORE1_COVERED_PIXELS.load(Ordering::Relaxed));
             let raster_tris = CORE1_RASTERIZED_TRIS.load(Ordering::Relaxed);
             let culled_tris = CORE1_CULLED_TRIS.load(Ordering::Relaxed);
             let frustum_tris = CORE1_FRUSTUM_TRIS.load(Ordering::Relaxed);
             let worst_tile_c = CORE1_WORST_TILE_CYCLES.load(Ordering::Relaxed);
             let worst_tile_idx = CORE1_WORST_TILE_IDX.load(Ordering::Relaxed);
 
-            let cpp = raster_c.checked_div(written_px).unwrap_or(0);
+            let solo_raster_c0 = CORE0_SOLO_RASTER.load(Ordering::Relaxed);
+            let solo_raster_c1 = CORE1_SOLO_RASTER.load(Ordering::Relaxed);
+            let cpp = (solo_raster_c0.saturating_add(solo_raster_c1))
+                .checked_div(written_px)
+                .unwrap_or(0);
+
+            let delta_30 = profiler::cycles_since(last_ccount);
+            let n_ventana = u64::from(frame_count.saturating_sub(last_frame_count).max(1));
+            let (avg_ms_x10, avg_fps_x10) = if frame_count > 1 && delta_30 > 0 {
+                let ms10 = ((u64::from(delta_30) * 10) / (n_ventana * 240_000)) as u32;
+                let fps10 = ((n_ventana * 2_400_000_000) / u64::from(delta_30)) as u32;
+                (ms10, fps10)
+            } else {
+                let ms10 = elapsed / 24_000;
+                let fps10 = (2_400_000_000_u64 / u64::from(elapsed.max(1))) as u32;
+                (ms10, fps10)
+            };
+            let act_ms_x10 = elapsed_activo / 24_000;
+            let act_fps_x10 = (2_400_000_000_u64 / u64::from(elapsed_activo.max(1))) as u32;
 
             let _ = writeln!(
                 uart0,
-                "[FRAME {}] Core 0: {} c | Core 1: {} c | Worst Tile #{}: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta: {} c\r\n  FRAME: {} ms ({} FPS)",
+                "[FRAME {}] Core 0: {} c (activo {} c) | Core 1: {} c | Worst Tile #{}: {} c | CPP: {} c/px | Tris: {} rast / {} backface / {} frustum | Pixels: {} cov / {} wr | Delta30: {} c\r\n  FRAME: {}.{} ms ({}.{} FPS reales) | Trabajo activo: {}.{} ms (techo {}.{} FPS)",
                 frame_count,
                 elapsed,
+                elapsed_activo,
                 raster_c,
                 worst_tile_idx,
                 worst_tile_c,
@@ -1454,15 +2069,15 @@ fn main() -> ! {
                 frustum_tris,
                 covered_px,
                 written_px,
-                profiler::cycles_since(last_ccount),
-                // **Los milisegundos, calculados aquí y no a mano.**
-                //
-                // `elapsed` es un frame entero del núcleo 0 —incluye la espera en la barrera—,
-                // así que es el tiempo de pared de verdad. Dividirlo a ojo por 240 000 es como
-                // se llega a confundir un `Delta` que ha dado tres vueltas al contador de 32
-                // bits con un frame rápido, que es justo lo que pasó.
-                elapsed / 240_000,
-                240_000_000_u32.checked_div(elapsed.max(1)).unwrap_or(0),
+                delta_30,
+                avg_ms_x10 / 10,
+                avg_ms_x10 % 10,
+                avg_fps_x10 / 10,
+                avg_fps_x10 % 10,
+                act_ms_x10 / 10,
+                act_ms_x10 % 10,
+                act_fps_x10 / 10,
+                act_fps_x10 % 10,
             );
 
             // **Dónde está Mario y qué está haciendo.**
@@ -1498,10 +2113,14 @@ fn main() -> ! {
 
             if let Some(juego) = juego() {
                 let p = juego.mario.pos;
+                let va = juego.mario.active_visual_anim();
                 let _ = writeln!(
                     uart0,
-                    "  Mario: accion {:#06x} en ({}, {}, {}) | suelo {} | objetos {} | ordenes {}/{} | tris perdidos {} | bins {}",
+                    "  Mario: accion {:#06x} anim {:#04x} f{} vel {:.1} en ({}, {}, {}) | suelo {} | objetos {} | ordenes {}/{} | tris perdidos {} | bins {}",
                     juego.mario.action,
+                    va.id.unwrap_or(0xFF),
+                    va.frame,
+                    juego.mario.forward_vel,
                     p.x as i32,
                     p.y as i32,
                     p.z as i32,
@@ -1526,7 +2145,7 @@ fn main() -> ! {
                 let (tp_pts, tp_frames, tp_xy) = touch_hw.as_ref().map_or((0, 0, (0, 0)), |t| {
                     (t.active_points(), t.touch_frames(), t.last_landscape())
                 });
-                let audio_chunks = audio_hw.as_ref().map_or(0, |a| a.pushed_chunks());
+                let audio_chunks = AUDIO_PUSHED_CHUNKS.load(Ordering::Relaxed);
                 let _ = writeln!(
                     uart0,
                     "  Mando: {bytes_entrados} B serie ('{}') | tactil {} ded ({} fr, {},{}) | stick ({}, {}) | btn {:#06x} | audio {} blq | estrellas {} (saves {})",
@@ -1546,16 +2165,16 @@ fn main() -> ! {
                     save_session.file().total_stars(),
                     guardados_ok,
                 );
-                // **El reparto que faltaba.** Con los dos costes en un solo número, el frame
-                // parecía un problema de rasterizado y no lo es.
-                let solo_raster_c0 = CORE0_SOLO_RASTER.load(Ordering::Relaxed);
-                let solo_raster = CORE1_SOLO_RASTER.load(Ordering::Relaxed);
+                let tiles_c0 = CORE0_TILES_COUNT.load(Ordering::Relaxed);
+                let tiles_c1 = CORE1_TILES_COUNT.load(Ordering::Relaxed);
                 let panel = CORE1_PANEL.load(Ordering::Relaxed);
                 let _ = writeln!(
                     uart0,
-                    "  Reparto 6+6: raster C0 {} ms + C1 {} ms | panel {} ms | DMA fallidos: {}",
+                    "  Reparto dinamico: C0 {}t ({} ms) + C1 {}t ({} ms) | panel {} ms | DMA fallidos: {}",
+                    tiles_c0,
                     solo_raster_c0 / 240_000,
-                    solo_raster / 240_000,
+                    tiles_c1,
+                    solo_raster_c1 / 240_000,
                     panel / 240_000,
                     DMA_FALLIDOS.load(Ordering::Relaxed),
                 );
@@ -1568,9 +2187,6 @@ fn main() -> ! {
                     g_total,
                     g_total / 240_000,
                     g_dibujo,
-                    // **Enviados, no rasterizados.** Dividir por `raster_tris` —que ya ha pasado
-                    // el descarte— reparte el coste entre menos triángulos de los que se
-                    // trabajaron y da un número inflado: 3 273 en vez de 1 706.
                     g_total
                         .checked_div((raster_tris + culled_tris).max(1))
                         .unwrap_or(0),
@@ -1615,6 +2231,7 @@ fn main() -> ! {
             }
 
             last_ccount = t1;
+            last_frame_count = frame_count;
         }
     }
 }

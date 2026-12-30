@@ -465,11 +465,16 @@ pub struct MarioState {
     /// Frames de invulnerabilidad restantes.
     pub invinc_timer: u16,
 
-    /// Reloj de animación. Ver [`animation::AnimState`].
+    /// Reloj de animación de física y transiciones por fin de clip. Ver [`animation::AnimState`].
     ///
-    /// No dibuja nada: lleva la cuenta de qué frame toca y de cuándo termina, que es de lo
-    /// que dependen las transiciones que esperan al final de una animación.
+    /// Lleva la cuenta exacta de los clips que gobiernan duración de acción en las trazas doradas
+    /// (`LAND_STOPS`, `GROUND_KNOCKBACKS`, `DEATH_ACTIONS`, `CUTSCENE` y `WATER_ACTION_END`).
     pub anim: animation::AnimState,
+
+    /// Reloj de animación esquelética en tiempo real (`Q16.16` `anim_accel`, locomoción, reposo,
+    /// saltos y deslizamientos), desacoplado de [`Self::anim`] para preservar el 100 % de las
+    /// trazas doradas de física mientras Mario anima todos los fotogramas de `struct Animation`.
+    pub visual_anim: animation::AnimState,
 
     /// Altura máxima alcanzada mientras Mario sube.
     ///
@@ -512,6 +517,17 @@ pub struct MarioState {
     pub special_triple_jump: bool,
     /// Contador interno de reposo puro para bostezar y dormirse a los 900 frames (~30 s) sin alterar `action_timer`.
     pub idle_sleep_frames: u16,
+    /// Subestado de histéresis de `anim_and_audio_for_walk` (`0: START_TIPTOE`, `1: TIPTOE`, `2: WALKING`, `3: RUNNING`)
+    /// separado de `action_timer` para preservar bit a bit las trazas doradas de física.
+    pub walk_anim_state: u8,
+    /// Fase `0..=2` del ciclo de giro de cabeza en reposo (`IDLE_HEAD_LEFT` -> `RIGHT` -> `CENTER`).
+    pub idle_anim_phase: u8,
+    /// Inclinación suavizada del torso (`MarioBodyState::torsoAngle` en `[pitch, yaw, roll]`).
+    pub torso_angle: [i16; 3],
+    /// Cabeceo suavizado sobre pendientes al correr (`oMarioWalkingPitch`).
+    pub walking_pitch: i16,
+    /// Señal efímera de pisada sincronizada con fotogramas clave de locomoción.
+    pub step_sfx_pending: bool,
 }
 
 impl Default for MarioState {
@@ -566,6 +582,7 @@ impl Default for MarioState {
             num_stars: 0,
             invinc_timer: 0,
             anim: animation::AnimState::default(),
+            visual_anim: animation::AnimState::default(),
             peak_height: 0.0,
             floor: None,
             floor_info: moving::FloorInfo::default(),
@@ -579,6 +596,11 @@ impl Default for MarioState {
             riding_shell: false,
             special_triple_jump: false,
             idle_sleep_frames: 0,
+            walk_anim_state: 0,
+            idle_anim_phase: 0,
+            torso_angle: [0, 0, 0],
+            walking_pitch: 0,
+            step_sfx_pending: false,
         }
     }
 }
@@ -606,7 +628,50 @@ impl MarioState {
         let meta = animation::anim_metadata(id)?;
         self.anim.set(id, meta);
         self.anim.advance();
+        self.visual_anim.set(id, meta);
+        self.visual_anim.advance();
         Some(self.anim.frame)
+    }
+
+    /// Fija la animación esquelética visual (sin mutar el reloj de duración física [`Self::anim`]).
+    pub fn set_visual_animation(&mut self, id: u16) -> Option<i16> {
+        let meta = animation::anim_metadata(id)?;
+        self.visual_anim.set(id, meta);
+        self.visual_anim.advance();
+        Some(self.visual_anim.frame)
+    }
+
+    /// Fija la animación esquelética con velocidad en coma fija Q16.16 (`0x10000` = 1.0x) y avanza su reloj.
+    ///
+    /// Equivalente a `set_mario_anim_with_accel` seguido de `geo_update_animation_frame`.
+    pub fn set_visual_anim_with_accel(&mut self, id: u16, accel: i32) -> Option<i16> {
+        let meta = animation::anim_metadata(id)?;
+        self.visual_anim.set_with_accel(id, meta, accel);
+        self.visual_anim.advance();
+        Some(self.visual_anim.frame)
+    }
+
+    /// Reloj de animación esquelética efectivo para renderizado 3D y telemetría.
+    #[must_use]
+    pub const fn active_visual_anim(&self) -> &animation::AnimState {
+        if self.visual_anim.id.is_some() {
+            &self.visual_anim
+        } else {
+            &self.anim
+        }
+    }
+
+    /// Consume la marca de sonido de pisada disparada en este fotograma por la animación de marcha.
+    pub fn take_step_sfx(&mut self) -> bool {
+        let fired = self.step_sfx_pending;
+        self.step_sfx_pending = false;
+        fired
+    }
+
+    fn trigger_step_sound(&mut self, frame1: i16, frame2: i16) {
+        if self.visual_anim.is_past_frame(frame1) || self.visual_anim.is_past_frame(frame2) {
+            self.step_sfx_pending = true;
+        }
     }
 
     /// Si la animación en curso está en su último frame.
@@ -825,6 +890,8 @@ impl MarioState {
             self.action = action;
             self.action_timer = 0;
             self.action_state = 0;
+            self.walk_anim_state = 0;
+            self.idle_anim_phase = 0;
 
             // Entrar en un salto le da su impulso. La referencia lo hace aquí y no en la
             // acción, y por eso es un efecto de **cambiar** de acción y no de estar en ella:
@@ -1001,6 +1068,8 @@ impl MarioState {
         // El reloj de animación se abre una vez por frame. Avanzarlo es cosa de cada acción,
         // que fija la suya; esto solo permite que el avance vuelva a ocurrir.
         self.anim.begin_frame();
+        self.visual_anim.begin_frame();
+        self.step_sfx_pending = false;
 
         // El temporizador de acción NO se incrementa aquí.
         //
@@ -1052,6 +1121,22 @@ impl MarioState {
             if vueltas >= MAX_ACTION_SHIFTS_PER_FRAME {
                 break;
             }
+        }
+
+        // `geo_mario_tilt_torso` (`src/game/mario_misc.c:385-388`): anula `torsoAngle` fuera de
+        // caminata, deslizamiento sentado y surf sobre caparazón.
+        let conserva_torso = matches!(
+            self.config_action(),
+            actions::ACT_WALKING | moving::ids::BUTT_SLIDE
+        ) || self.action == full_actions::catalog::ACT_RIDING_SHELL_GROUND;
+        if !conserva_torso {
+            self.torso_angle = [0, 0, 0];
+        }
+        if self.config_action() != actions::ACT_WALKING {
+            self.walking_pitch = 0;
+        }
+        if !self.visual_anim.advanced_this_frame {
+            self.sync_fallback_animation();
         }
 
         // La salud se actualiza al FINAL del frame, tras el bucle de despacho, como en la
@@ -2327,6 +2412,8 @@ impl MarioState {
                 self.set_action(siguiente);
                 return true;
             }
+        } else {
+            self.update_stationary_animation();
         }
 
         let mut st = self.to_step_state();
@@ -2429,8 +2516,34 @@ impl MarioState {
                 self.set_action(la.off_floor);
                 return true;
             }
+            let anim_land = match la.id {
+                moving::ids::JUMP_LAND => {
+                    if self.is_holding() {
+                        animation::ids::JUMP_LAND_WITH_LIGHT_OBJ
+                    } else {
+                        animation::ids::LAND_FROM_SINGLE_JUMP
+                    }
+                }
+                moving::ids::FREEFALL_LAND => {
+                    if self.is_holding() {
+                        animation::ids::FALL_LAND_WITH_LIGHT_OBJ
+                    } else {
+                        animation::ids::GENERAL_LAND
+                    }
+                }
+                moving::ids::DOUBLE_JUMP_LAND => animation::ids::LAND_FROM_DOUBLE_JUMP,
+                moving::ids::SIDE_FLIP_LAND => animation::ids::SLIDEFLIP_LAND,
+                moving::ids::LONG_JUMP_LAND => animation::ids::CROUCH_FROM_FAST_LONGJUMP,
+                moving::ids::TRIPLE_JUMP_LAND | moving::ids::BACKFLIP_LAND => {
+                    animation::ids::TRIPLE_JUMP_LAND
+                }
+                _ => animation::ids::GENERAL_LAND,
+            };
+            self.set_visual_animation(anim_land);
             return false;
         }
+
+        let start_yaw = self.face_angle.0 .0;
 
         // Cancelaciones de `act_walking`, en su orden. La primera que coincide gana, igual
         // que en las cadenas de reposo.
@@ -2488,7 +2601,337 @@ impl MarioState {
             return true;
         }
 
+        self.update_moving_animation(start_yaw);
+
         false
+    }
+
+    fn cycle_idle_head_animation(&mut self) {
+        if self.is_holding() {
+            self.set_visual_animation(animation::ids::IDLE_WITH_LIGHT_OBJ);
+            return;
+        }
+        const CICLO_IDLE: [u16; 3] = [
+            animation::ids::IDLE_HEAD_LEFT,
+            animation::ids::IDLE_HEAD_RIGHT,
+            animation::ids::IDLE_HEAD_CENTER,
+        ];
+        let id = CICLO_IDLE[(self.idle_anim_phase as usize) % 3];
+        self.set_visual_animation(id);
+        if self.visual_anim.id.is_some() && self.visual_anim.is_at_end() {
+            self.idle_anim_phase = (self.idle_anim_phase + 1) % 3;
+        }
+    }
+
+    fn update_stationary_animation(&mut self) {
+        match self.config_action() {
+            stationary::ids::IDLE => self.cycle_idle_head_animation(),
+            stationary::ids::START_CROUCHING => {
+                self.set_visual_animation(animation::ids::START_CROUCHING);
+            }
+            stationary::ids::CROUCHING => {
+                self.set_visual_animation(animation::ids::CROUCHING);
+            }
+            stationary::ids::STOP_CROUCHING => {
+                self.set_visual_animation(animation::ids::STOP_CROUCHING);
+            }
+            stationary::ids::STANDING_AGAINST_WALL => {
+                self.set_visual_animation(animation::ids::STAND_AGAINST_WALL);
+            }
+            stationary::ids::PUNCHING => {
+                self.set_visual_animation(animation::ids::FIRST_PUNCH);
+            }
+            stationary::ids::PANTING => {
+                self.set_visual_animation(animation::ids::WALK_PANTING);
+            }
+            stationary::ids::SHOCKWAVE_BOUNCE => {
+                self.set_visual_animation(animation::ids::SHOCKED);
+            }
+            _ => self.cycle_idle_head_animation(),
+        }
+    }
+
+    /// Reimplementación exacta de `anim_and_audio_for_walk`, `anim_and_audio_for_hold_walk`,
+    /// `tilt_body_walking` y `tilt_body_running` (`src/game/mario_actions_moving.c:69-88, 525-742`)
+    /// sin mutar `action_timer`, `particle_flags` ni el reloj de duración [`Self::anim`].
+    fn update_moving_animation(&mut self, start_yaw: i16) {
+        match self.config_action() {
+            moving::ids::BRAKING => {
+                self.set_visual_animation(animation::ids::SKID_ON_GROUND);
+                return;
+            }
+            moving::ids::DECELERATING => {
+                if self.floor_info.class == moving::FloorClass::VerySlippery {
+                    if self.is_holding() {
+                        self.set_visual_animation(animation::ids::IDLE_WITH_LIGHT_OBJ);
+                    } else {
+                        self.set_visual_animation(animation::ids::IDLE_HEAD_LEFT);
+                    }
+                } else if self.is_holding() {
+                    let accel = ((self.forward_vel.abs() * 65_536.0) as i32).max(0x1000);
+                    self.set_visual_anim_with_accel(animation::ids::WALK_WITH_LIGHT_OBJ, accel);
+                    self.trigger_step_sound(12, 62);
+                } else {
+                    let accel = ((self.forward_vel.abs() * 0.25 * 65_536.0) as i32).max(0x1000);
+                    self.set_visual_anim_with_accel(animation::ids::WALKING, accel);
+                    self.trigger_step_sound(10, 49);
+                }
+                return;
+            }
+            moving::ids::TURNING_AROUND => {
+                let anim = if self.forward_vel >= moving::TURN_AROUND_PART2_SPEED {
+                    animation::ids::TURNING_PART1
+                } else {
+                    animation::ids::TURNING_PART2
+                };
+                self.set_visual_animation(anim);
+                return;
+            }
+            moving::ids::FINISH_TURNING_AROUND => {
+                self.set_visual_animation(animation::ids::TURNING_PART2);
+                return;
+            }
+            moving::ids::MOVE_PUNCHING => {
+                self.set_visual_animation(animation::ids::FIRST_PUNCH);
+                return;
+            }
+            _ => {}
+        }
+
+        // Cuando el stick está suelto y Mario ya deceleró al reposo (< 1.5 u/frame), reproduce el
+        // ciclo natural de reposo en vez de marchar en el sitio.
+        if self.intended_mag == 0.0 && self.forward_vel.abs() < 1.5 {
+            self.walk_anim_state = 0;
+            self.torso_angle = [0, 0, 0];
+            self.walking_pitch = 0;
+            self.cycle_idle_head_animation();
+            return;
+        }
+
+        // Tramo de deceleración con stick suelto (`intended_mag == 0`, `forward_vel >= 1.5`):
+        // equivalente a `act_decelerating` (`mario_actions_moving.c:1098-1104`).
+        if self.intended_mag == 0.0 {
+            if self.is_holding() {
+                let accel = ((self.forward_vel.abs() * 65_536.0) as i32).max(0x1000);
+                self.set_visual_anim_with_accel(animation::ids::WALK_WITH_LIGHT_OBJ, accel);
+                self.trigger_step_sound(12, 62);
+            } else {
+                let accel = ((self.forward_vel.abs() * 0.25 * 65_536.0) as i32).max(0x1000);
+                self.set_visual_anim_with_accel(animation::ids::WALKING, accel);
+                self.trigger_step_sound(10, 49);
+            }
+            self.update_tilt_body_walking(start_yaw);
+            self.walking_pitch =
+                moving::approach_s32(i32::from(self.walking_pitch), 0, 0x800, 0x800) as i16;
+            return;
+        }
+
+        if self.is_holding() {
+            let val04 = self.intended_mag.max(self.forward_vel).max(2.0);
+            for _ in 0..4 {
+                match self.walk_anim_state {
+                    0 => {
+                        if val04 > 6.0 {
+                            self.walk_anim_state = 1;
+                        } else {
+                            let accel = ((val04 * 65_536.0) as i32).max(0x1000);
+                            self.set_visual_anim_with_accel(
+                                animation::ids::SLOW_WALK_WITH_LIGHT_OBJ,
+                                accel,
+                            );
+                            self.trigger_step_sound(12, 62);
+                            break;
+                        }
+                    }
+                    1 => {
+                        if val04 < 3.0 {
+                            self.walk_anim_state = 0;
+                        } else if val04 > 11.0 {
+                            self.walk_anim_state = 2;
+                        } else {
+                            let accel = ((val04 * 65_536.0) as i32).max(0x1000);
+                            self.set_visual_anim_with_accel(
+                                animation::ids::WALK_WITH_LIGHT_OBJ,
+                                accel,
+                            );
+                            self.trigger_step_sound(12, 62);
+                            break;
+                        }
+                    }
+                    _ => {
+                        if val04 < 8.0 {
+                            self.walk_anim_state = 1;
+                        } else {
+                            let accel = ((val04 * 0.5 * 65_536.0) as i32).max(0x1000);
+                            self.set_visual_anim_with_accel(
+                                animation::ids::RUN_WITH_LIGHT_OBJ,
+                                accel,
+                            );
+                            self.trigger_step_sound(10, 49);
+                            break;
+                        }
+                    }
+                }
+            }
+            self.torso_angle = [0, 0, 0];
+            self.walking_pitch = 0;
+            return;
+        }
+
+        let val04 = self.intended_mag.max(self.forward_vel).max(4.0);
+        let mut target_pitch: i16 = 0;
+        for _ in 0..4 {
+            match self.walk_anim_state {
+                0 => {
+                    if val04 > 8.0 {
+                        self.walk_anim_state = 2;
+                    } else {
+                        let accel = ((val04 * 0.25 * 65_536.0) as i32).max(0x1000);
+                        self.set_visual_anim_with_accel(animation::ids::START_TIPTOE, accel);
+                        self.trigger_step_sound(7, 22);
+                        if self.visual_anim.is_past_frame(23) {
+                            self.walk_anim_state = 2;
+                        }
+                        break;
+                    }
+                }
+                1 => {
+                    if val04 > 8.0 {
+                        self.walk_anim_state = 2;
+                    } else {
+                        let accel = ((val04 * 65_536.0) as i32).max(0x1000);
+                        self.set_visual_anim_with_accel(animation::ids::TIPTOE, accel);
+                        self.trigger_step_sound(14, 72);
+                        break;
+                    }
+                }
+                2 => {
+                    if val04 < 5.0 {
+                        self.walk_anim_state = 1;
+                    } else if val04 > 22.0 {
+                        self.walk_anim_state = 3;
+                    } else {
+                        let accel = ((val04 * 0.25 * 65_536.0) as i32).max(0x1000);
+                        self.set_visual_anim_with_accel(animation::ids::WALKING, accel);
+                        self.trigger_step_sound(10, 49);
+                        break;
+                    }
+                }
+                _ => {
+                    if val04 < 18.0 {
+                        self.walk_anim_state = 2;
+                    } else {
+                        let accel = ((val04 * 0.25 * 65_536.0) as i32).max(0x1000);
+                        self.set_visual_anim_with_accel(animation::ids::RUNNING, accel);
+                        self.trigger_step_sound(9, 45);
+                        target_pitch = self.compute_tilt_body_running();
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.walking_pitch = moving::approach_s32(
+            i32::from(self.walking_pitch),
+            i32::from(target_pitch),
+            0x800,
+            0x800,
+        ) as i16;
+        self.update_tilt_body_walking(start_yaw);
+    }
+
+    fn compute_tilt_body_running(&self) -> i16 {
+        let n_fwd = self.floor_info.steepness
+            * coss(self.floor_info.angle.wrapping_sub(self.face_angle.0 .0));
+        let slope_pitch = atan2s(self.floor_info.normal_y, -n_fwd);
+        let scaled = (f32::from(slope_pitch) * self.forward_vel / 40.0) as i16;
+        scaled.wrapping_neg()
+    }
+
+    fn update_tilt_body_walking(&mut self, start_yaw: i16) {
+        if matches!(
+            self.visual_anim.id,
+            Some(animation::ids::WALKING | animation::ids::RUNNING)
+        ) {
+            let d_yaw = f32::from(self.face_angle.0 .0.wrapping_sub(start_yaw));
+            let roll_target = (-(d_yaw * self.forward_vel / 12.0)).clamp(-5_461.0, 5_461.0) as i32;
+            let pitch_target = (self.forward_vel * 170.0).clamp(0.0, 5_461.0) as i32;
+            self.torso_angle[2] =
+                moving::approach_s32(i32::from(self.torso_angle[2]), roll_target, 0x400, 0x400)
+                    as i16;
+            self.torso_angle[0] =
+                moving::approach_s32(i32::from(self.torso_angle[0]), pitch_target, 0x400, 0x400)
+                    as i16;
+        } else {
+            self.torso_angle[0] = 0;
+            self.torso_angle[2] = 0;
+        }
+    }
+
+    fn update_airborne_animation(&mut self) {
+        let id = match self.config_action() {
+            jumps::ids::JUMP | jumps::ids::STEEP_JUMP => {
+                if self.is_holding() {
+                    animation::ids::JUMP_WITH_LIGHT_OBJ
+                } else {
+                    animation::ids::SINGLE_JUMP
+                }
+            }
+            jumps::ids::DOUBLE_JUMP => {
+                if self.vel.y >= 0.0 {
+                    animation::ids::DOUBLE_JUMP_RISE
+                } else {
+                    animation::ids::DOUBLE_JUMP_FALL
+                }
+            }
+            jumps::ids::TRIPLE_JUMP => animation::ids::TRIPLE_JUMP,
+            jumps::ids::BACKFLIP => animation::ids::BACKFLIP,
+            jumps::ids::SIDE_FLIP => animation::ids::SLIDEFLIP,
+            actions::ACT_LONG_JUMP => {
+                if self.forward_vel > 25.0 {
+                    animation::ids::FAST_LONGJUMP
+                } else {
+                    animation::ids::SLOW_LONGJUMP
+                }
+            }
+            jumps::ids::WALL_KICK_AIR => animation::ids::SLIDEJUMP,
+            jumps::ids::DIVE => animation::ids::DIVE,
+            jumps::ids::GROUND_POUND => animation::ids::GROUND_POUND,
+            jumps::ids::JUMP_KICK => animation::ids::AIR_KICK,
+            sliding::ids::FORWARD_ROLLOUT => animation::ids::FORWARD_SPINNING,
+            sliding::ids::BACKWARD_ROLLOUT => animation::ids::BACKWARD_SPINNING,
+            _ => {
+                if self.is_holding() {
+                    animation::ids::FALL_WITH_LIGHT_OBJ
+                } else {
+                    animation::ids::GENERAL_FALL
+                }
+            }
+        };
+        self.set_visual_animation(id);
+    }
+
+    fn sync_fallback_animation(&mut self) {
+        if (self.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_CUTSCENE {
+            return;
+        }
+        if let Some(kb) = knockback::air_knockback(self.action) {
+            let id = if kb.speed.is_some_and(|s| s < 0.0) || self.forward_vel < 0.0 {
+                animation::ids::BACKWARD_AIR_KB
+            } else {
+                animation::ids::SOFT_FRONT_KB
+            };
+            self.set_visual_animation(id);
+            return;
+        }
+        match self.action & actions::ACT_GROUP_MASK {
+            actions::ACT_GROUP_AIRBORNE => self.update_airborne_animation(),
+            actions::ACT_GROUP_MOVING => self.update_moving_animation(self.face_angle.0 .0),
+            actions::ACT_GROUP_SUBMERGED => {
+                self.set_visual_animation(self.water_anim());
+            }
+            _ => self.update_stationary_animation(),
+        }
     }
 
     /// Un frame de retroceso en tierra.
@@ -2684,6 +3127,20 @@ impl MarioState {
             return true;
         }
 
+        let anim_slide = match cfg.id {
+            moving::ids::BUTT_SLIDE => {
+                if self.is_holding() {
+                    animation::ids::SLIDING_ON_BOTTOM_WITH_LIGHT_OBJ
+                } else {
+                    animation::ids::SLIDE
+                }
+            }
+            sliding::ids::STOMACH_SLIDE | sliding::ids::DIVE_SLIDE => animation::ids::SLIDE_DIVE,
+            moving::ids::CROUCH_SLIDE => animation::ids::CROUCHING,
+            _ => animation::ids::SLIDE,
+        };
+        self.set_visual_animation(anim_slide);
+
         let mut st = self.to_step_state();
         let result = step::perform_ground_step(&mut st, grid);
         self.apply_step_state(st);
@@ -2866,7 +3323,9 @@ impl MarioState {
                 self.vel.y = 0.0;
                 cambio = true;
             }
-            airborne::AirOutcome::Airborne => {}
+            airborne::AirOutcome::Airborne => {
+                self.update_airborne_animation();
+            }
             _ => {
                 // Los demás desenlaces necesitan acciones que aún no existen (agarre,
                 // colgado, retroceso, lava). Se dejan sin transición en vez de inventarse
@@ -3071,7 +3530,7 @@ impl MarioState {
                     self.set_action(metal::act::WALKING);
                     return Some(true);
                 }
-                self.set_animation(animation::ids::IDLE_HEAD_LEFT);
+                self.set_visual_animation(animation::ids::IDLE_HEAD_LEFT);
                 self.stop_and_stick_to_floor();
                 Some(false)
             }
@@ -3104,6 +3563,10 @@ impl MarioState {
                 let mut st = self.to_step_state();
                 let paso = step::perform_ground_step(&mut st, grid);
                 self.apply_step_state(st);
+
+                let accel = ((self.forward_vel.abs() * 0.25 * 65_536.0) as i32).max(0x1000);
+                self.set_visual_anim_with_accel(animation::ids::WALKING, accel);
+                self.trigger_step_sound(10, 49);
 
                 match paso {
                     step::GroundStep::LeftGround => {
@@ -3145,6 +3608,7 @@ impl MarioState {
                 let mut st = self.to_step_state();
                 let paso = air::perform_air_step(&mut st, grid, 0);
                 self.apply_step_state(st);
+                self.set_visual_animation(animation::ids::SINGLE_JUMP);
 
                 match paso {
                     step::AirStep::Landed => {
@@ -3167,7 +3631,7 @@ impl MarioState {
                     ));
                 }
 
-                self.set_animation(animation::ids::GENERAL_FALL);
+                self.set_visual_animation(animation::ids::GENERAL_FALL);
 
                 let buoyancy = water::get_buoyancy(self.action, self.water_level, self.pos.y, true);
                 let mut sw = self.to_swim_state();
@@ -3293,6 +3757,7 @@ impl MarioState {
                     return Some(water::ids::BREASTSTROKE);
                 }
                 self.anim.set_to_frame(0);
+                self.visual_anim.set_to_frame(0);
                 None
             }
         }
@@ -6798,5 +7263,137 @@ mod tests {
             mario.pos.x
         );
         assert!(mario.pos.z.abs() < 1.0, "y el seno deja la Z a cero");
+    }
+
+    /// **Tras aterrizar de la aparición, Mario no se queda congelado en `GENERAL_LAND`: pasa por
+    /// puntillas (`START_TIPTOE`/`TIPTOE`), caminata (`WALKING`), carrera (`RUNNING`) con avance
+    /// proporcional de fotogramas, y vuelve a `IDLE_HEAD_*` al detenerse.**
+    #[test]
+    fn despues_de_aterrizar_mario_anima_puntillas_caminar_correr_y_reposo() {
+        let suelo = [
+            Surface::new(
+                [-4000, 0, -4000],
+                [-4000, 0, 4000],
+                [4000, 0, 4000],
+                SurfaceType::DEFAULT,
+            )
+            .expect("tri 1"),
+            Surface::new(
+                [-4000, 0, -4000],
+                [4000, 0, 4000],
+                [4000, 0, -4000],
+                SurfaceType::DEFAULT,
+            )
+            .expect("tri 2"),
+        ];
+        let grid = SpatialCollisionGrid::new(&suelo);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 120.0, 0.0));
+        mario.set_action(spawn_ids::ACT_SPAWN_SPIN_AIRBORNE);
+        let neutro = ControllerState::NEUTRAL;
+        for _ in 0..40 {
+            mario.update_inputs(&neutro, Angle::ZERO);
+            mario.step(&grid);
+        }
+        assert_eq!(mario.action, actions::ACT_IDLE);
+        assert!(
+            matches!(
+                mario.active_visual_anim().id,
+                Some(
+                    animation::ids::IDLE_HEAD_LEFT
+                        | animation::ids::IDLE_HEAD_RIGHT
+                        | animation::ids::IDLE_HEAD_CENTER
+                )
+            ),
+            "en reposo tras aterrizar debe reproducir ciclo IDLE_HEAD_*, no quedarse en {:?}",
+            mario.active_visual_anim().id
+        );
+
+        // 1. Stick suave (`stick_y = 22` -> `intended_mag ≈ 3.8 <= 8.0`): puntillas.
+        let suave = ControllerState {
+            stick_x: 0,
+            stick_y: 22,
+            ..ControllerState::NEUTRAL
+        };
+        let mut frames_puntillas = [0_i16; 10];
+        for dst in &mut frames_puntillas {
+            mario.update_inputs(&suave, Angle::ZERO);
+            mario.step(&grid);
+            *dst = mario.active_visual_anim().frame;
+        }
+        assert!(
+            matches!(
+                mario.active_visual_anim().id,
+                Some(animation::ids::START_TIPTOE | animation::ids::TIPTOE)
+            ),
+            "a baja velocidad debe animar puntillas, no {:?}",
+            mario.active_visual_anim().id
+        );
+        assert!(
+            frames_puntillas[0] != frames_puntillas[9],
+            "los fotogramas de puntillas deben avanzar: {frames_puntillas:?}"
+        );
+
+        // 2. Stick intermedio (`stick_y = 48` -> `intended_mag = 18.0 ∈ [8, 22]`): caminata.
+        let medio = ControllerState {
+            stick_x: 0,
+            stick_y: 48,
+            ..ControllerState::NEUTRAL
+        };
+        let mut frames_caminar = [0_i16; 15];
+        for dst in &mut frames_caminar {
+            mario.update_inputs(&medio, Angle::ZERO);
+            mario.step(&grid);
+            *dst = mario.active_visual_anim().frame;
+        }
+        assert_eq!(
+            mario.active_visual_anim().id,
+            Some(animation::ids::WALKING),
+            "a velocidad media debe animar WALKING (0x48)"
+        );
+        assert!(
+            frames_caminar.windows(2).any(|w| w[0] != w[1]),
+            "los fotogramas de WALKING deben avanzar: {frames_caminar:?}"
+        );
+
+        // 3. Stick a fondo (`stick_y = 80` -> `forward_vel -> 32.0 > 22.0`): carrera + inclinación.
+        let a_fondo = ControllerState {
+            stick_x: 0,
+            stick_y: 80,
+            ..ControllerState::NEUTRAL
+        };
+        let mut frames_correr = [0_i16; 25];
+        for dst in &mut frames_correr {
+            mario.update_inputs(&a_fondo, Angle::ZERO);
+            mario.step(&grid);
+            *dst = mario.active_visual_anim().frame;
+        }
+        assert_eq!(
+            mario.active_visual_anim().id,
+            Some(animation::ids::RUNNING),
+            "a velocidad máxima debe animar RUNNING (0x72)"
+        );
+        assert!(
+            frames_correr.windows(2).any(|w| w[0] != w[1]),
+            "los fotogramas de RUNNING deben avanzar con accel Q16.16: {frames_correr:?}"
+        );
+
+        // 4. Soltar el stick hasta detenerse: vuelve a `IDLE_HEAD_*`, sin marchar en el sitio.
+        for _ in 0..45 {
+            mario.update_inputs(&neutro, Angle::ZERO);
+            mario.step(&grid);
+        }
+        assert!(
+            matches!(
+                mario.active_visual_anim().id,
+                Some(
+                    animation::ids::IDLE_HEAD_LEFT
+                        | animation::ids::IDLE_HEAD_RIGHT
+                        | animation::ids::IDLE_HEAD_CENTER
+                )
+            ),
+            "al detenerse debe volver a IDLE_HEAD_*, no quedarse en {:?}",
+            mario.active_visual_anim().id
+        );
     }
 }

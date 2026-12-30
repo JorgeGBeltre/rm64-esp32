@@ -101,6 +101,66 @@ impl FrameDrawListBuilder {
         objects: &ObjectPool,
         target_list: &mut DrawList,
     ) {
+        Self::build_full_with_view(
+            archive,
+            nivel,
+            area,
+            current_room,
+            frame,
+            mario,
+            caps,
+            objects,
+            None,
+            target_list,
+        );
+    }
+
+    /// Igual que [`Self::build_full`], descartando además por esfera envolvente en espacio de vista
+    /// (`view`) los actores fuera del frustum antes de evaluar su jerarquía esquelética.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_full_with_view(
+        archive: Option<&AssetArchive<'_>>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        frame: u32,
+        mario: &MarioState,
+        caps: Option<&crate::mario::caps::CapState>,
+        objects: &ObjectPool,
+        view: Option<&Mat4>,
+        target_list: &mut DrawList,
+    ) {
+        Self::build_full_with_view_and_overrides(
+            archive,
+            crate::skeleton::AnimOverrides::const_none(),
+            nivel,
+            area,
+            current_room,
+            frame,
+            mario,
+            caps,
+            objects,
+            view,
+            target_list,
+        );
+    }
+
+    /// Igual que [`Self::build_full_with_view`], empleando además espejos en PSRAM Octal del banco
+    /// de animaciones y esqueletos cuando están disponibles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_full_with_view_and_overrides(
+        archive: Option<&AssetArchive<'_>>,
+        anim_ov: crate::skeleton::AnimOverrides<'_>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        frame: u32,
+        mario: &MarioState,
+        caps: Option<&crate::mario::caps::CapState>,
+        objects: &ObjectPool,
+        view: Option<&Mat4>,
+        target_list: &mut DrawList,
+    ) {
         target_list.clear();
 
         let Some(archive) = archive else {
@@ -112,8 +172,9 @@ impl FrameDrawListBuilder {
 
         if mario.visible {
             let visual = crate::skeleton::MarioVisualParams::from_mario_and_caps(mario, caps);
-            if crate::skeleton::try_push_mario_realtime(
+            if crate::skeleton::try_push_mario_realtime_ov(
                 archive,
+                anim_ov,
                 mario,
                 visual,
                 frame,
@@ -139,20 +200,60 @@ impl FrameDrawListBuilder {
             let dx = obj.pos.x - mario.pos.x;
             let dy = obj.pos.y - mario.pos.y;
             let dz = obj.pos.z - mario.pos.z;
-            if dx * dx + dy * dy + dz * dz > max_dist * max_dist {
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq > max_dist * max_dist {
                 continue;
             }
 
-            if crate::skeleton::try_push_actor_realtime(
-                archive,
-                nivel,
-                obj,
-                obj_ord,
-                frame,
-                current_room,
-                target_list,
-            )
-            .is_some()
+            if let Some(v_mat) = view {
+                let es_pieza_arquitectonica = (0x03..=0x16).contains(&obj.model)
+                    || ((0x35..=0x3F).contains(&obj.model) && obj.model != 0x37)
+                    || obj.model == 0xC7;
+                if !es_pieza_arquitectonica {
+                    // Cono exacto FOV vertical 45° (`tan(22.5°) = 0.4142`, relación 4:3 -> `tan_x = 0.5523`)
+                    // con esfera envolvente conservadora `R = 620 u` (`R / cos(fov_x/2) ≈ 708 u`,
+                    // `R / cos(22.5°) ≈ 671 u`): cubre pinos de 1 200 u, Chain Chomp y King Bob-omb
+                    // sin pop-in y evita evaluar esqueletos de 34 huesos muy fuera de pantalla.
+                    const R: f32 = 620.0;
+                    let v = &v_mat.0;
+                    let px = obj.pos.x;
+                    let py = obj.pos.y + 220.0;
+                    let pz = obj.pos.z;
+                    let vx = px * v[0][0] + py * v[1][0] + pz * v[2][0] + v[3][0];
+                    let vy = px * v[0][1] + py * v[1][1] + pz * v[2][1] + v[3][1];
+                    let vz = px * v[0][2] + py * v[1][2] + pz * v[2][2] + v[3][2];
+                    let depth = -vz;
+                    if depth + R < 100.0
+                        || vx.abs() > depth * 0.57 + 715.0
+                        || vy.abs() > depth * 0.43 + 685.0
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            // A más de `2 200 u` de Mario (< 7 px de alto en `240×160`), los actores secundarios
+            // usan sus poses cíclicas pre-horneadas en lugar de descomprimir 34 huesos por frame.
+            let es_jefe = matches!(
+                crate::level::LevelId::from_u8(nivel),
+                Some(
+                    crate::level::LevelId::Bowser1
+                        | crate::level::LevelId::Bowser2
+                        | crate::level::LevelId::Bowser3
+                )
+            );
+            if (es_jefe || dist_sq <= 2_200.0 * 2_200.0)
+                && crate::skeleton::try_push_actor_realtime_ov(
+                    archive,
+                    anim_ov,
+                    nivel,
+                    obj,
+                    obj_ord,
+                    frame,
+                    current_room,
+                    target_list,
+                )
+                .is_some()
             {
                 continue;
             }
@@ -182,20 +283,16 @@ impl FrameDrawListBuilder {
         {
             return 20_000.0;
         }
-        // Tuberías (`bhvWarpPipe`: `SET_FLOAT(oDrawingDistance, 16000)`).
+        // Tuberías (`bhvWarpPipe`: `SET_FLOAT(oDrawingDistance, 16000)` en `behavior_data.c:835`).
         if matches!(obj.model, 0x12 | 0x16 | 0x49) {
             return 16_000.0;
         }
-        // Árboles (`0x17..=0x1B`), anillo hexagonal de LLL (`0x3E`) y Tox Box / pirámide de SSL.
-        if (0x17..=0x1B).contains(&obj.model) {
-            return 8_000.0;
-        }
 
         match LevelId::from_u8(nivel) {
-            // Exterior del Castillo: banderas `0x37`, rejas `0x36/0x38`, puertas `0x26/0x29` y Yoshi `0x55`.
-            Some(LevelId::CastleGrounds)
-                if (0x03..=0x3F).contains(&obj.model) || obj.model == 0x55 =>
-            {
+            // Exterior del Castillo (`behavior_data.c` / `cannon_door.inc.c:55`): puertas `0x26/0x29`
+            // y rejillas de foso/cañón `0x36/0x38` fijan `20 000`; árboles `bhvTree` y banderas
+            // `bhvCastleFlagWaving` usan el defecto N64 `4 000` (`spawn_object.c:276`).
+            Some(LevelId::CastleGrounds) if matches!(obj.model, 0x26 | 0x29 | 0x36 | 0x38) => {
                 20_000.0
             }
             // Torre central de Whomp's Fortress (`bhvTower`), submarino de Bowser en DDD y arenas de Bowser 2/3.
@@ -236,13 +333,13 @@ impl FrameDrawListBuilder {
         // 1. Ciclo específico de nivel (`0`, `nivel | 0x40`, `nivel | 0x80`).
         if nivel < 0x40
             && archive
-                .model(nivel | LEVEL_POSE_PHASE1_BIT, modelo)
+                .model_exact(nivel | LEVEL_POSE_PHASE1_BIT, modelo)
                 .is_some()
         {
             return match tick % 3 {
                 1 => nivel | LEVEL_POSE_PHASE1_BIT,
                 2 if archive
-                    .model(nivel | LEVEL_POSE_PHASE2_BIT, modelo)
+                    .model_exact(nivel | LEVEL_POSE_PHASE2_BIT, modelo)
                     .is_some() =>
                 {
                     nivel | LEVEL_POSE_PHASE2_BIT
@@ -251,11 +348,15 @@ impl FrameDrawListBuilder {
             };
         }
         // 2. Ciclo global de 4 fases (`0xFF`, `0xFD`, `0xFC`, `0xFB`).
-        if archive.model(ACTOR_GLOBAL_PHASE_1, modelo).is_some() {
+        if archive.model_exact(ACTOR_GLOBAL_PHASE_1, modelo).is_some() {
             return match tick % 4 {
                 1 => ACTOR_GLOBAL_PHASE_1,
-                2 if archive.model(ACTOR_GLOBAL_PHASE_2, modelo).is_some() => ACTOR_GLOBAL_PHASE_2,
-                3 if archive.model(ACTOR_GLOBAL_PHASE_3, modelo).is_some() => ACTOR_GLOBAL_PHASE_3,
+                2 if archive.model_exact(ACTOR_GLOBAL_PHASE_2, modelo).is_some() => {
+                    ACTOR_GLOBAL_PHASE_2
+                }
+                3 if archive.model_exact(ACTOR_GLOBAL_PHASE_3, modelo).is_some() => {
+                    ACTOR_GLOBAL_PHASE_3
+                }
                 _ => MODEL_LEVEL_GLOBAL,
             };
         }
@@ -363,14 +464,15 @@ impl FrameDrawListBuilder {
     /// Traduce el estado de animación y acción de Mario al índice de pose de [`mario_poses`].
     #[must_use]
     pub fn pose_de_mario(mario: &MarioState) -> u8 {
+        let va = mario.active_visual_anim();
         let fase_ciclo = |base: u8, fases: u8| -> u8 {
-            let total = mario.anim.meta.loop_end.max(1) as u32;
-            let f = mario.anim.frame.max(0) as u32 % total;
+            let total = va.meta.loop_end.max(1) as u32;
+            let f = va.frame.max(0) as u32 % total;
             let idx = ((f * u32::from(fases)) / total).min(u32::from(fases - 1)) as u8;
             base + idx
         };
 
-        if let Some(id) = mario.anim.id {
+        if let Some(id) = va.id {
             match id {
                 anim_ids::WALKING => {
                     return if mario.forward_vel > 28.0 {

@@ -228,6 +228,12 @@ pub struct St77922QspiDma<'d> {
     bl: Output<'d>,
     libres: [Option<DmaTxBuf>; 2],
     vuelo: Option<SpiDmaTransfer<'d, Blocking, DmaTxBuf>>,
+    /// Último rango de columnas nativas `(x0, x1)` programado en `CASET` (`0x2A`).
+    ///
+    /// Los 3 tiles de una misma fila apaisada (`6` medios tiles seguidos) comparten exactamente el
+    /// mismo `(x0, x1)` en retrato `320×480`, por lo que cachearlo reduce las transacciones `CASET`
+    /// de `24` a `4` por fotograma.
+    ultimo_caset: Option<(u16, u16)>,
 }
 
 impl<'d> St77922QspiDma<'d> {
@@ -257,6 +263,7 @@ impl<'d> St77922QspiDma<'d> {
             bl,
             libres,
             vuelo: None,
+            ultimo_caset: None,
         })
     }
 
@@ -330,12 +337,28 @@ impl<'d> St77922QspiDma<'d> {
         }
     }
 
-    /// Fija la ventana inclusiva de GRAM en coordenadas nativas de retrato (`320×480`).
+    /// Indica si no hay ninguna transferencia QSPI GDMA activa en `SPI2` (o si ya concluyó), de
+    /// modo que [`Self::submit_half_tile`] puede encolar el siguiente bloque sin espera activa.
+    #[inline]
+    #[must_use]
+    pub fn puede_enviar_sin_esperar(&self) -> bool {
+        self.vuelo.as_ref().is_none_or(SpiDmaTransfer::is_done)
+    }
+
+    /// Fija la ventana inclusiva de GRAM en coordenadas nativas de retrato (`320×480`),
+    /// omitiendo `CASET` cuando `(x0, x1)` coincide con la ventana previa.
     fn ventana(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) -> bool {
+        if self.ultimo_caset != Some((x0, x1)) {
+            if !self.manda(
+                cmd::CASET,
+                &[(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8],
+            ) {
+                self.ultimo_caset = None;
+                return false;
+            }
+            self.ultimo_caset = Some((x0, x1));
+        }
         self.manda(
-            cmd::CASET,
-            &[(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8],
-        ) && self.manda(
             cmd::RASET,
             &[(y0 >> 8) as u8, y0 as u8, (y1 >> 8) as u8, y1 as u8],
         )
@@ -343,6 +366,7 @@ impl<'d> St77922QspiDma<'d> {
 
     /// Limpia toda la GRAM (`320×480`) a negro antes de encender la retroiluminación.
     pub fn limpia_negro(&mut self) -> bool {
+        self.ultimo_caset = None;
         let mut bien = true;
         for tile_idx in 0..12 {
             for mitad in 0..2 {
@@ -387,6 +411,7 @@ impl<'d> St77922QspiDma<'d> {
     /// Ejecuta la secuencia completa de inicialización del ST77922, limpia la GRAM y activa
     /// `BL` (`GPIO41`, activo en nivel ALTO).
     pub fn init(&mut self, delay: &mut esp_hal::delay::Delay) {
+        self.ultimo_caset = None;
         self.bl.set_low();
         delay.delay_millis(20);
 
@@ -416,51 +441,59 @@ impl<'d> St77922QspiDma<'d> {
         self.bl.set_high();
     }
 
-    /// Escala 2× y rota 90° un tile `80×40` apaisado, enviándolo en dos mitades `80×80` por QSPI
-    /// GDMA mientras solapa la expansión en CPU con la transferencia previa.
-    pub fn draw_tile_2x(&mut self, tile_idx: usize, src: &[u16; TILE_WIDTH * TILE_HEIGHT]) -> bool {
-        let mut bien = true;
+    /// Expande 2× y rota 90° una mitad (`mitad` `0` o `1`, `80×80` px = `12 800 B`) del tile
+    /// `tile_idx` (`0..12`) desde IRAM (`.rwtext`, escrituras de 32 bits) mientras termina el
+    /// envío previo, y lanza su transferencia asíncrona por QSPI GDMA.
+    pub fn submit_half_tile(
+        &mut self,
+        tile_idx: usize,
+        mitad: usize,
+        src: &[u16; TILE_WIDTH * TILE_HEIGHT],
+    ) -> bool {
+        let Some(v) = ventana_mitad_retrato_320x480(tile_idx, mitad) else {
+            return false;
+        };
+        let Some(mut buf) = self.coge_libre() else {
+            return false;
+        };
+        buf.set_length(BYTES_MITAD);
+        if !expande_mitad_retrato_320x480(buf.as_mut_slice(), src, mitad) {
+            self.deja_libre(buf);
+            return false;
+        }
 
-        for mitad in 0..2 {
-            let Some(v) = ventana_mitad_retrato_320x480(tile_idx, mitad) else {
-                return false;
-            };
-            let Some(mut buf) = self.coge_libre() else {
-                return false;
-            };
-            buf.set_length(BYTES_MITAD);
-            if !expande_mitad_retrato_320x480(buf.as_mut_slice(), src, mitad) {
+        // Cerrar la transferencia anterior solo después de haber aprovechado la CPU en IRAM.
+        self.cierra_envio();
+        let mut bien = self.ventana(v.x0, v.y0, v.x1, v.y1);
+
+        let Some(spi) = self.spi.take() else {
+            self.deja_libre(buf);
+            return false;
+        };
+
+        match spi.half_duplex_write(
+            DataMode::Quad,
+            Command::_8Bit(OPCODE_WRITE_COLOR, MODO_1BIT),
+            Address::_24Bit(u32::from(cmd::RAMWR) << 8, MODO_1BIT),
+            0,
+            BYTES_MITAD,
+            buf,
+        ) {
+            Ok(t) => self.vuelo = Some(t),
+            Err((_, spi, buf)) => {
+                self.spi = Some(spi);
                 self.deja_libre(buf);
-                return false;
-            }
-
-            // Cerrar la transferencia anterior solo después de haber aprovechado la CPU.
-            self.cierra_envio();
-            bien &= self.ventana(v.x0, v.y0, v.x1, v.y1);
-
-            let Some(spi) = self.spi.take() else {
-                self.deja_libre(buf);
-                return false;
-            };
-
-            match spi.half_duplex_write(
-                DataMode::Quad,
-                Command::_8Bit(OPCODE_WRITE_COLOR, MODO_1BIT),
-                Address::_24Bit(u32::from(cmd::RAMWR) << 8, MODO_1BIT),
-                0,
-                BYTES_MITAD,
-                buf,
-            ) {
-                Ok(t) => self.vuelo = Some(t),
-                Err((_, spi, buf)) => {
-                    self.spi = Some(spi);
-                    self.deja_libre(buf);
-                    bien = false;
-                }
+                bien = false;
             }
         }
 
         bien
+    }
+
+    /// Escala 2× y rota 90° un tile `80×40` apaisado, enviándolo en dos mitades `80×80` por QSPI
+    /// GDMA mientras solapa la expansión en CPU con la transferencia previa.
+    pub fn draw_tile_2x(&mut self, tile_idx: usize, src: &[u16; TILE_WIDTH * TILE_HEIGHT]) -> bool {
+        self.submit_half_tile(tile_idx, 0, src) && self.submit_half_tile(tile_idx, 1, src)
     }
 
     /// Espera a que termine la última transferencia QSPI GDMA en vuelo del frame actual.

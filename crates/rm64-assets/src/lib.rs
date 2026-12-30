@@ -1620,17 +1620,22 @@ impl<'a> AssetArchive<'a> {
             .and_then(|i| skels.get(i))
     }
 
-    /// Devuelve el slice de nodos [`SkeletonNode`] en preorden de un [`SkeletonModel`].
+    /// Tabla completa zero-copy de nodos [`SkeletonNode`].
     #[must_use]
-    pub fn skeleton_nodes(&self, skel: &SkeletonModel) -> Option<&'a [SkeletonNode]> {
+    pub fn all_skeleton_nodes(&self) -> Option<&'a [SkeletonNode]> {
         if self.header.skel_nodes_count == 0 {
             return None;
         }
         let len = (self.header.skel_nodes_count as usize)
             .checked_mul(core::mem::size_of::<SkeletonNode>())?;
-        let all: &'a [SkeletonNode] = self
-            .seccion(self.header.skel_nodes_offset, len)
-            .and_then(|b| bytemuck::try_cast_slice(b).ok())?;
+        self.seccion(self.header.skel_nodes_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Devuelve el slice de nodos [`SkeletonNode`] en preorden de un [`SkeletonModel`].
+    #[must_use]
+    pub fn skeleton_nodes(&self, skel: &SkeletonModel) -> Option<&'a [SkeletonNode]> {
+        let all = self.all_skeleton_nodes()?;
         let ini = skel.node_start as usize;
         let fin = ini.checked_add(skel.node_count as usize)?;
         all.get(ini..fin)

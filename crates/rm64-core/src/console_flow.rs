@@ -123,6 +123,8 @@ pub struct ConsolaN64 {
     pub slot_files: [SaveFile; 4],
     /// Índice `0..4` de la ranura activa.
     pub active_slot: u8,
+    /// Espejo opcional en PSRAM Octal del banco de esqueletos y animaciones (`BlobHeader v4`).
+    pub anim_overrides: crate::skeleton::AnimOverrides<'static>,
 }
 
 impl Default for ConsolaN64 {
@@ -147,7 +149,13 @@ impl ConsolaN64 {
             dialog_timer: 0,
             slot_files: [SaveFile::const_new(); 4],
             active_slot: 0,
+            anim_overrides: crate::skeleton::AnimOverrides::const_none(),
         }
+    }
+
+    /// Conecta las tablas de esqueletos y animaciones espejadas en PSRAM Octal.
+    pub fn set_anim_overrides(&mut self, ov: crate::skeleton::AnimOverrides<'static>) {
+        self.anim_overrides = ov;
     }
 
     /// Sincroniza al arrancar los 4 archivos `MARIO A..D` leídos desde `FlashSave` / disco.
@@ -619,8 +627,11 @@ impl ConsolaN64 {
         list: &mut DrawList,
         out: &mut ConsoleStepOutput,
     ) {
-        FrameDrawListBuilder::build_full(
+        let view = sim.camera.view_matrix();
+        let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 20_000.0, 1.0);
+        FrameDrawListBuilder::build_full_with_view_and_overrides(
             archive,
+            self.anim_overrides,
             sim.level.level as u8,
             sim.level.area_index,
             sim.level.current_room,
@@ -628,12 +639,11 @@ impl ConsolaN64 {
             &sim.mario,
             Some(&sim.cap_state),
             &sim.objects,
+            Some(&view),
             list,
         );
         sim.painting_ripple.apply_to_draw_list(list);
 
-        let view = sim.camera.view_matrix();
-        let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 20_000.0, 1.0);
         out.view = view;
         out.proj = proj;
 

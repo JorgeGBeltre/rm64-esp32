@@ -790,8 +790,11 @@ impl Simulacion {
                 } else {
                     Some(crate::audio::SoundEffect::MarioJump)
                 };
+            } else if self.mario.take_step_sfx() {
+                ev.sfx = Some(crate::audio::SoundEffect::MarioStep);
             }
         }
+        let _ = self.mario.take_step_sfx();
 
         ev
     }

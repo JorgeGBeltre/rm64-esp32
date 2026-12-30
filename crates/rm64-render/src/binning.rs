@@ -166,24 +166,107 @@ impl TileBinning {
     }
 
     /// Asigna un triángulo a los tiles que solapa su bounding box 2D. Devuelve false si quedó fuera de pantalla.
+    #[inline(always)]
     pub fn add_triangle(&mut self, tri_idx: u16, tri: &ScreenTriangle) -> bool {
-        let min_x = tri.v0[0].min(tri.v1[0]).min(tri.v2[0]);
-        let max_x = tri.v0[0].max(tri.v1[0]).max(tri.v2[0]);
-        let min_y = tri.v0[1].min(tri.v1[1]).min(tri.v2[1]);
-        let max_y = tri.v0[1].max(tri.v1[1]).max(tri.v2[1]);
+        use crate::{fmax, fmin};
+        let min_x = fmin(fmin(tri.v0[0], tri.v1[0]), tri.v2[0]);
+        let max_x = fmax(fmax(tri.v0[0], tri.v1[0]), tri.v2[0]);
+        let min_y = fmin(fmin(tri.v0[1], tri.v1[1]), tri.v2[1]);
+        let max_y = fmax(fmax(tri.v0[1], tri.v1[1]), tri.v2[1]);
+        self.add_triangle_with_bbox(tri_idx, tri, min_x, max_x, min_y, max_y)
+    }
 
+    /// Igual que [`TileBinning::add_triangle`] reutilizando la caja envolvente 2D ya calculada por
+    /// la fase de geometría para no repetir 8 `fmin`/`fmax` por triángulo visible.
+    #[inline(always)]
+    pub fn add_triangle_with_bbox(
+        &mut self,
+        tri_idx: u16,
+        tri: &ScreenTriangle,
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+    ) -> bool {
         // Culling básico fuera de pantalla
         if max_x < 0.0 || min_x >= WIDTH as f32 || max_y < 0.0 || min_y >= HEIGHT as f32 {
             return false;
         }
 
-        let tile_min_x = ((min_x.max(0.0) as usize) / TILE_WIDTH).min(2);
-        let tile_max_x = ((max_x.max(0.0) as usize) / TILE_WIDTH).min(2);
-        let tile_min_y = ((min_y.max(0.0) as usize) / TILE_HEIGHT).min(3);
-        let tile_max_y = ((max_y.max(0.0) as usize) / TILE_HEIGHT).min(3);
+        const _: () = assert!(
+            WIDTH == TILE_WIDTH * 3 && HEIGHT == TILE_HEIGHT * 4,
+            "los umbrales directos de columna (0..2) y fila (0..3) asumen rejilla 3x4"
+        );
+        let col_tile = |x: f32| -> usize {
+            if x < TILE_WIDTH as f32 {
+                0
+            } else if x < (TILE_WIDTH * 2) as f32 {
+                1
+            } else {
+                2
+            }
+        };
+        let fila_tile = |y: f32| -> usize {
+            if y < (TILE_HEIGHT * 2) as f32 {
+                usize::from(y >= TILE_HEIGHT as f32)
+            } else if y < (TILE_HEIGHT * 3) as f32 {
+                2
+            } else {
+                3
+            }
+        };
+
+        let tile_min_x = col_tile(min_x);
+        let tile_max_x = col_tile(max_x);
+        let tile_min_y = fila_tile(min_y);
+        let tile_max_y = fila_tile(max_y);
+
+        // Descarte exacto por semiplano de arista frente a la esquina óptima del tile cuando la
+        // caja 2D abarca al menos `2×2` tiles: elimina tiles esquina fuera de triángulos diagonales
+        // (puentes, colinas, taludes) antes de ordenar bins y de iterar 40 líneas en blanco.
+        let (usar_aristas, x0, y0, x1, y1, x2, y2) =
+            if tile_max_x > tile_min_x && tile_max_y > tile_min_y {
+                let (ax0, ay0) = (tri.v0[0], tri.v0[1]);
+                let (ax1, ay1) = (tri.v1[0], tri.v1[1]);
+                let (ax2, ay2) = (tri.v2[0], tri.v2[1]);
+                let area = (ax1 - ax0) * (ay2 - ay0) - (ay1 - ay0) * (ax2 - ax0);
+                if area > 0.0 {
+                    (true, ax0, ay0, ax1, ay1, ax2, ay2)
+                } else if area < 0.0 {
+                    (true, ax0, ay0, ax2, ay2, ax1, ay1)
+                } else {
+                    (false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                }
+            } else {
+                (false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            };
+        let (dx12, dy12) = (x2 - x1, y2 - y1);
+        let (dx20, dy20) = (x0 - x2, y0 - y2);
+        let (dx01, dy01) = (x1 - x0, y1 - y0);
 
         for ty in tile_min_y..=tile_max_y {
+            let ry0 = (ty * TILE_HEIGHT) as f32;
+            let ry1 = ((ty + 1) * TILE_HEIGHT) as f32;
             for tx in tile_min_x..=tile_max_x {
+                if usar_aristas {
+                    let rx0 = (tx * TILE_WIDTH) as f32;
+                    let rx1 = ((tx + 1) * TILE_WIDTH) as f32;
+                    let py12 = if dx12 >= 0.0 { ry1 } else { ry0 };
+                    let px12 = if dy12 <= 0.0 { rx1 } else { rx0 };
+                    if dx12 * (py12 - y1) - dy12 * (px12 - x1) < -1e-3 {
+                        continue;
+                    }
+                    let py20 = if dx20 >= 0.0 { ry1 } else { ry0 };
+                    let px20 = if dy20 <= 0.0 { rx1 } else { rx0 };
+                    if dx20 * (py20 - y2) - dy20 * (px20 - x2) < -1e-3 {
+                        continue;
+                    }
+                    let py01 = if dx01 >= 0.0 { ry1 } else { ry0 };
+                    let px01 = if dy01 <= 0.0 { rx1 } else { rx0 };
+                    if dx01 * (py01 - y0) - dy01 * (px01 - x0) < -1e-3 {
+                        continue;
+                    }
+                }
                 let tile_idx = ty * 3 + tx;
                 let count = self.counts[tile_idx];
                 if count < BIN_CAPACITY {
@@ -214,6 +297,16 @@ impl TileBinning {
             &self.bins[tile_idx][..self.counts[tile_idx]]
         } else {
             &[]
+        }
+    }
+
+    /// Acceso mutable a la lista de índices clasificados en `tile_idx` (para ordenación frontal Early-Z).
+    pub(crate) fn get_tile_triangles_mut(&mut self, tile_idx: usize) -> &mut [u16] {
+        if tile_idx < TILE_COUNT {
+            let n = self.counts[tile_idx];
+            &mut self.bins[tile_idx][..n]
+        } else {
+            &mut []
         }
     }
 

@@ -547,6 +547,106 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
     }
 }
 
+/// **Mario articula sus extremidades y torso 3D (`struct Animation`) al caminar, correr y parar,
+/// en vez de desplazarse rígidamente flotando hacia adelante.**
+#[test]
+fn mario_anima_esqueleto_3d_al_caminar_correr_y_parar_sin_flotar() {
+    use rm64_core::level::LevelId;
+    use rm64_core::mario::animation::ids as anim_ids;
+    use rm64_core::ControllerState;
+
+    let Some(mut r) = runner_con_assets() else {
+        return;
+    };
+
+    let grounds = LevelId::from_u8(16).expect("Castle Grounds es el nivel 16");
+    let (_, _, colocado) = r.entrar_y_colocar(grounds, 1, 0x04);
+    assert!(
+        colocado,
+        "Mario debe colocarse en el nodo 0x04 de Castle Grounds"
+    );
+
+    // Aterrizar y estabilizar a Mario en reposo (`ACT_IDLE`).
+    for _ in 0..80 {
+        let _ = r.step_frame(ControllerState::NEUTRAL);
+    }
+    assert!(
+        matches!(
+            r.sim.mario.active_visual_anim().id,
+            Some(anim_ids::IDLE_HEAD_LEFT | anim_ids::IDLE_HEAD_RIGHT | anim_ids::IDLE_HEAD_CENTER)
+        ),
+        "tras aterrizar debe animar reposo IDLE_HEAD_*, no {:?}",
+        r.sim.mario.active_visual_anim().id
+    );
+
+    // Empujar el stick hacia adelante: Mario debe pasar por caminata (`0x48`) a carrera (`0x72`)
+    // y las matrices 3D relativas de sus huesos extremidades (`DrawList` del esqueleto) deben
+    // oscilar fotograma a fotograma respecto a `mario.pos` (no traslación rígida congelada).
+    let correr = ControllerState {
+        stick_x: 0,
+        stick_y: 80,
+        ..ControllerState::NEUTRAL
+    };
+    let archive = r.assets.expect("hay blob");
+    let mut vio_walking = false;
+    let mut vio_running = false;
+    let mut offsets_pie_z = Vec::new();
+
+    for f in 0..35_u32 {
+        let _ = r.step_frame(correr);
+        let id = r.sim.mario.active_visual_anim().id;
+        if id == Some(anim_ids::WALKING) {
+            vio_walking = true;
+        }
+        if id == Some(anim_ids::RUNNING) {
+            vio_running = true;
+        }
+
+        let mut solo_mario = rm64_assets::DrawList::new();
+        let emitidos = rm64_core::skeleton::try_push_mario_realtime(
+            &archive,
+            &r.sim.mario,
+            rm64_core::skeleton::MarioVisualParams::default(),
+            f,
+            r.sim.level.current_room,
+            &mut solo_mario,
+        )
+        .expect("esqueleto de Mario presente en assets.bin");
+        assert!(
+            emitidos >= 12,
+            "Mario debe emitir sus huesos 3D ({emitidos})"
+        );
+
+        // Último hueso extremidad: desplazamiento relativo a `mario.pos` en el plano horizontal.
+        let ultimo = solo_mario.cmds().last().expect("hay huesos");
+        let rel_dx = ultimo.transform[3][0] - r.sim.mario.pos.x;
+        let rel_dz = ultimo.transform[3][2] - r.sim.mario.pos.z;
+        offsets_pie_z.push((rel_dx, rel_dz));
+    }
+
+    assert!(
+        vio_walking || vio_running,
+        "Mario debe entrar en WALKING/RUNNING"
+    );
+    assert!(
+        vio_running,
+        "a máxima velocidad Mario debe alcanzar RUNNING (0x72)"
+    );
+    assert!(
+        r.sim.mario.torso_angle[0] > 1_000,
+        "al correr el torso debe inclinarse hacia adelante (`torso_angle[0] = {}`)",
+        r.sim.mario.torso_angle[0]
+    );
+    let variacion = offsets_pie_z
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        variacion > 3.0,
+        "las extremidades 3D de Mario deben oscilar respecto a su raíz al correr (variación máx = {variacion})"
+    );
+}
+
 /// Codificador PNG RGB8 sin compresión (bloques DEFLATE almacenados) para inspección visual.
 fn escribe_png_argb(ruta: &std::path::Path, ancho: usize, alto: usize, argb: &[u32]) {
     fn crc32(bytes: &[u8]) -> u32 {

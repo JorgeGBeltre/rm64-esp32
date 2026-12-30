@@ -23,6 +23,7 @@
 
 #![no_std]
 #![warn(missing_docs)]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 use rm64_assets::DrawList;
 
@@ -35,8 +36,44 @@ pub mod software;
 pub mod tile;
 pub mod transition;
 
-pub use software::{SoftwareRenderer, RENDERIZADOR_INICIAL};
+pub use software::{
+    GeometryMirror, MeshBounds, PreparaDibujo, SoftwareRenderer, TmemCache, RENDERIZADOR_INICIAL,
+    TMEM_WORDS,
+};
 pub use tile::TileBuffer;
+
+/// Mínimo flotante en registros FPU (`olt.s` + `movt.s` en Xtensa LX7, evitando llamadas `callx8`
+/// a `compiler_builtins::math::fminf` en Flash que vuelcan `f0..f15` y rotan ventanas).
+#[inline(always)]
+pub(crate) fn fmin(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Máximo flotante en registros FPU (`olt.s` + `movt.s` en Xtensa LX7, cero llamadas a `fmaxf`).
+#[inline(always)]
+pub(crate) fn fmax(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Acotación flotante `[lo, hi]` en registros FPU (mapea `NaN` a `hi` finito, cero llamadas a Flash).
+#[inline(always)]
+pub(crate) fn fclamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x < hi {
+        x
+    } else {
+        hi
+    }
+}
 
 /// Consume un [`DrawList`] y lo pinta. Congelado en M0; modificarlo requiere un ADR.
 ///

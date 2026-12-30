@@ -96,6 +96,11 @@ const SPRITE_MARIO: [u8; 64] = [
 ///
 /// Opera exclusivamente con enteros y no modifica el Z-buffer: el HUD vive en el plano de pantalla
 /// por encima de toda la geometría 3D.
+#[cfg_attr(
+    target_arch = "xtensa",
+    unsafe(link_section = ".rwtext"),
+    inline(never)
+)]
 pub fn composite_tile(tile: &mut TileBuffer, tile_x: usize, tile_y: usize, hud: &Hud2DList) {
     let tx0 = tile_x as i32;
     let ty0 = tile_y as i32;
@@ -315,6 +320,7 @@ fn pinta_glifo(
 }
 
 /// Rasteriza una máscara `8×8` escalada `s×` y recortada al tile.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn pinta_mascara_glifo(
     tile: &mut TileBuffer,
@@ -328,6 +334,7 @@ fn pinta_mascara_glifo(
     filas: &[u8; 8],
     color: u16,
 ) {
+    let s = s.max(1);
     let lado = 8 * s;
     let ex1 = ox + lado;
     let ey1 = oy + lado;
@@ -340,16 +347,32 @@ fn pinta_mascara_glifo(
     let y_ini = oy.max(ty0);
     let y_fin = ey1.min(ty1);
 
-    for py in y_ini..y_fin {
-        let mascara = filas[((py - oy) / s) as usize];
-        if mascara == 0 {
-            continue;
+    if s == 1 {
+        for py in y_ini..y_fin {
+            let mascara = filas[((py - oy) as usize) & 7];
+            if mascara == 0 {
+                continue;
+            }
+            let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+            for px in x_ini..x_fin {
+                let col = ((px - ox) as u8) & 7;
+                if (mascara & (0x80 >> col)) != 0 {
+                    tile.color[fila_tile + (px - tx0) as usize] = color;
+                }
+            }
         }
-        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
-        for px in x_ini..x_fin {
-            let col = ((px - ox) / s) as u8;
-            if (mascara & (0x80 >> col)) != 0 {
-                tile.color[fila_tile + (px - tx0) as usize] = color;
+    } else {
+        for py in y_ini..y_fin {
+            let mascara = filas[(((py - oy) / s) as usize) & 7];
+            if mascara == 0 {
+                continue;
+            }
+            let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+            for px in x_ini..x_fin {
+                let col = (((px - ox) / s) as u8) & 7;
+                if (mascara & (0x80 >> col)) != 0 {
+                    tile.color[fila_tile + (px - tx0) as usize] = color;
+                }
             }
         }
     }
