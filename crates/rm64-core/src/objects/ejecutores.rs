@@ -90,6 +90,7 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
         | "bhv_hidden_star_trigger_loop"
         | "bhv_cannon_base_loop"
         | "bhv_cannon_closed_loop"
+        | "bhv_water_bomb_cannon_loop"
         | "bhv_bobomb_buddy_loop"
         | "bhv_toad_message_loop"
         | "bhv_mips_loop"
@@ -385,6 +386,31 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
                 obj.face_angle.y = obj.face_angle.y.wrapping_add(0x400);
                 toco_script = true;
             }
+            "bhv_cannon_base_loop" | "bhv_cannon_closed_loop" => {
+                if obj.model == 0x80 && obj.face_angle.x == 0 {
+                    obj.face_angle.x = 0x2000;
+                }
+                toco_script = true;
+            }
+            "bhv_water_bomb_cannon_loop" => {
+                // `water_bomb_cannon.inc.c:49-72`: el cañón de bombas de agua (`MODEL_CANNON_BASE`
+                // + `MODEL_CANNON_BARREL`) barre en guiñada alrededor de `move_yaw` y eleva el
+                // tubo entre `0x1400` y `0x2000` (`~28°..45°`).
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0180);
+                if obj.behavior_param == 0 {
+                    obj.face_angle.y = obj
+                        .move_yaw
+                        .wrapping_add((sins(sc.sub_timer) * 6_144.0) as i16);
+                    obj.face_angle.x = 0x1A00_i16
+                        .wrapping_add((coss(sc.sub_timer.wrapping_mul(2)) * 1_536.0) as i16);
+                } else {
+                    obj.face_angle.y = obj
+                        .move_yaw
+                        .wrapping_add((sins(sc.sub_timer) * 1_024.0) as i16);
+                    obj.face_angle.x = 0x1C00;
+                }
+                toco_script = true;
+            }
             "bhv_moving_blue_coin_loop"
             | "bhv_hidden_blue_coin_loop"
             | "bhv_blue_coin_switch_loop"
@@ -403,8 +429,6 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
             | "bhv_hidden_red_coin_star_loop"
             | "bhv_bowser_course_red_coin_star_loop"
             | "bhv_hidden_star_trigger_loop"
-            | "bhv_cannon_base_loop"
-            | "bhv_cannon_closed_loop"
             | "bhv_wooden_post_update"
             | "bhv_bowser_bomb_loop" => {
                 if obj.model == 0x76 {

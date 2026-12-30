@@ -526,9 +526,10 @@ impl GeoCompiler {
                         &mut cursores_switch,
                         &mut ctx.cursor,
                     );
-                    let mut m =
-                        Self::desplaza(actual, [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])]);
-                    m.billboard = true;
+                    let m = Self::activa_billboard(Self::desplaza(
+                        actual,
+                        [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])],
+                    ));
                     Self::emite(piezas, p[4], p[0], m, ramas, ctx);
                     pendiente = Some(m);
                 }
@@ -541,9 +542,10 @@ impl GeoCompiler {
                         &mut cursores_switch,
                         &mut ctx.cursor,
                     );
-                    let mut m =
-                        Self::desplaza(actual, [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])]);
-                    m.billboard = true;
+                    let m = Self::activa_billboard(Self::desplaza(
+                        actual,
+                        [Self::num(p[1]), Self::num(p[2]), Self::num(p[3])],
+                    ));
                     pendiente = Some(m);
                 }
             } else if Self::args(l, "GEO_BILLBOARD").is_some() {
@@ -553,9 +555,7 @@ impl GeoCompiler {
                     &mut cursores_switch,
                     &mut ctx.cursor,
                 );
-                let mut m = actual;
-                m.billboard = true;
-                pendiente = Some(m);
+                pendiente = Some(Self::activa_billboard(actual));
             } else if let Some(args) = Self::args(l, "GEO_SCALE_WITH_DL") {
                 let p: Vec<&str> = args.split(',').map(str::trim).collect();
                 if p.len() >= 3 {
@@ -669,6 +669,18 @@ impl GeoCompiler {
         );
         let r = Vec3s::new(a_s16(grados[0]), a_s16(grados[1]), a_s16(grados[2]));
         Self::compone(m, Mat4::rotate_zxy_and_translate(t, r))
+    }
+
+    /// Equivalente a `geo_process_billboard` (`rendering_graph_node.c:446-454`): conserva la
+    /// posición mundial acumulada en `m.matriz.0[3]`, pero reinicia la base lineal 3×3 a escala
+    /// unitaria `1.0` de cara a la cámara (descartando `GEO_SCALE` ancestros, igual que `mtxf_billboard`).
+    fn activa_billboard(mut m: Marco) -> Marco {
+        m.matriz.0[0] = [1.0, 0.0, 0.0, 0.0];
+        m.matriz.0[1] = [0.0, 1.0, 0.0, 0.0];
+        m.matriz.0[2] = [0.0, 0.0, 1.0, 0.0];
+        m.escala = 1.0;
+        m.billboard = true;
+        m
     }
 
     /// Aplica una escala 16.16 sobre la vigente (`geo_process_scale`).

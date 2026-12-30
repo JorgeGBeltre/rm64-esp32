@@ -230,6 +230,7 @@ pub fn try_push_mario_realtime_ov(
         torso_rot,
         head_rot: Vec3s::new(visual.head_yaw, 0, visual.head_pitch),
         wing_rot_x,
+        obj_scale: 1.0,
         force_billboard: false,
         extra_flags,
         room: u16::from(current_room),
@@ -348,7 +349,11 @@ pub fn try_push_actor_realtime_ov(
         .saturating_add((phase % loop_span) as i16)
         .max(0);
 
-    let world_root = Mat4::rotate_zxy_and_translate(obj.pos, obj.face_angle);
+    let obj_scale = obj.escala_visual();
+    let mut world_root = Mat4::rotate_zxy_and_translate(obj.pos, obj.face_angle);
+    if (obj_scale - 1.0).abs() > 1e-4 {
+        world_root = world_root.scale_vec3f(Vec3f::new(obj_scale, obj_scale, obj_scale));
+    }
     // Fantasmas Boo cuando se encogen/ocultan se renderizan translúcidos.
     let mut extra_flags = 0_u8;
     if matches!(obj.model, 0x56) && matches!(obj.state, ObjectState::Script(ref s) if s.action == 2)
@@ -367,6 +372,7 @@ pub fn try_push_actor_realtime_ov(
         torso_rot: Vec3s::ZERO,
         head_rot: Vec3s::ZERO,
         wing_rot_x: 0,
+        obj_scale,
         force_billboard: obj.es_billboard(),
         extra_flags,
         room: u16::from(current_room),
@@ -396,6 +402,7 @@ struct EvalHooks {
     torso_rot: Vec3s,
     head_rot: Vec3s,
     wing_rot_x: i16,
+    obj_scale: f32,
     force_billboard: bool,
     extra_flags: u8,
     room: u16,
@@ -499,6 +506,7 @@ fn evaluate_skeleton_cap<const CAP: usize>(
 
     let mut mats = [Mat4([[0.0; 4]; 4]); CAP];
     let mut active = [false; CAP];
+    let mut billboard_active = [false; CAP];
     let mut attr_cursor: usize = 0;
     let mut emitted = 0_usize;
 
@@ -514,9 +522,18 @@ fn evaluate_skeleton_cap<const CAP: usize>(
 
         if !parent_ok || !switch_ok || !wing_ok {
             active[i] = false;
+            billboard_active[i] = false;
             continue;
         }
         active[i] = true;
+        let parent_bb = node.parent >= 0
+            && billboard_active
+                .get(node.parent as usize)
+                .copied()
+                .unwrap_or(false);
+        let starts_bb = (node.flags & skel_flags::NODE_BILLBOARD) != 0;
+        let is_bb = starts_bb || parent_bb;
+        billboard_active[i] = is_bb;
 
         let parent_mat = if node.parent < 0 {
             world_root
@@ -645,12 +662,22 @@ fn evaluate_skeleton_cap<const CAP: usize>(
             }
         };
 
-        let world = local.mul_affine(parent_mat);
+        let mut world = local.mul_affine(parent_mat);
+        if starts_bb {
+            // `geo_process_billboard` (`rendering_graph_node.c:446-454`): `mtxf_billboard`
+            // conserva la posición trasladada/escalada del hueso en `world.0[3]`, pero reinicia
+            // la base lineal 3×3 a escala de objeto (`gCurGraphNodeObject->scale`), descartando
+            // el `GEO_SCALE` ancestro (p. ej. `0.375` en Bob-omb / Bully, `0.25` en Goomba / King Bob-omb).
+            let s = hooks.obj_scale;
+            world.0[0] = [s, 0.0, 0.0, 0.0];
+            world.0[1] = [0.0, s, 0.0, 0.0];
+            world.0[2] = [0.0, 0.0, s, 0.0];
+        }
         mats[i] = world;
 
         if node.mesh != SkeletonNode::SIN_MALLA {
             let mut flags = hooks.extra_flags;
-            if hooks.force_billboard || (node.flags & skel_flags::NODE_BILLBOARD) != 0 {
+            if hooks.force_billboard || is_bb {
                 flags |= draw_flags::BILLBOARD;
             }
             if (node.flags & skel_flags::NODE_SHADOW_DECAL) != 0 {
@@ -857,6 +884,13 @@ fn compute_mario_torso_tilt(mario: &MarioState) -> (i16, i16) {
 fn select_actor_clip_and_speed(obj: &GameObject, anim_count: u16) -> (u16, u32) {
     let moving =
         obj.forward_vel.abs() > 1.5 || (obj.vel.x * obj.vel.x + obj.vel.z * obj.vel.z) > 4.0;
+    // `bobomb_seg8_anims_0802396C`: el clip `0` es el ciclo de marcha/balanceo en el suelo tanto
+    // para Bob-ombs negros (`0xBC`) como para Bob-omb Buddies rosas (`0xC3`); el clip `1`
+    // (`anim_08023954`, `Y=+177`) es exclusivamente la pose invertida cuando Mario los lleva en brazos.
+    if matches!(obj.model, 0xBC | 0xC3) {
+        let fast = moving || matches!(obj.state, ObjectState::Bobomb { fuse_lit: true, .. });
+        return (0, if fast { 1 } else { 2 });
+    }
     let desired = match &obj.state {
         ObjectState::Script(s) => {
             // Jefes y actores en `EstadoScript` (`KingBobomb`, `Bowser`, `Whomp`, `Wiggler`, `Koopa`, etc.).
@@ -870,13 +904,7 @@ fn select_actor_clip_and_speed(obj: &GameObject, anim_count: u16) -> (u16, u32) 
                 0
             }
         }
-        ObjectState::Bobomb { fuse_lit, .. } => {
-            if *fuse_lit && anim_count > 1 {
-                1
-            } else {
-                0
-            }
-        }
+        ObjectState::Bobomb { .. } => 0,
         _ => {
             if moving && anim_count > 1 {
                 1
@@ -932,6 +960,163 @@ mod tests {
         assert!(
             torso_top_z > 45.0,
             "inclinado hacia adelante (+Z): z={torso_top_z}"
+        );
+    }
+
+    #[test]
+    fn geo_billboard_hereda_bandera_y_reinicia_escala_ancestro_como_mtxf_billboard() {
+        // Reproduce `bobomb_geo`: `GEO_SCALE(0.375)` -> `GEO_ANIMATED_PART` ->
+        // (`GEO_BILLBOARD` -> `GEO_DISPLAY_LIST` cuerpo `mesh 10`) + hermano `GEO_ANIMATED_PART` pie `mesh 11`.
+        let skel = SkeletonModel {
+            level: MODEL_LEVEL_GLOBAL,
+            model: 0xBC,
+            flags: 0,
+            node_count: 5,
+            node_start: 0,
+            anim_start: 0,
+            anim_count: 1,
+        };
+        let nodes = [
+            SkeletonNode {
+                parent: -1,
+                mesh: SkeletonNode::SIN_MALLA,
+                scale_q8: 96, // 96 / 256 = 0.375 (`24576 / 65536`)
+                layer: 1,
+                kind: skel_flags::KIND_STATIC,
+                switch_kind: skel_flags::SWITCH_NONE,
+                switch_case: 0,
+                flags: 0,
+                offset: [0, 0, 0],
+                fixed_rot: [0, 0, 0],
+            },
+            SkeletonNode {
+                parent: 0,
+                mesh: SkeletonNode::SIN_MALLA,
+                scale_q8: 256,
+                layer: 1,
+                kind: skel_flags::KIND_ANIMATED_PART,
+                switch_kind: skel_flags::SWITCH_NONE,
+                switch_case: 0,
+                flags: 0,
+                offset: [0, 80, 0],
+                fixed_rot: [0, 0, 0],
+            },
+            SkeletonNode {
+                parent: 1,
+                mesh: SkeletonNode::SIN_MALLA,
+                scale_q8: 256,
+                layer: 1,
+                kind: skel_flags::KIND_STATIC,
+                switch_kind: skel_flags::SWITCH_NONE,
+                switch_case: 0,
+                flags: skel_flags::NODE_BILLBOARD,
+                offset: [0, 0, 0],
+                fixed_rot: [0, 0, 0],
+            },
+            SkeletonNode {
+                parent: 2,
+                mesh: 10,
+                scale_q8: 256,
+                layer: 4,
+                kind: skel_flags::KIND_STATIC,
+                switch_kind: skel_flags::SWITCH_NONE,
+                switch_case: 0,
+                flags: 0,
+                offset: [0, 0, 0],
+                fixed_rot: [0, 0, 0],
+            },
+            SkeletonNode {
+                parent: 1,
+                mesh: 11,
+                scale_q8: 256,
+                layer: 1,
+                kind: skel_flags::KIND_ANIMATED_PART,
+                switch_kind: skel_flags::SWITCH_NONE,
+                switch_case: 0,
+                flags: 0,
+                offset: [0, 0, 60],
+                fixed_rot: [0, 0, 0],
+            },
+        ];
+        let clip = AnimClipDef {
+            flags: ANIM_FLAG_DISABLED,
+            y_trans_divisor: 0,
+            start_frame: 0,
+            loop_start: 0,
+            loop_end: 1,
+            bone_count: 2,
+            index_offset: 0,
+            values_offset: 0,
+        };
+        let indices = [0_u16; 12];
+        let values = [0_i16];
+        let hooks = EvalHooks {
+            is_mario: false,
+            wing_cap_active: false,
+            cap_case: 0,
+            eye_case: 0,
+            left_hand_case: 0,
+            right_hand_case: 0,
+            actor_case: 0,
+            torso_rot: Vec3s::ZERO,
+            head_rot: Vec3s::ZERO,
+            wing_rot_x: 0,
+            obj_scale: 1.0,
+            force_billboard: false,
+            extra_flags: 0,
+            room: 1,
+        };
+        let mut list = DrawList::new();
+        let n = evaluate_skeleton_into_drawlist(
+            &skel,
+            &nodes,
+            &clip,
+            &indices,
+            &values,
+            0,
+            &Mat4::IDENTITY,
+            &hooks,
+            &mut list,
+        );
+        assert_eq!(n, 2);
+        let cuerpo = &list.cmds()[0];
+        let pie = &list.cmds()[1];
+
+        assert_ne!(
+            cuerpo.flags & draw_flags::BILLBOARD,
+            0,
+            "el hijo GEO_DISPLAY_LIST bajo GEO_BILLBOARD debe heredar draw_flags::BILLBOARD"
+        );
+        let escala_cuerpo = Vec3f::new(
+            cuerpo.transform[0][0],
+            cuerpo.transform[0][1],
+            cuerpo.transform[0][2],
+        )
+        .length();
+        assert!(
+            (escala_cuerpo - 1.0).abs() < 1e-3,
+            "mtxf_billboard debe reiniciar la escala 3×3 del cuerpo a obj_scale=1.0 (fue {escala_cuerpo})"
+        );
+        assert!(
+            (cuerpo.transform[3][1] - 30.0).abs() < 1e-3,
+            "pero conservar la traslación escalada `80 * 0.375 = 30.0` (fue {})",
+            cuerpo.transform[3][1]
+        );
+
+        assert_eq!(
+            pie.flags & draw_flags::BILLBOARD,
+            0,
+            "el pie 3D hermano NO debe marcarse como billboard"
+        );
+        let escala_pie = Vec3f::new(
+            pie.transform[0][0],
+            pie.transform[0][1],
+            pie.transform[0][2],
+        )
+        .length();
+        assert!(
+            (escala_pie - 0.375).abs() < 1e-3,
+            "el pie 3D hermano conserva GEO_SCALE=0.375 (fue {escala_pie})"
         );
     }
 }

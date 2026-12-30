@@ -366,6 +366,15 @@ impl GameObject {
             .map_or_else(|| self.behavior.es_billboard(), |b| b.billboard)
     }
 
+    /// Factor de escala uniforme del objeto (`header.gfx.scale` en N64, `1.0` por defecto).
+    #[must_use]
+    pub fn escala_visual(&self) -> f32 {
+        match self.state {
+            ObjectState::Goomba { size, .. } => size.properties().scale,
+            _ => 1.0,
+        }
+    }
+
     /// Si el script compilado de este objeto declara alguna función nativa de bucle que el motor
     /// todavía no ejecuta.
     #[must_use]
@@ -792,6 +801,11 @@ impl ObjectPool {
         let mut tris = 0;
         for (idx, obj) in self.objects.iter().enumerate() {
             if !obj.active {
+                continue;
+            }
+            // Cuando un `bhvCannonClosed` se abre pasa a `MODEL_CANNON_BASE` (`0x80`): su rejilla
+            // `cannon_lid_seg8_collision` deja de tapar la fosa para que Mario pueda meterse en él.
+            if obj.model == 0x80 {
                 continue;
             }
             let Some(malla) = obj.malla_de_colision() else {
@@ -1535,8 +1549,9 @@ impl ObjectPool {
                 }
             }
 
-            // 5. Cañones interactivos (`bhvCannon` / `bhvCannonClosed`).
+            // 5. Cañones interactivos (`bhvCannon` / `bhvCannonClosed` una vez abiertos `model == 0x80`).
             if matches!(bhv_name, "bhvCannon" | "bhvCannonClosed")
+                && self.objects[idx].model == 0x80
                 && dist_xz_sq < 115.0 * 115.0
                 && dy_abs < 140.0
                 && mario.vel.y <= 2.0
@@ -1560,6 +1575,27 @@ impl ObjectPool {
             {
                 let dlg = if bhv_name == "bhvYoshi" {
                     161
+                } else if bhv_name == "bhvBobombBuddyOpensCannon" {
+                    for o in &mut self.objects {
+                        if !o.active {
+                            continue;
+                        }
+                        let oname = rm64_assets::behaviors::BEHAVIORS
+                            .get(o.bhv as usize)
+                            .map(|(nm, _)| *nm)
+                            .unwrap_or("");
+                        if oname == "bhvCannonClosed" {
+                            o.model = 0x80; // `MODEL_CANNON_BASE` (abre el cañón y retira la tapa `0xC9`)
+                            o.face_angle.x = 0x2000;
+                        }
+                    }
+                    out.sfx = Some(crate::audio::SoundEffect::PowerUp);
+                    let bp = u16::from(self.objects[idx].behavior_param).min(169);
+                    if bp == 0 {
+                        105 // `DIALOG_105`: "Ready for blastoff! Come on, hop into the cannon!"
+                    } else {
+                        bp
+                    }
                 } else if bhv_name == "bhvToadMessage" {
                     let stars = save.total_stars();
                     if stars >= 12 && (save.flags & (1 << 24)) == 0 {

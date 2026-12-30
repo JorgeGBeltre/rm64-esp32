@@ -92,7 +92,10 @@ fn check_ledge_grab(
         return false;
     }
 
-    let normal = grid.surfaces()[wall.0 as usize].normal;
+    let Some(wall_surf) = grid.surface(wall) else {
+        return false;
+    };
+    let normal = wall_surf.normal;
     let probe = Vec3f::new(
         next_pos.x - normal.x * LEDGE_PROBE_BEHIND_WALL,
         next_pos.y + MARIO_CLEARANCE,
@@ -226,21 +229,22 @@ fn perform_air_quarter_step(
     // El alto gana si hay ambos.
     if let Some(w) = upper_wall.or(lower_wall) {
         st.wall = Some(w);
-        let surf = &grid.surfaces()[w.0 as usize];
+        if let Some(surf) = grid.surface(w) {
+            if surf.surface_type == SurfaceType::BURNING {
+                return AirStep::HitLavaWall;
+            }
 
-        if surf.surface_type == SurfaceType::BURNING {
-            return AirStep::HitLavaWall;
-        }
+            let wall_dyaw =
+                i32::from(atan2s(surf.normal.z, surf.normal.x).wrapping_sub(st.face_yaw));
 
-        let wall_dyaw = i32::from(atan2s(surf.normal.z, surf.normal.x).wrapping_sub(st.face_yaw));
-
-        // Solo cuenta como golpe si la embiste casi de frente.
-        //
-        // La referencia lo escribe como dos comparaciones sueltas contra ±0x6000. La forma
-        // con rango es la misma condición — "fuera de la ventana" — y no cambia ningún
-        // valor; se usa porque es la que clippy acepta.
-        if !(-AIR_WALL_HEAD_ON..=AIR_WALL_HEAD_ON).contains(&wall_dyaw) {
-            return AirStep::HitWall;
+            // Solo cuenta como golpe si la embiste casi de frente.
+            //
+            // La referencia lo escribe como dos comparaciones sueltas contra ±0x6000. La forma
+            // con rango es la misma condición — "fuera de la ventana" — y no cambia ningún
+            // valor; se usa porque es la que clippy acepta.
+            if !(-AIR_WALL_HEAD_ON..=AIR_WALL_HEAD_ON).contains(&wall_dyaw) {
+                return AirStep::HitWall;
+            }
         }
     }
 

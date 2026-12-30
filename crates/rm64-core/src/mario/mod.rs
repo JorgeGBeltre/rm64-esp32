@@ -3198,7 +3198,7 @@ impl MarioState {
     /// Normal de la última pared tocada, si la hay.
     fn wall_normal(&self, grid: &SpatialCollisionGrid) -> Option<Vec3f> {
         let w = self.wall?;
-        grid.surfaces().get(w.0 as usize).map(|s| s.normal)
+        grid.surface(w).map(|s| s.normal)
     }
 
     /// Vuelca el estado a la forma que consume el modelo de velocidad.

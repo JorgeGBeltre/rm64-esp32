@@ -656,9 +656,15 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
                 &mut r.draw_list,
             );
         }
-        for f in 0..46 {
-            let btn = if f == 36 { rm64_core::buttons::A } else { 0 };
-            let inp = mem.siguiente(18, 80, btn);
+        for f in 0..40 {
+            let btn = if f == 2 {
+                rm64_core::buttons::C_LEFT
+            } else if f == 34 {
+                rm64_core::buttons::A
+            } else {
+                0
+            };
+            let inp = mem.siguiente(26, 80, btn);
             last_out = consola.step_and_build(
                 &mut r.sim,
                 &mut r.save,
@@ -808,6 +814,173 @@ fn mario_anima_esqueleto_3d_al_caminar_correr_y_parar_sin_flotar() {
     assert!(
         variacion > 3.0,
         "las extremidades 3D de Mario deben oscilar respecto a su raíz al correr (variación máx = {variacion})"
+    );
+}
+
+/// **Los cuerpos esféricos `GEO_BILLBOARD` de Bob-ombs (`0xBC`) y Bob-omb Buddies (`0xC3`) se
+/// renderizan sólidos desde los 360°, y los cañones (`0x80` + `0x7F` / `0xC9`) respetan `ACT_1..6`.**
+#[test]
+fn bobombs_opacos_360_grados_y_canones_completos_por_acto() {
+    use rm64_assets::draw_flags;
+    use rm64_core::draw::FrameDrawListBuilder;
+    use rm64_core::level::LevelId;
+    use rm64_core::objects::{BehaviorType, ObjectPool};
+    use rm64_math::Mat4;
+
+    let Some(mut r) = runner_con_assets() else {
+        return;
+    };
+
+    // 1. Bob-omb negro (`0xBC`) y Bob-omb Buddy rosa (`0xC3`) vistos desde 4 ángulos cardinales.
+    for &(modelo, bhv) in &[
+        (0xBC_u8, BehaviorType::Bobomb),
+        (0xC3_u8, BehaviorType::Static),
+    ] {
+        let mut pool = ObjectPool::VACIO;
+        pool.spawn_del_nivel(
+            Vec3f::ZERO,
+            bhv,
+            modelo,
+            0,
+            rm64_assets::Spawn::SIN_COMPORTAMIENTO,
+        )
+        .expect("cabe");
+        r.sim.mario.pos = Vec3f::new(0.0, 0.0, 350.0);
+        r.sim.mario.visible = false;
+
+        let mut lista = rm64_assets::DrawList::new();
+        FrameDrawListBuilder::build_ext(
+            r.assets.as_ref(),
+            LevelId::Bob as u8,
+            0, // área 0 sin terreno para medir únicamente los píxeles del actor
+            1,
+            12,
+            &r.sim.mario,
+            &pool,
+            &mut lista,
+        );
+
+        let bb_cmds: Vec<_> = lista
+            .cmds()
+            .iter()
+            .filter(|c| (c.flags & draw_flags::BILLBOARD) != 0)
+            .collect();
+        assert!(
+            !bb_cmds.is_empty(),
+            "el modelo 0x{modelo:02X} debe emitir su cuerpo esférico con draw_flags::BILLBOARD"
+        );
+        let escala_bb = Vec3f::new(
+            bb_cmds[0].transform[0][0],
+            bb_cmds[0].transform[0][1],
+            bb_cmds[0].transform[0][2],
+        )
+        .length();
+        assert!(
+            (escala_bb - 1.0).abs() < 1e-2,
+            "el cuerpo billboard de 0x{modelo:02X} debe tener escala 1.0 (±49 u), no 0.375 ({escala_bb})"
+        );
+
+        let proj = Mat4::perspective(45.0, 240.0 / 160.0, 50.0, 8_000.0, 1.0);
+        for &(cx, cz) in &[(0.0, 280.0), (280.0, 0.0), (0.0, -280.0), (-280.0, 0.0)] {
+            let view = Mat4::look_at(Vec3f::new(cx, 60.0, cz), Vec3f::new(0.0, 45.0, 0.0), 0);
+            r.renderer.set_view_and_projection(view, proj);
+            r.renderer.begin_frame();
+            r.renderer.draw(&lista);
+            r.renderer.end_frame();
+            assert!(
+                r.renderer.stats().pixels > 300,
+                "0x{modelo:02X} debe pintar cuerpo sólido opaco desde ({cx}, {cz}), pintó {} px",
+                r.renderer.stats().pixels
+            );
+        }
+    }
+
+    // 2. En Bob-omb Battlefield Acto 1 (`curr_act == 1`), en `(-5694, 128, 5600)` está el cañón de
+    //    bombas de agua (`0x80` + tubo `0x7F`) sin solapar la tapa `0xC9` de los actos 2..6, y las
+    //    5 fosas de cañón de Mario aparecen cerradas con `MODEL_DL_CANNON_LID` (`0xC9`).
+    r.sim.mario.visible = true;
+    r.sim.level.curr_act = 1;
+    r.entrar_y_colocar(LevelId::Bob, 1, 0x0A);
+
+    let en_monticulo_act1: Vec<_> = r
+        .sim
+        .objects
+        .active_objects()
+        .filter(|o| (o.pos.x - (-5_694.0)).abs() < 5.0 && (o.pos.z - 5_600.0).abs() < 5.0)
+        .map(|o| o.model)
+        .collect();
+    assert_eq!(
+        en_monticulo_act1,
+        vec![0x80],
+        "en ACT_1 solo debe aparecer bhvWaterBombCannon (0x80) en (-5694, 128, 5600)"
+    );
+    let tapas_cerradas = r
+        .sim
+        .objects
+        .active_objects()
+        .filter(|o| o.model == 0xC9)
+        .count();
+    assert_eq!(
+        tapas_cerradas, 5,
+        "las 5 fosas macro_cannon_closed de Bob deben tener su tapa 0xC9 en ACT_1"
+    );
+
+    r.sim.mario.pos = Vec3f::new(-5_950.0, 128.0, 5_850.0);
+    let mut lista_bob = rm64_assets::DrawList::new();
+    FrameDrawListBuilder::build_ext(
+        r.assets.as_ref(),
+        LevelId::Bob as u8,
+        0,
+        1,
+        15,
+        &r.sim.mario,
+        &r.sim.objects,
+        &mut lista_bob,
+    );
+    let archive = r.assets.expect("hay blob");
+    let malla_tubo = archive
+        .model(LevelId::Bob as u8, 0x7F)
+        .expect("MODEL_CANNON_BARREL (0x7F) existe en Bob")[0]
+        .mesh;
+    assert!(
+        lista_bob.cmds().iter().any(|c| c.mesh.0 == malla_tubo),
+        "el cañón 0x80 debe acoplar y dibujar su tubo negro MODEL_CANNON_BARREL (0x7F)"
+    );
+
+    // 3. En Acto 2 (`curr_act == 2`), el montículo pasa a `bhvCannonClosed` (`0xC9`, total 6 tapas)
+    //    junto a `bhvBobombBuddyOpensCannon`, y hablar (`B`) con el Buddy abre todos los cañones (`0x80`).
+    r.sim.level.curr_act = 2;
+    r.poblar_area();
+    assert_eq!(
+        r.sim
+            .objects
+            .active_objects()
+            .filter(|o| o.model == 0xC9)
+            .count(),
+        6,
+        "en ACT_2 las 6 fosas de cañón de Mario empiezan cerradas con tapa 0xC9"
+    );
+    r.sim.mario.pos = Vec3f::new(-5_723.0, 140.0, 6_060.0);
+    let mut mem = rm64_core::ControllerState::memoria();
+    let _ = mem.siguiente(0, 0, 0);
+    let hablar = mem.siguiente(0, 0, rm64_core::buttons::B);
+    let out = r.sim.objects.process_world_gameplay(
+        &mut r.sim.mario,
+        &hablar,
+        r.save.file(),
+        LevelId::Bob,
+        0,
+        false,
+    );
+    assert_eq!(out.opened_dialog, Some(105));
+    assert_eq!(
+        r.sim
+            .objects
+            .active_objects()
+            .filter(|o| o.model == 0xC9)
+            .count(),
+        0,
+        "tras hablar con bhvBobombBuddyOpensCannon todas las tapas 0xC9 deben abrirse a 0x80"
     );
 }
 
