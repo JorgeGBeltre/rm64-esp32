@@ -21,7 +21,37 @@ use crate::mario::{actions, animation::ids as anim_ids, caps::CapState, MarioSta
 use crate::objects::{GameObject, ObjectState};
 
 /// Tope estático de nodos por esqueleto (`mario_geo_body` usa ~78; media de actores ~34).
-const MAX_SKEL_NODES: usize = 128;
+const MAX_SKEL_NODES: usize = 96;
+
+/// Espejo opcional en PSRAM Octal de las tablas del banco de animaciones (`BlobHeader v4`) para
+/// eliminar lecturas dispersas de 16 bits sobre Flash QSPI DROM durante la evaluación ósea.
+#[derive(Clone, Copy, Default)]
+pub struct AnimOverrides<'a> {
+    /// Tabla `skeletons` espejada.
+    pub skeletons: Option<&'a [SkeletonModel]>,
+    /// Tabla `skel_nodes` espejada.
+    pub skel_nodes: Option<&'a [SkeletonNode]>,
+    /// Tabla `anim_clips` espejada.
+    pub anim_clips: Option<&'a [AnimClipDef]>,
+    /// Tabla `anim_indices` espejada.
+    pub anim_indices: Option<&'a [u16]>,
+    /// Tabla `anim_values` espejada.
+    pub anim_values: Option<&'a [i16]>,
+}
+
+impl<'a> AnimOverrides<'a> {
+    /// Sin espejos activos (`const`).
+    #[must_use]
+    pub const fn const_none() -> Self {
+        Self {
+            skeletons: None,
+            skel_nodes: None,
+            anim_clips: None,
+            anim_indices: None,
+            anim_values: None,
+        }
+    }
+}
 
 /// Banderas `ANIM_FLAG_*` de `include/types.h` (`rendering_graph_node.c:613-623`).
 const ANIM_FLAG_HOR_TRANS: i16 = 1 << 3;
@@ -89,29 +119,82 @@ pub fn try_push_mario_realtime(
     current_room: u8,
     list: &mut DrawList,
 ) -> Option<usize> {
-    let skel = archive.skeleton_model(MODEL_LEVEL_GLOBAL, 0x01)?;
-    let nodes = archive.skeleton_nodes(skel)?;
+    try_push_mario_realtime_ov(
+        archive,
+        AnimOverrides::const_none(),
+        mario,
+        visual,
+        frame_counter,
+        current_room,
+        list,
+    )
+}
+
+/// Igual que [`try_push_mario_realtime`], leyendo preferentemente las tablas espejadas en PSRAM.
+pub fn try_push_mario_realtime_ov(
+    archive: &AssetArchive<'_>,
+    ov: AnimOverrides<'_>,
+    mario: &MarioState,
+    visual: MarioVisualParams,
+    frame_counter: u32,
+    current_room: u8,
+    list: &mut DrawList,
+) -> Option<usize> {
+    let skel = if let Some(skels) = ov.skeletons {
+        skels
+            .iter()
+            .find(|s| s.level == MODEL_LEVEL_GLOBAL && s.model == 0x01)
+    } else {
+        archive.skeleton_model(MODEL_LEVEL_GLOBAL, 0x01)
+    }?;
+    let nodes = if let Some(all_n) = ov.skel_nodes {
+        let s = skel.node_start as usize;
+        all_n.get(s..s.saturating_add(skel.node_count as usize))
+    } else {
+        archive.skeleton_nodes(skel)
+    }?;
     if nodes.is_empty() || nodes.len() > MAX_SKEL_NODES {
         return None;
     }
 
     let anim_id = effective_mario_anim_id(mario);
     let anim_frame = effective_mario_anim_frame(mario, frame_counter);
-    let clip = archive
-        .mario_anim_clip(anim_id)
-        .filter(|c| c.bone_count > 0)
-        .or_else(|| archive.mario_anim_clip(anim_ids::FIRST_PERSON))?;
+    let clip = if let Some(clips) = ov.anim_clips {
+        clips
+            .get(anim_id as usize)
+            .filter(|c| c.loop_end > 0 && c.bone_count > 0)
+            .or_else(|| {
+                clips
+                    .get(anim_ids::FIRST_PERSON as usize)
+                    .filter(|c| c.loop_end > 0 && c.bone_count > 0)
+            })
+    } else {
+        archive
+            .mario_anim_clip(anim_id)
+            .filter(|c| c.bone_count > 0)
+            .or_else(|| archive.mario_anim_clip(anim_ids::FIRST_PERSON))
+    }?;
 
-    let indices = archive.anim_indices()?;
-    let values = archive.anim_values()?;
+    let indices = ov.anim_indices.or_else(|| archive.anim_indices())?;
+    let values = ov.anim_values.or_else(|| archive.anim_values())?;
 
     // Selectores `GEO_SWITCH_CASE` de `mario_misc.c`.
     let cap_case: u8 = u8::from(!mario.cap_on_head || mario.cap_in_hand);
     let eye_case: u8 = compute_mario_eye_case(mario, frame_counter);
     let (left_hand_case, right_hand_case) = compute_mario_hand_cases(mario, visual.wing_cap);
 
-    // Inclinación procedural del torso al correr, derrapar o deslizarse (`geo_mario_tilt_torso`).
-    let (torso_pitch, torso_roll) = compute_mario_torso_tilt(mario);
+    // Inclinación procedural del torso al correr, derrapar o deslizarse (`geo_mario_tilt_torso`,
+    // `src/game/mario_misc.c:389-391`: permuta `rot = [torsoAngle[1], torsoAngle[2], torsoAngle[0]]`).
+    let torso_rot = if mario.torso_angle != [0, 0, 0] {
+        Vec3s::new(
+            mario.torso_angle[1],
+            mario.torso_angle[2],
+            mario.torso_angle[0],
+        )
+    } else {
+        let (torso_pitch, torso_roll) = compute_mario_torso_tilt(mario);
+        Vec3s::new(0, torso_roll, torso_pitch)
+    };
 
     // Aleteo de las alas de la gorra (`geo_mario_rotate_wing_cap_wings`).
     let wing_flutter = mario.action == actions::ACT_FLYING || mario.vel.y > 2.0;
@@ -130,7 +213,7 @@ pub fn try_push_mario_realtime(
     }
 
     let root_rot = Vec3s::new(
-        mario.face_angle.1 .0,
+        mario.face_angle.1 .0.wrapping_add(mario.walking_pitch),
         mario.face_angle.0 .0,
         mario.face_angle.2 .0,
     );
@@ -144,8 +227,8 @@ pub fn try_push_mario_realtime(
         left_hand_case,
         right_hand_case,
         actor_case: 0,
-        torso_rot: Vec3s::new(torso_pitch, 0, torso_roll),
-        head_rot: Vec3s::new(visual.head_pitch, visual.head_yaw, 0),
+        torso_rot,
+        head_rot: Vec3s::new(visual.head_yaw, 0, visual.head_pitch),
         wing_rot_x,
         force_billboard: false,
         extra_flags,
@@ -176,28 +259,87 @@ pub fn try_push_actor_realtime(
     current_room: u8,
     list: &mut DrawList,
 ) -> Option<usize> {
+    try_push_actor_realtime_ov(
+        archive,
+        AnimOverrides::const_none(),
+        nivel,
+        obj,
+        obj_ord,
+        frame_counter,
+        current_room,
+        list,
+    )
+}
+
+/// Igual que [`try_push_actor_realtime`], leyendo preferentemente las tablas espejadas en PSRAM.
+#[allow(clippy::too_many_arguments)]
+pub fn try_push_actor_realtime_ov(
+    archive: &AssetArchive<'_>,
+    ov: AnimOverrides<'_>,
+    nivel: u8,
+    obj: &GameObject,
+    obj_ord: usize,
+    frame_counter: u32,
+    current_room: u8,
+    list: &mut DrawList,
+) -> Option<usize> {
     if obj.model <= 0x01 {
         return None;
     }
-    let skel = archive
-        .skeleton_model(nivel, obj.model)
-        .or_else(|| archive.skeleton_model(MODEL_LEVEL_GLOBAL, obj.model))?;
+    let skel = if let Some(skels) = ov.skeletons {
+        let mut exact = None;
+        let mut global_hit = None;
+        for s in skels {
+            if s.model == obj.model {
+                if s.level == nivel {
+                    exact = Some(s);
+                    break;
+                }
+                if s.level == MODEL_LEVEL_GLOBAL {
+                    global_hit = Some(s);
+                }
+            }
+        }
+        exact.or(global_hit)
+    } else {
+        archive
+            .skeleton_model(nivel, obj.model)
+            .or_else(|| archive.skeleton_model(MODEL_LEVEL_GLOBAL, obj.model))
+    }?;
     if skel.anim_count == 0 {
         return None;
     }
-    let nodes = archive.skeleton_nodes(skel)?;
+    let nodes = if let Some(all_n) = ov.skel_nodes {
+        let s = skel.node_start as usize;
+        all_n.get(s..s.saturating_add(skel.node_count as usize))
+    } else {
+        archive.skeleton_nodes(skel)
+    }?;
     if nodes.is_empty() || nodes.len() > MAX_SKEL_NODES {
         return None;
     }
 
     let (clip_idx, speed_div) = select_actor_clip_and_speed(obj, skel.anim_count);
-    let clip = archive
-        .actor_anim_clip(skel, clip_idx)
-        .filter(|c| c.bone_count > 0)
-        .or_else(|| archive.actor_anim_clip(skel, 0))?;
+    let clip = if let Some(clips) = ov.anim_clips {
+        let base = skel.anim_start as usize;
+        let idx = base + ((clip_idx as usize) % (skel.anim_count as usize));
+        clips
+            .get(idx)
+            .filter(|c| c.loop_end > 0 && c.bone_count > 0)
+            .or_else(|| {
+                clips
+                    .get(base)
+                    .filter(|c| c.loop_end > 0 && c.bone_count > 0)
+            })
+    } else {
+        archive
+            .actor_anim_clip(skel, clip_idx)
+            .filter(|c| c.bone_count > 0)
+            .or_else(|| archive.actor_anim_clip(skel, 0))
+    }?;
 
-    let indices = archive.anim_indices()?;
-    let values = archive.anim_values()?;
+    let indices = ov.anim_indices.or_else(|| archive.anim_indices())?;
+    let values = ov.anim_values.or_else(|| archive.anim_values())?;
 
     let loop_span = (i32::from(clip.loop_end) - i32::from(clip.loop_start)).max(1) as u32;
     let phase = (frame_counter / speed_div).wrapping_add((obj_ord as u32).wrapping_mul(3));
@@ -284,6 +426,45 @@ fn evaluate_skeleton_into_drawlist(
     hooks: &EvalHooks,
     list: &mut DrawList,
 ) -> usize {
+    if nodes.len() <= 48 {
+        evaluate_skeleton_cap::<48>(
+            skel,
+            nodes,
+            clip,
+            all_indices,
+            all_values,
+            raw_frame,
+            world_root,
+            hooks,
+            list,
+        )
+    } else {
+        evaluate_skeleton_cap::<MAX_SKEL_NODES>(
+            skel,
+            nodes,
+            clip,
+            all_indices,
+            all_values,
+            raw_frame,
+            world_root,
+            hooks,
+            list,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_skeleton_cap<const CAP: usize>(
+    skel: &SkeletonModel,
+    nodes: &[SkeletonNode],
+    clip: &AnimClipDef,
+    all_indices: &[u16],
+    all_values: &[i16],
+    raw_frame: i16,
+    world_root: &Mat4,
+    hooks: &EvalHooks,
+    list: &mut DrawList,
+) -> usize {
     let idx_start = clip.index_offset as usize;
     let idx_end = idx_start.saturating_add(usize::from(clip.bone_count) * 6);
     let val_start = clip.values_offset as usize;
@@ -316,8 +497,8 @@ fn evaluate_skeleton_into_drawlist(
         1.0
     };
 
-    let mut mats = [Mat4::IDENTITY; MAX_SKEL_NODES];
-    let mut active = [false; MAX_SKEL_NODES];
+    let mut mats = [Mat4([[0.0; 4]; 4]); CAP];
+    let mut active = [false; CAP];
     let mut attr_cursor: usize = 0;
     let mut emitted = 0_usize;
 
@@ -429,16 +610,16 @@ fn evaluate_skeleton_into_drawlist(
                 mtxf_rotate_xyz_and_translate(Vec3f::new(tx, ty, tz), Vec3s::new(rx, ry, rz))
             }
             skel_flags::KIND_MARIO_TORSO_TILT => {
-                mtxf_rotate_xyz_and_translate(Vec3f::ZERO, hooks.torso_rot)
+                Mat4::rotate_zxy_and_translate(Vec3f::ZERO, hooks.torso_rot)
             }
             skel_flags::KIND_MARIO_HEAD_ROT => {
-                mtxf_rotate_xyz_and_translate(Vec3f::ZERO, hooks.head_rot)
+                Mat4::rotate_zxy_and_translate(Vec3f::ZERO, hooks.head_rot)
             }
             skel_flags::KIND_MARIO_WING_LEFT => {
-                mtxf_rotate_xyz_and_translate(Vec3f::ZERO, Vec3s::new(-hooks.wing_rot_x, 0, 0))
+                Mat4::rotate_zxy_and_translate(Vec3f::ZERO, Vec3s::new(-hooks.wing_rot_x, 0, 0))
             }
             skel_flags::KIND_MARIO_WING_RIGHT => {
-                mtxf_rotate_xyz_and_translate(Vec3f::ZERO, Vec3s::new(hooks.wing_rot_x, 0, 0))
+                Mat4::rotate_zxy_and_translate(Vec3f::ZERO, Vec3s::new(hooks.wing_rot_x, 0, 0))
             }
             _ => {
                 let s = f32::from(node.scale_q8) / 256.0;
@@ -451,7 +632,7 @@ fn evaluate_skeleton_into_drawlist(
                 let mut m = if rot.x == 0 && rot.y == 0 && rot.z == 0 {
                     Mat4::from_translation(tr.x, tr.y, tr.z)
                 } else {
-                    mtxf_rotate_xyz_and_translate(tr, rot)
+                    Mat4::rotate_zxy_and_translate(tr, rot)
                 };
                 if (s - 1.0).abs() > 1e-4 {
                     for row in m.0.iter_mut().take(3) {
@@ -547,7 +728,7 @@ const fn skel_layer(n: u8) -> Layer {
 }
 
 fn effective_mario_anim_id(mario: &MarioState) -> u16 {
-    if let Some(id) = mario.anim.id {
+    if let Some(id) = mario.active_visual_anim().id {
         return id;
     }
     // Respaldo cuando una acción aún no fijó `mario.anim.id` explícitamente.
@@ -598,8 +779,9 @@ fn effective_mario_anim_id(mario: &MarioState) -> u16 {
 }
 
 fn effective_mario_anim_frame(mario: &MarioState, frame_counter: u32) -> i16 {
-    if mario.anim.id.is_some() {
-        mario.anim.frame.max(0)
+    let anim = mario.active_visual_anim();
+    if anim.id.is_some() {
+        anim.frame.max(0)
     } else {
         (frame_counter % 24) as i16
     }
@@ -609,8 +791,9 @@ fn compute_mario_eye_case(mario: &MarioState, frame_counter: u32) -> u8 {
     if mario.health <= 0xFF {
         return 7; // `MARIO_EYES_DEAD`
     }
+    let active_id = mario.active_visual_anim().id;
     if matches!(
-        mario.anim.id,
+        active_id,
         Some(
             anim_ids::SLEEP_IDLE
                 | anim_ids::SLEEP_LYING
@@ -633,9 +816,10 @@ fn compute_mario_hand_cases(mario: &MarioState, wing_cap: bool) -> (u8, u8) {
     if mario.cap_in_hand {
         return (0, if wing_cap { 4 } else { 3 });
     }
+    let active_id = mario.active_visual_anim().id;
     // Signo de la paz ("Here we go!") durante la celebración de estrella.
     if matches!(
-        mario.anim.id,
+        active_id,
         Some(anim_ids::STAR_DANCE | anim_ids::WATER_STAR_DANCE)
     ) && mario.action_timer >= 24
     {
@@ -646,7 +830,7 @@ fn compute_mario_hand_cases(mario: &MarioState, wing_cap: bool) -> (u8, u8) {
         || (mario.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_SUBMERGED
         || (mario.action & actions::ACT_FLAG_DIVING) != 0
         || matches!(
-            mario.anim.id,
+            active_id,
             Some(anim_ids::HANDSTAND_JUMP | anim_ids::CLIMB_UP_POLE)
         );
     if open {
@@ -723,5 +907,31 @@ mod tests {
         assert_eq!(compute_mario_eye_case(&mario, 20), 0);
         mario.health = 0;
         assert_eq!(compute_mario_eye_case(&mario, 20), 7);
+    }
+
+    #[test]
+    fn geo_mario_tilt_torso_inclina_la_espina_hacia_adelante_en_z_y_no_la_retuerce() {
+        // Tras `Bone 0` (`ry = +90°`) + `Bone 1` (`rz = +90°`), el eje `+X` del hueso apunta
+        // verticalmente hacia arriba (`+Y` mundo) y el eje `+Y` del hueso apunta al frente (`+Z` mundo).
+        let base_bone0 = mtxf_rotate_xyz_and_translate(Vec3f::ZERO, Vec3s::new(0, 0x4000, 0));
+        let base_bone1 = mtxf_rotate_xyz_and_translate(Vec3f::ZERO, Vec3s::new(0, 0, 0x4000))
+            .mul_affine(&base_bone0);
+        let pitch: i16 = 0x1555; // ~30° hacia adelante (`torsoAngle[0]`)
+        let tilt = Mat4::rotate_zxy_and_translate(Vec3f::ZERO, Vec3s::new(0, 0, pitch))
+            .mul_affine(&base_bone1);
+        // Un punto sobre la espina (`+X = 100` en espacio de torso) debe inclinarse hacia `+Z` mundo (`> 45 u`)
+        // sin desviarse lateralmente en `X` (`≈ 0`).
+        let torso_top_x = 100.0 * tilt.0[0][0];
+        let torso_top_y = 100.0 * tilt.0[0][1];
+        let torso_top_z = 100.0 * tilt.0[0][2];
+        assert!(
+            torso_top_x.abs() < 1e-2,
+            "sin torsión lateral: x={torso_top_x}"
+        );
+        assert!(torso_top_y > 80.0, "sigue erguido: y={torso_top_y}");
+        assert!(
+            torso_top_z > 45.0,
+            "inclinado hacia adelante (+Z): z={torso_top_z}"
+        );
     }
 }

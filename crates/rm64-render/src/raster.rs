@@ -240,118 +240,800 @@ pub fn rasterize_atlas<const CORTE: u8>(
     rasterize_con_texturas::<CORTE>(tile, tri, tile_x, tile_y, atlas, None, uv)
 }
 
-/// Tabla de recíprocos `round(32768 / n)` para interpolación afín Q16.16 en tramos de cola `1..16`
-/// sin invocar `__divsi3` en el Xtensa LX7.
-const RECIP_TRAMO_Q15: [i32; 17] = [
-    0, 32768, 16384, 10923, 8192, 6554, 5461, 4681, 4096, 3641, 3277, 2979, 2731, 2521, 2341, 2185,
-    2048,
+/// Tabla de recíprocos `round(1024 / n)` para interpolación afín Q16.16 de 32 bits en tramos de
+/// cola `1..=32` sin multiplicaciones `i64` ni `__divsi3` en el Xtensa LX7.
+const RECIP_TRAMO_32_Q10: [i32; 33] = [
+    0, 1024, 512, 341, 256, 205, 171, 146, 128, 114, 102, 93, 85, 79, 73, 68, 64, 60, 57, 54, 51,
+    49, 47, 45, 43, 41, 39, 38, 37, 35, 34, 33, 32,
 ];
 
-/// Parámetros invariantes por triángulo para el kernel entero de tramos POT opacos en IRAM.
+#[inline(always)]
+fn div_tramo_q16(delta: i32, tramo: usize) -> i32 {
+    match tramo {
+        32 => delta >> 5,
+        16 => delta >> 4,
+        8 => delta >> 3,
+        4 => delta >> 2,
+        2 => delta >> 1,
+        0 | 1 => delta,
+        n if n < 32 => {
+            let r = RECIP_TRAMO_32_Q10[n];
+            if (-0x001F_FFFF..=0x001F_FFFF).contains(&delta) {
+                ((delta >> 1) * r) >> 9
+            } else {
+                ((delta.clamp(-0x0FFF_FFFF, 0x0FFF_FFFF) >> 7) * r) >> 3
+            }
+        }
+        _ => (delta as f32 * crate::software::fast_rcp_f32(tramo as f32)) as i32,
+    }
+}
+
+/// Banderas compactas de modo de direccionamiento/mezcla para los kernels POT en IRAM.
+const POT_CLAMP_S: u8 = 1 << 0;
+const POT_CLAMP_T: u8 = 1 << 1;
+const POT_MIRROR_S: u8 = 1 << 2;
+const POT_MIRROR_T: u8 = 1 << 3;
+const POT_BLEND_SHADE: u8 = 1 << 4;
+const POT_SIN_MODULAR: u8 = 1 << 5;
+const POT_MEZCLA: u8 = 1 << 6;
+
+/// Parámetros invariantes por tramo para los kernels enteros de texturas POT en IRAM.
 #[derive(Clone, Copy)]
 struct TramoPotParams {
     inicio: usize,
     tramo: usize,
-    shift_w: u32,
-    mask_w: i32,
-    mask_h: i32,
+    w_log2: u8,
+    h_log2: u8,
     tri_color: u16,
-    tri_r: u32,
-    tri_g: u32,
-    tri_b: u32,
+    tri_alpha: u8,
+    flags: u8,
     dz_q15: i32,
     du_q16: i32,
     dv_q16: i32,
-    blend_shade: bool,
-    sin_modular: bool,
 }
 
-/// Kernel hoja 100 % entero para tramos texturados POT opacos (`<= 16` píxeles).
-///
-/// En `xtensa-esp32s3-none-elf` se aloja en `.rwtext` (IRAM interna de 1 ciclo, `ADR-024`) sin
-/// constantes en coma flotante ni comprobaciones redundantes de límites por píxel.
+/// Kernel hoja 100 % entero en `.rwtext` IRAM para tramos sin textura (`1` sola copia en IRAM).
 #[cfg_attr(
     target_arch = "xtensa",
     unsafe(link_section = ".rwtext"),
     inline(never)
 )]
-fn pintar_tramo_pot_opaco(
+#[allow(clippy::too_many_arguments)]
+fn pintar_tramo_plano(
+    tile: &mut TileBuffer,
+    inicio: usize,
+    tramo: usize,
+    z0_q15: i32,
+    dz_q15: i32,
+    color: u16,
+    alpha: u8,
+    mezcla: bool,
+    row_op: &mut u8,
+    row_mz: &mut u16,
+) -> u32 {
+    let fin = inicio.saturating_add(tramo);
+    if tramo == 0 || fin > TILE_WIDTH * TILE_HEIGHT {
+        return 0;
+    }
+
+    if mezcla {
+        let depth_span = &mut tile.depth[inicio..fin];
+        let color_span = &mut tile.color[inicio..fin];
+        let mut z = z0_q15;
+        let mut written = 0_u32;
+        for (d_slot, c_slot) in depth_span.iter().zip(color_span.iter_mut()) {
+            let d = (z.max(0) >> 15) as u16;
+            z = z.wrapping_add(dz_q15);
+            if d <= *d_slot {
+                *c_slot = crate::tile::mezcla_rgb565(color, *c_slot, alpha);
+                written += 1;
+            }
+        }
+        return written;
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    {
+        let mut z = z0_q15;
+        let mut counts = 0_u32;
+        // SAFETY: `tramo > 0` y `inicio + tramo <= 3200`; `p_d - 6400` apunta a `tile.color[idx]`.
+        unsafe {
+            let p_d_init = tile.depth.as_mut_ptr().add(inicio);
+            core::arch::asm!(
+                "loopnez {t0}, 9f",
+                "    l16ui   {t0}, {p_d}, 0",
+                "    extui   {t1}, {z}, 15, 16",
+                "    bgez    {z}, 2f",
+                "    movi.n  {t1}, 0",
+                "2:",
+                "    bltu    {t0}, {t1}, 8f",
+                "    addi    {t0}, {t0}, 1",
+                "    extui   {t0}, {t0}, 16, 1",
+                "    slli    {t0}, {t0}, 16",
+                "    add.n   {cnt}, {cnt}, {t0}",
+                "    addi.n  {cnt}, {cnt}, 1",
+                "    s16i    {t1}, {p_d}, 0",
+                "    addmi   {t0}, {p_d}, -6400",
+                "    s16i    {col}, {t0}, 0",
+                "8:",
+                "    add.n   {z}, {z}, {dz}",
+                "    addi.n  {p_d}, {p_d}, 2",
+                "9:",
+                p_d = inout(reg) p_d_init => _,
+                z = inout(reg) z,
+                dz = in(reg) dz_q15,
+                col = in(reg) u32::from(color),
+                cnt = inout(reg) counts,
+                t0 = inout(reg) tramo => _,
+                t1 = out(reg) _,
+                options(nostack),
+            );
+        }
+        let written = counts & 0xFFFF;
+        if written > 0 {
+            let new_op = (counts >> 16) as u16;
+            if new_op > 0 {
+                tile.opaque_pixels = tile.opaque_pixels.saturating_add(new_op);
+                *row_op = row_op.saturating_add(new_op as u8);
+            }
+            let z_last = z.wrapping_sub(dz_q15);
+            let d_hi = ((z0_q15.max(z_last).max(0) as u32) >> 15) as u16;
+            tile.max_depth = tile.max_depth.max(d_hi);
+            *row_mz = (*row_mz).max(d_hi);
+        }
+        written
+    }
+
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        let depth_span = &mut tile.depth[inicio..fin];
+        let color_span = &mut tile.color[inicio..fin];
+        let mut z = z0_q15;
+        let mut counts = 0_u32;
+        let mut max_d = u32::from(tile.max_depth);
+        let mut row_max_d = u32::from(*row_mz);
+
+        for (d_slot, c_slot) in depth_span.iter_mut().zip(color_span.iter_mut()) {
+            let d_u32 = (z.max(0) as u32) >> 15;
+            z = z.wrapping_add(dz_q15);
+            let prev_d = u32::from(*d_slot);
+            if d_u32 <= prev_d {
+                if prev_d == 0xFFFF {
+                    counts = counts.wrapping_add(0x0001_0000);
+                }
+                *d_slot = d_u32 as u16;
+                *c_slot = color;
+                max_d = max_d.max(d_u32);
+                row_max_d = row_max_d.max(d_u32);
+                counts = counts.wrapping_add(1);
+            }
+        }
+
+        let new_op = (counts >> 16) as u16;
+        if new_op > 0 {
+            tile.opaque_pixels = tile.opaque_pixels.saturating_add(new_op);
+            *row_op = row_op.saturating_add(new_op as u8);
+        }
+        tile.max_depth = max_d as u16;
+        *row_mz = row_max_d as u16;
+        counts & 0xFFFF
+    }
+}
+
+/// Kernel hoja 100 % entero en `.rwtext` IRAM con `loopnez` hardware zero-overhead en Xtensa LX7
+/// (`1` sola instancia en IRAM compartida entre la vía entera afín y la vía con perspectiva).
+#[cfg_attr(
+    target_arch = "xtensa",
+    unsafe(link_section = ".rwtext"),
+    inline(never)
+)]
+fn pintar_tramo_pot_rapido(
     tile: &mut TileBuffer,
     texels: &[u16],
-    p: TramoPotParams,
-    z_q15: &mut i32,
-    u_act: &mut i32,
-    v_act: &mut i32,
+    p: &TramoPotParams,
+    step: &mut [i32; 3],
+    row_op: &mut u8,
+    row_mz: &mut u16,
+) -> u32 {
+    const _: () = assert!(
+        core::mem::offset_of!(TileBuffer, depth) - core::mem::offset_of!(TileBuffer, color) == 6400
+    );
+
+    let w_log2 = u32::from(p.w_log2 & 7);
+    let h_log2 = u32::from(p.h_log2 & 7);
+    let tex_len = 1_usize << (w_log2 + h_log2);
+    let fin = p.inicio.saturating_add(p.tramo);
+    if p.tramo == 0 || texels.len() < tex_len || fin > TILE_WIDTH * TILE_HEIGHT {
+        return 0;
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    {
+        let mask_w = ((1_u32 << w_log2) - 1) & 0x3F;
+        let mask_h = ((1_u32 << h_log2) - 1) & 0x3F;
+        let c_eff: u32 = if (p.flags & POT_SIN_MODULAR) != 0 {
+            0xFFFF
+        } else {
+            u32::from(p.tri_color)
+        };
+        let mut cfg = c_eff | (mask_w << 16) | (mask_h << 22);
+        if (p.flags & POT_CLAMP_S) != 0 {
+            cfg |= 1_u32 << 28;
+        }
+        if (p.flags & POT_CLAMP_T) != 0 {
+            cfg |= 1_u32 << 29;
+        }
+        if (p.flags & POT_MIRROR_S) != 0 {
+            cfg |= 1_u32 << 30;
+        }
+        if (p.flags & POT_MIRROR_T) != 0 {
+            cfg |= 1_u32 << 31;
+        }
+
+        let [mut z, mut u, mut v] = *step;
+        let z_first = z;
+        let dz = p.dz_q15;
+        let du = p.du_q16;
+        let dv = p.dv_q16;
+        let tex_ptr = texels.as_ptr();
+        let mut counts = 0_u32;
+        let z_end64 = i64::from(z) + i64::from(dz) * i64::from(p.tramo.saturating_sub(1) as u32);
+        let z_nonneg = z >= 0 && (0..=0x7FFF_0000).contains(&z_end64);
+
+        // SAFETY:
+        // - `p.tramo > 0`, `p.inicio + p.tramo <= 3200`, `w_log2 <= 6` y `h_log2 <= 6` (`<= 64×64`).
+        // - `tx_i <= mask_w` y `ty_i <= mask_h` en `WRAP`, `CLAMP` y `MIRROR`, luego el índice es `< tex_len`.
+        unsafe {
+            let p_d_init = tile.depth.as_mut_ptr().add(p.inicio);
+            let sin_mirror = (p.flags & (POT_MIRROR_S | POT_MIRROR_T)) == 0;
+
+            macro_rules! asm_pot_sin_saltos {
+                (v_wrap, u_wrap, sin_mod) => {
+                    asm_pot_sin_saltos!(@emit
+                        "    srai    {t1}, {v}, 16",
+                        "    extui   {t2}, {cfg}, 22, 6",
+                        "    and     {t1}, {t1}, {t2}",
+                        "    sll     {t1}, {t1}",
+                        "    srai    {t2}, {u}, 16",
+                        "    extui   {t0}, {cfg}, 16, 6",
+                        "    and     {t2}, {t2}, {t0}";
+                        ""
+                    )
+                };
+                (v_wrap, u_wrap, con_mod) => {
+                    asm_pot_sin_saltos!(@mod
+                        "    srai    {t1}, {v}, 16",
+                        "    extui   {t2}, {cfg}, 22, 6",
+                        "    and     {t1}, {t1}, {t2}",
+                        "    sll     {t1}, {t1}",
+                        "    srai    {t2}, {u}, 16",
+                        "    extui   {t0}, {cfg}, 16, 6",
+                        "    and     {t2}, {t2}, {t0}"
+                    )
+                };
+                (v_clamp, u_wrap, sin_mod) => {
+                    asm_pot_sin_saltos!(@emit
+                        "    srai    {t1}, {v}, 16",
+                        "    movi.n  {t0}, 0",
+                        "    max     {t1}, {t1}, {t0}",
+                        "    extui   {t2}, {cfg}, 22, 6",
+                        "    min     {t1}, {t1}, {t2}",
+                        "    sll     {t1}, {t1}",
+                        "    srai    {t2}, {u}, 16",
+                        "    extui   {t0}, {cfg}, 16, 6",
+                        "    and     {t2}, {t2}, {t0}";
+                        ""
+                    )
+                };
+                (v_clamp, u_wrap, con_mod) => {
+                    asm_pot_sin_saltos!(@mod
+                        "    srai    {t1}, {v}, 16",
+                        "    movi.n  {t0}, 0",
+                        "    max     {t1}, {t1}, {t0}",
+                        "    extui   {t2}, {cfg}, 22, 6",
+                        "    min     {t1}, {t1}, {t2}",
+                        "    sll     {t1}, {t1}",
+                        "    srai    {t2}, {u}, 16",
+                        "    extui   {t0}, {cfg}, 16, 6",
+                        "    and     {t2}, {t2}, {t0}"
+                    )
+                };
+                (v_wrap, u_clamp, sin_mod) => {
+                    asm_pot_sin_saltos!(@emit
+                        "    srai    {t1}, {v}, 16",
+                        "    extui   {t2}, {cfg}, 22, 6",
+                        "    and     {t1}, {t1}, {t2}",
+                        "    sll     {t1}, {t1}",
+                        "    srai    {t2}, {u}, 16",
+                        "    movi.n  {t0}, 0",
+                        "    max     {t2}, {t2}, {t0}",
+                        "    extui   {t0}, {cfg}, 16, 6",
+                        "    min     {t2}, {t2}, {t0}";
+                        ""
+                    )
+                };
+                (v_wrap, u_clamp, con_mod) => {
+                    asm_pot_sin_saltos!(@mod
+                        "    srai    {t1}, {v}, 16",
+                        "    extui   {t2}, {cfg}, 22, 6",
+                        "    and     {t1}, {t1}, {t2}",
+                        "    sll     {t1}, {t1}",
+                        "    srai    {t2}, {u}, 16",
+                        "    movi.n  {t0}, 0",
+                        "    max     {t2}, {t2}, {t0}",
+                        "    extui   {t0}, {cfg}, 16, 6",
+                        "    min     {t2}, {t2}, {t0}"
+                    )
+                };
+                (v_clamp, u_clamp, sin_mod) => {
+                    asm_pot_sin_saltos!(@emit
+                        "    srai    {t1}, {v}, 16",
+                        "    movi.n  {t0}, 0",
+                        "    max     {t1}, {t1}, {t0}",
+                        "    extui   {t2}, {cfg}, 22, 6",
+                        "    min     {t1}, {t1}, {t2}",
+                        "    sll     {t1}, {t1}",
+                        "    srai    {t2}, {u}, 16",
+                        "    max     {t2}, {t2}, {t0}",
+                        "    extui   {t0}, {cfg}, 16, 6",
+                        "    min     {t2}, {t2}, {t0}";
+                        ""
+                    )
+                };
+                (v_clamp, u_clamp, con_mod) => {
+                    asm_pot_sin_saltos!(@mod
+                        "    srai    {t1}, {v}, 16",
+                        "    movi.n  {t0}, 0",
+                        "    max     {t1}, {t1}, {t0}",
+                        "    extui   {t2}, {cfg}, 22, 6",
+                        "    min     {t1}, {t1}, {t2}",
+                        "    sll     {t1}, {t1}",
+                        "    srai    {t2}, {u}, 16",
+                        "    max     {t2}, {t2}, {t0}",
+                        "    extui   {t0}, {cfg}, 16, 6",
+                        "    min     {t2}, {t2}, {t0}"
+                    )
+                };
+                (@mod $($uv:literal),+) => {
+                    asm_pot_sin_saltos!(@emit $($uv),+;
+                        "    extui   {t0}, {t2}, 0, 5",
+                        "    extui   {t1}, {cfg}, 0, 5",
+                        "    mull    {t0}, {t0}, {t1}",
+                        "    extui   {t0}, {t0}, 5, 5",
+                        "    slli    {t0}, {t0}, 16",
+                        "    or      {t2}, {t2}, {t0}",
+                        "    extui   {t0}, {t2}, 5, 6",
+                        "    extui   {t1}, {cfg}, 5, 6",
+                        "    mull    {t0}, {t0}, {t1}",
+                        "    extui   {t0}, {t0}, 6, 6",
+                        "    slli    {t0}, {t0}, 5",
+                        "    extui   {t1}, {t2}, 16, 5",
+                        "    or      {t0}, {t0}, {t1}",
+                        "    extui   {t2}, {t2}, 11, 5",
+                        "    extui   {t1}, {cfg}, 11, 5",
+                        "    mull    {t2}, {t2}, {t1}",
+                        "    extui   {t2}, {t2}, 5, 5",
+                        "    slli    {t2}, {t2}, 11",
+                        "    or      {t2}, {t2}, {t0}"
+                    )
+                };
+                (@emit $($uv:literal),+; $($mod_body:literal),+) => {
+                    core::arch::asm!(
+                        "ssl     {t1}",
+                        "loopnez {t0}, 9f",
+                        "    l16ui   {t0}, {p_d}, 0",
+                        "    extui   {t1}, {z}, 15, 16",
+                        "    bltu    {t0}, {t1}, 8f",
+                        $($uv,)+
+                        "    or      {t1}, {t1}, {t2}",
+                        "    addx2   {t1}, {t1}, {tex}",
+                        "    l16ui   {t2}, {t1}, 0",
+                        "    beqi    {t2}, 32, 8f",
+                        "    l16ui   {t0}, {p_d}, 0",
+                        "    addi    {t0}, {t0}, 1",
+                        "    extui   {t0}, {t0}, 16, 1",
+                        "    slli    {t0}, {t0}, 16",
+                        "    add.n   {cnt}, {cnt}, {t0}",
+                        "    addi.n  {cnt}, {cnt}, 1",
+                        "    extui   {t0}, {z}, 15, 16",
+                        "    s16i    {t0}, {p_d}, 0",
+                        $($mod_body,)+
+                        "    addmi   {t0}, {p_d}, -6400",
+                        "    s16i    {t2}, {t0}, 0",
+                        "8:",
+                        "    add.n   {z}, {z}, {dz}",
+                        "    add.n   {u}, {u}, {du}",
+                        "    add.n   {v}, {v}, {dv}",
+                        "    addi.n  {p_d}, {p_d}, 2",
+                        "9:",
+                        p_d = inout(reg) p_d_init => _,
+                        tex = in(reg) tex_ptr,
+                        z = inout(reg) z,
+                        dz = in(reg) dz,
+                        u = inout(reg) u,
+                        du = in(reg) du,
+                        v = inout(reg) v,
+                        dv = in(reg) dv,
+                        cfg = in(reg) cfg,
+                        cnt = inout(reg) counts,
+                        t0 = inout(reg) p.tramo => _,
+                        t1 = inout(reg) w_log2 => _,
+                        t2 = out(reg) _,
+                        options(nostack),
+                    )
+                };
+            }
+
+            if sin_mirror && z_nonneg {
+                match (
+                    (p.flags & POT_CLAMP_T) != 0,
+                    (p.flags & POT_CLAMP_S) != 0,
+                    c_eff == 0xFFFF,
+                ) {
+                    (false, false, true) => asm_pot_sin_saltos!(v_wrap, u_wrap, sin_mod),
+                    (false, false, false) => asm_pot_sin_saltos!(v_wrap, u_wrap, con_mod),
+                    (true, false, true) => asm_pot_sin_saltos!(v_clamp, u_wrap, sin_mod),
+                    (true, false, false) => asm_pot_sin_saltos!(v_clamp, u_wrap, con_mod),
+                    (false, true, true) => asm_pot_sin_saltos!(v_wrap, u_clamp, sin_mod),
+                    (false, true, false) => asm_pot_sin_saltos!(v_wrap, u_clamp, con_mod),
+                    (true, true, true) => asm_pot_sin_saltos!(v_clamp, u_clamp, sin_mod),
+                    (true, true, false) => asm_pot_sin_saltos!(v_clamp, u_clamp, con_mod),
+                }
+            } else {
+                core::arch::asm!(
+                    "ssl     {t1}",
+                    "loopnez {t0}, 9f",
+                    "    l16ui   {t0}, {p_d}, 0",
+                    "    extui   {t1}, {z}, 15, 16",
+                    "    bgez    {z}, 2f",
+                    "    movi.n  {t1}, 0",
+                    "2:",
+                    "    bgeu    {t0}, {t1}, 21f",
+                    "    j       8f",
+                    "21:",
+                    "    srai    {t1}, {v}, 16",
+                    "    extui   {t2}, {cfg}, 22, 6",
+                    "    bbci    {cfg}, 29, 31f",
+                    "    bgez    {t1}, 13f",
+                    "    movi.n  {t1}, 0",
+                    "13:",
+                    "    min     {t1}, {t1}, {t2}",
+                    "    j       4f",
+                    "31:",
+                    "    bbci    {cfg}, 31, 3f",
+                    "    addi    {t0}, {t2}, 1",
+                    "    and     {t0}, {t1}, {t0}",
+                    "    beqz    {t0}, 3f",
+                    "    neg     {t1}, {t1}",
+                    "    addi.n  {t1}, {t1}, -1",
+                    "3:",
+                    "    and     {t1}, {t1}, {t2}",
+                    "4:",
+                    "    sll     {t1}, {t1}",
+                    "    srai    {t2}, {u}, 16",
+                    "    extui   {t0}, {cfg}, 16, 6",
+                    "    bbci    {cfg}, 28, 51f",
+                    "    bgez    {t2}, 14f",
+                    "    movi.n  {t2}, 0",
+                    "14:",
+                    "    min     {t2}, {t2}, {t0}",
+                    "    j       6f",
+                    "51:",
+                    "    bbci    {cfg}, 30, 5f",
+                    "    addi    {t2}, {t2}, 0",
+                    "    or      {t1}, {t1}, {t1}",
+                    "    addi    {t0}, {t0}, 1",
+                    "    and     {t0}, {t2}, {t0}",
+                    "    extui   {t0}, {t0}, 0, 7",
+                    "    beqz    {t0}, 52f",
+                    "    neg     {t2}, {t2}",
+                    "    addi.n  {t2}, {t2}, -1",
+                    "52:",
+                    "    extui   {t0}, {cfg}, 16, 6",
+                    "5:",
+                    "    and     {t2}, {t2}, {t0}",
+                    "6:",
+                    "    or      {t1}, {t1}, {t2}",
+                    "    addx2   {t1}, {t1}, {tex}",
+                    "    l16ui   {t2}, {t1}, 0",
+                    "    beqi    {t2}, 32, 8f",
+                    "    l16ui   {t0}, {p_d}, 0",
+                    "    addi    {t0}, {t0}, 1",
+                    "    extui   {t0}, {t0}, 16, 1",
+                    "    slli    {t0}, {t0}, 16",
+                    "    add.n   {cnt}, {cnt}, {t0}",
+                    "    addi.n  {cnt}, {cnt}, 1",
+                    "    extui   {t0}, {z}, 15, 16",
+                    "    bgez    {z}, 15f",
+                    "    movi.n  {t0}, 0",
+                    "15:",
+                    "    s16i    {t0}, {p_d}, 0",
+                    "    extui   {t0}, {cfg}, 0, 16",
+                    "    addi    {t0}, {t0}, 1",
+                    "    bbsi    {t0}, 16, 7f",
+                    "    extui   {t0}, {t2}, 0, 5",
+                    "    extui   {t1}, {cfg}, 0, 5",
+                    "    mull    {t0}, {t0}, {t1}",
+                    "    extui   {t0}, {t0}, 5, 5",
+                    "    slli    {t0}, {t0}, 16",
+                    "    or      {t2}, {t2}, {t0}",
+                    "    extui   {t0}, {t2}, 5, 6",
+                    "    extui   {t1}, {cfg}, 5, 6",
+                    "    mull    {t0}, {t0}, {t1}",
+                    "    extui   {t0}, {t0}, 6, 6",
+                    "    slli    {t0}, {t0}, 5",
+                    "    extui   {t1}, {t2}, 16, 5",
+                    "    or      {t0}, {t0}, {t1}",
+                    "    extui   {t2}, {t2}, 11, 5",
+                    "    extui   {t1}, {cfg}, 11, 5",
+                    "    mull    {t2}, {t2}, {t1}",
+                    "    extui   {t2}, {t2}, 5, 5",
+                    "    slli    {t2}, {t2}, 11",
+                    "    or      {t2}, {t2}, {t0}",
+                    "7:",
+                    "    addmi   {t0}, {p_d}, -6400",
+                    "    s16i    {t2}, {t0}, 0",
+                    "8:",
+                    "    add.n   {z}, {z}, {dz}",
+                    "    add.n   {u}, {u}, {du}",
+                    "    add.n   {v}, {v}, {dv}",
+                    "    addi.n  {p_d}, {p_d}, 2",
+                    "9:",
+                    p_d = inout(reg) p_d_init => _,
+                    tex = in(reg) tex_ptr,
+                    z = inout(reg) z,
+                    dz = in(reg) dz,
+                    u = inout(reg) u,
+                    du = in(reg) du,
+                    v = inout(reg) v,
+                    dv = in(reg) dv,
+                    cfg = in(reg) cfg,
+                    cnt = inout(reg) counts,
+                    t0 = inout(reg) p.tramo => _,
+                    t1 = inout(reg) w_log2 => _,
+                    t2 = out(reg) _,
+                    options(nostack),
+                );
+            }
+        }
+
+        let written = counts & 0xFFFF;
+        if written > 0 {
+            let new_op = (counts >> 16) as u16;
+            if new_op > 0 {
+                tile.opaque_pixels = tile.opaque_pixels.saturating_add(new_op);
+                *row_op = row_op.saturating_add(new_op as u8);
+            }
+            let z_last = z.wrapping_sub(dz);
+            let d_hi = ((z_first.max(z_last).max(0) as u32) >> 15) as u16;
+            tile.max_depth = tile.max_depth.max(d_hi);
+            *row_mz = (*row_mz).max(d_hi);
+        }
+        *step = [z, u, v];
+        written
+    }
+
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        use rm64_assets::TRANSPARENT_TEXEL;
+
+        let dim_w = 1_i32 << w_log2;
+        let dim_h = 1_i32 << h_log2;
+        let mask_w = dim_w - 1;
+        let mask_2w = (dim_w << 1) - 1;
+        let mask_h = dim_h - 1;
+        let mask_2h = (dim_h << 1) - 1;
+        let tex_ptr = texels.as_ptr();
+        let depth_span = &mut tile.depth[p.inicio..fin];
+        let color_span = &mut tile.color[p.inicio..fin];
+
+        let mut counts = 0_u32;
+        let mut max_d = u32::from(tile.max_depth);
+        let mut row_max_d = u32::from(*row_mz);
+        let [mut z, mut u, mut v] = *step;
+        let dz = p.dz_q15;
+        let du = p.du_q16;
+        let dv = p.dv_q16;
+        let c_tri = u32::from(p.tri_color);
+        let directo = (p.flags & POT_SIN_MODULAR) != 0 || c_tri == 0xFFFF;
+        let clamp_s = (p.flags & POT_CLAMP_S) != 0;
+        let clamp_t = (p.flags & POT_CLAMP_T) != 0;
+        let mirror_s = (p.flags & POT_MIRROR_S) != 0;
+        let mirror_t = (p.flags & POT_MIRROR_T) != 0;
+
+        for (d_slot, c_slot) in depth_span.iter_mut().zip(color_span.iter_mut()) {
+            let d_u32 = (z.max(0) as u32) >> 15;
+            z = z.wrapping_add(dz);
+            let ux = u;
+            let vx = v;
+            u = u.wrapping_add(du);
+            v = v.wrapping_add(dv);
+
+            let prev_d = u32::from(*d_slot);
+            if d_u32 > prev_d {
+                continue;
+            }
+            let ts = ux >> 16;
+            let tx_i = if clamp_s {
+                ts.max(0).min(mask_w) as usize
+            } else if mirror_s {
+                let m = ts & mask_2w;
+                (if m >= dim_w { mask_2w - m } else { m }) as usize
+            } else {
+                (ts & mask_w) as usize
+            };
+
+            let tt = vx >> 16;
+            let ty_i = if clamp_t {
+                tt.max(0).min(mask_h) as usize
+            } else if mirror_t {
+                let m = tt & mask_2h;
+                (if m >= dim_h { mask_2h - m } else { m }) as usize
+            } else {
+                (tt & mask_h) as usize
+            };
+
+            // SAFETY: `tx_i <= mask_w` y `ty_i <= mask_h`, luego el índice es `< tex_len`.
+            let texel = unsafe { *tex_ptr.add((ty_i << w_log2) | tx_i) };
+            if texel == TRANSPARENT_TEXEL {
+                continue;
+            }
+            let color_px = if directo {
+                texel
+            } else {
+                let t = u32::from(texel);
+                let r = (((c_tri >> 11) * (t >> 11)) >> 5) << 11;
+                let g = ((((c_tri >> 5) & 0x3F) * ((t >> 5) & 0x3F)) >> 6) << 5;
+                let b = ((c_tri & 0x1F) * (t & 0x1F)) >> 5;
+                (r | g | b) as u16
+            };
+
+            if prev_d == 0xFFFF {
+                counts = counts.wrapping_add(0x0001_0000);
+            }
+            *d_slot = d_u32 as u16;
+            *c_slot = color_px;
+            max_d = max_d.max(d_u32);
+            row_max_d = row_max_d.max(d_u32);
+            counts = counts.wrapping_add(1);
+        }
+
+        let new_op = (counts >> 16) as u16;
+        if new_op > 0 {
+            tile.opaque_pixels = tile.opaque_pixels.saturating_add(new_op);
+            *row_op = row_op.saturating_add(new_op as u8);
+        }
+        tile.max_depth = max_d as u16;
+        *row_mz = row_max_d as u16;
+        *step = [z, u, v];
+        counts & 0xFFFF
+    }
+}
+
+/// Kernel hoja en IRAM (`.rwtext`, `inline(never)` para no inflar el marco de pila del camino
+/// caliente opaco `pot_rapido`) para texturas POT con `BLEND_SHADE` o `mezcla` (agua, sombras).
+#[cfg_attr(
+    target_arch = "xtensa",
+    unsafe(link_section = ".rwtext"),
+    inline(never)
+)]
+fn pintar_tramo_pot_general(
+    tile: &mut TileBuffer,
+    texels: &[u16],
+    p: &TramoPotParams,
+    step: &mut [i32; 3],
+    row_op: &mut u8,
+    row_mz: &mut u16,
 ) -> u32 {
     use rm64_assets::TRANSPARENT_TEXEL;
 
-    let tex_len = (1_usize << p.shift_w) * ((p.mask_h as usize) + 1);
-    if texels.len() < tex_len || p.inicio + p.tramo > tile.depth.len() {
+    let w_log2 = u32::from(p.w_log2 & 7);
+    let h_log2 = u32::from(p.h_log2 & 7);
+    let tex_len = 1_usize << (w_log2 + h_log2);
+    let fin = p.inicio.saturating_add(p.tramo);
+    if p.tramo == 0 || texels.len() < tex_len || fin > TILE_WIDTH * TILE_HEIGHT {
         return 0;
     }
-    let tex_pot = &texels[..tex_len];
-    let tex_mask = tex_len - 1;
-    let depth_span = &mut tile.depth[p.inicio..p.inicio + p.tramo];
-    let color_span = &mut tile.color[p.inicio..p.inicio + p.tramo];
 
-    let mut written = 0_u32;
-    let mut new_opaque = 0_u16;
-    let mut max_d = tile.max_depth;
-    let mut z = *z_q15;
-    let mut u = *u_act;
-    let mut v = *v_act;
+    let dim_w = 1_i32 << w_log2;
+    let dim_h = 1_i32 << h_log2;
+    let mask_w = dim_w - 1;
+    let mask_2w = (dim_w << 1) - 1;
+    let mask_h = dim_h - 1;
+    let mask_2h = (dim_h << 1) - 1;
+    let tex_ptr = texels.as_ptr();
+    let depth_span = &mut tile.depth[p.inicio..fin];
+    let color_span = &mut tile.color[p.inicio..fin];
+
+    let flags = p.flags;
+    let clamp_s = (flags & POT_CLAMP_S) != 0;
+    let clamp_t = (flags & POT_CLAMP_T) != 0;
+    let mirror_s = (flags & POT_MIRROR_S) != 0;
+    let mirror_t = (flags & POT_MIRROR_T) != 0;
+    let blend_shade = (flags & POT_BLEND_SHADE) != 0;
+    let directo = (flags & POT_SIN_MODULAR) != 0 || p.tri_color == 0xFFFF;
+    let mezcla = (flags & POT_MEZCLA) != 0;
+    let c_tri = u32::from(p.tri_color);
+
+    let mut counts = 0_u32;
+    let mut max_d = u32::from(tile.max_depth);
+    let mut row_max_d = u32::from(*row_mz);
+    let [mut z, mut u, mut v] = *step;
 
     for (d_slot, c_slot) in depth_span.iter_mut().zip(color_span.iter_mut()) {
-        let d = (z.max(0) >> 15) as u16;
+        let d_u32 = (z.max(0) as u32) >> 15;
         z = z.wrapping_add(p.dz_q15);
         let ux = u;
         let vx = v;
         u = u.wrapping_add(p.du_q16);
         v = v.wrapping_add(p.dv_q16);
 
-        let prev_d = *d_slot;
-        if d > prev_d {
+        let prev_d = u32::from(*d_slot);
+        if d_u32 > prev_d {
             continue;
         }
 
-        let tx_i = ((ux >> 16) & p.mask_w) as usize;
-        let ty_i = ((vx >> 16) & p.mask_h) as usize;
-        let texel = tex_pot[((ty_i << p.shift_w) | tx_i) & tex_mask];
-        let color_pixel = if texel == TRANSPARENT_TEXEL {
-            if p.blend_shade {
+        let ts = ux >> 16;
+        let tx_i = if clamp_s {
+            ts.max(0).min(mask_w) as usize
+        } else if mirror_s {
+            let m = ts & mask_2w;
+            (if m >= dim_w { mask_2w - m } else { m }) as usize
+        } else {
+            (ts & mask_w) as usize
+        };
+
+        let tt = vx >> 16;
+        let ty_i = if clamp_t {
+            tt.max(0).min(mask_h) as usize
+        } else if mirror_t {
+            let m = tt & mask_2h;
+            (if m >= dim_h { mask_2h - m } else { m }) as usize
+        } else {
+            (tt & mask_h) as usize
+        };
+
+        // SAFETY: `tx_i < dim_w` y `ty_i < dim_h`, por lo que `(ty_i << w_log2) | tx_i < tex_len`.
+        let texel = unsafe { *tex_ptr.add((ty_i << w_log2) | tx_i) };
+        let color_px = if texel == TRANSPARENT_TEXEL {
+            if blend_shade {
                 p.tri_color
             } else {
                 continue;
             }
-        } else if p.sin_modular {
+        } else if directo {
             texel
         } else {
-            let r2 = u32::from((texel >> 11) & 0x1F);
-            let g2 = u32::from((texel >> 5) & 0x3F);
-            let b2 = u32::from(texel & 0x1F);
-            let r = ((p.tri_r * r2) >> 5) as u16;
-            let g = ((p.tri_g * g2) >> 6) as u16;
-            let b = ((p.tri_b * b2) >> 5) as u16;
-            (r << 11) | (g << 5) | b
+            let t = u32::from(texel);
+            let r = (((c_tri >> 11) * (t >> 11)) >> 5) << 11;
+            let g = ((((c_tri >> 5) & 0x3F) * ((t >> 5) & 0x3F)) >> 6) << 5;
+            let b = ((c_tri & 0x1F) * (t & 0x1F)) >> 5;
+            (r | g | b) as u16
         };
 
-        if prev_d == u16::MAX {
-            new_opaque = new_opaque.wrapping_add(1);
+        if mezcla {
+            *c_slot = crate::tile::mezcla_rgb565(color_px, *c_slot, p.tri_alpha);
+        } else {
+            if prev_d == 0xFFFF {
+                counts = counts.wrapping_add(0x0001_0000);
+            }
+            *d_slot = d_u32 as u16;
+            *c_slot = color_px;
+            max_d = max_d.max(d_u32);
+            row_max_d = row_max_d.max(d_u32);
         }
-        *d_slot = d;
-        *c_slot = color_pixel;
-        if d > max_d {
-            max_d = d;
-        }
-        written += 1;
+        counts = counts.wrapping_add(1);
     }
 
-    tile.opaque_pixels = tile.opaque_pixels.saturating_add(new_opaque);
-    tile.max_depth = max_d;
-    *z_q15 = z;
-    *u_act = u;
-    *v_act = v;
-    written
+    let new_op = (counts >> 16) as u16;
+    if new_op > 0 {
+        tile.opaque_pixels = tile.opaque_pixels.saturating_add(new_op);
+        *row_op = row_op.saturating_add(new_op as u8);
+    }
+    tile.max_depth = max_d as u16;
+    *row_mz = row_max_d as u16;
+    *step = [z, u, v];
+    counts & 0xFFFF
 }
 
 /// Resuelve una coordenada Q16.16 a índice de téxel aplicando `CLAMP`, `MIRROR` o `WRAP`.
@@ -380,140 +1062,186 @@ fn direcciona_texel(
     }
 }
 
-/// Rasteriza un triángulo soportando descriptores [`rm64_assets::TextureDef`] reales de N64
-/// (perspectiva exacta por tramos afines de 16 píxeles, recortes alfa, `DECAL` y `BLEND_SHADE`).
+/// Camino frío fuera de línea para tramos texturados N64 no cubiertos por `pintar_tramo_pot_rapido`
+/// (texturas `> 64×64`, no potencia de dos, `POT_BLEND_SHADE` o mezcla translúcida `POT_MEZCLA`).
+///
+/// Extraerlo de `rasterize_con_texturas_tmem` elimina `callx8` y `rem_by_zero` del bucle caliente
+/// de líneas en IRAM, permitiendo mantener los registros FPU `f0..f15` vivos sin volcados a pila.
+#[inline(never)]
+#[cold]
 #[allow(clippy::too_many_arguments)]
-pub fn rasterize_con_texturas<const CORTE: u8>(
+fn pintar_tramo_n64_especial(
+    tile: &mut TileBuffer,
+    texels: &[u16],
+    params: &TramoPotParams,
+    step: &mut [i32; 3],
+    row_op: &mut u8,
+    row_mz: &mut u16,
+    px: usize,
+    row_offset: usize,
+    w: i32,
+    h: i32,
+    w_usize: usize,
+    pot_w: bool,
+    pot_h: bool,
+    mask_w: i32,
+    mask_2w: i32,
+    mask_h: i32,
+    mask_2h: i32,
+    clamp_s: bool,
+    clamp_t: bool,
+    mirror_s: bool,
+    mirror_t: bool,
+    blend_shade: bool,
+    sin_modular: bool,
+    mezcla: bool,
+) -> u32 {
+    use rm64_assets::TRANSPARENT_TEXEL;
+    if pot_w && pot_h {
+        return pintar_tramo_pot_general(tile, texels, params, step, row_op, row_mz);
+    }
+    let [mut z_q15, mut u_act, mut v_act] = *step;
+    let mut written = 0_u32;
+    for x in px..(px + params.tramo) {
+        let pixel_idx = row_offset + x;
+        let d = (z_q15.clamp(0, 0x7FFF_FFFF) >> 15) as u16;
+        z_q15 = z_q15.wrapping_add(params.dz_q15);
+        let ux = u_act;
+        let vx = v_act;
+        u_act = u_act.wrapping_add(params.du_q16);
+        v_act = v_act.wrapping_add(params.dv_q16);
+
+        if d > tile.depth[pixel_idx] {
+            continue;
+        }
+
+        let tx_i = direcciona_texel(ux, w, mask_w, mask_2w, pot_w, clamp_s, mirror_s);
+        let ty_i = direcciona_texel(vx, h, mask_h, mask_2h, pot_h, clamp_t, mirror_t);
+        let texel = texels[ty_i * w_usize + tx_i];
+        let color_pixel = if texel == TRANSPARENT_TEXEL {
+            if blend_shade {
+                params.tri_color
+            } else {
+                continue;
+            }
+        } else if sin_modular {
+            texel
+        } else {
+            modulate_color(params.tri_color, texel)
+        };
+
+        let escrito = if mezcla {
+            tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, params.tri_alpha)
+        } else {
+            tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
+        };
+        written += u32::from(escrito);
+    }
+    *step = [z_q15, u_act, v_act];
+    written
+}
+
+/// Camino genérico IEEE-754 para pruebas sintéticas y cortes de ablación sin tabla `TextureDef`
+/// (`tex_defs.is_none()`). Al vivir fuera de `rasterize_con_texturas_tmem`, elimina las 8 llamadas
+/// a `__divsf3` del kernel caliente `.rwtext` del ESP32-S3 conservando exactitud bit a bit en los
+/// bancos históricos (`Escena::muro`, `CORTE`).
+#[inline(never)]
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_sin_tex_defs<const CORTE: u8>(
     tile: &mut TileBuffer,
     tri: &ScreenTriangle,
     tile_x: usize,
     tile_y: usize,
     atlas: Option<&rm64_assets::TextureAtlas>,
-    tex_defs: Option<&[rm64_assets::TextureDef]>,
     uv: Option<&crate::binning::TriUv>,
+    row_opaque: &mut [u8; TILE_HEIGHT],
+    row_max_z: &mut [u16; TILE_HEIGHT],
 ) -> RasterStats {
-    // Si este triángulo se mezcla en vez de escribir. Ver `TileBuffer::blend_pixel_contado`.
+    use crate::{fmax, fmin};
     let mezcla = rm64_assets::Layer::COUNT > 0 && capa_mezcla(tri.layer);
-
-    // A coordenadas del tile. Restar aquí una vez evita hacerlo por píxel y, sobre todo, deja
-    // los índices del búfer como enteros pequeños.
     let ox = tile_x as f32;
     let oy = tile_y as f32;
-
     let (x0, y0, z0) = (tri.v0[0] - ox, tri.v0[1] - oy, tri.v0[2]);
     let (mut x1, mut y1, mut z1) = (tri.v1[0] - ox, tri.v1[1] - oy, tri.v1[2]);
     let (mut x2, mut y2, mut z2) = (tri.v2[0] - ox, tri.v2[1] - oy, tri.v2[2]);
 
-    // Solo se copian si de verdad hay textura. Un frame sin ninguna ni las mira.
-    // Desempaquetamos `tex_id` ANTES de `if area < 0.0` para que `swap(1, 2)` reordene solo las
-    // coordenadas de los vértices 1 y 2 sin mezclar los bits del identificador de textura.
-    let raw_uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
-    let (mut uv_f32, tex_id_opt) = if tex_defs.is_some() && uv.is_some() {
-        crate::binning::unpack_tri_uv(&raw_uvs)
-    } else {
-        (
-            [
-                [f32::from(raw_uvs[0][0]), f32::from(raw_uvs[0][1])],
-                [f32::from(raw_uvs[1][0]), f32::from(raw_uvs[1][1])],
-                [f32::from(raw_uvs[2][0]), f32::from(raw_uvs[2][1])],
-            ],
-            None,
-        )
-    };
-
     if CORTE == corte::ENTRADA {
+        let u00 = uv.map_or(0, |u| u[0][0]);
         return corta(
-            x0 + y0
-                + z0
-                + x1
-                + y1
-                + z1
-                + x2
-                + y2
-                + z2
-                + f32::from(mezcla)
-                + f32::from(raw_uvs[0][0]),
+            x0 + y0 + z0 + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(mezcla) + f32::from(u00),
         );
     }
-
     let mut area = edge(x0, y0, x1, y1, x2, y2);
-
-    // **Un triángulo degenerado se descarta, no se divide entre cero.** Pasa de verdad: tres
-    // vértices colineales salen de una malla mal hecha o de un polígono visto exactamente de
-    // canto.
     if area == 0.0 {
         return RasterStats::default();
     }
-
-    // **Se rasterizan los dos sentidos de giro.**
-    if area < 0.0 {
+    let swapped_12 = area < 0.0;
+    if swapped_12 {
         core::mem::swap(&mut x1, &mut x2);
         core::mem::swap(&mut y1, &mut y2);
         core::mem::swap(&mut z1, &mut z2);
-        uv_f32.swap(1, 2);
         area = -area;
     }
-
     if CORTE == corte::AREA {
-        return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(raw_uvs[0][0]));
+        let u00 = uv.map_or(0, |u| u[0][0]);
+        return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(u00));
     }
-
-    // Caja envolvente, acotada al tile. `max(0)` antes del cast: un `f32` negativo convertido a
-    // `usize` satura a cero en Rust, pero escribirlo aquí deja claro que es intencional.
-    let min_x = x0.min(x1).min(x2).max(0.0) as usize;
-    let min_y = y0.min(y1).min(y2).max(0.0) as usize;
-    let max_x = (x0.max(x1).max(x2).max(0.0) as usize + 1).min(TILE_WIDTH);
-    let max_y = (y0.max(y1).max(y2).max(0.0) as usize + 1).min(TILE_HEIGHT);
-
+    let min_x = fmax(fmin(fmin(x0, x1), x2), 0.0) as usize;
+    let min_y = fmax(fmin(fmin(y0, y1), y2), 0.0) as usize;
+    let max_x = (fmax(fmax(fmax(x0, x1), x2), 0.0) as usize + 1).min(TILE_WIDTH);
+    let max_y = (fmax(fmax(fmax(y0, y1), y2), 0.0) as usize + 1).min(TILE_HEIGHT);
     if min_x >= max_x || min_y >= max_y {
         return RasterStats::default();
     }
-
     if CORTE == corte::CAJA {
         return corta((min_x + min_y + max_x + max_y) as f32);
     }
-
-    // **Rechazo temprano por Z (Early-Z por Tile)**:
-    // Si el tile ya está 100% cubierto por geometría opaca y el punto más cercano de este
-    // triángulo es más lejano que el píxel más lejano del tile, la superficie está 100% ocluida.
-    let min_z_f = z0.min(z1).min(z2);
+    let min_z_f = fmin(fmin(z0, z1), z2);
     let min_z_u16 = a_profundidad(min_z_f);
     if tile.should_cull_early_z(min_z_u16) {
-        // **El contador vive en el tile y no en el valor de vuelta.**
-        //
-        // Estuvo en `RasterStats` un rato, y en ese mismo build el bench subió un 4,6 % — no está
-        // demostrado que fuera esto, pero el `RasterStats` que sale de aquí se construye y se
-        // devuelve por cada triángulo y por cada tile, así que engordarlo es tocar el camino
-        // caliente para obtener un dato de diagnóstico. El tile ya está prestado como `&mut` y ya
-        // está en caché: sumarle un contador no cuesta nada que no se estuviera pagando.
         tile.culled_early_z += 1;
         return RasterStats::default();
     }
-
+    if tile.enable_early_z && !mezcla && CORTE == corte::TODO {
+        let mut banda_opaca = true;
+        let mut techo_banda = 0_u16;
+        for y in min_y..max_y {
+            if row_opaque[y] < TILE_WIDTH as u8 {
+                banda_opaca = false;
+                break;
+            }
+            techo_banda = techo_banda.max(row_max_z[y]);
+        }
+        if banda_opaca && min_z_u16 > techo_banda {
+            tile.culled_early_z += 1;
+            return RasterStats::default();
+        }
+    }
     if CORTE == corte::EARLY_Z {
         return corta(min_z_f + f32::from(min_z_u16));
     }
 
-    // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
-    // bucle interior en tres sumas.
+    let raw_uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
+    let tiene_uv = uv.is_some()
+        && (raw_uvs[0][0]
+            | raw_uvs[0][1]
+            | raw_uvs[1][0]
+            | raw_uvs[1][1]
+            | raw_uvs[2][0]
+            | raw_uvs[2][1])
+            != 0;
     let (a12, b12) = (y1 - y2, x2 - x1);
     let (a20, b20) = (y2 - y0, x0 - x2);
     let (a01, b01) = (y0 - y1, x1 - x0);
-
-    // Desempate de arista compartida: cero si la arista cuenta, un pelo negativo si no.
     let s12 = arista_superior_o_izquierda(y1, y2, x2, x1);
     let s20 = arista_superior_o_izquierda(y2, y0, x0, x2);
     let s01 = arista_superior_o_izquierda(y0, y1, x1, x0);
-
-    // Las tres aristas evaluadas en el centro del primer píxel de la caja.
     let px = min_x as f32 + 0.5;
     let py = min_y as f32 + 0.5;
     let mut w12_fila = edge(x1, y1, x2, y2, px, py);
     let mut w20_fila = edge(x2, y2, x0, y0, px, py);
     let mut w01_fila = edge(x0, y0, x1, y1, px, py);
-
-    // La Z sale de las coordenadas baricéntricas, que son las aristas divididas por el área.
-    // Dividir una vez aquí deja tres multiplicaciones por píxel en vez de tres divisiones.
     let inv_area = 1.0 / area;
     let (za, zb, zc) = (z0 * inv_area, z1 * inv_area, z2 * inv_area);
 
@@ -536,117 +1264,53 @@ pub fn rasterize_con_texturas<const CORTE: u8>(
         );
     }
 
-    // **Contadores en variables locales, no en la estructura.**
-    //
-    // Con `cuentas.covered += 1` dentro del bucle, el desensamblado de la placa mostraba un
-    // `l32i` / `addi.n` / `s32i` contra la pila **en cada píxel**: la estructura vive en memoria
-    // y el compilador no la promociona a registro porque se devuelve al final. Dos `u32` sueltos
-    // sí caben en registros; se empaquetan al salir.
+    let (inv12, inv20, inv01) = (si_no_cero(a12), si_no_cero(a20), si_no_cero(a01));
+    let ancho = max_x - min_x;
+    let (
+        mut uz0,
+        mut uz1,
+        mut uz2,
+        mut vz0,
+        mut vz1,
+        mut vz2,
+        mut iz0,
+        mut iz1,
+        mut iz2,
+        mut d_uz,
+        mut d_vz,
+        mut d_iz,
+    ) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    if tiene_uv {
+        let mut uv_f32 = [
+            [f32::from(raw_uvs[0][0]), f32::from(raw_uvs[0][1])],
+            [f32::from(raw_uvs[1][0]), f32::from(raw_uvs[1][1])],
+            [f32::from(raw_uvs[2][0]), f32::from(raw_uvs[2][1])],
+        ];
+        if swapped_12 {
+            uv_f32.swap(1, 2);
+        }
+        let inv_z0 = if z0 != 0.0 { 1.0 / z0 } else { 1.0 };
+        let inv_z1 = if z1 != 0.0 { 1.0 / z1 } else { 1.0 };
+        let inv_z2 = if z2 != 0.0 { 1.0 / z2 } else { 1.0 };
+        uz0 = uv_f32[0][0] * inv_z0 * inv_area;
+        uz1 = uv_f32[1][0] * inv_z1 * inv_area;
+        uz2 = uv_f32[2][0] * inv_z2 * inv_area;
+        vz0 = uv_f32[0][1] * inv_z0 * inv_area;
+        vz1 = uv_f32[1][1] * inv_z1 * inv_area;
+        vz2 = uv_f32[2][1] * inv_z2 * inv_area;
+        iz0 = inv_z0 * inv_area;
+        iz1 = inv_z1 * inv_area;
+        iz2 = inv_z2 * inv_area;
+        d_uz = a12 * uz0 + a20 * uz1 + a01 * uz2;
+        d_vz = a12 * vz0 + a20 * vz1 + a01 * vz2;
+        d_iz = a12 * iz0 + a20 * iz1 + a01 * iz2;
+    }
+
     let mut covered = 0_u32;
     let mut written = 0_u32;
-
-    // Recíprocos de los incrementos, una vez por triángulo. Resolver el span necesita dividir
-    // por ellos y en el Xtensa la división flotante es una llamada a `__divsf3`: tres por
-    // triángulo se pagan, tres por línea no.
-    let inv12 = si_no_cero(a12);
-    let inv20 = si_no_cero(a20);
-    let inv01 = si_no_cero(a01);
-
-    // Descriptor `TextureDef` resuelto una vez por triángulo cuando el blob trae atlas real.
-    let tex_n64 = match (atlas, tex_defs, tex_id_opt) {
-        (Some(a), Some(defs), Some(id)) => defs
-            .get(id as usize)
-            .and_then(|d| a.texels(d).map(|px| (*d, px))),
-        _ => None,
-    };
-
-    // `uv.is_some()` primero: cuando el frame no trae texturas esto se resuelve sin coste.
-    let tiene_uv = uv.is_some()
-        && raw_uvs != crate::binning::SIN_UV
-        && (tex_defs.is_none() || tex_n64.is_some());
-    let (uz0, uz1, uz2, vz0, vz1, vz2, iz0, iz1, iz2, d_uz, d_vz, d_iz) = if tiene_uv {
-        // Con `tex_defs` activos (`draw_mesh_recortada`), `z` va escalada a `0..32704` y
-        // `n / c_w = 1 - ((f - n) / f) * z_norm` (`n = 100, f = 12800 -> 127/128 = 0.9921875`) es
-        // algebraicamente exacto sin una sola división en el setup del triángulo.
-        let (inv_z0, inv_z1, inv_z2) = if tex_n64.is_some() {
-            const INV_Z_MAX: f32 = 1.0 / 32_704.0;
-            // `n = 100.0, f = 20000.0` -> `(f - n) / f = 0.995`.
-            let peso = |z: f32| (1.0 - 0.995 * (z * INV_Z_MAX).clamp(0.0, 1.0)).max(1e-4);
-            (peso(z0), peso(z1), peso(z2))
-        } else {
-            (
-                if z0 != 0.0 { 1.0 / z0 } else { 1.0 },
-                if z1 != 0.0 { 1.0 / z1 } else { 1.0 },
-                if z2 != 0.0 { 1.0 / z2 } else { 1.0 },
-            )
-        };
-
-        let u0 = uv_f32[0][0] * inv_z0 * inv_area;
-        let u1 = uv_f32[1][0] * inv_z1 * inv_area;
-        let u2 = uv_f32[2][0] * inv_z2 * inv_area;
-
-        let v0 = uv_f32[0][1] * inv_z0 * inv_area;
-        let v1 = uv_f32[1][1] * inv_z1 * inv_area;
-        let v2 = uv_f32[2][1] * inv_z2 * inv_area;
-
-        let i0 = inv_z0 * inv_area;
-        let i1 = inv_z1 * inv_area;
-        let i2 = inv_z2 * inv_area;
-
-        let du = a12 * u0 + a20 * u1 + a01 * u2;
-        let dv = a12 * v0 + a20 * v1 + a01 * v2;
-        let di = a12 * i0 + a20 * i1 + a01 * i2;
-
-        (u0, u1, u2, v0, v1, v2, i0, i1, i2, du, dv, di)
-    } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    };
-
-    let ancho = max_x - min_x;
-    let dz_q15 = ((a12 * za + a20 * zb + a01 * zc) * 32_768.0).clamp(-1.0e9, 1.0e9) as i32;
-    let tex_n64_prep = tex_n64.map(|(def, texels)| {
-        use rm64_assets::tex_flags;
-        let w = i32::from(def.width);
-        let h = i32::from(def.height);
-        let pot_w = (w & (w - 1)) == 0;
-        let pot_h = (h & (h - 1)) == 0;
-        let clamp_s = (def.flags & tex_flags::CLAMP_S) != 0;
-        let clamp_t = (def.flags & tex_flags::CLAMP_T) != 0;
-        let mirror_s = (def.flags & tex_flags::MIRROR_S) != 0;
-        let mirror_t = (def.flags & tex_flags::MIRROR_T) != 0;
-        let decal = (def.flags & tex_flags::DECAL) != 0;
-        let blend_shade = (def.flags & tex_flags::BLEND_SHADE) != 0;
-        let sin_modular = decal || blend_shade;
-        let rapido_wrap_opaco =
-            !mezcla && pot_w && pot_h && !clamp_s && !clamp_t && !mirror_s && !mirror_t;
-        (
-            texels,
-            w,
-            h,
-            def.width as usize,
-            pot_w,
-            pot_h,
-            w - 1,
-            (w * 2) - 1,
-            h - 1,
-            (h * 2) - 1,
-            clamp_s,
-            clamp_t,
-            mirror_s,
-            mirror_t,
-            blend_shade,
-            sin_modular,
-            rapido_wrap_opaco,
-        )
-    });
-
-    // Solo lo toca el corte de líneas; en el resto es código muerto que el monomorfizado borra.
     let mut resumen = 0.0_f32;
-
     for y in min_y..max_y {
-        // **El span se resuelve, no se busca píxel a píxel.**
         let (mut lo, mut hi) = (0usize, ancho);
-
         let con_suelo = CORTE != corte::LINEAS_SIN_SUELO;
         recorta(
             &mut lo, &mut hi, w12_fila, a12, inv12, s12, ancho, con_suelo,
@@ -657,36 +1321,552 @@ pub fn rasterize_con_texturas<const CORTE: u8>(
         recorta(
             &mut lo, &mut hi, w01_fila, a01, inv01, s01, ancho, con_suelo,
         );
-
         if lo < hi {
-            // **Al primer píxel del span se llega SUMANDO, no multiplicando.**
-            // **Al inicio del span se llega multiplicando, no sumando `lo` veces.**
-            //
-            // Aquí había un bucle `for _ in 0..lo` con tres sumas flotantes por vuelta. `lo` es un
-            // desplazamiento dentro de un tile de ochenta píxeles de ancho, así que un triángulo
-            // pequeño colocado a la derecha daba setenta vueltas para luego pintar tres píxeles:
-            // el coste no dependía de lo que se dibuja sino de **dónde**.
-            //
-            // Medido con la ablación (`bench_ablacion`): el bloque de recorte y avance se llevaba
-            // **2 064 743 ciclos de 6 952 050, el 29,7 %** del rasterizado, contra el 47,5 % de
-            // pintar de verdad. Con 8 400 líneas de barrido salían unos 246 ciclos por línea, y
-            // los tres `recorta` que van al lado son tres comparaciones.
-            //
-            // El redondeo cambia: `a12 * lo` no da bit a bit lo mismo que sumar `a12` diez veces.
-            // Se comprobó que la imagen no se mueve —mismos píxeles cubiertos, escritos y mismo
-            // checksum— antes de dejarlo. Y este subsistema no tiene referencia que replicar: el
-            // RDP no se reproduce, así que lo que manda es que sea correcto y quepa.
             let paso = lo as f32;
             let mut w12 = w12_fila + a12 * paso;
             let mut w20 = w20_fila + a20 * paso;
             let mut w01 = w01_fila + a01 * paso;
-
             let row_offset = y * TILE_WIDTH;
             covered += (hi - lo) as u32;
+            if CORTE == corte::LINEAS || CORTE == corte::LINEAS_SIN_SUELO {
+                resumen += w12 + w20 + w01;
+                w12_fila += b12;
+                w20_fila += b20;
+                w01_fila += b01;
+                continue;
+            }
+            if tiene_uv {
+                let mut uz = w12 * uz0 + w20 * uz1 + w01 * uz2;
+                let mut vz = w12 * vz0 + w20 * vz1 + w01 * vz2;
+                let mut iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let d = a_profundidad(w12 * za + w20 * zb + w01 * zc);
+                    let z_recip = if iz != 0.0 { 1.0 / iz } else { 1.0 };
+                    let texel = match atlas {
+                        Some(a) => a.sample_rgb565(0, 32, 32, uz * z_recip, vz * z_recip),
+                        None => sample_checkerboard(uz * z_recip, vz * z_recip),
+                    };
+                    uz += d_uz;
+                    vz += d_vz;
+                    iz += d_iz;
+                    let color_pixel = modulate_color(tri.color, texel);
+                    let escrito = if mezcla {
+                        tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
+                    } else {
+                        tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
+                    };
+                    written += u32::from(escrito);
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
+            } else if mezcla {
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let d = a_profundidad(w12 * za + w20 * zb + w01 * zc);
+                    written +=
+                        u32::from(tile.blend_pixel_idx_contado(pixel_idx, d, tri.color, tri.alpha));
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
+            } else {
+                for px in (min_x + lo)..(min_x + hi) {
+                    let pixel_idx = row_offset + px;
+                    let d = a_profundidad(w12 * za + w20 * zb + w01 * zc);
+                    written += u32::from(tile.draw_pixel_idx_contado(pixel_idx, d, tri.color));
+                    w12 += a12;
+                    w20 += a20;
+                    w01 += a01;
+                }
+            }
+        }
+        w12_fila += b12;
+        w20_fila += b20;
+        w01_fila += b01;
+    }
+    if CORTE == corte::LINEAS || CORTE == corte::LINEAS_SIN_SUELO {
+        return corta(resumen);
+    }
+    RasterStats {
+        covered: covered as usize,
+        written: written as usize,
+    }
+}
 
-            // El corte que separa **lo que cuesta por línea** de lo que cuesta por píxel. Hasta
-            // aquí van los tres `recorta` y el avance hasta el inicio del span; lo que queda es
-            // pintar. Ver `corte::LINEAS`.
+/// Rasteriza un triángulo soportando descriptores [`rm64_assets::TextureDef`] reales de N64
+/// (perspectiva exacta por tramos afines de 16 píxeles, recortes alfa, `DECAL` y `BLEND_SHADE`).
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_con_texturas<const CORTE: u8>(
+    tile: &mut TileBuffer,
+    tri: &ScreenTriangle,
+    tile_x: usize,
+    tile_y: usize,
+    atlas: Option<&rm64_assets::TextureAtlas>,
+    tex_defs: Option<&[rm64_assets::TextureDef]>,
+    uv: Option<&crate::binning::TriUv>,
+) -> RasterStats {
+    let mut row_opaque = [0_u8; TILE_HEIGHT];
+    let mut row_max_z = [0_u16; TILE_HEIGHT];
+    rasterize_con_texturas_fila::<CORTE>(
+        tile,
+        tri,
+        tile_x,
+        tile_y,
+        atlas,
+        tex_defs,
+        uv,
+        &mut row_opaque,
+        &mut row_max_z,
+    )
+}
+
+/// Igual que [`rasterize_con_texturas`], reutilizando techos de Early-Z por fila dentro del tile.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_con_texturas_fila<const CORTE: u8>(
+    tile: &mut TileBuffer,
+    tri: &ScreenTriangle,
+    tile_x: usize,
+    tile_y: usize,
+    atlas: Option<&rm64_assets::TextureAtlas>,
+    tex_defs: Option<&[rm64_assets::TextureDef]>,
+    uv: Option<&crate::binning::TriUv>,
+    row_opaque: &mut [u8; TILE_HEIGHT],
+    row_max_z: &mut [u16; TILE_HEIGHT],
+) -> RasterStats {
+    rasterize_con_texturas_tmem::<CORTE>(
+        tile, tri, tile_x, tile_y, atlas, tex_defs, uv, row_opaque, row_max_z, None,
+    )
+}
+
+/// Igual que [`rasterize_con_texturas_fila`], aprovechando una caché `TMEM` (`4 KiB` en SRAM de 1
+/// ciclo) privada del núcleo para evitar lecturas dispersas sobre PSRAM Octal.
+#[cfg_attr(
+    target_arch = "xtensa",
+    unsafe(link_section = ".rwtext"),
+    inline(never)
+)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn rasterize_con_texturas_tmem<const CORTE: u8>(
+    tile: &mut TileBuffer,
+    tri: &ScreenTriangle,
+    tile_x: usize,
+    tile_y: usize,
+    atlas: Option<&rm64_assets::TextureAtlas>,
+    tex_defs: Option<&[rm64_assets::TextureDef]>,
+    uv: Option<&crate::binning::TriUv>,
+    row_opaque: &mut [u8; TILE_HEIGHT],
+    row_max_z: &mut [u16; TILE_HEIGHT],
+    tmem: Option<&mut crate::software::TmemCache>,
+) -> RasterStats {
+    use crate::{fclamp, fmax, fmin};
+    let Some(defs) = tex_defs else {
+        return rasterize_sin_tex_defs::<CORTE>(
+            tile, tri, tile_x, tile_y, atlas, uv, row_opaque, row_max_z,
+        );
+    };
+    let mezcla = rm64_assets::Layer::COUNT > 0 && capa_mezcla(tri.layer);
+
+    let ox = tile_x as f32;
+    let oy = tile_y as f32;
+
+    let (x0, y0, z0) = (tri.v0[0] - ox, tri.v0[1] - oy, tri.v0[2]);
+    let (mut x1, mut y1, mut z1) = (tri.v1[0] - ox, tri.v1[1] - oy, tri.v1[2]);
+    let (mut x2, mut y2, mut z2) = (tri.v2[0] - ox, tri.v2[1] - oy, tri.v2[2]);
+
+    if CORTE == corte::ENTRADA {
+        let u00 = uv.map_or(0, |u| u[0][0]);
+        return corta(
+            x0 + y0 + z0 + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(mezcla) + f32::from(u00),
+        );
+    }
+
+    let mut area = edge(x0, y0, x1, y1, x2, y2);
+    if area == 0.0 {
+        return RasterStats::default();
+    }
+
+    let swapped_12 = area < 0.0;
+    if swapped_12 {
+        core::mem::swap(&mut x1, &mut x2);
+        core::mem::swap(&mut y1, &mut y2);
+        core::mem::swap(&mut z1, &mut z2);
+        area = -area;
+    }
+
+    if CORTE == corte::AREA {
+        let u00 = uv.map_or(0, |u| u[0][0]);
+        return corta(area + x1 + y1 + z1 + x2 + y2 + z2 + f32::from(u00));
+    }
+
+    let min_x = fmax(fmin(fmin(x0, x1), x2), 0.0) as usize;
+    let mut min_y = fmax(fmin(fmin(y0, y1), y2), 0.0) as usize;
+    let max_x = (fmax(fmax(fmax(x0, x1), x2), 0.0) as usize + 1).min(TILE_WIDTH);
+    let mut max_y = (fmax(fmax(fmax(y0, y1), y2), 0.0) as usize + 1).min(TILE_HEIGHT);
+
+    if min_x >= max_x || min_y >= max_y {
+        return RasterStats::default();
+    }
+
+    if CORTE == corte::CAJA {
+        return corta((min_x + min_y + max_x + max_y) as f32);
+    }
+
+    let min_z_f = fmin(fmin(z0, z1), z2);
+    let min_z_u16 = a_profundidad(min_z_f);
+    if tile.should_cull_early_z(min_z_u16) {
+        tile.culled_early_z += 1;
+        return RasterStats::default();
+    }
+
+    // Rechazo Early-Z por banda de filas del triángulo ANTES del setup de aristas, divisiones y TMEM:
+    // si todas las filas `min_y..max_y` de la caja del triángulo ya están 100 % cubiertas por
+    // geometría opaca más cercana (`min_z_u16 > max row_max_z[y]`), el triángulo entero es invisible.
+    if tile.enable_early_z && !mezcla && CORTE == corte::TODO {
+        let mut banda_opaca = true;
+        let mut techo_banda = 0_u16;
+        for y in min_y..max_y {
+            if row_opaque[y] < TILE_WIDTH as u8 {
+                banda_opaca = false;
+                break;
+            }
+            techo_banda = techo_banda.max(row_max_z[y]);
+        }
+        if banda_opaca && min_z_u16 > techo_banda {
+            tile.culled_early_z += 1;
+            return RasterStats::default();
+        }
+    }
+
+    if CORTE == corte::EARLY_Z {
+        return corta(min_z_f + f32::from(min_z_u16));
+    }
+
+    let raw_uvs = uv.copied().unwrap_or(crate::binning::SIN_UV);
+    let uv_no_cero = (raw_uvs[0][0]
+        | raw_uvs[0][1]
+        | raw_uvs[1][0]
+        | raw_uvs[1][1]
+        | raw_uvs[2][0]
+        | raw_uvs[2][1])
+        != 0;
+    let posible_uv = uv.is_some() && uv_no_cero;
+
+    // Incrementos de las tres funciones de arista. Son constantes: es lo que convierte el
+    // bucle interior en tres sumas.
+    let (a12, b12) = (y1 - y2, x2 - x1);
+    let (a20, b20) = (y2 - y0, x0 - x2);
+    let (a01, b01) = (y0 - y1, x1 - x0);
+
+    // Desempate de arista compartida: cero si la arista cuenta, un pelo negativo si no.
+    let s12 = arista_superior_o_izquierda(y1, y2, x2, x1);
+    let s20 = arista_superior_o_izquierda(y2, y0, x0, x2);
+    let s01 = arista_superior_o_izquierda(y0, y1, x1, x0);
+
+    // Las tres aristas evaluadas en el centro del primer píxel de la caja.
+    let px = min_x as f32 + 0.5;
+    let py = min_y as f32 + 0.5;
+    let mut w12_fila = edge(x1, y1, x2, y2, px, py);
+    let mut w20_fila = edge(x2, y2, x0, y0, px, py);
+    let mut w01_fila = edge(x0, y0, x1, y1, px, py);
+
+    let usar_plano_iram = true;
+    let inv_area = crate::software::fast_rcp_signed_f32(area);
+    let (za, zb, zc) = (z0 * inv_area, z1 * inv_area, z2 * inv_area);
+
+    if CORTE == corte::SETUP {
+        return corta(
+            a12 + b12
+                + a20
+                + b20
+                + a01
+                + b01
+                + f32::from(s12)
+                + f32::from(s20)
+                + f32::from(s01)
+                + w12_fila
+                + w20_fila
+                + w01_fila
+                + za
+                + zb
+                + zc,
+        );
+    }
+
+    let mut covered = 0_u32;
+    let mut written = 0_u32;
+
+    let (inv12, inv20, inv01) = (
+        si_no_cero_rapido(a12),
+        si_no_cero_rapido(a20),
+        si_no_cero_rapido(a01),
+    );
+
+    let ancho = max_x - min_x;
+    let dz_q15 = fclamp((a12 * za + a20 * zb + a01 * zc) * 32_768.0, -1.0e9, 1.0e9) as i32;
+
+    // La decodificación de UV, `TextureDef`, las 27 multiplicaciones de perspectiva y `TMEM`
+    // se difieren hasta el primer tramo que sobrevive tanto a `lo < hi` como a Early-Z por tramo.
+    let mut uv_preparado = !posible_uv;
+    let mut tiene_uv = false;
+    let (
+        mut uz0,
+        mut uz1,
+        mut uz2,
+        mut vz0,
+        mut vz1,
+        mut vz2,
+        mut iz0,
+        mut iz1,
+        mut iz2,
+        mut d_uz,
+        mut d_vz,
+        mut d_iz,
+    ) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut tex_n64_prep = None;
+    let mut texels_tmem_resueltos: Option<&[u16]> = None;
+    let mut tmem_slot = tmem;
+    let usar_early_z_fila = tile.enable_early_z && !mezcla && CORTE == corte::TODO;
+
+    // Paso entero Q16.16 de intersecciones X por arista (incluyendo aristas horizontales `a == 0`
+    // pre-recortadas en `[min_y, max_y)`, lo que incorpora al 100 % de los billboards de árboles,
+    // monedas, Bob-ombs y botones 3D): sustituye `3 × recorta()` + `3 × suelo()` (~240 ciclos
+    // FPU/línea) por 12 instrucciones enteras (~15 ciclos/línea) con sesgo exacto top-left `-1`.
+    if usar_plano_iram && CORTE == corte::TODO && (a12 == 0.0 || a20 == 0.0 || a01 == 0.0) {
+        for &(a_h, b_h, s_h, which) in &[
+            (a12, b12, s12, 0_u8),
+            (a20, b20, s20, 1_u8),
+            (a01, b01, s01, 2_u8),
+        ] {
+            if a_h != 0.0 {
+                continue;
+            }
+            while min_y < max_y {
+                let w_cur = match which {
+                    0 => w12_fila,
+                    1 => w20_fila,
+                    _ => w01_fila,
+                };
+                if dentro(w_cur, s_h) {
+                    break;
+                }
+                min_y += 1;
+                w12_fila += b12;
+                w20_fila += b20;
+                w01_fila += b01;
+            }
+            while max_y > min_y {
+                let dy = (max_y - 1 - min_y) as f32;
+                let w_end = match which {
+                    0 => w12_fila + dy * b_h,
+                    1 => w20_fila + dy * b_h,
+                    _ => w01_fila + dy * b_h,
+                };
+                if dentro(w_end, s_h) {
+                    break;
+                }
+                max_y -= 1;
+            }
+        }
+        if min_y >= max_y {
+            return RasterStats::default();
+        }
+    }
+
+    let a_q16_piso = |v: f32| -> i32 { ((v + 16_384.0) * 65_536.0) as i32 - (16_384 << 16) };
+    let prep_arista_q16 =
+        |a_e: f32, b_e: f32, w_e: f32, inv_e: f32, s_e: bool| -> Option<(bool, i32, i32)> {
+            if a_e == 0.0 {
+                return Some((true, -65_536, 0));
+            }
+            let t0 = -w_e * inv_e;
+            let dt = -b_e * inv_e;
+            if t0.abs() <= 4096.0 && dt.abs() <= 512.0 {
+                let bias = if (a_e > 0.0 && s_e) || (a_e < 0.0 && !s_e) {
+                    -1
+                } else {
+                    0
+                };
+                Some((a_e > 0.0, a_q16_piso(t0).wrapping_add(bias), a_q16_piso(dt)))
+            } else {
+                None
+            }
+        };
+    let (
+        mut aristas_q16,
+        mut izq12,
+        mut t12_q16,
+        mut dt12_q16,
+        mut izq20,
+        mut t20_q16,
+        mut dt20_q16,
+        mut izq01,
+        mut t01_q16,
+        mut dt01_q16,
+    ) = (
+        false,
+        a12 > 0.0,
+        0_i32,
+        0_i32,
+        a20 > 0.0,
+        0_i32,
+        0_i32,
+        a01 > 0.0,
+        0_i32,
+        0_i32,
+    );
+    if usar_plano_iram && CORTE == corte::TODO {
+        if let (Some(e12), Some(e20), Some(e01)) = (
+            prep_arista_q16(a12, b12, w12_fila, inv12, s12),
+            prep_arista_q16(a20, b20, w20_fila, inv20, s20),
+            prep_arista_q16(a01, b01, w01_fila, inv01, s01),
+        ) {
+            aristas_q16 = true;
+            (izq12, t12_q16, dt12_q16) = e12;
+            (izq20, t20_q16, dt20_q16) = e20;
+            (izq01, t01_q16, dt01_q16) = e01;
+        }
+    }
+    let ancho_i32 = ancho as i32;
+
+    // Vía rápida 100 % entera (0 instrucciones FPU por línea) para triángulos opacos de color
+    // plano (Logo 3D, cabeza de Goddard, botones 3D de File Select, extremidades de Mario/actores).
+    if aristas_q16 && !posible_uv && !mezcla {
+        let mut z_fila_q15 = (fclamp(w12_fila * za + w20_fila * zb + w01_fila * zc, 0.0, 65_534.0)
+            * 32_768.0) as i32;
+        let dz_dy_q15 = fclamp((b12 * za + b20 * zb + b01 * zc) * 32_768.0, -1.0e9, 1.0e9) as i32;
+        for y in min_y..max_y {
+            if !(usar_early_z_fila && row_opaque[y] >= TILE_WIDTH as u8 && min_z_u16 > row_max_z[y])
+            {
+                let k12 = (t12_q16 >> 16) + 1;
+                let k20 = (t20_q16 >> 16) + 1;
+                let k01 = (t01_q16 >> 16) + 1;
+                let mut lo_i = 0_i32;
+                let mut hi_i = ancho_i32;
+                if izq12 {
+                    lo_i = lo_i.max(k12);
+                } else {
+                    hi_i = hi_i.min(k12);
+                }
+                if izq20 {
+                    lo_i = lo_i.max(k20);
+                } else {
+                    hi_i = hi_i.min(k20);
+                }
+                if izq01 {
+                    lo_i = lo_i.max(k01);
+                } else {
+                    hi_i = hi_i.min(k01);
+                }
+                let lo_c = lo_i.min(ancho_i32);
+                let hi_c = hi_i.max(0);
+                if lo_c < hi_c {
+                    let span_len = (hi_c - lo_c) as usize;
+                    covered += span_len as u32;
+                    let z_span = z_fila_q15.wrapping_add(lo_c.wrapping_mul(dz_q15));
+                    let ocluido = usar_early_z_fila && row_opaque[y] >= TILE_WIDTH as u8 && {
+                        let z_end =
+                            z_span.saturating_add(dz_q15.saturating_mul((span_len - 1) as i32));
+                        ((z_span.min(z_end).max(0) >> 15) as u16) > row_max_z[y]
+                    };
+                    if !ocluido {
+                        written += pintar_tramo_plano(
+                            tile,
+                            y * TILE_WIDTH + min_x + (lo_c as usize),
+                            span_len,
+                            z_span,
+                            dz_q15,
+                            tri.color,
+                            tri.alpha,
+                            false,
+                            &mut row_opaque[y],
+                            &mut row_max_z[y],
+                        );
+                    }
+                }
+            }
+            t12_q16 = t12_q16.wrapping_add(dt12_q16);
+            t20_q16 = t20_q16.wrapping_add(dt20_q16);
+            t01_q16 = t01_q16.wrapping_add(dt01_q16);
+            z_fila_q15 = z_fila_q15.wrapping_add(dz_dy_q15);
+        }
+        return RasterStats {
+            covered: covered as usize,
+            written: written as usize,
+        };
+    }
+
+    let max_z_f = fmax(fmax(z0, z1), z2);
+    let tri_afin_global = (max_z_f - min_z_f) <= (32_704.0 - min_z_f) * 0.08;
+
+    // Solo lo toca el corte de líneas; en el resto es código muerto que el monomorfizado borra.
+    let mut resumen = 0.0_f32;
+
+    for y in min_y..max_y {
+        if usar_early_z_fila && row_opaque[y] >= TILE_WIDTH as u8 && min_z_u16 > row_max_z[y] {
+            if aristas_q16 {
+                t12_q16 = t12_q16.wrapping_add(dt12_q16);
+                t20_q16 = t20_q16.wrapping_add(dt20_q16);
+                t01_q16 = t01_q16.wrapping_add(dt01_q16);
+            }
+            w12_fila += b12;
+            w20_fila += b20;
+            w01_fila += b01;
+            continue;
+        }
+
+        let (lo, hi) = if aristas_q16 {
+            let k12 = (t12_q16 >> 16) + 1;
+            let k20 = (t20_q16 >> 16) + 1;
+            let k01 = (t01_q16 >> 16) + 1;
+            t12_q16 = t12_q16.wrapping_add(dt12_q16);
+            t20_q16 = t20_q16.wrapping_add(dt20_q16);
+            t01_q16 = t01_q16.wrapping_add(dt01_q16);
+
+            let mut lo_i = 0_i32;
+            let mut hi_i = ancho_i32;
+            if izq12 {
+                lo_i = lo_i.max(k12);
+            } else {
+                hi_i = hi_i.min(k12);
+            }
+            if izq20 {
+                lo_i = lo_i.max(k20);
+            } else {
+                hi_i = hi_i.min(k20);
+            }
+            if izq01 {
+                lo_i = lo_i.max(k01);
+            } else {
+                hi_i = hi_i.min(k01);
+            }
+            (lo_i.min(ancho_i32) as usize, hi_i.max(0) as usize)
+        } else {
+            let (mut lo_f, mut hi_f) = (0usize, ancho);
+            let con_suelo = CORTE != corte::LINEAS_SIN_SUELO;
+            recorta(
+                &mut lo_f, &mut hi_f, w12_fila, a12, inv12, s12, ancho, con_suelo,
+            );
+            recorta(
+                &mut lo_f, &mut hi_f, w20_fila, a20, inv20, s20, ancho, con_suelo,
+            );
+            recorta(
+                &mut lo_f, &mut hi_f, w01_fila, a01, inv01, s01, ancho, con_suelo,
+            );
+            (lo_f, hi_f)
+        };
+
+        if lo < hi {
+            let paso = lo as f32;
+            let w12 = w12_fila + a12 * paso;
+            let w20 = w20_fila + a20 * paso;
+            let w01 = w01_fila + a01 * paso;
+
+            let row_offset = y * TILE_WIDTH;
+            let span_len = hi - lo;
+            covered += span_len as u32;
+
             if CORTE == corte::LINEAS || CORTE == corte::LINEAS_SIN_SUELO {
                 resumen += w12 + w20 + w01;
                 w12_fila += b12;
@@ -695,20 +1875,466 @@ pub fn rasterize_con_texturas<const CORTE: u8>(
                 continue;
             }
 
-            // **Dos bucles y no un `if` dentro de uno.**
-            //
-            // `tiene_uv` no cambia dentro del span: es del triángulo. Preguntarlo por píxel puso
-            // una segunda rama en el bucle más caliente del proyecto —ya había una, la de
-            // `mezcla`— y la placa lo cobró: **111,51 → 122,22 ciclos por píxel**.
-            //
-            // Sacar las UV de `ScreenTriangle` recuperó un 1 %; el otro 8,5 % era esto. Es la
-            // misma lección que ya costó dos intentos con los spans, en la otra dirección: lo que
-            // se gana no es abaratar el test del bucle interior, es **quitarlo**.
-            //
-            // El precio es un bucle duplicado. Sale a cuenta: uno de los dos no se ejecuta nunca
-            // mientras no haya texturas, y cuando las haya el otro no pagará por ellas.
+            // Rechazo Early-Z exacto por tramo `[lo..hi)` ANTES de decodificar UV/TextureDef/TMEM.
+            let mut z_q15 = 0_i32;
+            if usar_plano_iram {
+                let z0_span = fclamp(w12 * za + w20 * zb + w01 * zc, 0.0, 65_534.0);
+                z_q15 = (z0_span * 32_768.0) as i32;
+                if tile.enable_early_z && !mezcla && row_opaque[y] >= TILE_WIDTH as u8 {
+                    let z_end_q15 = z_q15
+                        .saturating_add(dz_q15.saturating_mul(span_len.saturating_sub(1) as i32));
+                    let min_span_d = (z_q15.min(z_end_q15).max(0) >> 15) as u16;
+                    if min_span_d > row_max_z[y] {
+                        w12_fila += b12;
+                        w20_fila += b20;
+                        w01_fila += b01;
+                        continue;
+                    }
+                }
+            }
+
+            if !uv_preparado {
+                uv_preparado = true;
+                let (mut uv_f32, tex_id_opt) = crate::binning::unpack_tri_uv(&raw_uvs);
+                if swapped_12 {
+                    uv_f32.swap(1, 2);
+                }
+                let tex_n64_raw: Option<(u16, rm64_assets::TextureDef, &[u16])> =
+                    match (atlas, tex_id_opt) {
+                        (Some(a), Some(id)) => defs
+                            .get(id as usize)
+                            .copied()
+                            .and_then(|d| a.texels(&d).map(|px| (id, d, px))),
+                        _ => None,
+                    };
+                tiene_uv = tex_n64_raw.is_some();
+                if let Some((tex_id, def, texels_src)) = tex_n64_raw {
+                    use rm64_assets::tex_flags;
+                    let w = i32::from(def.width);
+                    let h = i32::from(def.height);
+                    let pot_w = w > 0 && (w & (w - 1)) == 0 && w <= 128;
+                    let pot_h = h > 0 && (h & (h - 1)) == 0 && h <= 128;
+                    let clamp_s = (def.flags & tex_flags::CLAMP_S) != 0;
+                    let clamp_t = (def.flags & tex_flags::CLAMP_T) != 0;
+                    let mirror_s = (def.flags & tex_flags::MIRROR_S) != 0;
+                    let mirror_t = (def.flags & tex_flags::MIRROR_T) != 0;
+                    let decal = (def.flags & tex_flags::DECAL) != 0;
+                    let blend_shade = (def.flags & tex_flags::BLEND_SHADE) != 0;
+                    let sin_modular = decal || blend_shade;
+                    let mut pot_flags = 0_u8;
+                    if clamp_s {
+                        pot_flags |= POT_CLAMP_S;
+                    }
+                    if clamp_t {
+                        pot_flags |= POT_CLAMP_T;
+                    }
+                    if mirror_s {
+                        pot_flags |= POT_MIRROR_S;
+                    }
+                    if mirror_t {
+                        pot_flags |= POT_MIRROR_T;
+                    }
+                    if blend_shade {
+                        pot_flags |= POT_BLEND_SHADE;
+                    }
+                    if sin_modular {
+                        pot_flags |= POT_SIN_MODULAR;
+                    }
+                    if mezcla {
+                        pot_flags |= POT_MEZCLA;
+                    }
+                    let w_log2 = (w.max(1) as u32).trailing_zeros() as u8;
+                    let h_log2 = (h.max(1) as u32).trailing_zeros() as u8;
+                    let pot_rapido = pot_w
+                        && pot_h
+                        && w <= 64
+                        && h <= 64
+                        && (pot_flags & (POT_BLEND_SHADE | POT_MEZCLA)) == 0;
+
+                    // Vía rápida 100 % entera para triángulos POT texturados afines (`> 80 %` de
+                    // los triángulos del mundo: árboles, actores, muros, montañas, Mario): cero
+                    // operaciones FPU, cero recíprocos Newton-Raphson y cero `div_tramo_q16` por línea.
+                    if aristas_q16 && pot_rapido && tri_afin_global {
+                        let cache_worthy = ancho * (max_y - min_y) >= 96;
+                        let texels = match tmem_slot.take() {
+                            Some(tm) => tm.fetch_gated(tex_id, texels_src, cache_worthy),
+                            None => texels_src,
+                        };
+                        let (ua, ub, uc) = (
+                            uv_f32[0][0] * inv_area,
+                            uv_f32[1][0] * inv_area,
+                            uv_f32[2][0] * inv_area,
+                        );
+                        let (va, vb, vc) = (
+                            uv_f32[0][1] * inv_area,
+                            uv_f32[1][1] * inv_area,
+                            uv_f32[2][1] * inv_area,
+                        );
+                        let mut u_fila_q16 = fclamp(
+                            (w12_fila * ua + w20_fila * ub + w01_fila * uc) * 65_536.0,
+                            -1.0e9,
+                            1.0e9,
+                        ) as i32;
+                        let mut v_fila_q16 = fclamp(
+                            (w12_fila * va + w20_fila * vb + w01_fila * vc) * 65_536.0,
+                            -1.0e9,
+                            1.0e9,
+                        ) as i32;
+                        let du_dx_q16 =
+                            fclamp((a12 * ua + a20 * ub + a01 * uc) * 65_536.0, -1.0e9, 1.0e9)
+                                as i32;
+                        let dv_dx_q16 =
+                            fclamp((a12 * va + a20 * vb + a01 * vc) * 65_536.0, -1.0e9, 1.0e9)
+                                as i32;
+                        let du_dy_q16 =
+                            fclamp((b12 * ua + b20 * ub + b01 * uc) * 65_536.0, -1.0e9, 1.0e9)
+                                as i32;
+                        let dv_dy_q16 =
+                            fclamp((b12 * va + b20 * vb + b01 * vc) * 65_536.0, -1.0e9, 1.0e9)
+                                as i32;
+                        let mut z_fila_q15 =
+                            (fclamp(w12_fila * za + w20_fila * zb + w01_fila * zc, 0.0, 65_534.0)
+                                * 32_768.0) as i32;
+                        let dz_dy_q15 =
+                            fclamp((b12 * za + b20 * zb + b01 * zc) * 32_768.0, -1.0e9, 1.0e9)
+                                as i32;
+
+                        let lo_i0 = lo as i32;
+                        let mut p_afin = TramoPotParams {
+                            inicio: row_offset + min_x + lo,
+                            tramo: span_len,
+                            w_log2,
+                            h_log2,
+                            tri_color: tri.color,
+                            tri_alpha: tri.alpha,
+                            flags: pot_flags,
+                            dz_q15,
+                            du_q16: du_dx_q16,
+                            dv_q16: dv_dx_q16,
+                        };
+                        let mut step0 = [
+                            z_q15,
+                            u_fila_q16.wrapping_add(lo_i0.wrapping_mul(du_dx_q16)),
+                            v_fila_q16.wrapping_add(lo_i0.wrapping_mul(dv_dx_q16)),
+                        ];
+                        written += pintar_tramo_pot_rapido(
+                            tile,
+                            texels,
+                            &p_afin,
+                            &mut step0,
+                            &mut row_opaque[y],
+                            &mut row_max_z[y],
+                        );
+                        z_fila_q15 = z_fila_q15.wrapping_add(dz_dy_q15);
+                        u_fila_q16 = u_fila_q16.wrapping_add(du_dy_q16);
+                        v_fila_q16 = v_fila_q16.wrapping_add(dv_dy_q16);
+
+                        for y2 in (y + 1)..max_y {
+                            if !(usar_early_z_fila
+                                && row_opaque[y2] >= TILE_WIDTH as u8
+                                && min_z_u16 > row_max_z[y2])
+                            {
+                                let k12 = (t12_q16 >> 16) + 1;
+                                let k20 = (t20_q16 >> 16) + 1;
+                                let k01 = (t01_q16 >> 16) + 1;
+                                let mut lo_i = 0_i32;
+                                let mut hi_i = ancho_i32;
+                                if izq12 {
+                                    lo_i = lo_i.max(k12);
+                                } else {
+                                    hi_i = hi_i.min(k12);
+                                }
+                                if izq20 {
+                                    lo_i = lo_i.max(k20);
+                                } else {
+                                    hi_i = hi_i.min(k20);
+                                }
+                                if izq01 {
+                                    lo_i = lo_i.max(k01);
+                                } else {
+                                    hi_i = hi_i.min(k01);
+                                }
+                                let lo_c = lo_i.min(ancho_i32);
+                                let hi_c = hi_i.max(0);
+                                if lo_c < hi_c {
+                                    let sl = (hi_c - lo_c) as usize;
+                                    covered += sl as u32;
+                                    let z_sp = z_fila_q15.wrapping_add(lo_c.wrapping_mul(dz_q15));
+                                    let ocluido = usar_early_z_fila
+                                        && row_opaque[y2] >= TILE_WIDTH as u8
+                                        && {
+                                            let z_end = z_sp.saturating_add(
+                                                dz_q15.saturating_mul((sl - 1) as i32),
+                                            );
+                                            ((z_sp.min(z_end).max(0) >> 15) as u16) > row_max_z[y2]
+                                        };
+                                    if !ocluido {
+                                        p_afin.inicio = y2 * TILE_WIDTH + min_x + (lo_c as usize);
+                                        p_afin.tramo = sl;
+                                        let mut st = [
+                                            z_sp,
+                                            u_fila_q16.wrapping_add(lo_c.wrapping_mul(du_dx_q16)),
+                                            v_fila_q16.wrapping_add(lo_c.wrapping_mul(dv_dx_q16)),
+                                        ];
+                                        written += pintar_tramo_pot_rapido(
+                                            tile,
+                                            texels,
+                                            &p_afin,
+                                            &mut st,
+                                            &mut row_opaque[y2],
+                                            &mut row_max_z[y2],
+                                        );
+                                    }
+                                }
+                            }
+                            t12_q16 = t12_q16.wrapping_add(dt12_q16);
+                            t20_q16 = t20_q16.wrapping_add(dt20_q16);
+                            t01_q16 = t01_q16.wrapping_add(dt01_q16);
+                            z_fila_q15 = z_fila_q15.wrapping_add(dz_dy_q15);
+                            u_fila_q16 = u_fila_q16.wrapping_add(du_dy_q16);
+                            v_fila_q16 = v_fila_q16.wrapping_add(dv_dy_q16);
+                        }
+
+                        return RasterStats {
+                            covered: covered as usize,
+                            written: written as usize,
+                        };
+                    }
+
+                    const INV_Z_MAX: f32 = 1.0 / 32_704.0;
+                    let peso = |z: f32| fmax(1.0 - 0.995 * fclamp(z * INV_Z_MAX, 0.0, 1.0), 1e-4);
+                    let (inv_z0, inv_z1, inv_z2) = (peso(z0), peso(z1), peso(z2));
+                    uz0 = uv_f32[0][0] * inv_z0 * inv_area;
+                    uz1 = uv_f32[1][0] * inv_z1 * inv_area;
+                    uz2 = uv_f32[2][0] * inv_z2 * inv_area;
+                    vz0 = uv_f32[0][1] * inv_z0 * inv_area;
+                    vz1 = uv_f32[1][1] * inv_z1 * inv_area;
+                    vz2 = uv_f32[2][1] * inv_z2 * inv_area;
+                    iz0 = inv_z0 * inv_area;
+                    iz1 = inv_z1 * inv_area;
+                    iz2 = inv_z2 * inv_area;
+                    d_uz = a12 * uz0 + a20 * uz1 + a01 * uz2;
+                    d_vz = a12 * vz0 + a20 * vz1 + a01 * vz2;
+                    d_iz = a12 * iz0 + a20 * iz1 + a01 * iz2;
+
+                    // Vía rápida incremental para grandes polígonos de suelo/puente/carretera con
+                    // perspectiva fuerte (`aristas_q16 && pot_rapido && !tri_afin_global`): avanza
+                    // `z_fila_q15` en enteros y `(uz_fila, vz_fila, iz_fila)` con 3 sumas flotantes
+                    // por línea, eliminando 13 multiplicaciones + 11 sumas + conversión Z por línea.
+                    if aristas_q16 && pot_rapido {
+                        let cache_worthy = ancho * (max_y - min_y) >= 96;
+                        let texels = match tmem_slot.take() {
+                            Some(tm) => tm.fetch_gated(tex_id, texels_src, cache_worthy),
+                            None => texels_src,
+                        };
+                        let mut z_fila_q15 =
+                            (fclamp(w12_fila * za + w20_fila * zb + w01_fila * zc, 0.0, 65_534.0)
+                                * 32_768.0) as i32;
+                        let dz_dy_q15 =
+                            fclamp((b12 * za + b20 * zb + b01 * zc) * 32_768.0, -1.0e9, 1.0e9)
+                                as i32;
+                        let mut uz_fila = w12_fila * uz0 + w20_fila * uz1 + w01_fila * uz2;
+                        let mut vz_fila = w12_fila * vz0 + w20_fila * vz1 + w01_fila * vz2;
+                        let mut iz_fila = w12_fila * iz0 + w20_fila * iz1 + w01_fila * iz2;
+                        let duz_dy = b12 * uz0 + b20 * uz1 + b01 * uz2;
+                        let dvz_dy = b12 * vz0 + b20 * vz1 + b01 * vz2;
+                        let diz_dy = b12 * iz0 + b20 * iz1 + b01 * iz2;
+
+                        let mut params = TramoPotParams {
+                            inicio: 0,
+                            tramo: 0,
+                            w_log2,
+                            h_log2,
+                            tri_color: tri.color,
+                            tri_alpha: tri.alpha,
+                            flags: pot_flags,
+                            dz_q15,
+                            du_q16: 0,
+                            dv_q16: 0,
+                        };
+
+                        let mut pinta_fila_persp = |y_cur: usize,
+                                                    lo_cur: usize,
+                                                    hi_cur: usize,
+                                                    mut z_cur: i32,
+                                                    uz_f: f32,
+                                                    vz_f: f32,
+                                                    iz_f: f32,
+                                                    tile_dst: &mut TileBuffer,
+                                                    rop: &mut u8,
+                                                    rmz: &mut u16|
+                         -> u32 {
+                            let sl = hi_cur - lo_cur;
+                            let p_lo = lo_cur as f32;
+                            let mut uz = uz_f + d_uz * p_lo;
+                            let mut vz = vz_f + d_vz * p_lo;
+                            let mut iz = iz_f + d_iz * p_lo;
+                            let inv0 = crate::software::fast_rcp_uv_f32(fmax(iz, 1e-6));
+                            let mut u_q16 = fclamp(uz * inv0 * 65_536.0, -1.0e9, 1.0e9) as i32;
+                            let mut v_q16 = fclamp(vz * inv0 * 65_536.0, -1.0e9, 1.0e9) as i32;
+                            let es_af = sl <= 32 || (d_iz * (sl as f32)).abs() <= iz.abs() * 0.12;
+                            let row_off = y_cur * TILE_WIDTH;
+                            let mut px_c = min_x + lo_cur;
+                            let px_end = min_x + hi_cur;
+                            let mut wr = 0_u32;
+                            while px_c < px_end {
+                                let rem = px_end - px_c;
+                                let tr = if es_af { rem } else { rem.min(32) };
+                                let (uz_s, vz_s, iz_s, u_f, v_f, du_q, dv_q) = if tr <= 1 {
+                                    (uz + d_uz, vz + d_vz, iz + d_iz, u_q16, v_q16, 0, 0)
+                                } else {
+                                    let f_tr = tr as f32;
+                                    let u1 = uz + d_uz * f_tr;
+                                    let v1 = vz + d_vz * f_tr;
+                                    let i1 = iz + d_iz * f_tr;
+                                    let inv1 = crate::software::fast_rcp_uv_f32(fmax(i1, 1e-6));
+                                    let uf = fclamp(u1 * inv1 * 65_536.0, -1.0e9, 1.0e9) as i32;
+                                    let vf = fclamp(v1 * inv1 * 65_536.0, -1.0e9, 1.0e9) as i32;
+                                    (
+                                        u1,
+                                        v1,
+                                        i1,
+                                        uf,
+                                        vf,
+                                        div_tramo_q16(uf - u_q16, tr),
+                                        div_tramo_q16(vf - v_q16, tr),
+                                    )
+                                };
+                                let mut st = [z_cur, u_q16, v_q16];
+                                params.inicio = row_off + px_c;
+                                params.tramo = tr;
+                                params.du_q16 = du_q;
+                                params.dv_q16 = dv_q;
+                                wr += pintar_tramo_pot_rapido(
+                                    tile_dst, texels, &params, &mut st, rop, rmz,
+                                );
+                                z_cur = st[0];
+                                uz = uz_s;
+                                vz = vz_s;
+                                iz = iz_s;
+                                u_q16 = u_f;
+                                v_q16 = v_f;
+                                px_c += tr;
+                            }
+                            wr
+                        };
+
+                        written += pinta_fila_persp(
+                            y,
+                            lo,
+                            hi,
+                            z_q15,
+                            uz_fila,
+                            vz_fila,
+                            iz_fila,
+                            tile,
+                            &mut row_opaque[y],
+                            &mut row_max_z[y],
+                        );
+                        z_fila_q15 = z_fila_q15.wrapping_add(dz_dy_q15);
+                        uz_fila += duz_dy;
+                        vz_fila += dvz_dy;
+                        iz_fila += diz_dy;
+
+                        for y2 in (y + 1)..max_y {
+                            if !(usar_early_z_fila
+                                && row_opaque[y2] >= TILE_WIDTH as u8
+                                && min_z_u16 > row_max_z[y2])
+                            {
+                                let k12 = (t12_q16 >> 16) + 1;
+                                let k20 = (t20_q16 >> 16) + 1;
+                                let k01 = (t01_q16 >> 16) + 1;
+                                let mut lo_i = 0_i32;
+                                let mut hi_i = ancho_i32;
+                                if izq12 {
+                                    lo_i = lo_i.max(k12);
+                                } else {
+                                    hi_i = hi_i.min(k12);
+                                }
+                                if izq20 {
+                                    lo_i = lo_i.max(k20);
+                                } else {
+                                    hi_i = hi_i.min(k20);
+                                }
+                                if izq01 {
+                                    lo_i = lo_i.max(k01);
+                                } else {
+                                    hi_i = hi_i.min(k01);
+                                }
+                                let lo_c = lo_i.min(ancho_i32);
+                                let hi_c = hi_i.max(0);
+                                if lo_c < hi_c {
+                                    let sl = (hi_c - lo_c) as usize;
+                                    covered += sl as u32;
+                                    let z_sp = z_fila_q15.wrapping_add(lo_c.wrapping_mul(dz_q15));
+                                    let ocluido = usar_early_z_fila
+                                        && row_opaque[y2] >= TILE_WIDTH as u8
+                                        && {
+                                            let z_end = z_sp.saturating_add(
+                                                dz_q15.saturating_mul((sl - 1) as i32),
+                                            );
+                                            ((z_sp.min(z_end).max(0) >> 15) as u16) > row_max_z[y2]
+                                        };
+                                    if !ocluido {
+                                        written += pinta_fila_persp(
+                                            y2,
+                                            lo_c as usize,
+                                            hi_c as usize,
+                                            z_sp,
+                                            uz_fila,
+                                            vz_fila,
+                                            iz_fila,
+                                            tile,
+                                            &mut row_opaque[y2],
+                                            &mut row_max_z[y2],
+                                        );
+                                    }
+                                }
+                            }
+                            t12_q16 = t12_q16.wrapping_add(dt12_q16);
+                            t20_q16 = t20_q16.wrapping_add(dt20_q16);
+                            t01_q16 = t01_q16.wrapping_add(dt01_q16);
+                            z_fila_q15 = z_fila_q15.wrapping_add(dz_dy_q15);
+                            uz_fila += duz_dy;
+                            vz_fila += dvz_dy;
+                            iz_fila += diz_dy;
+                        }
+
+                        return RasterStats {
+                            covered: covered as usize,
+                            written: written as usize,
+                        };
+                    }
+
+                    tex_n64_prep = Some((
+                        tex_id,
+                        texels_src,
+                        w,
+                        h,
+                        def.width as usize,
+                        pot_w,
+                        pot_h,
+                        w - 1,
+                        (w * 2) - 1,
+                        h - 1,
+                        (h * 2) - 1,
+                        clamp_s,
+                        clamp_t,
+                        mirror_s,
+                        mirror_t,
+                        blend_shade,
+                        sin_modular,
+                        w_log2,
+                        h_log2,
+                        pot_flags,
+                        pot_rapido,
+                    ));
+                }
+            }
+
             if let Some((
-                texels,
+                tex_id,
+                texels_src,
                 w,
                 h,
                 w_usize,
@@ -724,112 +2350,112 @@ pub fn rasterize_con_texturas<const CORTE: u8>(
                 mirror_t,
                 blend_shade,
                 sin_modular,
-                rapido_wrap_opaco,
+                w_log2,
+                h_log2,
+                pot_flags,
+                pot_rapido,
             )) = tex_n64_prep
             {
-                use rm64_assets::TRANSPARENT_TEXEL;
+                let texels = match texels_tmem_resueltos {
+                    Some(s) => s,
+                    None => {
+                        let cache_worthy = ancho * (max_y - min_y) >= 96;
+                        let s = match tmem_slot.take() {
+                            Some(tm) => tm.fetch_gated(tex_id, texels_src, cache_worthy),
+                            None => texels_src,
+                        };
+                        texels_tmem_resueltos = Some(s);
+                        s
+                    }
+                };
 
                 let mut uz = w12 * uz0 + w20 * uz1 + w01 * uz2;
                 let mut vz = w12 * vz0 + w20 * vz1 + w01 * vz2;
                 let mut iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
-                let z0_span = (w12 * za + w20 * zb + w01 * zc).clamp(0.0, 65_535.0);
-                let mut z_q15 = (z0_span * 32_768.0) as i32;
 
-                let inv0 = 1.0 / iz.max(1e-6);
-                let mut u_q16 = (uz * inv0 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
-                let mut v_q16 = (vz * inv0 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
+                let inv0 = crate::software::fast_rcp_uv_f32(fmax(iz, 1e-6));
+                let mut u_q16 = fclamp(uz * inv0 * 65_536.0, -1.0e9, 1.0e9) as i32;
+                let mut v_q16 = fclamp(vz * inv0 * 65_536.0, -1.0e9, 1.0e9) as i32;
 
-                let tri_r = u32::from((tri.color >> 11) & 0x1F);
-                let tri_g = u32::from((tri.color >> 5) & 0x3F);
-                let tri_b = u32::from(tri.color & 0x1F);
-                let shift_w = (w.max(1) as u32).trailing_zeros();
+                let es_afin = span_len <= 32 || (d_iz * (span_len as f32)).abs() <= iz.abs() * 0.08;
 
                 let mut px = min_x + lo;
                 let px_fin = min_x + hi;
                 while px < px_fin {
-                    let tramo = (px_fin - px).min(16);
-                    let f_tramo = tramo as f32;
-                    let uz_sig = uz + d_uz * f_tramo;
-                    let vz_sig = vz + d_vz * f_tramo;
-                    let iz_sig = iz + d_iz * f_tramo;
-                    let inv1 = 1.0 / iz_sig.max(1e-6);
-                    let u_fin = (uz_sig * inv1 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
-                    let v_fin = (vz_sig * inv1 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
-
-                    let (du_q16, dv_q16) = if tramo == 16 {
-                        ((u_fin - u_q16) >> 4, (v_fin - v_q16) >> 4)
+                    let rem = px_fin - px;
+                    let tramo = if es_afin { rem } else { rem.min(32) };
+                    let (uz_sig, vz_sig, iz_sig, u_fin, v_fin, du_q16, dv_q16) = if tramo <= 1 {
+                        (uz + d_uz, vz + d_vz, iz + d_iz, u_q16, v_q16, 0, 0)
                     } else {
-                        let r = i64::from(RECIP_TRAMO_Q15[tramo]);
+                        let f_tramo = tramo as f32;
+                        let uz_s = uz + d_uz * f_tramo;
+                        let vz_s = vz + d_vz * f_tramo;
+                        let iz_s = iz + d_iz * f_tramo;
+                        let inv1 = crate::software::fast_rcp_uv_f32(fmax(iz_s, 1e-6));
+                        let u_f = fclamp(uz_s * inv1 * 65_536.0, -1.0e9, 1.0e9) as i32;
+                        let v_f = fclamp(vz_s * inv1 * 65_536.0, -1.0e9, 1.0e9) as i32;
                         (
-                            ((i64::from(u_fin - u_q16) * r) >> 15) as i32,
-                            ((i64::from(v_fin - v_q16) * r) >> 15) as i32,
+                            uz_s,
+                            vz_s,
+                            iz_s,
+                            u_f,
+                            v_f,
+                            div_tramo_q16(u_f - u_q16, tramo),
+                            div_tramo_q16(v_f - v_q16, tramo),
                         )
                     };
 
-                    let mut u_act = u_q16;
-                    let mut v_act = v_q16;
-                    if rapido_wrap_opaco {
-                        written += pintar_tramo_pot_opaco(
+                    let mut step = [z_q15, u_q16, v_q16];
+                    let params = TramoPotParams {
+                        inicio: row_offset + px,
+                        tramo,
+                        w_log2,
+                        h_log2,
+                        tri_color: tri.color,
+                        tri_alpha: tri.alpha,
+                        flags: pot_flags,
+                        dz_q15,
+                        du_q16,
+                        dv_q16,
+                    };
+                    if pot_rapido {
+                        written += pintar_tramo_pot_rapido(
                             tile,
                             texels,
-                            TramoPotParams {
-                                inicio: row_offset + px,
-                                tramo,
-                                shift_w,
-                                mask_w,
-                                mask_h,
-                                tri_color: tri.color,
-                                tri_r,
-                                tri_g,
-                                tri_b,
-                                dz_q15,
-                                du_q16,
-                                dv_q16,
-                                blend_shade,
-                                sin_modular,
-                            },
-                            &mut z_q15,
-                            &mut u_act,
-                            &mut v_act,
+                            &params,
+                            &mut step,
+                            &mut row_opaque[y],
+                            &mut row_max_z[y],
                         );
+                        z_q15 = step[0];
                     } else {
-                        for x in px..(px + tramo) {
-                            let pixel_idx = row_offset + x;
-                            let d = (z_q15.clamp(0, 0x7FFF_FFFF) >> 15) as u16;
-                            z_q15 = z_q15.wrapping_add(dz_q15);
-                            let ux = u_act;
-                            let vx = v_act;
-                            u_act = u_act.wrapping_add(du_q16);
-                            v_act = v_act.wrapping_add(dv_q16);
-
-                            if d > tile.depth[pixel_idx] {
-                                continue;
-                            }
-
-                            let tx_i =
-                                direcciona_texel(ux, w, mask_w, mask_2w, pot_w, clamp_s, mirror_s);
-                            let ty_i =
-                                direcciona_texel(vx, h, mask_h, mask_2h, pot_h, clamp_t, mirror_t);
-                            let texel = texels[ty_i * w_usize + tx_i];
-                            let color_pixel = if texel == TRANSPARENT_TEXEL {
-                                if blend_shade {
-                                    tri.color
-                                } else {
-                                    continue;
-                                }
-                            } else if sin_modular {
-                                texel
-                            } else {
-                                modulate_color(tri.color, texel)
-                            };
-
-                            let escrito = if mezcla {
-                                tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
-                            } else {
-                                tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
-                            };
-                            written += u32::from(escrito);
-                        }
+                        written += pintar_tramo_n64_especial(
+                            tile,
+                            texels,
+                            &params,
+                            &mut step,
+                            &mut row_opaque[y],
+                            &mut row_max_z[y],
+                            px,
+                            row_offset,
+                            w,
+                            h,
+                            w_usize,
+                            pot_w,
+                            pot_h,
+                            mask_w,
+                            mask_2w,
+                            mask_h,
+                            mask_2h,
+                            clamp_s,
+                            clamp_t,
+                            mirror_s,
+                            mirror_t,
+                            blend_shade,
+                            sin_modular,
+                            mezcla,
+                        );
+                        z_q15 = step[0];
                     }
 
                     uz = uz_sig;
@@ -839,75 +2465,20 @@ pub fn rasterize_con_texturas<const CORTE: u8>(
                     v_q16 = v_fin;
                     px += tramo;
                 }
-            } else if tiene_uv {
-                let mut uz = w12 * uz0 + w20 * uz1 + w01 * uz2;
-                let mut vz = w12 * vz0 + w20 * vz1 + w01 * vz2;
-                let mut iz = w12 * iz0 + w20 * iz1 + w01 * iz2;
-
-                for px in (min_x + lo)..(min_x + hi) {
-                    let pixel_idx = row_offset + px;
-                    let z = w12 * za + w20 * zb + w01 * zc;
-                    let d = a_profundidad(z);
-
-                    let z_recip = if iz != 0.0 { 1.0 / iz } else { 1.0 };
-                    let texel = match atlas {
-                        Some(a) => a.sample_rgb565(0, 32, 32, uz * z_recip, vz * z_recip),
-                        None => sample_checkerboard(uz * z_recip, vz * z_recip),
-                    };
-                    uz += d_uz;
-                    vz += d_vz;
-                    iz += d_iz;
-                    let color_pixel = modulate_color(tri.color, texel);
-
-                    let escrito = if mezcla {
-                        tile.blend_pixel_idx_contado(pixel_idx, d, color_pixel, tri.alpha)
-                    } else {
-                        tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel)
-                    };
-                    written += u32::from(escrito);
-
-                    w12 += a12;
-                    w20 += a20;
-                    w01 += a01;
-                }
-            } else if mezcla {
-                // La otra rama invariante. `mezcla` es de la **capa** del triángulo: no cambia
-                // dentro del span ni dentro del triángulo. Estaba dentro del bucle desde el
-                // principio —incluso en la medición de 111,51— y sale por el mismo motivo que
-                // salió `tiene_uv`.
-                //
-                // No es que el salto se prediga mal: se predice perfectamente, porque en una
-                // escena opaca siempre va por el mismo lado. Lo que cuesta es tener las dos
-                // funciones dentro del cuerpo del bucle: `blend_pixel_idx_contado` lee el píxel
-                // de destino y mezcla, así que su presencia infla el cuerpo y aprieta los
-                // registros aunque no se ejecute nunca.
-                for px in (min_x + lo)..(min_x + hi) {
-                    let pixel_idx = row_offset + px;
-                    let z = w12 * za + w20 * zb + w01 * zc;
-                    let d = a_profundidad(z);
-
-                    written +=
-                        u32::from(tile.blend_pixel_idx_contado(pixel_idx, d, tri.color, tri.alpha));
-
-                    w12 += a12;
-                    w20 += a20;
-                    w01 += a01;
-                }
             } else {
-                // **El bucle que corre de verdad.** Sin textura y sin mezcla: es por donde pasa
-                // todo lo que el proyecto dibuja hoy, y por donde pasará la mayor parte del
-                // juego cuando esté entero. Aquí no queda ninguna rama que no dependa del píxel.
-                for px in (min_x + lo)..(min_x + hi) {
-                    let pixel_idx = row_offset + px;
-                    let z = w12 * za + w20 * zb + w01 * zc;
-                    let d = a_profundidad(z);
-
-                    written += u32::from(tile.draw_pixel_idx_contado(pixel_idx, d, tri.color));
-
-                    w12 += a12;
-                    w20 += a20;
-                    w01 += a01;
-                }
+                let _ = (w12, w20, w01, tiene_uv);
+                written += pintar_tramo_plano(
+                    tile,
+                    row_offset + min_x + lo,
+                    span_len,
+                    z_q15,
+                    dz_q15,
+                    tri.color,
+                    tri.alpha,
+                    mezcla,
+                    &mut row_opaque[y],
+                    &mut row_max_z[y],
+                );
             }
         }
 
@@ -939,6 +2510,15 @@ fn si_no_cero(a: f32) -> f32 {
     }
 }
 
+#[inline(always)]
+fn si_no_cero_rapido(a: f32) -> f32 {
+    if a == 0.0 {
+        0.0
+    } else {
+        crate::software::fast_rcp_signed_f32(a)
+    }
+}
+
 /// El entero más grande que no supera a `t`.
 ///
 /// # Se acota antes de convertir, y no es defensivo: pasa
@@ -955,12 +2535,12 @@ fn si_no_cero(a: f32) -> f32 {
 ///
 /// El cast trunca hacia cero, que para negativos no es redondear hacia abajo; se corrige a mano
 /// en vez de tirar de `libm`, que este crate no necesita para nada más.
-#[inline]
+#[inline(always)]
 fn suelo(t: f32) -> i32 {
     // Margen de sobra sobre el ancho del tile, y lejos de los extremos de `i32`.
     const TOPE: f32 = 1_000_000.0;
 
-    let acotado = t.clamp(-TOPE, TOPE);
+    let acotado = crate::fclamp(t, -TOPE, TOPE);
 
     let n = acotado as i32;
     if (n as f32) > acotado {
@@ -1078,8 +2658,8 @@ fn dentro(w: f32, superior_o_izquierda: bool) -> bool {
 #[must_use]
 #[inline]
 pub fn sample_checkerboard(u: f32, v: f32) -> u16 {
-    let ui = ((u.max(0.0) as usize) / 16) & 1;
-    let vi = ((v.max(0.0) as usize) / 16) & 1;
+    let ui = ((crate::fmax(u, 0.0) as usize) / 16) & 1;
+    let vi = ((crate::fmax(v, 0.0) as usize) / 16) & 1;
     if (ui ^ vi) == 0 {
         0xF800 // Rojo RGB565
     } else {
@@ -1467,5 +3047,121 @@ mod tests {
         );
         assert_eq!(escritos, 2571, "píxeles que pasaron el test de profundidad");
         assert_eq!(h, 0xAD1A_254B, "huella de la imagen");
+    }
+
+    #[test]
+    fn camino_entero_afin_y_arista_horizontal_pintan_sin_huecos_ni_distorsion() {
+        let mut tile = TileBuffer::new();
+        tile.clear(0x0000);
+        let mut row_op = [0_u8; TILE_HEIGHT];
+        let mut row_mz = [0_u16; TILE_HEIGHT];
+
+        // 1. Cuadrado plano 20×20 con aristas horizontales y verticales exactas (`a == 0` / `b == 0`).
+        let defs_vacias: [rm64_assets::TextureDef; 0] = [];
+        let a = tri(
+            [4.0, 4.0, 500.0],
+            [24.0, 4.0, 500.0],
+            [4.0, 24.0, 500.0],
+            0x07E0,
+        );
+        let b = tri(
+            [24.0, 4.0, 500.0],
+            [24.0, 24.0, 500.0],
+            [4.0, 24.0, 500.0],
+            0x07E0,
+        );
+        let s1 = rasterize_con_texturas_tmem::<{ corte::TODO }>(
+            &mut tile,
+            &a,
+            0,
+            0,
+            None,
+            Some(&defs_vacias),
+            None,
+            &mut row_op,
+            &mut row_mz,
+            None,
+        );
+        let s2 = rasterize_con_texturas_tmem::<{ corte::TODO }>(
+            &mut tile,
+            &b,
+            0,
+            0,
+            None,
+            Some(&defs_vacias),
+            None,
+            &mut row_op,
+            &mut row_mz,
+            None,
+        );
+        assert_eq!(
+            s1.written + s2.written,
+            400,
+            "partición estanca top-left en Q16.16"
+        );
+        assert_eq!(cuenta(&tile, 0x07E0), 400);
+
+        // 2. Billboard texturado POT `8×8` (`CLAMP_S | CLAMP_T | DECAL`) con arista horizontal.
+        let mut tex_bytes = [0_u8; 8 * 8 * 2];
+        for px in tex_bytes.as_chunks_mut::<2>().0 {
+            let c = 0xF800_u16.to_le_bytes();
+            px[0] = c[0];
+            px[1] = c[1];
+        }
+        let atlas = rm64_assets::TextureAtlas::new(&tex_bytes);
+        let defs = [rm64_assets::TextureDef {
+            offset: 0,
+            width: 8,
+            height: 8,
+            flags: rm64_assets::tex_flags::CLAMP_S
+                | rm64_assets::tex_flags::CLAMP_T
+                | rm64_assets::tex_flags::DECAL,
+            _pad: 0,
+        }];
+        let uv_a = crate::binning::pack_tri_uv([[0, 0], [8 * 32, 0], [0, 8 * 32]], 0);
+        let uv_b = crate::binning::pack_tri_uv([[8 * 32, 0], [8 * 32, 8 * 32], [0, 8 * 32]], 0);
+        let ta = tri(
+            [40.0, 10.0, 300.0],
+            [56.0, 10.0, 305.0],
+            [40.0, 26.0, 310.0],
+            0xFFFF,
+        );
+        let tb = tri(
+            [56.0, 10.0, 305.0],
+            [56.0, 26.0, 315.0],
+            [40.0, 26.0, 310.0],
+            0xFFFF,
+        );
+        let mut tmem = crate::software::TmemCache::const_new();
+        let st_a = rasterize_con_texturas_tmem::<{ corte::TODO }>(
+            &mut tile,
+            &ta,
+            0,
+            0,
+            Some(&atlas),
+            Some(&defs),
+            Some(&uv_a),
+            &mut row_op,
+            &mut row_mz,
+            Some(&mut tmem),
+        );
+        let st_b = rasterize_con_texturas_tmem::<{ corte::TODO }>(
+            &mut tile,
+            &tb,
+            0,
+            0,
+            Some(&atlas),
+            Some(&defs),
+            Some(&uv_b),
+            &mut row_op,
+            &mut row_mz,
+            Some(&mut tmem),
+        );
+        assert_eq!(
+            st_a.written + st_b.written,
+            256,
+            "quad 16×16 texturado completo"
+        );
+        assert_eq!(cuenta(&tile, 0xF800), 256);
     }
 }

@@ -108,21 +108,14 @@ impl<'d> TouchSt77922<'d> {
         self.touch_frames
     }
 
-    /// Lee hasta dos contactos simultáneos sin bloquear el frame y devuelve el
-    /// [`ControllerState`] del mando virtual N64.
+    /// Lee hasta dos contactos simultáneos en una única transacción I2C de 14 bytes (`0x0014`)
+    /// sin bloquear el frame y devuelve el [`ControllerState`] del mando virtual N64.
+    ///
+    /// El bit `0x80` del primer byte de cada ranura (`0x0014` y `0x001B`) ya codifica la validez
+    /// de cada punto táctil en el `ST7123`, evitando una transacción previa redundante a `0x0010`.
     pub fn poll(&mut self) -> ControllerState {
         if !self.present {
             return ControllerState::NEUTRAL;
-        }
-
-        let mut status = [0_u8; 1];
-        if self
-            .i2c
-            .write_read(TOUCH_I2C_ADDR, &REG_STATUS, &mut status)
-            .is_err()
-        {
-            self.active_points = 0;
-            return self.gamepad.update(&[]);
         }
 
         let mut raw = [0_u8; SLOT_STRIDE * MAX_SLOTS];

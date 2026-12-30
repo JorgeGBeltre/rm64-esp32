@@ -78,13 +78,13 @@ impl ClipVert {
     fn interpola(a: Self, b: Self, da: f32, db: f32) -> Self {
         let denom = da - db;
         let t = if denom.abs() > 1e-9 {
-            (da / denom).clamp(0.0, 1.0)
+            crate::fclamp(da / denom, 0.0, 1.0)
         } else {
             0.0
         };
         let lerp_uv = |ua: i16, ub: i16| -> i16 {
             let f = f32::from(ua) + (f32::from(ub) - f32::from(ua)) * t;
-            f.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+            crate::fclamp(f, f32::from(i16::MIN), f32::from(i16::MAX)) as i16
         };
         Self {
             cx: a.cx + (b.cx - a.cx) * t,
@@ -94,6 +94,383 @@ impl ClipVert {
             uv: [lerp_uv(a.uv[0], b.uv[0]), lerp_uv(a.uv[1], b.uv[1])],
         }
     }
+}
+
+/// Bit 15 en `TileBinning::bins` para distinguir triángulos translúcidos sin tocar `triangles` (`MAX_VISIBLE_TRIS < 32768`).
+const BIN_TAG_MEZCLA: u16 = 0x8000;
+
+/// Caja envolvente alineada a los ejes en espacio de modelo (`12 B` por malla en PSRAM Octal)
+/// para descarte exacto fuera del frustum antes de proyectar vértices individuales.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MeshBounds {
+    /// Esquina mínima `(x, y, z)` en coordenadas `i16` del modelo.
+    pub min: [i16; 3],
+    /// Esquina máxima `(x, y, z)` en coordenadas `i16` del modelo.
+    pub max: [i16; 3],
+}
+
+/// Espejo en RAM/PSRAM Octal de las secciones geométricas y panorámicas calientes de `assets.bin`
+/// para eliminar esperas de caché sobre la Flash QSPI de 4 bits durante el bucle de frame.
+#[derive(Clone, Copy)]
+pub struct GeometryMirror<'a> {
+    /// Tabla global de vértices de 16 bytes.
+    pub vertices: &'a [Vertex],
+    /// Tabla global de índices de triángulos.
+    pub indices: &'a [u16],
+    /// Cabeceras de malla.
+    pub meshes: &'a [rm64_assets::MeshHeader],
+    /// Cajas envolventes precalculadas por malla (`meshes.len()`) en PSRAM Octal.
+    pub mesh_bounds: Option<&'a [MeshBounds]>,
+    /// Luces direccionales RSP `Lights1`.
+    pub lights: &'a [rm64_assets::LightDef],
+    /// Tabla de descriptores `TextureDef` espejada en PSRAM Octal.
+    pub tex_defs: Option<&'a [rm64_assets::TextureDef]>,
+    /// Índice de textura por vértice (`vertex_tex`), si el blob trae atlas ROM.
+    pub vertex_tex: Option<&'a [u16]>,
+    /// Panoramas `128×128` RGB565 concatenados (`skyboxes_count × 16 384` `u16`).
+    pub skyboxes: Option<&'a [u16]>,
+    /// Cantidad de skyboxes válidos en `skyboxes`.
+    pub skyboxes_count: u8,
+}
+
+/// Preprocesado geométrico por orden de dibujo (disjunto de [`SoftwareRenderer`]) que permite a
+/// Core 0 solapar `view × proj`, la ordenación de 3 bandas `u64`, las matrices `mvp` y el
+/// descarte 4D de 8 esquinas (`mesh_bounds`) mientras Core 1 termina el último tile LPT.
+pub struct PreparaDibujo {
+    /// Matriz de vista del fotograma.
+    pub view: Mat4,
+    /// Matriz de proyección del fotograma.
+    pub projection: Mat4,
+    /// Producto `view × projection` precalculado.
+    pub view_projection: Mat4,
+    /// Cantidad de órdenes válidas en `orden` (`<= DrawList::CAPACITY`).
+    pub len: usize,
+    /// Triángulos descartados por `aabb_fuera_de_frustum` durante [`Self::construir`].
+    pub culled_frustum_tris: usize,
+    /// Índices de `list.cmds()` ordenados de delante hacia atrás en 3 bandas.
+    pub orden: [u16; DrawList::CAPACITY],
+    /// Matrices `model × view × projection` precalculadas para `orden[0..len]`.
+    pub mvps: [Mat4; DrawList::CAPACITY],
+    /// Si `cmd.transform` en `orden[k]` es exactamente la identidad.
+    pub es_identidad: [bool; DrawList::CAPACITY],
+    /// Si la orden `orden[k]` fue descartada por `aabb_fuera_de_frustum`.
+    pub descartada: [bool; DrawList::CAPACITY],
+}
+
+impl PreparaDibujo {
+    /// Inicializa un [`PreparaDibujo`] directamente en memoria sin temporales en la pila.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` debe ser válido para escritura y estar alineado para [`PreparaDibujo`].
+    pub unsafe fn init_en(ptr: *mut Self) {
+        // SAFETY: todos los campos de `PreparaDibujo` admiten representación de bits cero válida;
+        // a continuación se fijan las matrices identidad para dejar un estado coherente desde el inicio.
+        unsafe {
+            core::ptr::write_bytes(ptr, 0, 1);
+            core::ptr::addr_of_mut!((*ptr).view).write(Mat4::IDENTITY);
+            core::ptr::addr_of_mut!((*ptr).projection).write(Mat4::IDENTITY);
+            core::ptr::addr_of_mut!((*ptr).view_projection).write(Mat4::IDENTITY);
+        }
+    }
+
+    /// Precalcula `view × projection`, el orden de dibujo en 3 bandas, las matrices `mvp` y el
+    /// descarte `aabb_fuera_de_frustum` sin tocar [`SoftwareRenderer`].
+    pub fn construir(
+        &mut self,
+        view: Mat4,
+        projection: Mat4,
+        list: &DrawList,
+        meshes: Option<&[rm64_assets::MeshHeader]>,
+        mesh_bounds: Option<&[MeshBounds]>,
+    ) {
+        self.view = view;
+        self.projection = projection;
+        self.view_projection = view.mul(&projection);
+        let n = calcula_orden_de_dibujo(&self.view, list, None, &mut self.orden);
+        self.len = n;
+        self.culled_frustum_tris = 0;
+
+        let cmds = list.cmds();
+        for k in 0..n {
+            let cmd = &cmds[self.orden[k] as usize];
+            let es_id = es_matriz_identidad(&cmd.transform);
+            self.es_identidad[k] = es_id;
+            self.descartada[k] = false;
+
+            let modelo = Mat4(cmd.transform);
+            if cmd.mesh == DYNAMIC_GODDARD_MESH {
+                self.mvps[k] = mul_afin_o_completo(&modelo, &self.view_projection);
+                continue;
+            }
+
+            let es_billboard = cmd.flags & rm64_assets::draw_flags::BILLBOARD != 0;
+            let es_ortho = cmd.flags & rm64_assets::draw_flags::ORTHO_320X240 != 0;
+            let mvp = if es_ortho {
+                if es_id {
+                    matriz_ortho_320x240()
+                } else {
+                    mul_afin_o_completo(&modelo, &matriz_ortho_320x240())
+                }
+            } else if !es_billboard {
+                if es_id {
+                    self.view_projection
+                } else {
+                    mul_afin_o_completo(&modelo, &self.view_projection)
+                }
+            } else {
+                mvp_billboard_con(&self.view, &self.projection, &modelo)
+            };
+            self.mvps[k] = mvp;
+
+            if !es_billboard && !es_ortho {
+                if let (Some(ms), Some(bs)) = (meshes, mesh_bounds) {
+                    let m_idx = cmd.mesh.0 as usize;
+                    if let (Some(cab), Some(bounds)) = (ms.get(m_idx), bs.get(m_idx)) {
+                        if cab.vertex_count > 0
+                            && cab.index_count >= 12
+                            && aabb_fuera_de_frustum(&mvp.0, bounds)
+                        {
+                            self.descartada[k] = true;
+                            self.culled_frustum_tris += (cab.index_count as usize) / 3;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Recíproco rápido `1.0 / x` para `x > 0` mediante estimación IEEE-754 + 2 pasos Newton-Raphson
+/// (~21 bits de precisión de mantisa en ~8 ciclos frente a ~42 ciclos de `__divsf3`, `ADR-024` §3.1).
+#[inline(always)]
+pub(crate) fn fast_rcp_f32(x: f32) -> f32 {
+    let y = f32::from_bits(0x7EF3_11C3_u32.wrapping_sub(x.to_bits()));
+    let y = y * (2.0 - x * y);
+    y * (2.0 - x * y)
+}
+
+/// Recíproco rápido de 1 paso Newton-Raphson (~11,5 bits de mantisa, error `< 0,02` téxeles en
+/// texturas `64×64`) para extremos de subtramos UV en perspectiva.
+#[inline(always)]
+pub(crate) fn fast_rcp_uv_f32(x: f32) -> f32 {
+    let y = f32::from_bits(0x7EF3_11C3_u32.wrapping_sub(x.to_bits()));
+    y * (2.0 - x * y)
+}
+
+/// Recíproco rápido con signo `1.0 / x` para cualquier `x` normal distinto de cero (`1e-12 <= |x| <= 1e12`),
+/// con 3 pasos Newton-Raphson (~24 bits de precisión IEEE-754 sin llamar a `__divsf3` en ROM ni volcar
+/// los 16 registros FPU a la pila en Xtensa).
+#[inline(always)]
+pub(crate) fn fast_rcp_signed_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let sign = bits & 0x8000_0000_u32;
+    let abs_bits = bits & 0x7FFF_FFFF_u32;
+    let abs_x = f32::from_bits(abs_bits);
+    let y = f32::from_bits(0x7EF3_11C3_u32.wrapping_sub(abs_bits));
+    let y = y * (2.0 - abs_x * y);
+    let y = y * (2.0 - abs_x * y);
+    let y = y * (2.0 - abs_x * y);
+    f32::from_bits(y.to_bits() | sign)
+}
+
+const OUT_NEAR: u8 = 1 << 0;
+const OUT_LEFT: u8 = 1 << 1;
+const OUT_RIGHT: u8 = 1 << 2;
+const OUT_BOTTOM: u8 = 1 << 3;
+const OUT_TOP: u8 = 1 << 4;
+
+const VCACHE_SLOTS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct CachedProjVert {
+    tag: u16,
+    outcode: u8,
+    _pad: u8,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+}
+
+/// Capacidad en téxeles RGB565 (`2 048 × 2 B = 4 096 B`) de la memoria de textura local en SRAM
+/// interna, idéntica a los `4 KiB` de `TMEM` del RDP de Nintendo 64 (`32×32`, `64×32`, `32×64`),
+/// preservando `> 6,8 KiB` de margen libre en la pila de Core 0.
+pub const TMEM_WORDS: usize = 2048;
+
+/// Caché `TMEM` privada por núcleo en SRAM interna de 1 ciclo: particiona sus `4 KiB` en dos vías
+/// de `2 KiB` (`<= 1 024` téxeles, p. ej. `32×32`) o una vía completa de `4 KiB` (`64×32`/`32×64`),
+/// cargando desde PSRAM Octal en ráfaga secuencial solo cuando un triángulo visible toca la textura.
+pub struct TmemCache {
+    /// Identificadores `TextureDef` cargados en cada vía (`u16::MAX` = vacío).
+    pub loaded_ids: [u16; 2],
+    /// Longitud en téxeles `u16` cargada en cada vía.
+    pub loaded_lens: [u16; 2],
+    /// Próxima vía (`0` o `1`) a reemplazar para texturas `<= 1 024` téxeles.
+    pub next_way: u8,
+    /// Búfer `4 KiB` RGB565 en SRAM interna (`2 × 2 KiB` o `1 × 4 KiB`).
+    pub buf: [u16; TMEM_WORDS],
+}
+
+impl Default for TmemCache {
+    fn default() -> Self {
+        Self::const_new()
+    }
+}
+
+impl TmemCache {
+    /// Crea una `TMEM` vacía apta para `static mut` en `.bss` / `.data`.
+    #[must_use]
+    pub const fn const_new() -> Self {
+        Self {
+            loaded_ids: [u16::MAX, u16::MAX],
+            loaded_lens: [0, 0],
+            next_way: 0,
+            buf: [0; TMEM_WORDS],
+        }
+    }
+
+    /// Invalida las vías cargadas al cambiar el atlas de texturas.
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.loaded_ids = [u16::MAX, u16::MAX];
+        self.loaded_lens = [0, 0];
+        self.next_way = 0;
+    }
+
+    /// Copia téxeles RGB565 a `TMEM` sin invocar `callx8 memcpy` (preserva `f0..f15` vivos en Xtensa).
+    #[inline(always)]
+    fn copia_texels_iram(dst: &mut [u16], src: &[u16]) {
+        let len = src.len();
+        #[cfg(target_arch = "xtensa")]
+        {
+            if len > 0
+                && len.is_multiple_of(2)
+                && (dst.as_ptr() as usize).is_multiple_of(4)
+                && (src.as_ptr() as usize).is_multiple_of(4)
+            {
+                let words = len >> 1;
+                let p_dst = dst.as_mut_ptr().cast::<u32>();
+                let p_src = src.as_ptr().cast::<u32>();
+                // SAFETY: `dst` y `src` están alineados a 4 B y tienen `words * 4` B exclusivos.
+                unsafe {
+                    core::arch::asm!(
+                        "loopnez {cnt}, 2f",
+                        "    l32i.n  {tmp}, {ps}, 0",
+                        "    s32i.n  {tmp}, {pd}, 0",
+                        "    addi.n  {ps}, {ps}, 4",
+                        "    addi.n  {pd}, {pd}, 4",
+                        "2:",
+                        cnt = inout(reg) words => _,
+                        ps = inout(reg) p_src => _,
+                        pd = inout(reg) p_dst => _,
+                        tmp = out(reg) _,
+                        options(nostack),
+                    );
+                }
+                return;
+            }
+        }
+        let mut i = 0;
+        while i < len {
+            dst[i] = src[i];
+            i += 1;
+        }
+    }
+
+    /// Devuelve la textura desde SRAM interna si ya está cargada o si el triángulo amortiza la
+    /// copia en ráfaga (`cache_worthy`); para fragmentos diminutos (`< 48 px` cubiertos) que
+    /// fallan en `TMEM`, devuelve `src` directo vía `DCache` de 64 KB sin desalojar texturas calientes.
+    #[inline(always)]
+    pub(crate) fn fetch_gated<'a>(
+        &'a mut self,
+        id: u16,
+        src: &'a [u16],
+        cache_worthy: bool,
+    ) -> &'a [u16] {
+        const HALF: usize = TMEM_WORDS / 2;
+        let len = src.len();
+        if len == 0 || len > TMEM_WORDS || id == u16::MAX {
+            return src;
+        }
+        if self.loaded_ids[0] == id && usize::from(self.loaded_lens[0]) == len {
+            return &self.buf[..len];
+        }
+        if len <= HALF && self.loaded_ids[1] == id && usize::from(self.loaded_lens[1]) == len {
+            return &self.buf[HALF..HALF + len];
+        }
+        if !cache_worthy {
+            return src;
+        }
+        if len <= HALF {
+            let way = if usize::from(self.loaded_lens[0]) > HALF {
+                0
+            } else {
+                usize::from(self.next_way & 1)
+            };
+            self.next_way = (way as u8) ^ 1;
+            let base = way * HALF;
+            Self::copia_texels_iram(&mut self.buf[base..base + len], src);
+            self.loaded_ids[way] = id;
+            self.loaded_lens[way] = len as u16;
+            &self.buf[base..base + len]
+        } else {
+            Self::copia_texels_iram(&mut self.buf[..len], src);
+            self.loaded_ids = [id, u16::MAX];
+            self.loaded_lens = [len as u16, 0];
+            self.next_way = 0;
+            &self.buf[..len]
+        }
+    }
+}
+
+/// Comprueba si las 8 esquinas de la caja envolvente `b` violan simultáneamente alguno de los 5
+/// semiplanos lineales exactos del frustum en espacio homogéneo 4D (`cz + cw < 0`, `cx + cw < 0`,
+/// `cx - cw > 0`, `cy + cw < 0`, `cy - cw > 0`).
+#[inline]
+fn aabb_fuera_de_frustum(m: &[[f32; 4]; 4], b: &MeshBounds) -> bool {
+    let xs = [f32::from(b.min[0]), f32::from(b.max[0])];
+    let ys = [f32::from(b.min[1]), f32::from(b.max[1])];
+    let zs = [f32::from(b.min[2]), f32::from(b.max[2])];
+    let mut all_out = OUT_NEAR | OUT_LEFT | OUT_RIGHT | OUT_BOTTOM | OUT_TOP;
+    for &z in &zs {
+        let zx0 = z * m[2][0] + m[3][0];
+        let zx1 = z * m[2][1] + m[3][1];
+        let zx2 = z * m[2][2] + m[3][2];
+        let zx3 = z * m[2][3] + m[3][3];
+        for &y in &ys {
+            let yz0 = y * m[1][0] + zx0;
+            let yz1 = y * m[1][1] + zx1;
+            let yz2 = y * m[1][2] + zx2;
+            let yz3 = y * m[1][3] + zx3;
+            for &x in &xs {
+                let cx = x * m[0][0] + yz0;
+                let cy = x * m[0][1] + yz1;
+                let cz = x * m[0][2] + yz2;
+                let cw = x * m[0][3] + yz3;
+                let mut out = 0_u8;
+                if cz + cw < 0.0 {
+                    out |= OUT_NEAR;
+                }
+                if cx < -cw {
+                    out |= OUT_LEFT;
+                }
+                if cx > cw {
+                    out |= OUT_RIGHT;
+                }
+                if cy < -cw {
+                    out |= OUT_BOTTOM;
+                }
+                if cy > cw {
+                    out |= OUT_TOP;
+                }
+                all_out &= out;
+                if all_out == 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Rasteriza un tile en el búfer que se le dé.
@@ -114,28 +491,38 @@ fn rasteriza_tile<const CORTE: u8>(
     archive: Option<AssetArchive<'_>>,
     hud: Option<&rm64_assets::Hud2DList>,
     ajustes: Ajustes,
+    mut tmem: Option<&mut TmemCache>,
+    mut progreso: Option<&mut dyn FnMut()>,
 ) -> raster::RasterStats {
     let tiles_por_fila = crate::geometry::WIDTH / TILE_WIDTH;
     let tx = (tile_idx % tiles_por_fila) * TILE_WIDTH;
     let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
 
     let n = binning.tile_len(tile_idx);
-    match ajustes.backdrop {
-        BackdropMode::Sky => {
-            if let Some(pano) = skybox {
-                tile.clear_skybox(tx, ty, pano, ajustes.sky_yaw, ajustes.sky_pitch);
-            } else {
-                tile.clear_sky_gradient(ty, ajustes.clear_color, ajustes.sky_bottom);
+    let diferir_fondo = n > 0
+        && matches!(
+            ajustes.backdrop,
+            BackdropMode::Sky | BackdropMode::SolidColor(_)
+        );
+
+    if !diferir_fondo {
+        match ajustes.backdrop {
+            BackdropMode::Sky => {
+                if let Some(pano) = skybox {
+                    tile.clear_skybox(tx, ty, pano, ajustes.sky_yaw, ajustes.sky_pitch);
+                } else {
+                    tile.clear_sky_gradient(ty, ajustes.clear_color, ajustes.sky_bottom);
+                }
             }
-        }
-        BackdropMode::SolidColor(c) => tile.clear_color(c),
-        BackdropMode::TitleTiles(ref table_12) => {
-            let sm64 = archive.and_then(|a| a.title_backdrop_tile(0));
-            let go = archive.and_then(|a| a.title_backdrop_tile(1));
-            tile.clear_title_backdrop(tx, ty, table_12, sm64, go);
-        }
-        BackdropMode::EndingCake => {
-            tile.clear_ending_cake(tx, ty, archive.and_then(|a| a.ending_cake_rgb565()));
+            BackdropMode::SolidColor(c) => tile.clear_color(c),
+            BackdropMode::TitleTiles(ref table_12) => {
+                let sm64 = archive.and_then(|a| a.title_backdrop_tile(0));
+                let go = archive.and_then(|a| a.title_backdrop_tile(1));
+                tile.clear_title_backdrop(tx, ty, table_12, sm64, go);
+            }
+            BackdropMode::EndingCake => {
+                tile.clear_ending_cake(tx, ty, archive.and_then(|a| a.ending_cake_rgb565()));
+            }
         }
     }
 
@@ -144,46 +531,93 @@ fn rasteriza_tile<const CORTE: u8>(
         tile.enable_early_z = ajustes.early_z;
     }
 
-    // **Dos pasadas: primero lo que escribe profundidad, después lo que mezcla.**
-    //
-    // La referencia dibuja las ocho capas en orden y las translúcidas son las tres últimas
-    // (`rendering_graph_node.c:139`). Aquí se reduce a dos grupos porque es lo que el
-    // rasterizador distingue hoy, y el orden relativo dentro de cada grupo se conserva —que
-    // es el de la lista de dibujo, igual que allí.
-    //
-    // Mezclar antes de tener el fondo detrás daría el color del `clear` a través del cristal.
-    // Y como las capas translúcidas **no** escriben profundidad, dibujarlas primero tampoco
-    // se arreglaría solo: no hay Z que las tape después.
-    // Si no hay nada translúcido, una sola pasada. Ver `hay_translucido`.
-    let pasadas: &[bool] = if ajustes.hay_translucido {
-        &[false, true]
-    } else {
-        &[false]
-    };
-
     let mut cuentas = raster::RasterStats::default();
-    for &mezcla in pasadas {
-        for i in 0..n {
-            let Some(idx) = binning.tile_triangle(tile_idx, i) else {
-                break;
-            };
-            let tri = triangles[idx as usize];
-            if raster::capa_mezcla(tri.layer) != mezcla {
+    let bin_slice = binning.get_tile_triangles(tile_idx);
+    let mut tiene_mezcla_tile = false;
+    let mut row_opaque = [0_u8; TILE_HEIGHT];
+    let mut row_max_z = [0_u16; TILE_HEIGHT];
+
+    // Pasada 1: opacos y recortes alfa (pasando `&triangles[idx]` sin copiar 40 B por triángulo).
+    let mut paso_dma = 0_u32;
+    for &raw in bin_slice {
+        if (raw & BIN_TAG_MEZCLA) != 0 {
+            tiene_mezcla_tile = true;
+            continue;
+        }
+        paso_dma = paso_dma.wrapping_add(1);
+        if (paso_dma & 3) == 0 {
+            if let Some(cb) = &mut progreso {
+                (*cb)();
+            }
+        }
+        let idx = raw as usize;
+        let tri = &triangles[idx];
+        let uv = ajustes.hay_uv.then(|| &uvs[idx]);
+        cuentas.add(raster::rasterize_con_texturas_tmem::<CORTE>(
+            tile,
+            tri,
+            tx,
+            ty,
+            atlas.as_ref(),
+            tex_defs,
+            uv,
+            &mut row_opaque,
+            &mut row_max_z,
+            tmem.as_deref_mut(),
+        ));
+    }
+    if let Some(cb) = progreso {
+        cb();
+    }
+
+    // Relleno diferido de cielo/fondo solo en los píxeles descubiertos (`depth == u16::MAX`):
+    // salta al `100 %` los tiles interiores cubiertos por suelo/muros (`opaque_pixels == 3200`).
+    if diferir_fondo && tile.opaque_pixels < (TILE_WIDTH * TILE_HEIGHT) as u16 {
+        match ajustes.backdrop {
+            BackdropMode::Sky => {
+                if let Some(pano) = skybox {
+                    tile.fill_skybox_uncovered(
+                        tx,
+                        ty,
+                        pano,
+                        ajustes.sky_yaw,
+                        ajustes.sky_pitch,
+                        &row_opaque,
+                    );
+                } else {
+                    tile.fill_sky_gradient_uncovered(
+                        ty,
+                        ajustes.clear_color,
+                        ajustes.sky_bottom,
+                        &row_opaque,
+                    );
+                }
+            }
+            BackdropMode::SolidColor(c) => tile.fill_color_uncovered(c, &row_opaque),
+            BackdropMode::TitleTiles(_) | BackdropMode::EndingCake => {}
+        }
+    }
+
+    // Pasada 2: translúcidos (se ejecuta ÚNICAMENTE en los tiles que realmente contienen mezcla).
+    if ajustes.hay_translucido && tiene_mezcla_tile {
+        for &raw in bin_slice {
+            if (raw & BIN_TAG_MEZCLA) == 0 {
                 continue;
             }
-            // **El array paralelo solo se toca si el frame trae texturas.** `hay_uv` se
-            // resuelve una vez por frame al meter los triángulos; sin él habría que leer
-            // doce bytes por triángulo y por tile para descubrir que están a cero, que es
-            // exactamente el coste que se quitó de `ScreenTriangle`.
-            let uv = ajustes.hay_uv.then(|| &uvs[idx as usize]);
-            cuentas.add(raster::rasterize_con_texturas::<CORTE>(
+            let idx = (raw & !BIN_TAG_MEZCLA) as usize;
+            let tri = &triangles[idx];
+            let uv = ajustes.hay_uv.then(|| &uvs[idx]);
+            cuentas.add(raster::rasterize_con_texturas_tmem::<CORTE>(
                 tile,
-                &tri,
+                tri,
                 tx,
                 ty,
                 atlas.as_ref(),
                 tex_defs,
                 uv,
+                &mut row_opaque,
+                &mut row_max_z,
+                tmem.as_deref_mut(),
             ));
         }
     }
@@ -283,6 +717,8 @@ pub struct SoftwareRenderer {
     /// Espejo opcional del atlas de texturas en Octal PSRAM (bus de 8 bits a 80 MHz DDR) para
     /// eliminar la contención sobre la Flash Quad-SPI durante el rasterizado Dual-Core.
     texture_override: Option<&'static [u8]>,
+    /// Espejo opcional de vértices, índices, mallas, luces y skyboxes en PSRAM Octal.
+    geometry_override: Option<GeometryMirror<'static>>,
     /// Desplazamiento animado `(du, dv)` en unidades `s10.5` aplicado a mallas con `UV_SCROLL`.
     uv_scroll: [i16; 2],
     /// Modo de fondo 2D especial del frame (`Sky`, `TitleTiles`, `EndingCake`).
@@ -457,6 +893,7 @@ impl SoftwareRenderer {
             hay_hud: false,
             assets: None,
             texture_override: None,
+            geometry_override: None,
             uv_scroll: [0, 0],
             backdrop: BackdropMode::Sky,
             transition: ScreenTransition::None,
@@ -516,6 +953,11 @@ impl SoftwareRenderer {
     /// Sustituye los bytes crudos del atlas RGB565 por un espejo en RAM/PSRAM de baja latencia.
     pub fn set_texture_override(&mut self, bytes: &'static [u8]) {
         self.texture_override = (!bytes.is_empty()).then_some(bytes);
+    }
+
+    /// Sustituye vértices, índices, mallas, luces y skyboxes en Flash XIP por espejos en PSRAM Octal.
+    pub fn set_geometry_override(&mut self, mirror: GeometryMirror<'static>) {
+        self.geometry_override = Some(mirror);
     }
 
     /// Fija el desplazamiento animado de coordenadas UV (`s10.5`) para superficies de agua/lava.
@@ -691,6 +1133,8 @@ impl SoftwareRenderer {
 
     /// Igual que [`SoftwareRenderer::draw_mesh_recortada`], empaquetando el descriptor `tex_id`
     /// del atlas ROM en [`crate::binning::TriUv`] y escalando la profundidad a 15 bits.
+    #[inline(never)]
+    #[cold]
     #[allow(clippy::too_many_arguments)]
     fn draw_mesh_recortada_tex(
         &mut self,
@@ -713,7 +1157,7 @@ impl SoftwareRenderer {
         } else {
             0.0
         };
-        let z_precisa = |z_scr: f32| (z_scr * ESCALA_Z_RECORTADA - sesgo_z).max(0.0);
+        let z_precisa = |z_scr: f32| crate::fmax(z_scr * ESCALA_Z_RECORTADA - sesgo_z, 0.0);
 
         for tri in indices.as_chunks::<3>().0 {
             let (Some(a), Some(b), Some(c)) = (
@@ -794,13 +1238,10 @@ impl SoftwareRenderer {
                     }
                 }
 
-                // Descarte de frustum 2D ANTES de consumir ranuras en `MAX_VISIBLE_TRIS`:
-                // un triángulo 100 % fuera de la ventana `240×160` no toca ningún tile y no debe
-                // desplazar a la geometría visible que sí está en pantalla.
-                let min_x = p0.x.min(p1.x).min(p2.x);
-                let max_x = p0.x.max(p1.x).max(p2.x);
-                let min_y = p0.y.min(p1.y).min(p2.y);
-                let max_y = p0.y.max(p1.y).max(p2.y);
+                let min_x = crate::fmin(crate::fmin(p0.x, p1.x), p2.x);
+                let max_x = crate::fmax(crate::fmax(p0.x, p1.x), p2.x);
+                let min_y = crate::fmin(crate::fmin(p0.y, p1.y), p2.y);
+                let max_y = crate::fmax(crate::fmax(p0.y, p1.y), p2.y);
                 if max_x < 0.0
                     || min_x >= crate::geometry::WIDTH as f32
                     || max_y < 0.0
@@ -835,18 +1276,29 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Dibuja una malla resolviendo iluminación direccional por vértice (`Vertex::light`), textura
-    /// real del atlas ROM (`vertex_tex`) o color RGBA pre-modulado.
-    #[allow(clippy::too_many_arguments)]
+    /// Dibuja una malla sobre `&mut self` (un solo puntero base en `.rwtext` IRAM, `0` llamadas
+    /// `callx8` en su bucle caliente) con matriz homogénea de pantalla premultiplicada, iluminación
+    /// direccional Q8 y caché de `256` vértices proyectados (`[u8; 256]` + `MaybeUninit`).
+    #[cfg_attr(
+        target_arch = "xtensa",
+        unsafe(link_section = ".rwtext"),
+        inline(never)
+    )]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn draw_mesh_coloreada(
         &mut self,
-        archive: AssetArchive<'_>,
+        lights_slice: &[rm64_assets::LightDef],
+        lights_count: u32,
         modelo: &Mat4,
+        es_identidad: bool,
         mvp: &Mat4,
         verts: &[Vertex],
         indices: &[u16],
         vertex_tex: Option<&[u16]>,
         mat: Material,
+        vcache_gens: &mut [u8; VCACHE_SLOTS],
+        vcache_data: &mut [core::mem::MaybeUninit<CachedProjVert>; VCACHE_SLOTS],
+        vcache_gen: u8,
     ) {
         let Material {
             normales,
@@ -860,86 +1312,330 @@ impl SoftwareRenderer {
             translucido_alpha,
         } = mat;
 
-        let mut cache_luz: Option<(u16, rm64_assets::LightDef, [f32; 3])> = None;
+        if indices.len() < 3 || verts.is_empty() {
+            return;
+        }
 
-        for tri in indices.as_chunks::<3>().0 {
-            let Some(v) = verts.get(tri[0] as usize) else {
+        let capa_ef = if translucido_alpha && !layer.needs_blending() {
+            rm64_assets::Layer::Transparent
+        } else {
+            layer
+        };
+        let sesgo_z = if matches!(
+            capa_ef,
+            rm64_assets::Layer::OpaqueDecal | rm64_assets::Layer::TransparentDecal
+        ) {
+            SESGO_Z_DECAL
+        } else {
+            0.0
+        };
+
+        let luz_malla_q8 = luz_malla.map(|(def, dir)| {
+            (
+                def,
+                [
+                    (dir[0] * 256.0) as i32,
+                    (dir[1] * 256.0) as i32,
+                    (dir[2] * 256.0) as i32,
+                ],
+            )
+        });
+        let cromo_dir = if cromo_metal {
+            direccion_en_modelo_flag([46, 82, 70], modelo, es_identidad)
+        } else {
+            [0.0; 3]
+        };
+        let mut cache_luz = [(u16::MAX, rm64_assets::LightDef::default(), [0_i32; 3]); 4];
+        let m = &mvp.0;
+        let vp = self.viewport;
+        const Z_HALF_SCALE: f32 = rm64_math::screen::DEPTH_SCALE * ESCALA_Z_RECORTADA; // 16352.0
+        let mut ms = [[0.0_f32; 4]; 4];
+        for k in 0..4 {
+            let mw = m[k][3];
+            ms[k][0] = m[k][0] * vp.half_width + mw * vp.center_x;
+            ms[k][1] = -m[k][1] * vp.half_height + mw * vp.center_y;
+            ms[k][2] = (m[k][2] + mw) * Z_HALF_SCALE;
+            ms[k][3] = mw;
+        }
+        let vp_bounds = [
+            vp.center_x - vp.half_width,
+            vp.center_x + vp.half_width,
+            vp.center_y - vp.half_height,
+            vp.center_y + vp.half_height,
+        ];
+        let backface_on = self.enable_backface_culling && !doble_cara;
+        let tris = indices.as_chunks::<3>().0;
+
+        let mut near_queue = [core::mem::MaybeUninit::<u16>::uninit(); 64];
+        let mut near_len = 0_usize;
+
+        for (tri_ord, tri) in tris.iter().enumerate() {
+            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+            let (Some(va), Some(vb), Some(vc)) = (
+                verts.get(i0 as usize),
+                verts.get(i1 as usize),
+                verts.get(i2 as usize),
+            ) else {
                 continue;
             };
 
-            let (mut color, mut alpha) = if cromo_metal {
-                (ilumina_cromo_metal(modelo, v.color), 255)
-            } else if v.light != Vertex::SIN_LUZ {
-                if let Some((def, dir)) =
-                    Self::resuelve_luz_vertice(archive, v.light, modelo, &mut cache_luz)
-                {
-                    (ilumina(&def, dir, v.color), 255)
-                } else {
-                    (GRIS_SIN_LUCES, 255)
-                }
-            } else if normales && archive.header().lights_count == 0 {
-                if let Some((def, dir)) = luz_malla {
-                    (ilumina(&def, dir, v.color), 255)
-                } else {
-                    (GRIS_SIN_LUCES, 255)
-                }
-            } else {
-                (rgb565(v.color), v.color[3])
-            };
+            let p0 = proyecta_vert_cacheado(
+                vcache_gens,
+                vcache_data,
+                vcache_gen,
+                i0,
+                va,
+                &ms,
+                &vp_bounds,
+                sesgo_z,
+            );
+            let p1 = proyecta_vert_cacheado(
+                vcache_gens,
+                vcache_data,
+                vcache_gen,
+                i1,
+                vb,
+                &ms,
+                &vp_bounds,
+                sesgo_z,
+            );
+            let p2 = proyecta_vert_cacheado(
+                vcache_gens,
+                vcache_data,
+                vcache_gen,
+                i2,
+                vc,
+                &ms,
+                &vp_bounds,
+                sesgo_z,
+            );
 
-            let tex_id = if usar_uv && !cromo_metal {
-                match vertex_tex {
-                    Some(vt) => vt
-                        .get(tri[0] as usize)
-                        .copied()
-                        .filter(|&id| id != rm64_assets::TextureDef::SIN_TEXTURA),
-                    None => None,
+            let and_out = p0.outcode & p1.outcode & p2.outcode;
+            if and_out != 0 {
+                if (and_out & OUT_NEAR) != 0 {
+                    self.stats.clipped_near += 1;
+                } else {
+                    self.stats.culled_frustum += 1;
                 }
-            } else {
-                None
-            };
-            let tri_usa_uv = usar_uv && !cromo_metal && (vertex_tex.is_none() || tex_id.is_some());
-
-            // En SM64 las sombras de árboles/actores en `LAYER_TRANSPARENT_DECAL` traen vértices
-            // blancos `{0xFF, 0xFF, 0xFF, 0xFF}` y confían la opacidad parcial a la textura `IA8`.
-            // Fijar `alpha = 115` (~45 %) convierte los óvalos negros opacos en sombras suaves.
-            if (layer == rm64_assets::Layer::TransparentDecal || sombra_decal) && alpha > 160 {
-                alpha = 115;
-                if !tri_usa_uv {
-                    color = 0x0841;
-                }
-            } else if translucido_alpha {
-                alpha = alpha.min(125);
+                continue;
             }
 
-            let capa_ef = if translucido_alpha && !layer.needs_blending() {
-                rm64_assets::Layer::Transparent
+            let or_out = p0.outcode | p1.outcode | p2.outcode;
+            if (or_out & OUT_NEAR) != 0 {
+                if near_len < near_queue.len() && tri_ord <= usize::from(u16::MAX) {
+                    near_queue[near_len].write(tri_ord as u16);
+                    near_len += 1;
+                }
+                continue;
+            }
+
+            if backface_on {
+                let area = (p1.sx - p0.sx) * (p2.sy - p0.sy) - (p1.sy - p0.sy) * (p2.sx - p0.sx);
+                if area >= 0.0 {
+                    self.stats.culled_backface += 1;
+                    continue;
+                }
+            }
+
+            let min_x = crate::fmin(crate::fmin(p0.sx, p1.sx), p2.sx);
+            let max_x = crate::fmax(crate::fmax(p0.sx, p1.sx), p2.sx);
+            let min_y = crate::fmin(crate::fmin(p0.sy, p1.sy), p2.sy);
+            let max_y = crate::fmax(crate::fmax(p0.sy, p1.sy), p2.sy);
+            if max_x < 0.0
+                || min_x >= crate::geometry::WIDTH as f32
+                || max_y < 0.0
+                || min_y >= crate::geometry::HEIGHT as f32
+            {
+                self.stats.culled_frustum += 1;
+                continue;
+            }
+
+            let (color, alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
+                lights_slice,
+                lights_count,
+                modelo,
+                es_identidad,
+                cromo_dir,
+                va,
+                i0 as usize,
+                vertex_tex,
+                normales,
+                usar_uv,
+                luz_malla_q8,
+                layer,
+                sombra_decal,
+                cromo_metal,
+                translucido_alpha,
+                &mut cache_luz,
+            );
+
+            let uv = if tri_usa_uv {
+                let crudas = [
+                    [
+                        va.uv[0].wrapping_add(uv_offset[0]),
+                        va.uv[1].wrapping_add(uv_offset[1]),
+                    ],
+                    [
+                        vb.uv[0].wrapping_add(uv_offset[0]),
+                        vb.uv[1].wrapping_add(uv_offset[1]),
+                    ],
+                    [
+                        vc.uv[0].wrapping_add(uv_offset[0]),
+                        vc.uv[1].wrapping_add(uv_offset[1]),
+                    ],
+                ];
+                match tex_id {
+                    Some(id) => crate::binning::pack_tri_uv(crudas, id),
+                    None => crudas,
+                }
             } else {
-                layer
+                crate::binning::SIN_UV
             };
 
-            self.draw_mesh_recortada_tex(
-                mvp, verts, tri, color, alpha, capa_ef, doble_cara, tri_usa_uv, tex_id, uv_offset,
+            self.push_triangle_con_uv_caja(
+                ScreenTriangle {
+                    v0: [p0.sx, p0.sy, p0.sz],
+                    v1: [p1.sx, p1.sy, p1.sz],
+                    v2: [p2.sx, p2.sy, p2.sz],
+                    color,
+                    alpha,
+                    layer: capa_ef as u8,
+                },
+                uv,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
             );
+        }
+
+        if near_len > 0 {
+            for item in &near_queue[..near_len] {
+                // SAFETY: las primeras `near_len` entradas fueron escritas con `write`.
+                let tri_ord = unsafe { item.assume_init() } as usize;
+                let Some(tri) = tris.get(tri_ord) else {
+                    continue;
+                };
+                let i0 = tri[0];
+                let Some(va) = verts.get(i0 as usize) else {
+                    continue;
+                };
+                let (color, alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
+                    lights_slice,
+                    lights_count,
+                    modelo,
+                    es_identidad,
+                    cromo_dir,
+                    va,
+                    i0 as usize,
+                    vertex_tex,
+                    normales,
+                    usar_uv,
+                    luz_malla_q8,
+                    layer,
+                    sombra_decal,
+                    cromo_metal,
+                    translucido_alpha,
+                    &mut cache_luz,
+                );
+                self.draw_mesh_recortada_tex(
+                    mvp, verts, tri, color, alpha, capa_ef, doble_cara, tri_usa_uv, tex_id,
+                    uv_offset,
+                );
+            }
         }
     }
 
-    /// Busca y transforma `light_id` al espacio del modelo reutilizando el último resultado.
-    fn resuelve_luz_vertice(
-        archive: AssetArchive<'_>,
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn material_triangulo(
+        lights_slice: &[rm64_assets::LightDef],
+        lights_count: u32,
+        modelo: &Mat4,
+        es_identidad: bool,
+        cromo_dir: [f32; 3],
+        v: &Vertex,
+        v_idx: usize,
+        vertex_tex: Option<&[u16]>,
+        normales: bool,
+        usar_uv: bool,
+        luz_malla_q8: Option<(rm64_assets::LightDef, [i32; 3])>,
+        layer: rm64_assets::Layer,
+        sombra_decal: bool,
+        cromo_metal: bool,
+        translucido_alpha: bool,
+        cache_luz: &mut [(u16, rm64_assets::LightDef, [i32; 3]); 4],
+    ) -> (u16, u8, bool, Option<u16>) {
+        let (mut color, mut alpha) = if cromo_metal {
+            (ilumina_cromo_con_dir(cromo_dir, v.color), 255)
+        } else if v.light != Vertex::SIN_LUZ {
+            if let Some((def, dir_q8)) = Self::resuelve_luz_vertice_q8(
+                lights_slice,
+                v.light,
+                modelo,
+                es_identidad,
+                cache_luz,
+            ) {
+                (ilumina_entero(&def, dir_q8, v.color), 255)
+            } else {
+                (GRIS_SIN_LUCES, 255)
+            }
+        } else if normales && lights_count == 0 {
+            if let Some((def, dir_q8)) = luz_malla_q8 {
+                (ilumina_entero(&def, dir_q8, v.color), 255)
+            } else {
+                (GRIS_SIN_LUCES, 255)
+            }
+        } else {
+            (rgb565(v.color), v.color[3])
+        };
+
+        let tex_id = if usar_uv && !cromo_metal {
+            match vertex_tex {
+                Some(vt) => vt
+                    .get(v_idx)
+                    .copied()
+                    .filter(|&id| id != rm64_assets::TextureDef::SIN_TEXTURA),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let tri_usa_uv = usar_uv && !cromo_metal && (vertex_tex.is_none() || tex_id.is_some());
+
+        if (layer == rm64_assets::Layer::TransparentDecal || sombra_decal) && alpha > 160 {
+            alpha = 115;
+            if !tri_usa_uv {
+                color = 0x0841;
+            }
+        } else if translucido_alpha {
+            alpha = alpha.min(125);
+        }
+
+        (color, alpha, tri_usa_uv, tex_id)
+    }
+
+    #[inline(always)]
+    fn resuelve_luz_vertice_q8(
+        lights_slice: &[rm64_assets::LightDef],
         light_id: u16,
         modelo: &Mat4,
-        cache: &mut Option<(u16, rm64_assets::LightDef, [f32; 3])>,
-    ) -> Option<(rm64_assets::LightDef, [f32; 3])> {
-        if let Some((id_prev, def, dir)) = *cache {
-            if id_prev == light_id {
-                return Some((def, dir));
-            }
+        es_identidad: bool,
+        cache: &mut [(u16, rm64_assets::LightDef, [i32; 3]); 4],
+    ) -> Option<(rm64_assets::LightDef, [i32; 3])> {
+        let slot = &mut cache[(light_id as usize) & 3];
+        if slot.0 == light_id {
+            return Some((slot.1, slot.2));
         }
-        let def = *archive.light(light_id)?;
-        let dir = direccion_en_modelo(def.dir, modelo);
-        *cache = Some((light_id, def, dir));
-        Some((def, dir))
+        let def = *lights_slice.get(light_id as usize)?;
+        let dir = direccion_en_modelo_flag(def.dir, modelo, es_identidad);
+        let dir_q8 = [
+            (dir[0] * 256.0) as i32,
+            (dir[1] * 256.0) as i32,
+            (dir[2] * 256.0) as i32,
+        ];
+        *slot = (light_id, def, dir_q8);
+        Some((def, dir_q8))
     }
 
     /// En qué orden dibujar las órdenes del frame, de delante hacia atrás.
@@ -968,52 +1664,7 @@ impl SoftwareRenderer {
     /// (ADR-012). La clave es la profundidad en espacio de cámara del origen del modelo: una
     /// transformación por orden de dibujo, no por vértice.
     fn orden_de_dibujo(&mut self, list: &DrawList) -> usize {
-        let n = list.cmds().len().min(DrawList::CAPACITY);
-
-        for (i, cmd) in list.cmds().iter().take(n).enumerate() {
-            let m = &cmd.transform;
-            let v = &self.view.0;
-
-            // Z en espacio de cámara del origen del modelo. Sólo la tercera columna: las otras
-            // dos no deciden quién está delante.
-            let z = m[3][0] * v[0][2] + m[3][1] * v[1][2] + m[3][2] * v[2][2] + v[3][2];
-
-            self.claves[i] = z;
-            self.orden[i] = i as u16;
-        }
-
-        // Tres bandas: 0 = opaco puro (de delante hacia atrás para poblar Z y Early-Z),
-        // 1 = recortes alfa / calcomanías opacas (`OpaqueDecal`, `Alpha`) que descartan píxeles
-        // transparentes, 2 = translúcidos mezclados en orden de llegada.
-        let claves = &self.claves;
-        let banda = |i: u16| -> u8 {
-            let capa = list.cmds()[i as usize].layer;
-            if raster::capa_mezcla(capa as u8) {
-                2
-            } else if matches!(
-                capa,
-                rm64_assets::Layer::OpaqueDecal | rm64_assets::Layer::Alpha
-            ) {
-                1
-            } else {
-                0
-            }
-        };
-
-        self.orden[..n].sort_unstable_by(|&a, &b| {
-            let (ba, bb) = (banda(a), banda(b));
-            if ba != bb {
-                return ba.cmp(&bb);
-            }
-            if ba == 2 {
-                return a.cmp(&b);
-            }
-            claves[b as usize]
-                .total_cmp(&claves[a as usize])
-                .then(a.cmp(&b))
-        });
-
-        n
+        calcula_orden_de_dibujo(&self.view, list, Some(&mut self.claves), &mut self.orden)
     }
 
     /// La cadena completa de una malla que mira siempre a la cámara.
@@ -1030,14 +1681,7 @@ impl SoftwareRenderer {
     /// motor son uniformes —`GEO_SCALE` da un solo factor y `transformada` lo aplica a los tres
     /// ejes—; con escalas por eje habría que llevarla aparte en la orden.
     fn mvp_billboard(&self, modelo: &Mat4) -> Mat4 {
-        let m = &modelo.0;
-        let pos = Vec3f::new(m[3][0], m[3][1], m[3][2]);
-        let escala = Vec3f::new(m[0][0], m[0][1], m[0][2]).length();
-
-        self.view
-            .billboard(pos, 0)
-            .scale_vec3f(Vec3f::new(escala, escala, escala))
-            .mul(&self.projection)
+        mvp_billboard_con(&self.view, &self.projection, modelo)
     }
 
     /// Transforma un vértice del modelo a coordenadas homogéneas de recorte `(cx, cy, cz, cw)`.
@@ -1106,7 +1750,25 @@ impl SoftwareRenderer {
     ///
     /// Las UV van por separado porque viven en un array paralelo: ver `SoftwareRenderer::uvs`.
     /// Quien no dibuje mallas texturadas usa la otra y no paga nada.
+    #[inline(always)]
     pub fn push_triangle_con_uv(&mut self, tri: ScreenTriangle, uv: crate::binning::TriUv) {
+        let min_x = crate::fmin(crate::fmin(tri.v0[0], tri.v1[0]), tri.v2[0]);
+        let max_x = crate::fmax(crate::fmax(tri.v0[0], tri.v1[0]), tri.v2[0]);
+        let min_y = crate::fmin(crate::fmin(tri.v0[1], tri.v1[1]), tri.v2[1]);
+        let max_y = crate::fmax(crate::fmax(tri.v0[1], tri.v1[1]), tri.v2[1]);
+        self.push_triangle_con_uv_caja(tri, uv, min_x, max_x, min_y, max_y);
+    }
+
+    #[inline(always)]
+    fn push_triangle_con_uv_caja(
+        &mut self,
+        tri: ScreenTriangle,
+        uv: crate::binning::TriUv,
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+    ) {
         if self.triangle_count >= MAX_VISIBLE_TRIS {
             self.stats.dropped += 1;
             return;
@@ -1117,11 +1779,16 @@ impl SoftwareRenderer {
         self.uvs[self.triangle_count] = uv;
         self.triangle_count += 1;
         self.stats.triangles += 1;
-        self.hay_translucido |= raster::capa_mezcla(tri.layer);
+        let es_mezcla = raster::capa_mezcla(tri.layer);
+        self.hay_translucido |= es_mezcla;
         // Una vez por triángulo al meterlo, no doce veces al rasterizarlo.
-        self.hay_uv |= uv != crate::binning::SIN_UV;
+        self.hay_uv |= (uv[0][0] | uv[0][1] | uv[1][0] | uv[1][1] | uv[2][0] | uv[2][1]) != 0;
 
-        if !self.binning.add_triangle(idx, &tri) {
+        let bin_tag = if es_mezcla { idx | BIN_TAG_MEZCLA } else { idx };
+        if !self
+            .binning
+            .add_triangle_with_bbox(bin_tag, &tri, min_x, max_x, min_y, max_y)
+        {
             self.stats.culled_frustum += 1;
         }
     }
@@ -1200,6 +1867,8 @@ impl SoftwareRenderer {
             archive,
             hud,
             ajustes,
+            None,
+            None,
         );
 
         if self.binning.tile_len(tile_idx) > 0 {
@@ -1230,6 +1899,41 @@ impl SoftwareRenderer {
     /// No toca [`FrameStats`]: las cuentas vuelven en el valor de retorno y las suma quien
     /// coordina, que es el único que sabe qué tiles hizo cada núcleo.
     pub fn rasteriza_tile_en(&self, tile_idx: usize, tile: &mut TileBuffer) -> raster::RasterStats {
+        self.rasteriza_tile_en_tmem(tile_idx, tile, None)
+    }
+
+    /// Cantidad de triángulos clasificados en el tile `tile_idx` (para planificación LPT Dual-Core).
+    #[inline]
+    #[must_use]
+    pub fn tile_triangle_count(&self, tile_idx: usize) -> usize {
+        self.binning.tile_len(tile_idx)
+    }
+
+    /// Igual que [`SoftwareRenderer::rasteriza_tile_en`], suministrando una caché `TMEM` (`4 KiB`)
+    /// privada del núcleo en SRAM interna de 1 ciclo para eliminar fallos dispersos de PSRAM.
+    pub fn rasteriza_tile_en_tmem(
+        &self,
+        tile_idx: usize,
+        tile: &mut TileBuffer,
+        tmem: Option<&mut TmemCache>,
+    ) -> raster::RasterStats {
+        self.rasteriza_tile_en_tmem_progreso(tile_idx, tile, tmem, None)
+    }
+
+    /// Igual que [`SoftwareRenderer::rasteriza_tile_en_tmem`], invocando periódicamente `progreso`
+    /// cada 16 triángulos para mantener ocupado el canal QSPI GDMA del panel durante tiles densos.
+    #[cfg_attr(
+        target_arch = "xtensa",
+        unsafe(link_section = ".rwtext"),
+        inline(never)
+    )]
+    pub fn rasteriza_tile_en_tmem_progreso(
+        &self,
+        tile_idx: usize,
+        tile: &mut TileBuffer,
+        tmem: Option<&mut TmemCache>,
+        progreso: Option<&mut dyn FnMut()>,
+    ) -> raster::RasterStats {
         rasteriza_tile::<{ raster::corte::TODO }>(
             tile,
             tile_idx,
@@ -1242,6 +1946,8 @@ impl SoftwareRenderer {
             self.assets,
             self.hay_hud.then_some(&self.hud_2d),
             self.ajustes(),
+            tmem,
+            progreso,
         )
     }
 
@@ -1264,23 +1970,40 @@ impl SoftwareRenderer {
         };
 
         let tiene_atlas = self.atlas_activo().is_some();
+        let mirror = self.geometry_override;
+        let lights_slice: &[rm64_assets::LightDef] = mirror
+            .map(|gm| gm.lights)
+            .or_else(|| archive.lights())
+            .unwrap_or(&[]);
+        let lights_count = archive.header().lights_count;
         let n = self.orden_de_dibujo(list);
+        let mut vcache_gens = [0_u8; VCACHE_SLOTS];
+        let mut vcache_data = [core::mem::MaybeUninit::<CachedProjVert>::uninit(); VCACHE_SLOTS];
+        let mut vcache_gen: u8 = 0;
 
         for k in 0..n {
             let Some(cmd) = list.cmds().get(self.orden[k] as usize) else {
                 continue;
             };
+            vcache_gen = vcache_gen.wrapping_add(1);
+            if vcache_gen == 0 {
+                vcache_gens.fill(0);
+                vcache_gen = 1;
+            }
 
             if cmd.mesh == DYNAMIC_GODDARD_MESH {
                 let Some((g_verts, g_indices)) = dynamic_goddard else {
                     self.stats.unresolved_cmds += 1;
                     continue;
                 };
+                let es_id = es_matriz_identidad(&cmd.transform);
                 let modelo = Mat4(cmd.transform);
-                let mvp = modelo.mul(&self.view_projection);
+                let mvp = mul_afin_o_completo(&modelo, &self.view_projection);
                 self.draw_mesh_coloreada(
-                    archive,
+                    lights_slice,
+                    lights_count,
                     &modelo,
+                    es_id,
                     &mvp,
                     g_verts,
                     g_indices,
@@ -1296,16 +2019,39 @@ impl SoftwareRenderer {
                         cromo_metal: false,
                         translucido_alpha: false,
                     },
+                    &mut vcache_gens,
+                    &mut vcache_data,
+                    vcache_gen,
                 );
                 continue;
             }
 
-            let Some((verts, indices)) = archive.mesh(cmd.mesh) else {
-                self.stats.unresolved_cmds += 1;
-                continue;
+            let (cabecera, verts, indices, vertex_tex) = if let Some(gm) = mirror {
+                let Some(cab) = gm.meshes.get(cmd.mesh.0 as usize) else {
+                    self.stats.unresolved_cmds += 1;
+                    continue;
+                };
+                let vs = cab.vertex_start as usize;
+                let ve = vs.saturating_add(cab.vertex_count as usize);
+                let is = cab.index_start as usize;
+                let ie = is.saturating_add(cab.index_count as usize);
+                let (Some(v_s), Some(i_s)) = (gm.vertices.get(vs..ve), gm.indices.get(is..ie))
+                else {
+                    self.stats.unresolved_cmds += 1;
+                    continue;
+                };
+                let vt_s = gm.vertex_tex.and_then(|vt| vt.get(vs..ve));
+                (Some(cab), v_s, i_s, vt_s)
+            } else {
+                let Some((v_s, i_s)) = archive.mesh(cmd.mesh) else {
+                    self.stats.unresolved_cmds += 1;
+                    continue;
+                };
+                let cab = archive.meshes().and_then(|m| m.get(cmd.mesh.0 as usize));
+                let vt_s = archive.mesh_vertex_textures(cmd.mesh);
+                (cab, v_s, i_s, vt_s)
             };
 
-            let cabecera = archive.meshes().and_then(|m| m.get(cmd.mesh.0 as usize));
             let banderas = cabecera.map_or(0, |m| m.flags);
             let normales = banderas & mesh_flags::NORMALS != 0;
             let texturada = banderas & mesh_flags::TEXTURED != 0;
@@ -1316,22 +2062,48 @@ impl SoftwareRenderer {
                 || es_ortho
                 || cmd.layer == rm64_assets::Layer::Alpha;
 
+            let es_identidad = es_matriz_identidad(&cmd.transform);
             let modelo = Mat4(cmd.transform);
-            let luz_malla = cabecera
-                .and_then(|m| archive.light(m.light))
-                .map(|l| (*l, direccion_en_modelo(l.dir, &modelo)));
-
             let mvp = if es_ortho {
-                modelo.mul(&matriz_ortho_320x240())
+                if es_identidad {
+                    matriz_ortho_320x240()
+                } else {
+                    mul_afin_o_completo(&modelo, &matriz_ortho_320x240())
+                }
             } else if !es_billboard {
-                modelo.mul(&self.view_projection)
+                if es_identidad {
+                    self.view_projection
+                } else {
+                    mul_afin_o_completo(&modelo, &self.view_projection)
+                }
             } else {
                 self.mvp_billboard(&modelo)
             };
+
+            if !es_billboard && !es_ortho && !verts.is_empty() && indices.len() >= 12 {
+                if let Some(bounds) = mirror
+                    .and_then(|gm| gm.mesh_bounds)
+                    .and_then(|bs| bs.get(cmd.mesh.0 as usize))
+                {
+                    if aabb_fuera_de_frustum(&mvp.0, bounds) {
+                        self.stats.culled_frustum += indices.len() / 3;
+                        continue;
+                    }
+                }
+            }
+
+            let luz_malla = cabecera
+                .and_then(|m| {
+                    if m.light == rm64_assets::MeshHeader::SIN_LUZ {
+                        None
+                    } else {
+                        lights_slice.get(m.light as usize)
+                    }
+                })
+                .map(|l| (*l, direccion_en_modelo_flag(l.dir, &modelo, es_identidad)));
             if texturada {
                 self.stats.textured_meshes += 1;
             }
-            let vertex_tex = archive.mesh_vertex_textures(cmd.mesh);
             let uv_offset = if cmd.flags & rm64_assets::draw_flags::UV_SCROLL != 0 {
                 self.uv_scroll
             } else {
@@ -1340,25 +2112,339 @@ impl SoftwareRenderer {
             let sombra_decal = cmd.flags & rm64_assets::draw_flags::SHADOW_DECAL != 0;
             let cromo_metal = cmd.flags & rm64_assets::draw_flags::CHROME_METAL != 0;
             let translucido_alpha = cmd.flags & rm64_assets::draw_flags::TRANSLUCENT_ALPHA != 0;
+            let mat = Material {
+                normales,
+                doble_cara,
+                usar_uv: tiene_atlas && (texturada || vertex_tex.is_some()),
+                luz_malla,
+                layer: cmd.layer,
+                uv_offset,
+                sombra_decal,
+                cromo_metal,
+                translucido_alpha,
+            };
+
             self.draw_mesh_coloreada(
-                archive,
+                lights_slice,
+                lights_count,
                 &modelo,
+                es_identidad,
                 &mvp,
                 verts,
                 indices,
                 vertex_tex,
-                Material {
-                    normales,
-                    doble_cara,
-                    usar_uv: tiene_atlas && (texturada || vertex_tex.is_some()),
-                    luz_malla,
-                    layer: cmd.layer,
-                    uv_offset,
-                    sombra_decal,
-                    cromo_metal,
-                    translucido_alpha,
-                },
+                mat,
+                &mut vcache_gens,
+                &mut vcache_data,
+                vcache_gen,
             );
+        }
+
+        self.finaliza_bins_opacos();
+    }
+
+    /// Proyecta, ilumina y clasifica en bins una [`DrawList`] usando un [`PreparaDibujo`] ya
+    /// construido en Core 0, dejando la ordenación `O(N)` de bins opacos ([`Self::finaliza_bins_opacos`])
+    /// para ejecutarla en Core 1 en paralelo con el siguiente `step_and_build`.
+    pub fn draw_con_preparado_sin_ordenar_bins(
+        &mut self,
+        list: &DrawList,
+        prep: &PreparaDibujo,
+        dynamic_goddard: Option<(&[Vertex], &[u16])>,
+    ) {
+        self.view = prep.view;
+        self.projection = prep.projection;
+        self.view_projection = prep.view_projection;
+        self.backdrop = list.backdrop;
+        self.transition = list.transition;
+        for &elem in list.hud_2d.as_slice() {
+            self.hud_2d.push(elem);
+        }
+        self.hay_hud = !self.hud_2d.is_empty();
+
+        let Some(archive) = self.assets else {
+            self.stats.unresolved_cmds += list.cmds().len();
+            return;
+        };
+
+        let n = prep.len.min(DrawList::CAPACITY);
+        self.orden[..n].copy_from_slice(&prep.orden[..n]);
+        self.stats.culled_frustum += prep.culled_frustum_tris;
+
+        let tiene_atlas = self.atlas_activo().is_some();
+        let mirror = self.geometry_override;
+        let lights_slice: &[rm64_assets::LightDef] = mirror
+            .map(|gm| gm.lights)
+            .or_else(|| archive.lights())
+            .unwrap_or(&[]);
+        let lights_count = archive.header().lights_count;
+        let mut vcache_gens = [0_u8; VCACHE_SLOTS];
+        let mut vcache_data = [core::mem::MaybeUninit::<CachedProjVert>::uninit(); VCACHE_SLOTS];
+        let mut vcache_gen: u8 = 0;
+
+        for k in 0..n {
+            if prep.descartada[k] {
+                continue;
+            }
+            let Some(cmd) = list.cmds().get(prep.orden[k] as usize) else {
+                continue;
+            };
+            vcache_gen = vcache_gen.wrapping_add(1);
+            if vcache_gen == 0 {
+                vcache_gens.fill(0);
+                vcache_gen = 1;
+            }
+
+            let es_identidad = prep.es_identidad[k];
+            let modelo = Mat4(cmd.transform);
+            let mvp = &prep.mvps[k];
+
+            if cmd.mesh == DYNAMIC_GODDARD_MESH {
+                let Some((g_verts, g_indices)) = dynamic_goddard else {
+                    self.stats.unresolved_cmds += 1;
+                    continue;
+                };
+                self.draw_mesh_coloreada(
+                    lights_slice,
+                    lights_count,
+                    &modelo,
+                    es_identidad,
+                    mvp,
+                    g_verts,
+                    g_indices,
+                    None,
+                    Material {
+                        normales: false,
+                        doble_cara: false,
+                        usar_uv: false,
+                        luz_malla: None,
+                        layer: cmd.layer,
+                        uv_offset: [0, 0],
+                        sombra_decal: false,
+                        cromo_metal: false,
+                        translucido_alpha: false,
+                    },
+                    &mut vcache_gens,
+                    &mut vcache_data,
+                    vcache_gen,
+                );
+                continue;
+            }
+
+            let (cabecera, verts, indices, vertex_tex, necesita_test_aabb) =
+                if let Some(gm) = mirror {
+                    let Some(cab) = gm.meshes.get(cmd.mesh.0 as usize) else {
+                        self.stats.unresolved_cmds += 1;
+                        continue;
+                    };
+                    let vs = cab.vertex_start as usize;
+                    let ve = vs.saturating_add(cab.vertex_count as usize);
+                    let is = cab.index_start as usize;
+                    let ie = is.saturating_add(cab.index_count as usize);
+                    let (Some(v_s), Some(i_s)) = (gm.vertices.get(vs..ve), gm.indices.get(is..ie))
+                    else {
+                        self.stats.unresolved_cmds += 1;
+                        continue;
+                    };
+                    let vt_s = gm.vertex_tex.and_then(|vt| vt.get(vs..ve));
+                    (Some(cab), v_s, i_s, vt_s, false)
+                } else {
+                    let Some((v_s, i_s)) = archive.mesh(cmd.mesh) else {
+                        self.stats.unresolved_cmds += 1;
+                        continue;
+                    };
+                    let cab = archive.meshes().and_then(|m| m.get(cmd.mesh.0 as usize));
+                    let vt_s = archive.mesh_vertex_textures(cmd.mesh);
+                    (cab, v_s, i_s, vt_s, true)
+                };
+
+            let banderas = cabecera.map_or(0, |m| m.flags);
+            let normales = banderas & mesh_flags::NORMALS != 0;
+            let texturada = banderas & mesh_flags::TEXTURED != 0;
+            let es_billboard = cmd.flags & rm64_assets::draw_flags::BILLBOARD != 0;
+            let es_ortho = cmd.flags & rm64_assets::draw_flags::ORTHO_320X240 != 0;
+            let doble_cara = (banderas & mesh_flags::TWO_SIDED != 0)
+                || es_billboard
+                || es_ortho
+                || cmd.layer == rm64_assets::Layer::Alpha;
+
+            if necesita_test_aabb
+                && !es_billboard
+                && !es_ortho
+                && !verts.is_empty()
+                && indices.len() >= 12
+            {
+                if let Some(bounds) = mirror
+                    .and_then(|gm| gm.mesh_bounds)
+                    .and_then(|bs| bs.get(cmd.mesh.0 as usize))
+                {
+                    if aabb_fuera_de_frustum(&mvp.0, bounds) {
+                        self.stats.culled_frustum += indices.len() / 3;
+                        continue;
+                    }
+                }
+            }
+
+            let luz_malla = cabecera
+                .and_then(|m| {
+                    if m.light == rm64_assets::MeshHeader::SIN_LUZ {
+                        None
+                    } else {
+                        lights_slice.get(m.light as usize)
+                    }
+                })
+                .map(|l| (*l, direccion_en_modelo_flag(l.dir, &modelo, es_identidad)));
+            if texturada {
+                self.stats.textured_meshes += 1;
+            }
+            let uv_offset = if cmd.flags & rm64_assets::draw_flags::UV_SCROLL != 0 {
+                self.uv_scroll
+            } else {
+                [0, 0]
+            };
+            let sombra_decal = cmd.flags & rm64_assets::draw_flags::SHADOW_DECAL != 0;
+            let cromo_metal = cmd.flags & rm64_assets::draw_flags::CHROME_METAL != 0;
+            let translucido_alpha = cmd.flags & rm64_assets::draw_flags::TRANSLUCENT_ALPHA != 0;
+            let mat = Material {
+                normales,
+                doble_cara,
+                usar_uv: tiene_atlas && (texturada || vertex_tex.is_some()),
+                luz_malla,
+                layer: cmd.layer,
+                uv_offset,
+                sombra_decal,
+                cromo_metal,
+                translucido_alpha,
+            };
+
+            self.draw_mesh_coloreada(
+                lights_slice,
+                lights_count,
+                &modelo,
+                es_identidad,
+                mvp,
+                verts,
+                indices,
+                vertex_tex,
+                mat,
+                &mut vcache_gens,
+                &mut vcache_data,
+                vcache_gen,
+            );
+        }
+    }
+
+    /// Ejecuta la ordenación `O(N)` frente-a-fondo + agrupación por `tex_id` de los bins opacos.
+    #[inline]
+    pub fn finaliza_bins_opacos(&mut self) {
+        if self.enable_early_z && self.triangle_count > 16 {
+            self.ordena_bins_opacos_frente_a_fondo();
+        }
+    }
+
+    /// Reordena establemente en $O(N)$ el prefijo opaco de cada tile combinando 4 bandas gruesas
+    /// de profundidad Reverse-Z (`d <= 1816`, `1816..4192`, `4192..10220`, `> 10220`) con
+    /// agrupación secundaria por `tex_id` (`12` subcubetas por banda en `1..=48`, y `15`
+    /// subcubetas de `tex_id` en `49..=63` para `OpaqueDecal`/`Alpha`).
+    ///
+    /// Así el primer plano llena el Z-buffer primero (activando Early-Z sobre el fondo) **sin**
+    /// intercalar texturas distintas triángulo a triángulo, evitando el *thrashing* de copias
+    /// `2 KiB` PSRAM -> `TMEM` cuando una escena combina hierba, arena, puente, muros y árboles.
+    #[cfg_attr(
+        target_arch = "xtensa",
+        unsafe(link_section = ".rwtext"),
+        inline(never)
+    )]
+    fn ordena_bins_opacos_frente_a_fondo(&mut self) {
+        use core::mem::MaybeUninit;
+
+        let total_tris = self.triangle_count.min(MAX_VISIBLE_TRIS);
+        let mut buckets = [MaybeUninit::<u8>::uninit(); MAX_VISIBLE_TRIS];
+        for ((b_dst, tri), uv) in buckets[..total_tris]
+            .iter_mut()
+            .zip(&self.triangles[..total_tris])
+            .zip(&self.uvs[..total_tris])
+        {
+            let raw_id = u32::from(
+                ((uv[0][0] as u16) & 3)
+                    | (((uv[0][1] as u16) & 3) << 2)
+                    | (((uv[1][0] as u16) & 3) << 4)
+                    | (((uv[1][1] as u16) & 3) << 6)
+                    | (((uv[2][0] as u16) & 3) << 8)
+                    | (((uv[2][1] as u16) & 3) << 10),
+            );
+            let tex_h = raw_id.wrapping_mul(40_503) & 0xFFFF;
+
+            let b = if tri.layer == rm64_assets::Layer::Force as u8 {
+                0
+            } else if tri.layer == rm64_assets::Layer::Opaque as u8
+                || tri.layer == rm64_assets::Layer::OpaqueInter as u8
+            {
+                let avg_z = (tri.v0[2] + tri.v1[2] + tri.v2[2]) * (1.0 / 3.0);
+                let z_u32 = crate::fclamp(avg_z, 0.0, 32_704.0) as u32;
+                let rem = 32_705_u32 - z_u32;
+                let band: u32 = if rem >= 1_800 {
+                    0
+                } else if rem >= 780 {
+                    1
+                } else if rem >= 320 {
+                    2
+                } else {
+                    3
+                };
+                (1 + band * 12 + ((tex_h * 12) >> 16)) as u8
+            } else {
+                (49 + ((tex_h * 15) >> 16)) as u8
+            };
+            b_dst.write(b);
+        }
+
+        let mut scratch = [MaybeUninit::<u16>::uninit(); crate::budget::BIN_CAPACITY];
+        for tile_idx in 0..TILE_COUNT {
+            let bin = self.binning.get_tile_triangles_mut(tile_idx);
+            let op_len = bin
+                .iter()
+                .take_while(|&&raw| (raw & BIN_TAG_MEZCLA) == 0)
+                .count();
+            if op_len <= 4 {
+                continue;
+            }
+
+            let mut hist = [0_u16; 64];
+            for &raw in &bin[..op_len] {
+                let tri_idx = raw as usize;
+                // SAFETY: todo `raw` sin `BIN_TAG_MEZCLA` proviene de `push_triangle_con_uv` con
+                // `idx < total_tris`, y `buckets[..total_tris]` fue inicializado arriba (`0..=63`).
+                let b = if tri_idx < total_tris {
+                    unsafe { (buckets[tri_idx].assume_init() as usize) & 63 }
+                } else {
+                    63
+                };
+                hist[b] += 1;
+            }
+            let mut acc = 0_u16;
+            for h in &mut hist {
+                let c = *h;
+                *h = acc;
+                acc += c;
+            }
+            for &raw in &bin[..op_len] {
+                let tri_idx = raw as usize;
+                // SAFETY: misma invariante `tri_idx < total_tris`.
+                let b = if tri_idx < total_tris {
+                    unsafe { (buckets[tri_idx].assume_init() as usize) & 63 }
+                } else {
+                    63
+                };
+                let pos = hist[b] as usize;
+                scratch[pos].write(raw);
+                hist[b] += 1;
+            }
+            // SAFETY: `hist` particiona exactamente los `op_len` elementos de `bin[..op_len]`, por
+            // lo que cada posición `0..op_len` de `scratch` ha sido escrita mediante `write(raw)`.
+            let sorted =
+                unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u16>(), op_len) };
+            bin[..op_len].copy_from_slice(sorted);
         }
     }
 
@@ -1381,16 +2467,34 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Devuelve la tabla de descriptores `TextureDef` cuando el blob trae texturas reales de la ROM.
+    /// Devuelve la tabla de descriptores `TextureDef` desde PSRAM Octal (si está espejada) o Flash.
     fn tex_defs_activos(&self) -> Option<&'static [rm64_assets::TextureDef]> {
+        if let Some(gm) = self.geometry_override {
+            if let Some(defs) = gm.tex_defs {
+                if !defs.is_empty() {
+                    return Some(defs);
+                }
+            }
+        }
         let defs = self.assets?.tex_defs()?;
         (!defs.is_empty()).then_some(defs)
     }
 
-    /// Devuelve el slice `128×128` RGB565 del skybox activo si existe en el blob.
+    /// Devuelve el slice `128×128` RGB565 del skybox activo si existe en el blob o en PSRAM Octal.
     fn skybox_activo(&self) -> Option<&'static [u16]> {
         if self.skybox_id == SIN_SKYBOX {
             return None;
+        }
+        if let Some(gm) = self.geometry_override {
+            if self.skybox_id < gm.skyboxes_count {
+                if let Some(skys) = gm.skyboxes {
+                    let ini = (self.skybox_id as usize) * rm64_assets::SKYBOX_PIXELS;
+                    let fin = ini + rm64_assets::SKYBOX_PIXELS;
+                    if let Some(s) = skys.get(ini..fin) {
+                        return Some(s);
+                    }
+                }
+            }
         }
         self.assets?.skybox(self.skybox_id)
     }
@@ -1504,20 +2608,96 @@ const fn matriz_ortho_320x240() -> Mat4 {
     ])
 }
 
-/// Sombreado especular cromado para `Metal Mario` (`mario_misc.c`).
-fn ilumina_cromo_metal(modelo: &Mat4, cn: [u8; 4]) -> u16 {
-    let dir = direccion_en_modelo([46, 82, 70], modelo);
+fn mvp_billboard_con(view: &Mat4, projection: &Mat4, modelo: &Mat4) -> Mat4 {
+    let m = &modelo.0;
+    let pos = Vec3f::new(m[3][0], m[3][1], m[3][2]);
+    let escala = Vec3f::new(m[0][0], m[0][1], m[0][2]).length();
+    view.billboard(pos, 0)
+        .scale_vec3f(Vec3f::new(escala, escala, escala))
+        .mul(projection)
+}
+
+fn calcula_orden_de_dibujo(
+    view: &Mat4,
+    list: &DrawList,
+    mut claves_out: Option<&mut [f32; DrawList::CAPACITY]>,
+    orden_out: &mut [u16; DrawList::CAPACITY],
+) -> usize {
+    let n = list.cmds().len().min(DrawList::CAPACITY);
+    let mut keys = [0_u64; DrawList::CAPACITY];
+    let cmds = list.cmds();
+    let v = &view.0;
+
+    for (i, cmd) in cmds.iter().take(n).enumerate() {
+        let m = &cmd.transform;
+        let z = m[3][0] * v[0][2] + m[3][1] * v[1][2] + m[3][2] * v[2][2] + v[3][2];
+        if let Some(cl) = claves_out.as_deref_mut() {
+            cl[i] = z;
+        }
+        orden_out[i] = i as u16;
+
+        let capa = cmd.layer;
+        let banda: u64 = if raster::capa_mezcla(capa as u8) {
+            2
+        } else if matches!(
+            capa,
+            rm64_assets::Layer::OpaqueDecal | rm64_assets::Layer::Alpha
+        ) {
+            1
+        } else {
+            0
+        };
+        let z_key: u64 = if banda == 2 {
+            0
+        } else {
+            let bits = z.to_bits();
+            let asc = if (bits & 0x8000_0000) != 0 {
+                !bits
+            } else {
+                bits ^ 0x8000_0000
+            };
+            u64::from(!asc)
+        };
+        keys[i] = (banda << 56) | (z_key << 16) | (i as u64);
+    }
+
+    const GAPS: [usize; 5] = [57, 23, 10, 4, 1];
+    for &gap in &GAPS {
+        if gap >= n {
+            continue;
+        }
+        for i in gap..n {
+            let val = keys[i];
+            let mut j = i;
+            while j >= gap && keys[j - gap] > val {
+                keys[j] = keys[j - gap];
+                j -= gap;
+            }
+            keys[j] = val;
+        }
+    }
+    for (dst, &k) in orden_out[..n].iter_mut().zip(&keys[..n]) {
+        *dst = (k & 0xFFFF) as u16;
+    }
+    n
+}
+
+/// Sombreado especular cromado para `Metal Mario` (`mario_misc.c`) con dirección precalculada.
+#[inline(always)]
+fn ilumina_cromo_con_dir(dir: [f32; 3], cn: [u8; 4]) -> u16 {
+    const INV_127: f32 = 1.0 / 127.0;
     let n = Vec3f::new(
-        f32::from(cn[0] as i8) / 127.0,
-        f32::from(cn[1] as i8) / 127.0,
-        f32::from(cn[2] as i8) / 127.0,
+        f32::from(cn[0] as i8) * INV_127,
+        f32::from(cn[1] as i8) * INV_127,
+        f32::from(cn[2] as i8) * INV_127,
     );
-    let d = (n.x * dir[0] + n.y * dir[1] + n.z * dir[2]).clamp(-0.3, 1.0);
-    let spec = d.max(0.0) * d.max(0.0);
-    let base = 68.0 + d.max(0.0) * 112.0 + spec * 75.0;
-    let r = base.clamp(38.0, 255.0) as u8;
-    let g = (base + 8.0).clamp(44.0, 255.0) as u8;
-    let b = (base + 22.0).clamp(58.0, 255.0) as u8;
+    let d = crate::fclamp(n.x * dir[0] + n.y * dir[1] + n.z * dir[2], -0.3, 1.0);
+    let dp = crate::fmax(d, 0.0);
+    let spec = dp * dp;
+    let base = 68.0 + dp * 112.0 + spec * 75.0;
+    let r = crate::fclamp(base, 38.0, 255.0) as u8;
+    let g = crate::fclamp(base + 8.0, 44.0, 255.0) as u8;
+    let b = crate::fclamp(base + 22.0, 58.0, 255.0) as u8;
     rgb565([r, g, b, 0xFF])
 }
 
@@ -1536,60 +2716,185 @@ fn ilumina_cromo_metal(modelo: &Mat4, cn: [u8; 4]) -> u16 {
 ///
 /// Sin esto la luz gira con el objeto: un Goomba dando vueltas tendría siempre la misma cara
 /// iluminada, que es el artefacto clásico de iluminar en espacio de modelo.
-fn direccion_en_modelo(dir: [i8; 3], modelo: &Mat4) -> [f32; 3] {
+#[inline(always)]
+fn fast_rsqrt_f32(x: f32) -> f32 {
+    let xhalf = 0.5 * x;
+    let y = f32::from_bits(0x5F37_59DF_u32.wrapping_sub(x.to_bits() >> 1));
+    let y = y * (1.5 - xhalf * y * y);
+    y * (1.5 - xhalf * y * y)
+}
+
+#[inline(always)]
+fn es_matriz_identidad(m: &[[f32; 4]; 4]) -> bool {
+    m[3][0] == 0.0
+        && m[3][1] == 0.0
+        && m[3][2] == 0.0
+        && m[0][0] == 1.0
+        && m[1][1] == 1.0
+        && m[2][2] == 1.0
+        && m[0][1] == 0.0
+        && m[0][2] == 0.0
+        && m[1][0] == 0.0
+        && m[1][2] == 0.0
+        && m[2][0] == 0.0
+        && m[2][1] == 0.0
+        && m[3][3] == 1.0
+        && m[0][3] == 0.0
+        && m[1][3] == 0.0
+        && m[2][3] == 0.0
+}
+
+#[inline(always)]
+fn direccion_en_modelo_flag(dir: [i8; 3], modelo: &Mat4, es_identidad: bool) -> [f32; 3] {
     let (dx, dy, dz) = (f32::from(dir[0]), f32::from(dir[1]), f32::from(dir[2]));
     let m = &modelo.0;
 
-    let v = Vec3f::new(
-        m[0][0] * dx + m[0][1] * dy + m[0][2] * dz,
-        m[1][0] * dx + m[1][1] * dy + m[1][2] * dz,
-        m[2][0] * dx + m[2][1] * dy + m[2][2] * dz,
-    );
-
-    let n = v.length();
-    if n <= 0.0 {
-        return [0.0, 1.0, 0.0];
-    }
-    [v.x / n, v.y / n, v.z / n]
-}
-
-/// El color de un vértice iluminado por una luz direccional.
-///
-/// # La ecuación es la del RSP, y el RSP no está en la descompilación
-///
-/// Es la única parte de este subsistema que **no** sale de código que se pueda leer: la
-/// iluminación la hace el microcódigo F3D, que en el árbol de la referencia es un blob binario.
-/// Los datos sí están —los nueve números de `gdSPDefLights1`— y el vínculo también, pero la
-/// fórmula viene de la documentación del RSP y no de un fichero `.c`. Conviene que se sepa.
-///
-/// `color = ambiente + difusa · max(0, n·l)`, canal a canal y recortado a 255.
-///
-/// Las normales son bytes **con signo** y se escalan por 127, no por 128: `0x7f` tiene que dar
-/// exactamente uno o una cara perpendicular a la luz saldría un punto por debajo de su brillo.
-fn ilumina(def: &rm64_assets::LightDef, dir: [f32; 3], cn: [u8; 4]) -> u16 {
-    let n = Vec3f::new(
-        f32::from(cn[0] as i8) / 127.0,
-        f32::from(cn[1] as i8) / 127.0,
-        f32::from(cn[2] as i8) / 127.0,
-    );
-
-    let d = (n.x * dir[0] + n.y * dir[1] + n.z * dir[2]).max(0.0);
-
-    let canal = |amb: u8, dif: u8| -> u8 {
-        let v = f32::from(amb) + f32::from(dif) * d;
-        if v >= 255.0 {
-            255
-        } else {
-            v as u8
-        }
+    let (vx, vy, vz) = if es_identidad {
+        (dx, dy, dz)
+    } else {
+        (
+            m[0][0] * dx + m[0][1] * dy + m[0][2] * dz,
+            m[1][0] * dx + m[1][1] * dy + m[1][2] * dz,
+            m[2][0] * dx + m[2][1] * dy + m[2][2] * dz,
+        )
     };
 
-    rgb565([
-        canal(def.ambient[0], def.diffuse[0]),
-        canal(def.ambient[1], def.diffuse[1]),
-        canal(def.ambient[2], def.diffuse[2]),
-        0xFF,
-    ])
+    let len2 = vx * vx + vy * vy + vz * vz;
+    if len2 <= 1e-12 {
+        return [0.0, 1.0, 0.0];
+    }
+    let inv_n = fast_rsqrt_f32(len2);
+    [vx * inv_n, vy * inv_n, vz * inv_n]
+}
+
+#[cfg(test)]
+fn direccion_en_modelo(dir: [i8; 3], modelo: &Mat4) -> [f32; 3] {
+    direccion_en_modelo_flag(dir, modelo, es_matriz_identidad(&modelo.0))
+}
+
+#[inline(always)]
+fn mul_afin_o_completo(modelo: &Mat4, vp: &Mat4) -> Mat4 {
+    let a = &modelo.0;
+    if a[0][3] == 0.0 && a[1][3] == 0.0 && a[2][3] == 0.0 && a[3][3] == 1.0 {
+        let b = &vp.0;
+        let mut r = [[0.0_f32; 4]; 4];
+        for i in 0..3 {
+            let (a0, a1, a2) = (a[i][0], a[i][1], a[i][2]);
+            r[i][0] = a0 * b[0][0] + a1 * b[1][0] + a2 * b[2][0];
+            r[i][1] = a0 * b[0][1] + a1 * b[1][1] + a2 * b[2][1];
+            r[i][2] = a0 * b[0][2] + a1 * b[1][2] + a2 * b[2][2];
+            r[i][3] = a0 * b[0][3] + a1 * b[1][3] + a2 * b[2][3];
+        }
+        let (t0, t1, t2) = (a[3][0], a[3][1], a[3][2]);
+        r[3][0] = t0 * b[0][0] + t1 * b[1][0] + t2 * b[2][0] + b[3][0];
+        r[3][1] = t0 * b[0][1] + t1 * b[1][1] + t2 * b[2][1] + b[3][1];
+        r[3][2] = t0 * b[0][2] + t1 * b[1][2] + t2 * b[2][2] + b[3][2];
+        r[3][3] = t0 * b[0][3] + t1 * b[1][3] + t2 * b[2][3] + b[3][3];
+        Mat4(r)
+    } else {
+        modelo.mul(vp)
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn proyecta_vert_cacheado(
+    vcache_gens: &mut [u8; VCACHE_SLOTS],
+    vcache_data: &mut [core::mem::MaybeUninit<CachedProjVert>; VCACHE_SLOTS],
+    vcache_gen: u8,
+    v_idx: u16,
+    v: &Vertex,
+    ms: &[[f32; 4]; 4],
+    vp_bounds: &[f32; 4],
+    sesgo_z: f32,
+) -> CachedProjVert {
+    let idx = (v_idx as usize) & (VCACHE_SLOTS - 1);
+    if vcache_gens[idx] == vcache_gen {
+        // SAFETY: `vcache_gen >= 1` y `vcache_gens` arranca en `0` (o se limpia a `0` al dar la
+        // vuelta), por lo que `vcache_gens[idx] == vcache_gen` garantiza que `vcache_data[idx]`
+        // fue inicializado mediante `write(res)` durante la generación activa.
+        let hit = unsafe { vcache_data[idx].assume_init() };
+        if hit.tag == v_idx {
+            return hit;
+        }
+    }
+
+    let (x, y, z) = (
+        f32::from(v.pos[0]),
+        f32::from(v.pos[1]),
+        f32::from(v.pos[2]),
+    );
+    let sx_w = x * ms[0][0] + y * ms[1][0] + z * ms[2][0] + ms[3][0];
+    let sy_w = x * ms[0][1] + y * ms[1][1] + z * ms[2][1] + ms[3][1];
+    let sz_w = x * ms[0][2] + y * ms[1][2] + z * ms[2][2] + ms[3][2];
+    let cw = x * ms[0][3] + y * ms[1][3] + z * ms[2][3] + ms[3][3];
+
+    let mut outcode = 0_u8;
+    if sz_w < 0.0 || cw <= 1e-4 {
+        outcode |= OUT_NEAR;
+    }
+    if sx_w < cw * vp_bounds[0] {
+        outcode |= OUT_LEFT;
+    } else if sx_w > cw * vp_bounds[1] {
+        outcode |= OUT_RIGHT;
+    }
+    if sy_w > cw * vp_bounds[3] {
+        outcode |= OUT_BOTTOM;
+    } else if sy_w < cw * vp_bounds[2] {
+        outcode |= OUT_TOP;
+    }
+
+    let (sx, sy, sz) = if (outcode & OUT_NEAR) == 0 {
+        let inv_w = fast_rcp_f32(cw);
+        (
+            sx_w * inv_w,
+            sy_w * inv_w,
+            crate::fmax(sz_w * inv_w - sesgo_z, 0.0),
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let res = CachedProjVert {
+        tag: v_idx,
+        outcode,
+        _pad: 0,
+        sx,
+        sy,
+        sz,
+    };
+    vcache_data[idx].write(res);
+    vcache_gens[idx] = vcache_gen;
+    res
+}
+
+/// Iluminación direccional RSP en punto fijo Q8 (`0` divisiones ni multiplicaciones en coma flotante).
+#[inline(always)]
+fn ilumina_entero(def: &rm64_assets::LightDef, dir_q8: [i32; 3], cn: [u8; 4]) -> u16 {
+    let nx = i32::from(cn[0] as i8);
+    let ny = i32::from(cn[1] as i8);
+    let nz = i32::from(cn[2] as i8);
+    let dot = (nx * dir_q8[0] + ny * dir_q8[1] + nz * dir_q8[2]).max(0);
+    // `32512 * 259 = 8_420_608`; `8_420_608 >> 15 = 256` (`1.0` exacto para normal máxima `127`).
+    let d_q8 = ((dot * 259) >> 15).min(256);
+
+    let r = (i32::from(def.ambient[0]) + ((i32::from(def.diffuse[0]) * d_q8) >> 8)).min(255) as u16;
+    let g = (i32::from(def.ambient[1]) + ((i32::from(def.diffuse[1]) * d_q8) >> 8)).min(255) as u16;
+    let b = (i32::from(def.ambient[2]) + ((i32::from(def.diffuse[2]) * d_q8) >> 8)).min(255) as u16;
+    ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+}
+
+#[cfg(test)]
+fn ilumina(def: &rm64_assets::LightDef, dir: [f32; 3], cn: [u8; 4]) -> u16 {
+    ilumina_entero(
+        def,
+        [
+            (dir[0] * 256.0) as i32,
+            (dir[1] * 256.0) as i32,
+            (dir[2] * 256.0) as i32,
+        ],
+        cn,
+    )
 }
 
 /// Lo que se pinta cuando una malla trae normales en vez de color y ninguna luz aplicable.
@@ -2069,5 +3374,165 @@ mod tests {
 
         assert_eq!(arriba, 0x001F);
         assert_eq!(abajo, 0xFFFF);
+    }
+
+    /// **El descarte AABB en espacio homogéneo 4D conserva parches que cruzan el plano cercano y rechaza los 100 % exteriores.**
+    #[test]
+    fn el_descarte_aabb_por_parche_conserva_visible_y_rechaza_fuera_del_frustum() {
+        let vp = mvp();
+        // Parche delante de la cámara (`z = 0`): visible.
+        let frente = MeshBounds {
+            min: [-200, -200, -50],
+            max: [200, 200, 50],
+        };
+        assert!(!aabb_fuera_de_frustum(&vp.0, &frente));
+
+        // Parche que cruza de detrás de la cámara (`z = 1500`) hacia delante (`z = 400`): NO debe descartarse.
+        let cruza_near = MeshBounds {
+            min: [-200, -200, 400],
+            max: [200, 200, 1500],
+        };
+        assert!(!aabb_fuera_de_frustum(&vp.0, &cruza_near));
+
+        // Parche completamente detrás de la cámara (`z ∈ [1200, 2500]`, cámara en `z = 1000` mirando a `0`).
+        let detras = MeshBounds {
+            min: [-1000, -1000, 1200],
+            max: [1000, 1000, 2500],
+        };
+        assert!(aabb_fuera_de_frustum(&vp.0, &detras));
+
+        // Parche completamente a la derecha del cono de visión (`x ∈ [3000, 4000]` a `z = 0`).
+        let derecha = MeshBounds {
+            min: [3000, -200, -50],
+            max: [4000, 200, 50],
+        };
+        assert!(aabb_fuera_de_frustum(&vp.0, &derecha));
+    }
+
+    #[test]
+    fn prepara_dibujo_y_finaliza_bins_producen_imagen_identica_a_draw_with_dynamic() {
+        const fn v(x: i16, y: i16, z: i16, c: [u8; 4]) -> Vertex {
+            Vertex {
+                pos: [x, y, z],
+                uv: [0, 0],
+                color: c,
+                light: Vertex::SIN_LUZ,
+            }
+        }
+        static VERTS_PREP: [Vertex; 6] = [
+            v(-220, -180, 0, [60, 200, 80, 255]),
+            v(220, -180, 0, [60, 200, 80, 255]),
+            v(0, 220, 0, [60, 200, 80, 255]),
+            v(3500, -200, 0, [220, 50, 50, 255]),
+            v(3900, -200, 0, [220, 50, 50, 255]),
+            v(3700, 200, 0, [220, 50, 50, 255]),
+        ];
+        static INDICES_PREP: [u16; 24] = [
+            0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 3, 4, 5, 3, 4, 5, 3, 4, 5, 3, 4, 5,
+        ];
+        static MESHES_PREP: [rm64_assets::MeshHeader; 2] = [
+            rm64_assets::MeshHeader {
+                mesh_id: 0,
+                flags: 0,
+                light: rm64_assets::MeshHeader::SIN_LUZ,
+                _pad: 0,
+                vertex_start: 0,
+                vertex_count: 3,
+                index_start: 0,
+                index_count: 12,
+            },
+            rm64_assets::MeshHeader {
+                mesh_id: 1,
+                flags: 0,
+                light: rm64_assets::MeshHeader::SIN_LUZ,
+                _pad: 0,
+                vertex_start: 3,
+                vertex_count: 3,
+                index_start: 12,
+                index_count: 12,
+            },
+        ];
+        static BOUNDS_PREP: [MeshBounds; 2] = [
+            MeshBounds {
+                min: [-220, -180, 0],
+                max: [220, 220, 0],
+            },
+            MeshBounds {
+                min: [3500, -200, 0],
+                max: [3900, 200, 0],
+            },
+        ];
+        #[repr(C, align(4))]
+        struct AlignedBlob([u8; core::mem::size_of::<rm64_assets::BlobHeader>()]);
+        static BLOB_PREP: AlignedBlob = {
+            let mut b = [0_u8; core::mem::size_of::<rm64_assets::BlobHeader>()];
+            let m = rm64_assets::BLOB_MAGIC;
+            let mut i = 0;
+            while i < 8 {
+                b[i] = m[i];
+                i += 1;
+            }
+            b[8] = 4;
+            AlignedBlob(b)
+        };
+
+        let archive = AssetArchive::parse(&BLOB_PREP.0).expect("cabecera mínima");
+        let vista = Mat4::look_at(Vec3f::new(0.0, 0.0, 1000.0), Vec3f::ZERO, 0);
+        let proy = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 12_800.0, 1.0);
+        let mut list = DrawList::new();
+        for mesh_id in [0_u16, 1_u16] {
+            list.push(rm64_assets::DrawCmd {
+                transform: Mat4::IDENTITY.0,
+                mesh: rm64_assets::MeshRef(mesh_id),
+                material: rm64_assets::MaterialRef(0),
+                room: 0,
+                layer: rm64_assets::Layer::Opaque,
+                flags: 0,
+            });
+        }
+
+        let mirror = GeometryMirror {
+            vertices: &VERTS_PREP,
+            indices: &INDICES_PREP,
+            meshes: &MESHES_PREP,
+            mesh_bounds: Some(&BOUNDS_PREP),
+            lights: &[],
+            tex_defs: None,
+            vertex_tex: None,
+            skyboxes: None,
+            skyboxes_count: 0,
+        };
+
+        let mut r_ref = SoftwareRenderer::new();
+        r_ref.set_assets(archive);
+        r_ref.set_geometry_override(mirror);
+        r_ref.set_backface_culling(true);
+        r_ref.set_early_z(true);
+        r_ref.set_view_and_projection(vista, proy);
+        r_ref.begin_frame();
+        r_ref.draw_with_dynamic(&list, None);
+
+        let mut prep = core::mem::MaybeUninit::<PreparaDibujo>::uninit();
+        // SAFETY: `prep` es memoria local alineada para `PreparaDibujo`.
+        let prep_ref = unsafe {
+            PreparaDibujo::init_en(prep.as_mut_ptr());
+            prep.assume_init_mut()
+        };
+        prep_ref.construir(vista, proy, &list, Some(&MESHES_PREP), Some(&BOUNDS_PREP));
+
+        let mut r_split = SoftwareRenderer::new();
+        r_split.set_assets(archive);
+        r_split.set_geometry_override(mirror);
+        r_split.set_backface_culling(true);
+        r_split.set_early_z(true);
+        r_split.begin_frame();
+        r_split.draw_con_preparado_sin_ordenar_bins(&list, prep_ref, None);
+        r_split.finaliza_bins_opacos();
+
+        assert_eq!(r_split.stats().triangles, r_ref.stats().triangles);
+        assert_eq!(r_split.stats().culled_frustum, r_ref.stats().culled_frustum);
+        for t in 0..TILE_COUNT {
+            assert_eq!(r_split.render_tile(t).color, r_ref.render_tile(t).color);
+        }
     }
 }

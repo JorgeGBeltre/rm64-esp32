@@ -53,6 +53,8 @@ pub struct AudioSample {
 pub enum SoundEffect {
     /// Salto de Mario (*"Yah!" / "Wah!" / "Hoo!"*)
     MarioJump,
+    /// Pisada de Mario sincronizada con el fotograma de apoyo del pie
+    MarioStep,
     /// Aterrizaje en el suelo
     MarioLand,
     /// Recolección de moneda amarilla
@@ -1726,6 +1728,10 @@ pub struct AudioEngine {
     sample_rate: u32,
     /// Archivo zero-copy con los bancos `@sound ctl/tbl us` y secuencias `.m64`.
     assets: Option<AssetArchive<'static>>,
+    /// Espejo opcional en PSRAM Octal de la tabla de instrumentos VADPCM.
+    audio_insts_override: Option<&'static [VadpcmInstrument]>,
+    /// Espejo opcional en PSRAM Octal de las tramas crudas `audio_tbl` (`2.16 MiB`).
+    audio_tbl_override: Option<&'static [u8]>,
     /// Voces `VADPCM` activas (`10` música + `2` voz/SFX de primer plano).
     voices: [VadpcmVoice; MAX_VADPCM_VOICES],
     /// Secuenciador `.m64` multipista.
@@ -1772,6 +1778,8 @@ impl AudioEngine {
                 sample_rate
             },
             assets: None,
+            audio_insts_override: None,
+            audio_tbl_override: None,
             voices: [VadpcmVoice::INACTIVA; MAX_VADPCM_VOICES],
             seq: M64Sequencer::INACTIVO,
             jump_voice_cycle: 0,
@@ -1798,12 +1806,31 @@ impl AudioEngine {
         }
     }
 
+    /// Sustituye las tablas `VADPCM` en Flash XIP por espejos en PSRAM Octal de 8 bits.
+    pub fn set_audio_overrides(
+        &mut self,
+        insts: Option<&'static [VadpcmInstrument]>,
+        tbl: Option<&'static [u8]>,
+    ) {
+        self.audio_insts_override = insts.filter(|s| !s.is_empty());
+        self.audio_tbl_override = tbl.filter(|s| !s.is_empty());
+    }
+
+    #[inline]
+    fn active_vadpcm_tables(&self) -> Option<(&'static [VadpcmInstrument], &'static [u8])> {
+        let archive = self.assets?;
+        let insts = self
+            .audio_insts_override
+            .or_else(|| archive.audio_instruments())?;
+        let tbl = self.audio_tbl_override.or_else(|| archive.audio_tbl())?;
+        Some((insts, tbl))
+    }
+
     /// Indica si el motor dispone de bancos `VADPCM` reales de N64 en el blob activo.
     #[must_use]
     pub fn has_n64_rom_audio(&self) -> bool {
-        self.assets
-            .and_then(|a| a.audio_tbl())
-            .is_some_and(|t| !t.is_empty())
+        self.active_vadpcm_tables()
+            .is_some_and(|(_, t)| !t.is_empty())
     }
 
     /// Reinicia la escala ascendente de monedas rojas al cambiar de área.
@@ -1905,10 +1932,7 @@ impl AudioEngine {
     }
 
     fn try_play_vadpcm_sfx_spatial(&mut self, sfx: SoundEffect, vol_q15: i32, pan: u8) -> bool {
-        let Some(archive) = self.assets else {
-            return false;
-        };
-        let (Some(insts), Some(tbl)) = (archive.audio_instruments(), archive.audio_tbl()) else {
+        let Some((insts, tbl)) = self.active_vadpcm_tables() else {
             return false;
         };
 
@@ -1933,6 +1957,7 @@ impl AudioEngine {
                 // Voz *"Here we go!"* + fanfarria `.m64` `01_cutscene_collect_star` si no suena ya.
                 (VOICE_SLOT_MARIO, 0x08, 12, 1.0)
             }
+            SoundEffect::MarioStep => (VOICE_SLOT_SFX, 0x01, 0, 1.0),
             SoundEffect::MarioLand => (VOICE_SLOT_SFX, 0x01, 1, 1.0),
             SoundEffect::Coin => (VOICE_SLOT_SFX, 0x05, 17, 1.0),
             SoundEffect::RedCoin => {
@@ -1967,7 +1992,12 @@ impl AudioEngine {
         };
         let rate_scale = N64_BASE_RATE_HZ / (self.sample_rate.max(8_000) as f32);
         let step_q16 = ((inst.tuning_q16 as f32) * pitch_mul * rate_scale) as u32;
-        self.voices[slot].trigger(inst_idx, inst, tbl, step_q16, vol_q15, pan);
+        let vol_eff = if matches!(sfx, SoundEffect::MarioStep) {
+            (vol_q15 / 2).max(3_500)
+        } else {
+            vol_q15
+        };
+        self.voices[slot].trigger(inst_idx, inst, tbl, step_q16, vol_eff, pan);
         true
     }
 
@@ -1991,10 +2021,8 @@ impl AudioEngine {
     }
 
     fn next_sample(&mut self, sr: u32) -> AudioSample {
-        if let Some(archive) = self.assets {
-            if let (Some(insts), Some(tbl)) = (archive.audio_instruments(), archive.audio_tbl()) {
-                return self.next_n64_sample(archive, insts, tbl, sr);
-            }
+        if let (Some(archive), Some((insts, tbl))) = (self.assets, self.active_vadpcm_tables()) {
+            return self.next_n64_sample(archive, insts, tbl, sr);
         }
 
         let musica = self.sample_music_procedural(sr);
@@ -2126,6 +2154,7 @@ impl AudioEngine {
         let t_ms = (self.sfx_sample.saturating_mul(1_000)) / sr;
         let (freq_hz, max_ms, amp): (u32, u32, i32) = match sfx {
             SoundEffect::MarioJump | SoundEffect::MarioYahoo => (320 + t_ms * 3, 160, 4_800),
+            SoundEffect::MarioStep => (115_u32.saturating_sub(t_ms), 38, 1_600),
             SoundEffect::MarioLand | SoundEffect::DoorOpen => {
                 (150_u32.saturating_sub(t_ms), 65, 3_000)
             }
