@@ -128,6 +128,13 @@ impl RomTextureBuilder {
         &self.rom
     }
 
+    /// Extrae los bytes crudos descomprimidos de cualquier recurso de `assets.json` (`.png` o `.bin`).
+    pub fn extract_named_bytes(&mut self, asset_key: &str) -> Option<Vec<u8>> {
+        let key = asset_key.trim().to_ascii_lowercase();
+        let entry = self.assets.get(&key)?.clone();
+        self.extract_entry_bytes(&entry)
+    }
+
     /// Asegura que la textura identificada por su ruta `#include` (`"levels/bob/0.rgba16.inc.c"`)
     /// esté decodificada en el atlas y devuelve su índice [`TextureDef`] con `flags`.
     pub fn resolve_texture(&mut self, include_path: &str, flags: u16) -> Option<u16> {
@@ -188,7 +195,12 @@ impl RomTextureBuilder {
             // en `sm64/assets.json` `bitfs.png` anota el tamaño japonés (102 720 B, 50 tiles)
             // mientras que en la ROM US el bloque MIO0 descomprime 100 672 B (49 tiles).
             if entry.inner_offset == 0 && entry.width == 0 && entry.height == 0 {
-                return Some(block.clone());
+                let take = if entry.size > 0 && entry.size <= block.len() {
+                    entry.size
+                } else {
+                    block.len()
+                };
+                return Some(block[..take].to_vec());
             }
             let end = entry.inner_offset.checked_add(entry.size)?;
             Some(block.get(entry.inner_offset..end)?.to_vec())
@@ -480,7 +492,7 @@ fn parse_assets_json(src: &str) -> HashMap<String, AssetEntry> {
         let Some((key, after_key)) = rest.split_once("\":") else {
             continue;
         };
-        if key.starts_with('@') || !key.ends_with(".png") {
+        if key.starts_with('@') || !(key.ends_with(".png") || key.ends_with(".bin")) {
             continue;
         }
         let Some(open_arr) = after_key.find('[') else {

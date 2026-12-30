@@ -267,7 +267,302 @@ pub struct BlobHeader {
     pub audio_tbl_offset: u32,
     /// Tamaño en bytes del banco VADPCM.
     pub audio_tbl_size: u32,
+    /// Offset de los 2 mosaicos RGB565 `80×80` de fondo (`"SUPER MARIO 64"` y `"GAME OVER"`).
+    pub title_bg_offset: u32,
+    /// Tamaño en bytes de `title_bg` (`0` o `2 * 80 * 80 * 2 = 25 600`).
+    pub title_bg_size: u32,
+    /// Offset de la pantalla final `levels/ending/cake.png` remuestreada a `240×160` RGB565.
+    pub cake_offset: u32,
+    /// Tamaño en bytes de `cake` (`0` o `240 * 160 * 2 = 76 800`).
+    pub cake_size: u32,
+    /// Offset de la tabla [`DemoDescriptor`] de las 7 demos oficiales de N64 (`assets/demos/*.bin`).
+    pub demos_offset: u32,
+    /// Número de demos en [`BlobHeader::demos_offset`].
+    pub demos_count: u32,
+    /// Offset de los registros [`DemoInputRecord`] concatenados de todas las demos.
+    pub demo_records_offset: u32,
+    /// Número total de registros [`DemoInputRecord`].
+    pub demo_records_count: u32,
+    /// Offset de los vértices base [`GoddardBaseVertex`] de la cabeza 3D elástica de Mario.
+    pub goddard_verts_offset: u32,
+    /// Número de vértices base de Goddard (`645`).
+    pub goddard_verts_count: u32,
+    /// Offset de los índices `u16` de triángulos de la cabeza 3D de Goddard.
+    pub goddard_indices_offset: u32,
+    /// Número de índices `u16` de Goddard (múltiplo de 3).
+    pub goddard_indices_count: u32,
+    /// Offset de los descriptores [`GoddardJointDef`] de articulaciones elásticas y ojos.
+    pub goddard_joints_offset: u32,
+    /// Número de articulaciones de Goddard.
+    pub goddard_joints_count: u32,
+    /// Offset de los pesos [`GoddardSkinWeight`] por articulación.
+    pub goddard_weights_offset: u32,
+    /// Número de enlaces de peso de Goddard.
+    pub goddard_weights_count: u32,
+    /// Offset de la tabla [`SkeletonModel`] ordenada por `(level, model)`.
+    pub skel_models_offset: u32,
+    /// Número de esqueletos jerárquicos compilados.
+    pub skel_models_count: u32,
+    /// Offset de los nodos [`SkeletonNode`] de todos los esqueletos.
+    pub skel_nodes_offset: u32,
+    /// Número total de nodos [`SkeletonNode`].
+    pub skel_nodes_count: u32,
+    /// Offset de los descriptores [`AnimClipDef`] (`0..209` Mario + clips de actores/jefes).
+    pub anim_clips_offset: u32,
+    /// Número total de clips [`AnimClipDef`].
+    pub anim_clips_count: u32,
+    /// Offset del banco `u16` de pares `(max_frame, offset)` de animación (`indices`).
+    pub anim_indices_offset: u32,
+    /// Número de elementos `u16` en [`BlobHeader::anim_indices_offset`].
+    pub anim_indices_count: u32,
+    /// Offset del banco `i16` de muestras de traslación/rotación (`values`).
+    pub anim_values_offset: u32,
+    /// Número de elementos `i16` en [`BlobHeader::anim_values_offset`].
+    pub anim_values_count: u32,
 }
+
+/// Dimensión lateral en píxeles de cada mosaico de fondo de portada (`80×80`).
+pub const TITLE_BG_TILE_DIM: usize = 80;
+/// Número de píxeles RGB565 por mosaico de portada (`6 400` = `12,5 KiB`).
+pub const TITLE_BG_TILE_PIXELS: usize = TITLE_BG_TILE_DIM * TITLE_BG_TILE_DIM;
+
+/// Anchura en píxeles de la imagen final `cake.png` en el blob (`240`).
+pub const ENDING_CAKE_WIDTH: usize = 240;
+/// Altura en píxeles de la imagen final `cake.png` en el blob (`160`).
+pub const ENDING_CAKE_HEIGHT: usize = 160;
+/// Número de píxeles RGB565 de la imagen final `cake.png` (`38 400` = `75 KiB`).
+pub const ENDING_CAKE_PIXELS: usize = ENDING_CAKE_WIDTH * ENDING_CAKE_HEIGHT;
+
+/// `MeshRef` centinela reservado para la malla dinámica deformada en tiempo real de Goddard.
+pub const DYNAMIC_GODDARD_MESH: MeshRef = MeshRef(0xFFFE);
+
+/// Descriptor de una secuencia de demo grabada de N64 (`12 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct DemoDescriptor {
+    /// Identificador N64 del nivel donde arranca la demo (`LevelId as u8`).
+    pub level_id: u8,
+    /// Relleno explícito de alineación a 4 bytes.
+    pub _pad: [u8; 3],
+    /// Primer índice en la sección `demo_records`.
+    pub start_record: u32,
+    /// Cantidad de registros [`DemoInputRecord`] de esta demo.
+    pub record_count: u32,
+}
+
+/// Registro comprimido por repeticiones de entrada de mando (`struct DemoInput`, `4 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct DemoInputRecord {
+    /// Cuántos fotogramas dura esta entrada (`0` = fin de secuencia).
+    pub timer: u8,
+    /// Eje X crudo del stick analógico (`-80..=80`).
+    pub stick_x: i8,
+    /// Eje Y crudo del stick analógico (`-80..=80`).
+    pub stick_y: i8,
+    /// Máscara alta de botones de demo (`0x80=A, 0x40=B, 0x20=Z, 0x10=START`).
+    pub buttons: u8,
+}
+
+/// Vértice base en espacio de cabeza del subsistema Goddard (`16 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GoddardBaseVertex {
+    /// Coordenadas de reposo en espacio de la cabeza (`-600..+770`).
+    pub pos: [i16; 3],
+    /// Submalla (`0=cara/gorra, 1=ojo_der, 2=ojo_izq, 3=ceja_der, 4=ceja_izq, 5=bigote`).
+    pub part: u8,
+    /// Identificador de material Goddard.
+    pub mat_id: u8,
+    /// Normal unitaria `[nx, ny, nz, 127]` precalculada sobre las caras de la submalla.
+    pub normal: [i8; 4],
+    /// Color difuso RGBA del material Goddard (`[r, g, b, 255]`).
+    pub color: [u8; 4],
+}
+
+const _: () = assert!(
+    core::mem::size_of::<GoddardBaseVertex>() == 16
+        && core::mem::align_of::<GoddardBaseVertex>() == 4,
+    "GoddardBaseVertex debe medir 16 bytes alineados a 4"
+);
+
+/// Descriptor de articulación elástica agarrable de Goddard (`16 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GoddardJointDef {
+    /// Posición de reposo del punto de agarre en espacio de la cabeza.
+    pub init_pos: [i16; 3],
+    /// Submalla principal asociada (`0=cara, 3=ceja_der, 4=ceja_izq, 5=bigote`).
+    pub part: u8,
+    /// Tipo semántico (`0=nariz, 1=oreja_der, 2=oreja_izq, 3=gorra, 4=mandibula, 5=labio, 6=parpado, 7=ceja, 8=bigote`).
+    pub kind: u8,
+    /// Primer índice en `goddard_weights`.
+    pub weight_start: u16,
+    /// Cantidad de vértices influenciados por esta articulación.
+    pub weight_count: u16,
+    /// Radio de captura táctil/cursor en unidades de cabeza.
+    pub grab_radius: i16,
+    /// Relleno explícito.
+    pub _pad: u16,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<GoddardJointDef>() == 16 && core::mem::align_of::<GoddardJointDef>() == 4,
+    "GoddardJointDef debe medir 16 bytes alineados a 4"
+);
+
+/// Vínculo de peso lineal (`SetSkinWeight`) entre una articulación Goddard y un vértice (`4 B`).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GoddardSkinWeight {
+    /// Índice global del vértice en `goddard_verts`.
+    pub vtx_idx: u16,
+    /// Peso en punto fijo Q0.8 (`256` = `100 %`).
+    pub weight_q8: u16,
+}
+
+/// Cabecera de un esqueleto jerárquico evaluable en tiempo real (`12 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct SkeletonModel {
+    /// Espacio de nivel (`MODEL_LEVEL_GLOBAL` o `LevelId as u8`).
+    pub level: u8,
+    /// Identificador `MODEL_*`.
+    pub model: u8,
+    /// Banderas del esqueleto (`bit 0` = es Mario y aplica `189 / y_trans_divisor` + `mario_misc`).
+    pub flags: u16,
+    /// Primer nodo [`SkeletonNode`] en `skel_nodes`.
+    pub node_start: u16,
+    /// Número de nodos [`SkeletonNode`] del árbol en preorden.
+    pub node_count: u16,
+    /// Primer clip [`AnimClipDef`] en `anim_clips` para la tabla local del actor.
+    pub anim_start: u16,
+    /// Cantidad de clips [`AnimClipDef`] asociados a este modelo.
+    pub anim_count: u16,
+}
+
+/// Constantes para [`SkeletonNode::kind`], [`SkeletonNode::switch_kind`] y [`SkeletonNode::flags`].
+pub mod skel_flags {
+    /// `SkeletonModel::flags`: el modelo es `mario_geo` (`unkB0 = 189` y ganchos `mario_misc.c`).
+    pub const MODEL_IS_MARIO: u16 = 1 << 0;
+
+    /// `SkeletonNode::kind`: hueso `GEO_ANIMATED_PART` (consume canal de [`AnimClipDef`]).
+    pub const KIND_ANIMATED_PART: u8 = 0;
+    /// `SkeletonNode::kind`: nodo de transformación estática (`GEO_TRANSLATE_ROTATE`, `GEO_SCALE`, `GEO_DISPLAY_LIST`).
+    pub const KIND_STATIC: u8 = 1;
+    /// `SkeletonNode::kind`: nodo procedural `geo_mario_tilt_torso`.
+    pub const KIND_MARIO_TORSO_TILT: u8 = 2;
+    /// `SkeletonNode::kind`: nodo procedural `geo_mario_head_rotation`.
+    pub const KIND_MARIO_HEAD_ROT: u8 = 3;
+    /// `SkeletonNode::kind`: nodo procedural `geo_mario_rotate_wing_cap_wings` izquierdo.
+    pub const KIND_MARIO_WING_LEFT: u8 = 4;
+    /// `SkeletonNode::kind`: nodo procedural `geo_mario_rotate_wing_cap_wings` derecho.
+    pub const KIND_MARIO_WING_RIGHT: u8 = 5;
+
+    /// `SkeletonNode::switch_kind`: sin selector `GEO_SWITCH_CASE`.
+    pub const SWITCH_NONE: u8 = 0;
+    /// `geo_switch_mario_cap_on_off` (`0=gorra puesta, 1=sin gorra`).
+    pub const SWITCH_MARIO_CAP: u8 = 1;
+    /// `geo_switch_mario_eyes` (`0=abiertos, 1=semi, 2=cerrados, 7=mareado/muerto`).
+    pub const SWITCH_MARIO_EYES: u8 = 2;
+    /// `geo_switch_mario_hand` mano izquierda (`0=cerrada, 1=abierta`).
+    pub const SWITCH_MARIO_LEFT_HAND: u8 = 3;
+    /// `geo_switch_mario_hand` mano derecha (`0=cerrada, 1=abierta, 2=victoria, 3=gorra, 4=gorra_alada`).
+    pub const SWITCH_MARIO_RIGHT_HAND: u8 = 4;
+    /// Selector genérico de aspecto/parpadeo de actor (`0` activo por defecto).
+    pub const SWITCH_ACTOR_STATE: u8 = 5;
+
+    /// `SkeletonNode::flags`: nodo `GEO_BILLBOARD`.
+    pub const NODE_BILLBOARD: u16 = 1 << 0;
+    /// `SkeletonNode::flags`: sombra proyectada `LAYER_TRANSPARENT_DECAL`.
+    pub const NODE_SHADOW_DECAL: u16 = 1 << 1;
+    /// `SkeletonNode::flags`: dibuja solo cuando Mario lleva activa `MARIO_WING_CAP`.
+    pub const NODE_WING_CAP_ONLY: u16 = 1 << 2;
+    /// `SkeletonNode::flags`: reinicia el cursor de atributos al inicio de una rama alternativa de `GEO_SWITCH_CASE`.
+    pub const NODE_REWIND_ANIM_BRANCH: u16 = 1 << 3;
+    /// `SkeletonNode::flags`: guarda el cursor de atributos antes de entrar en un `GEO_SWITCH_CASE` animado.
+    pub const NODE_MARK_ANIM_SWITCH: u16 = 1 << 4;
+}
+
+/// Nodo en preorden de un árbol `GeoLayout` esquelético (`24 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SkeletonNode {
+    /// Índice relativo del padre dentro del esqueleto (`-1` = raíz).
+    pub parent: i16,
+    /// Malla asociada, o [`SkeletonNode::SIN_MALLA`] (`u16::MAX`) si es solo articulación.
+    pub mesh: u16,
+    /// Factor de escala local en Q8.8 (`256` = `1.0`).
+    pub scale_q8: u16,
+    /// Capa de render (`0..7`).
+    pub layer: u8,
+    /// Tipo de evaluación ([`skel_flags`]).
+    pub kind: u8,
+    /// Selector `GEO_SWITCH_CASE` ([`skel_flags`]).
+    pub switch_kind: u8,
+    /// Caso activo requerido dentro de `switch_kind`.
+    pub switch_case: u8,
+    /// Banderas del nodo ([`skel_flags`]).
+    pub flags: u16,
+    /// Desplazamiento local `[dx, dy, dz]`.
+    pub offset: [i16; 3],
+    /// Rotación fija local `[rx, ry, rz]` en ángulos binarios N64 (`s16`, orden ZXY).
+    pub fixed_rot: [i16; 3],
+}
+
+impl SkeletonNode {
+    /// Centinela de hueso sin malla visual directa (`NULL` en `GEO_ANIMATED_PART`).
+    pub const SIN_MALLA: u16 = u16::MAX;
+}
+
+impl Default for SkeletonNode {
+    fn default() -> Self {
+        Self {
+            parent: -1,
+            mesh: Self::SIN_MALLA,
+            scale_q8: 256,
+            layer: 1,
+            kind: skel_flags::KIND_STATIC,
+            switch_kind: skel_flags::SWITCH_NONE,
+            switch_case: 0,
+            flags: 0,
+            offset: [0, 0, 0],
+            fixed_rot: [0, 0, 0],
+        }
+    }
+}
+
+const _: () = assert!(
+    core::mem::size_of::<SkeletonNode>() == 24 && core::mem::align_of::<SkeletonNode>() == 4,
+    "SkeletonNode debe medir 24 bytes alineados a 4 para XIP zero-copy"
+);
+
+/// Descriptor completo de un `struct Animation` de C en el banco XIP (`20 B`, zero-copy).
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct AnimClipDef {
+    /// Banderas N64 (`ANIM_FLAG_*`).
+    pub flags: i16,
+    /// Divisor de traslación de raíz (`animYTransDivisor`).
+    pub y_trans_divisor: i16,
+    /// Fotograma inicial (`startFrame`).
+    pub start_frame: i16,
+    /// Inicio de bucle (`loopStart`).
+    pub loop_start: i16,
+    /// Fin exclusivo de bucle (`loopEnd`, `0` si el slot está vacío).
+    pub loop_end: i16,
+    /// Número de pares de 3 canales en `indices` (`ANIMINDEX_NUMPARTS`).
+    pub bone_count: u16,
+    /// Primer elemento `u16` dentro de `anim_indices`.
+    pub index_offset: u32,
+    /// Primer elemento `i16` dentro de `anim_values`.
+    pub values_offset: u32,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<AnimClipDef>() == 20 && core::mem::align_of::<AnimClipDef>() == 4,
+    "AnimClipDef debe medir 20 bytes alineados a 4 para XIP zero-copy"
+);
 
 /// Rango de texto en el pool `text_pool` del blob (`8 B`, zero-copy).
 #[repr(C, align(4))]
@@ -451,10 +746,50 @@ pub const ACTOR_GLOBAL_PHASE_1: u8 = 0xFD;
 pub const ACTOR_GLOBAL_PHASE_2: u8 = 0xFC;
 /// Fase esquelética `3` de actores globales.
 pub const ACTOR_GLOBAL_PHASE_3: u8 = 0xFB;
+/// Espacio `(level, model_id)` reservado para los modelos 3D de `levels/intro` (logo SM64 y copyright).
+pub const INTRO_MODEL_LEVEL: u8 = 0xFA;
+/// Espacio `(level, model_id)` reservado para los modelos 3D de `levels/menu` (`File Select` y mano 3D).
+pub const MENU_MODEL_LEVEL: u8 = 0xF9;
 /// Bit OR sobre `level` (`1..=36`) para la fase esquelética `1` de actores específicos de nivel.
 pub const LEVEL_POSE_PHASE1_BIT: u8 = 0x40;
 /// Bit OR sobre `level` (`1..=36`) para la fase esquelética `2` de actores específicos de nivel.
 pub const LEVEL_POSE_PHASE2_BIT: u8 = 0x80;
+
+/// Identificadores de modelo bajo [`INTRO_MODEL_LEVEL`] (`levels/intro/leveldata.c`).
+pub mod intro_models {
+    /// Logo 3D completo `"SUPER MARIO 64"` (`intro_seg7_dl_logo`).
+    pub const LOGO: u8 = 1;
+    /// Emblemas `"TM"` y `"© 1996 Nintendo"` (`intro_seg7_dl_copyright`).
+    pub const COPYRIGHT: u8 = 2;
+}
+
+/// Identificadores de modelo bajo [`MENU_MODEL_LEVEL`] (`levels/menu/{script.c,leveldata.c}`).
+pub mod menu_models {
+    /// Botón 3D biselado `MARIO A..D` con partida existente (`MODEL_MAIN_MENU_MARIO_SAVE_BUTTON`).
+    pub const MARIO_SAVE_BUTTON: u8 = 0x03;
+    /// Botón rojo `ERASE` (`MODEL_MAIN_MENU_RED_ERASE_BUTTON`).
+    pub const RED_ERASE_BUTTON: u8 = 0x04;
+    /// Botón azul `COPY` (`MODEL_MAIN_MENU_BLUE_COPY_BUTTON`).
+    pub const BLUE_COPY_BUTTON: u8 = 0x05;
+    /// Fondo amarillo biselado de la sala `File Select` (`MODEL_MAIN_MENU_YELLOW_FILE_BUTTON`).
+    pub const YELLOW_FILE_BUTTON: u8 = 0x06;
+    /// Botón verde `SCORE` (`MODEL_MAIN_MENU_GREEN_SCORE_BUTTON`).
+    pub const GREEN_SCORE_BUTTON: u8 = 0x07;
+    /// Botón `MARIO` expandido en submenú (`MODEL_MAIN_MENU_MARIO_SAVE_BUTTON_FADE`).
+    pub const MARIO_SAVE_BUTTON_FADE: u8 = 0x08;
+    /// Botón `MARIO A..D` vacío `NEW` (`MODEL_MAIN_MENU_MARIO_NEW_BUTTON`).
+    pub const MARIO_NEW_BUTTON: u8 = 0x09;
+    /// Botón `NEW` expandido (`MODEL_MAIN_MENU_MARIO_NEW_BUTTON_FADE`).
+    pub const MARIO_NEW_BUTTON_FADE: u8 = 0x0A;
+    /// Botón púrpura `SOUND` (`MODEL_MAIN_MENU_PURPLE_SOUND_BUTTON`).
+    pub const PURPLE_SOUND_BUTTON: u8 = 0x0B;
+    /// Botón genérico blanco (`STEREO / MONO / HEADSET / RETURN`, `MODEL_MAIN_MENU_GENERIC_BUTTON`).
+    pub const GENERIC_BUTTON: u8 = 0x0C;
+    /// Guante blanco 3D abierto (`dl_menu_idle_hand`).
+    pub const IDLE_HAND: u8 = 0x0D;
+    /// Guante blanco 3D pellizcando (`dl_menu_grabbing_hand`).
+    pub const GRABBING_HAND: u8 = 0x0E;
+}
 
 /// Índices de pose precalculados bajo [`MARIO_POSE_LEVEL`] en la tabla de modelos del blob.
 pub mod mario_poses {
@@ -885,6 +1220,12 @@ impl<'a> AssetArchive<'a> {
             .or_else(|| self.buscar_modelo(MODEL_LEVEL_GLOBAL, model))
     }
 
+    /// Busca exactamente `(level, model)` sin caer a [`MODEL_LEVEL_GLOBAL`] (usado por `intro` y `menu`).
+    #[must_use]
+    pub fn model_exact(&self, level: u8, model: u8) -> Option<&'a [ModelPart]> {
+        self.buscar_modelo(level, model)
+    }
+
     /// La búsqueda binaria propiamente dicha.
     fn buscar_modelo(&self, level: u8, model: u8) -> Option<&'a [ModelPart]> {
         let modelos = self.models()?;
@@ -1154,6 +1495,209 @@ impl<'a> AssetArchive<'a> {
         )
     }
 
+    /// Devuelve el mosaico RGB565 `80×80` del fondo de portada (`0` = `"SUPER MARIO 64"`, `1` = `"GAME OVER"`).
+    #[must_use]
+    pub fn title_backdrop_tile(&self, kind: u8) -> Option<&'a [u16]> {
+        if kind > 1 || self.header.title_bg_size == 0 {
+            return None;
+        }
+        let tile_bytes = TITLE_BG_TILE_PIXELS * 2;
+        let total = tile_bytes * 2;
+        if (self.header.title_bg_size as usize) < total {
+            return None;
+        }
+        let raw = self.seccion(self.header.title_bg_offset, total)?;
+        let ini = usize::from(kind) * tile_bytes;
+        bytemuck::try_cast_slice(raw.get(ini..ini + tile_bytes)?).ok()
+    }
+
+    /// Devuelve la imagen RGB565 `240×160` (`ENDING_CAKE_PIXELS`) de la tarta final `"THE END"`.
+    #[must_use]
+    pub fn ending_cake_rgb565(&self) -> Option<&'a [u16]> {
+        let expected = ENDING_CAKE_PIXELS * 2;
+        if (self.header.cake_size as usize) < expected {
+            return None;
+        }
+        let raw = self.seccion(self.header.cake_offset, expected)?;
+        bytemuck::try_cast_slice(raw).ok()
+    }
+
+    /// Tabla zero-copy de las 7 demos oficiales de N64 (`assets/demos/*.bin`).
+    #[must_use]
+    pub fn demos(&self) -> Option<&'a [DemoDescriptor]> {
+        if self.header.demos_count == 0 {
+            return None;
+        }
+        let len = (self.header.demos_count as usize)
+            .checked_mul(core::mem::size_of::<DemoDescriptor>())?;
+        self.seccion(self.header.demos_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Obtiene `(level_id, &[DemoInputRecord])` para la demo `demo_idx`.
+    #[must_use]
+    pub fn demo_sequence(&self, demo_idx: usize) -> Option<(u8, &'a [DemoInputRecord])> {
+        let desc = *self.demos()?.get(demo_idx)?;
+        let len = (self.header.demo_records_count as usize)
+            .checked_mul(core::mem::size_of::<DemoInputRecord>())?;
+        let all: &'a [DemoInputRecord] = self
+            .seccion(self.header.demo_records_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())?;
+        let ini = desc.start_record as usize;
+        let fin = ini.checked_add(desc.record_count as usize)?;
+        Some((desc.level_id, all.get(ini..fin)?))
+    }
+
+    /// Vértices base zero-copy de la cabeza 3D elástica de Mario (Goddard).
+    #[must_use]
+    pub fn goddard_vertices(&self) -> Option<&'a [GoddardBaseVertex]> {
+        if self.header.goddard_verts_count == 0 {
+            return None;
+        }
+        let len = (self.header.goddard_verts_count as usize)
+            .checked_mul(core::mem::size_of::<GoddardBaseVertex>())?;
+        self.seccion(self.header.goddard_verts_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Índices de triángulo `u16` zero-copy de la cabeza 3D de Goddard.
+    #[must_use]
+    pub fn goddard_indices(&self) -> Option<&'a [u16]> {
+        if self.header.goddard_indices_count == 0 {
+            return None;
+        }
+        let len = (self.header.goddard_indices_count as usize).checked_mul(2)?;
+        self.seccion(self.header.goddard_indices_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Articulaciones elásticas agarrables zero-copy de la cabeza 3D de Goddard.
+    #[must_use]
+    pub fn goddard_joints(&self) -> Option<&'a [GoddardJointDef]> {
+        if self.header.goddard_joints_count == 0 {
+            return None;
+        }
+        let len = (self.header.goddard_joints_count as usize)
+            .checked_mul(core::mem::size_of::<GoddardJointDef>())?;
+        self.seccion(self.header.goddard_joints_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Enlaces de peso `SetSkinWeight` zero-copy de Goddard.
+    #[must_use]
+    pub fn goddard_weights(&self) -> Option<&'a [GoddardSkinWeight]> {
+        if self.header.goddard_weights_count == 0 {
+            return None;
+        }
+        let len = (self.header.goddard_weights_count as usize)
+            .checked_mul(core::mem::size_of::<GoddardSkinWeight>())?;
+        self.seccion(self.header.goddard_weights_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Tabla zero-copy de modelos esqueléticos ordenados por `(level, model)`.
+    #[must_use]
+    pub fn skeleton_models(&self) -> Option<&'a [SkeletonModel]> {
+        if self.header.skel_models_count == 0 {
+            return None;
+        }
+        let len = (self.header.skel_models_count as usize)
+            .checked_mul(core::mem::size_of::<SkeletonModel>())?;
+        self.seccion(self.header.skel_models_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Busca el esqueleto jerárquico de `(level, model)`, cayendo a [`MODEL_LEVEL_GLOBAL`].
+    #[must_use]
+    pub fn skeleton_model(&self, level: u8, model: u8) -> Option<&'a SkeletonModel> {
+        let skels = self.skeleton_models()?;
+        skels
+            .binary_search_by_key(&(level, model), |s| (s.level, s.model))
+            .or_else(|_| {
+                skels.binary_search_by_key(&(MODEL_LEVEL_GLOBAL, model), |s| (s.level, s.model))
+            })
+            .ok()
+            .and_then(|i| skels.get(i))
+    }
+
+    /// Devuelve el slice de nodos [`SkeletonNode`] en preorden de un [`SkeletonModel`].
+    #[must_use]
+    pub fn skeleton_nodes(&self, skel: &SkeletonModel) -> Option<&'a [SkeletonNode]> {
+        if self.header.skel_nodes_count == 0 {
+            return None;
+        }
+        let len = (self.header.skel_nodes_count as usize)
+            .checked_mul(core::mem::size_of::<SkeletonNode>())?;
+        let all: &'a [SkeletonNode] = self
+            .seccion(self.header.skel_nodes_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())?;
+        let ini = skel.node_start as usize;
+        let fin = ini.checked_add(skel.node_count as usize)?;
+        all.get(ini..fin)
+    }
+
+    /// Tabla completa zero-copy de clips [`AnimClipDef`].
+    #[must_use]
+    pub fn anim_clips(&self) -> Option<&'a [AnimClipDef]> {
+        if self.header.anim_clips_count == 0 {
+            return None;
+        }
+        let len = (self.header.anim_clips_count as usize)
+            .checked_mul(core::mem::size_of::<AnimClipDef>())?;
+        self.seccion(self.header.anim_clips_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Devuelve el clip de animación de Mario por su `anim_id` (`0x00..=0xD0`).
+    #[must_use]
+    pub fn mario_anim_clip(&self, anim_id: u16) -> Option<&'a AnimClipDef> {
+        let clip = self.anim_clips()?.get(anim_id as usize)?;
+        if clip.loop_end <= 0 || clip.bone_count == 0 {
+            return None;
+        }
+        Some(clip)
+    }
+
+    /// Devuelve el clip `anim_index` de un actor/jefe a partir de su [`SkeletonModel`].
+    #[must_use]
+    pub fn actor_anim_clip(
+        &self,
+        skel: &SkeletonModel,
+        anim_index: u16,
+    ) -> Option<&'a AnimClipDef> {
+        if skel.anim_count == 0 {
+            return None;
+        }
+        let idx = (skel.anim_start as usize) + ((anim_index as usize) % (skel.anim_count as usize));
+        let clip = self.anim_clips()?.get(idx)?;
+        if clip.loop_end <= 0 || clip.bone_count == 0 {
+            return None;
+        }
+        Some(clip)
+    }
+
+    /// Banco zero-copy `u16` de pares `(max_frame, offset)` de todas las animaciones.
+    #[must_use]
+    pub fn anim_indices(&self) -> Option<&'a [u16]> {
+        if self.header.anim_indices_count == 0 {
+            return None;
+        }
+        let len = (self.header.anim_indices_count as usize).checked_mul(2)?;
+        self.seccion(self.header.anim_indices_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
+    /// Banco zero-copy `i16` de valores angulares y traslaciones de todas las animaciones.
+    #[must_use]
+    pub fn anim_values(&self) -> Option<&'a [i16]> {
+        if self.header.anim_values_count == 0 {
+            return None;
+        }
+        let len = (self.header.anim_values_count as usize).checked_mul(2)?;
+        self.seccion(self.header.anim_values_offset, len)
+            .and_then(|b| bytemuck::try_cast_slice(b).ok())
+    }
+
     /// Un trozo del blob, comprobando que cabe.
     fn seccion(&self, offset: u32, len: usize) -> Option<&'a [u8]> {
         let start = offset as usize;
@@ -1334,6 +1878,12 @@ pub mod draw_flags {
     pub const UV_SCROLL: u8 = 1 << 1;
     /// Sombra translúcida (`alpha = 115`) sobre `Layer::TransparentDecal`.
     pub const SHADOW_DECAL: u8 = 1 << 2;
+    /// Sombreado metálico cromado (`Metal Mario`, `mario_misc.c`).
+    pub const CHROME_METAL: u8 = 1 << 3;
+    /// Mezcla translúcida al 50 % (`Vanish Cap Mario`, fantasmas `Boo` y fundidos de `Copyright`/Peach).
+    pub const TRANSLUCENT_ALPHA: u8 = 1 << 4;
+    /// Proyección ortográfica 2D de pantalla (`0..320 × 0..240`, usada por `intro_seg7_dl_copyright`).
+    pub const ORTHO_320X240: u8 = 1 << 5;
 }
 
 /// Elemento 2D para overlay de HUD/diálogos (ADR-012).
@@ -1444,6 +1994,83 @@ impl Default for Hud2DList {
     }
 }
 
+/// Modo de fondo 2D/panorámico del frame antes de rasterizar la geometría 3D.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackdropMode {
+    /// Cielo normal del nivel (skybox panorámico `128×128` o degradado vertical).
+    #[default]
+    Sky,
+    /// Color sólido uniforme RGB565 (p. ej. negro `0x0000` en el splash del logo 3D o blanco `0xFFFF`).
+    SolidColor(u16),
+    /// Rejilla `4×3` de 12 mosaicos `80×80` (`0` = `"SUPER MARIO 64"`, `1` = `"GAME OVER"`, `intro_geo.c`).
+    TitleTiles([u8; 12]),
+    /// Imagen completa `240×160` RGB565 de la tarta final `"THE END"` (`levels/ending/cake.png`).
+    EndingCake,
+}
+
+/// Transición de pantalla por tile con cero coste de framebuffer (`src/game/screen_transition.c`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenTransition {
+    /// Sin transición activa (cero sobrecoste por píxel).
+    #[default]
+    None,
+    /// Fundido uniforme hacia `rgb565` con opacidad `alpha` (`0..=255`).
+    FadeColor {
+        /// Color de fundido RGB565 (`0x0000` negro, `0xFFFF` blanco).
+        rgb565: u16,
+        /// Opacidad del velo (`0` = transparente, `255` = opaco completo).
+        alpha: u8,
+    },
+    /// Recorte circular centrado en `(cx, cy)` con radio `radius_px` en `240×160`.
+    CircleIris {
+        /// Color exterior RGB565.
+        rgb565: u16,
+        /// Radio abierto en píxeles (`0..=180`).
+        radius_px: u8,
+        /// Centro X (`0..240`).
+        cx: u8,
+        /// Centro Y (`0..160`).
+        cy: u8,
+    },
+    /// Recorte de estrella giratoria de 5 puntas (`WARP_TRANSITION_FADE_FROM_STAR` / `INTO_STAR`).
+    StarIris {
+        /// Color exterior RGB565.
+        rgb565: u16,
+        /// Radio exterior de las 5 puntas (`0..=220`).
+        radius_px: u8,
+        /// Ángulo de giro N64 (`s16`).
+        angle_s16: i16,
+        /// Centro X (`0..240`).
+        cx: u8,
+        /// Centro Y (`0..160`).
+        cy: u8,
+    },
+    /// Silueta de la cara/gorra de Mario (`WARP_TRANSITION_FADE_FROM_MARIO` / `INTO_MARIO`).
+    MarioIris {
+        /// Color exterior RGB565.
+        rgb565: u16,
+        /// Radio base de la silueta (`0..=220`).
+        radius_px: u8,
+        /// Centro X (`0..240`).
+        cx: u8,
+        /// Centro Y (`0..160`).
+        cy: u8,
+    },
+    /// Silueta dentada de Bowser (`WARP_TRANSITION_FADE_FROM_BOWSER` / `INTO_BOWSER`).
+    BowserIris {
+        /// Color exterior RGB565.
+        rgb565: u16,
+        /// Radio exterior (`0..=220`).
+        radius_px: u8,
+        /// Ángulo de rotación (`s16`).
+        angle_s16: i16,
+        /// Centro X (`0..240`).
+        cx: u8,
+        /// Centro Y (`0..160`).
+        cy: u8,
+    },
+}
+
 /// Órdenes de dibujo de un frame.
 ///
 /// Capacidad fija: cero asignación dinámica durante el frame (ADR-012). Al llenarse
@@ -1456,6 +2083,10 @@ pub struct DrawList {
     dropped: u32,
     /// Elementos 2D de HUD para el frame (ADR-012).
     pub hud_2d: Hud2DList,
+    /// Fondo especial 2D del frame (`Sky` por defecto).
+    pub backdrop: BackdropMode,
+    /// Transición esténcil/iris o fundido de color del frame (`None` por defecto).
+    pub transition: ScreenTransition,
 }
 
 impl DrawList {
@@ -1477,6 +2108,8 @@ impl DrawList {
             len: 0,
             dropped: 0,
             hud_2d: Hud2DList::new(),
+            backdrop: BackdropMode::Sky,
+            transition: ScreenTransition::None,
         }
     }
 
@@ -1485,6 +2118,8 @@ impl DrawList {
         self.len = 0;
         self.dropped = 0;
         self.hud_2d.clear();
+        self.backdrop = BackdropMode::Sky;
+        self.transition = ScreenTransition::None;
     }
 
     /// Añade una orden. Si la lista está llena, la descarta y lo contabiliza.
@@ -1506,6 +2141,11 @@ impl DrawList {
     #[must_use]
     pub fn cmds(&self) -> &[DrawCmd] {
         &self.cmds[..self.len]
+    }
+
+    /// Acceso mutable a las órdenes acumuladas (para ondulación elástica de cuadros 3D).
+    pub fn cmds_mut(&mut self) -> &mut [DrawCmd] {
+        &mut self.cmds[..self.len]
     }
 
     /// Órdenes descartadas por desbordamiento en este frame.

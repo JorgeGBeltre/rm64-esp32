@@ -23,6 +23,12 @@ pub struct HudState {
     pub stars: u8,
     /// Cuñas del medidor de vida (0 = muerto, 8 = salud máxima).
     pub health_wedges: u8,
+    /// Posición Y animada del medidor `POWER` (`20` visible, `-20` oculto arriba cuando `health == 8`).
+    pub power_meter_y: i16,
+    /// Cronómetro opcional en fotogramas a 30 Hz (`TIME M'SS"CC` en `PSS` y carreras).
+    pub stopwatch_frames: Option<u16>,
+    /// Etiqueta corta del modo de cámara (`0` = sin etiqueta, `1` = Lakitu, `2` = Mario 8-Dir, `3` = 1ª persona).
+    pub camera_badge: u8,
     /// Si el HUD está visible en este frame.
     pub visible: bool,
 }
@@ -34,6 +40,9 @@ impl Default for HudState {
             coins: 0,
             stars: 0,
             health_wedges: 8,
+            power_meter_y: 20,
+            stopwatch_frames: None,
+            camera_badge: 0,
             visible: true,
         }
     }
@@ -63,7 +72,33 @@ impl HudState {
             coins: mario.num_coins.clamp(0, 999) as u16,
             stars: mario.num_stars.clamp(0, 120) as u8,
             health_wedges,
+            power_meter_y: 20,
+            stopwatch_frames: None,
+            camera_badge: 0,
             visible: true,
+        }
+    }
+
+    /// Calcula la posición Y animada del medidor `POWER` (`src/game/hud.c:animate_power_meter`):
+    /// baja suavemente a `y = 20` al perder vida o sumergirse, y se repliega hacia `y = -24` tras
+    /// recuperar las 8 cuñas en tierra firme.
+    #[must_use]
+    #[allow(clippy::float_arithmetic)]
+    pub fn animate_power_meter_y(prev_y: i16, mario: &MarioState, full_timer: &mut u8) -> i16 {
+        let in_water = (mario.action & crate::mario::actions::ACT_GROUP_MASK)
+            == crate::mario::actions::ACT_GROUP_SUBMERGED
+            || mario.pos.y < mario.water_level - 80.0;
+        let full = mario.health >= 0x0800;
+        if !full || in_water {
+            *full_timer = 0;
+            (prev_y + 5).min(20)
+        } else {
+            *full_timer = full_timer.saturating_add(1);
+            if *full_timer > 45 {
+                (prev_y - 4).max(-24)
+            } else {
+                (prev_y + 5).min(20)
+            }
         }
     }
 
@@ -120,12 +155,14 @@ impl HudState {
         });
         emitir_contador_con_signo(list, 21, 10, i32::from(self.lives));
 
-        // 2. Medidor de salud (8 cuñas) centrado arriba (tile 1: x = 80..160, y = 0..40).
-        list.push(DrawElement2D::HealthPie {
-            x: 120,
-            y: 20,
-            health_wedges: self.health_wedges.min(8),
-        });
+        // 2. Medidor de salud (8 cuñas) centrado arriba con deslizamiento vertical suave.
+        if self.power_meter_y > -16 {
+            list.push(DrawElement2D::HealthPie {
+                x: 120,
+                y: self.power_meter_y,
+                health_wedges: self.health_wedges.min(8),
+            });
+        }
 
         // 3. Estrellas y monedas arriba a la derecha (tile 2: x = 160..240, y = 0..40).
         list.push(DrawElement2D::Sprite {
@@ -141,6 +178,59 @@ impl HudState {
             sprite_id: 0, // Moneda
         });
         emitir_contador(list, 195, 22, u32::from(self.coins.min(999)));
+
+        // 4. Cronómetro oficial `TIME M'SS"CC` (`hud.c:render_hud_timer`) en `PSS` y carreras.
+        if let Some(frames) = self.stopwatch_frames {
+            let mins = (frames / 1_800).min(9) as u8;
+            let secs = ((frames / 30) % 60) as u8;
+            let centis = (((frames % 30) * 100) / 30) as u8;
+            let txt = [
+                b'T',
+                b'I',
+                b'M',
+                b'E',
+                b' ',
+                b'0' + mins,
+                b'\'',
+                b'0' + (secs / 10),
+                b'0' + (secs % 10),
+                b'"',
+                b'0' + (centis / 10),
+                b'0' + (centis % 10),
+            ];
+            let mut tx = 134_i16;
+            for &ch in &txt {
+                if ch != b' ' {
+                    list.push(DrawElement2D::Text {
+                        x: tx,
+                        y: 34,
+                        char_code: ch,
+                        scale: 0,
+                    });
+                }
+                tx += 8;
+            }
+        }
+
+        // 5. Indicador de modo de cámara Lakitu / Mario / 1ª persona abajo a la derecha.
+        let badge: &[u8] = match self.camera_badge {
+            1 => b"CAM:LAK",
+            2 => b"CAM:MAR",
+            3 => b"CAM:1ST",
+            _ => b"",
+        };
+        if !badge.is_empty() {
+            let mut bx = 178_i16;
+            for &ch in badge {
+                list.push(DrawElement2D::Text {
+                    x: bx,
+                    y: 148,
+                    char_code: ch,
+                    scale: 0,
+                });
+                bx += 8;
+            }
+        }
     }
 }
 
@@ -243,6 +333,7 @@ mod tests {
             stars: 120,
             health_wedges: 6,
             visible: true,
+            ..HudState::default()
         };
         let mut list = Hud2DList::new();
         hud.emit_2d_elements(&mut list);

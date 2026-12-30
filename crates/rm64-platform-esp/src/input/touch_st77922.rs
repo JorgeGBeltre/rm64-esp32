@@ -43,6 +43,7 @@ pub struct TouchSt77922<'d> {
     gamepad: TouchGamepad,
     present: bool,
     active_points: u8,
+    active_pts_buf: [(u16, u16); MAX_SLOTS],
     last_landscape: (u16, u16),
     touch_frames: u32,
 }
@@ -66,6 +67,7 @@ impl<'d> TouchSt77922<'d> {
             gamepad: TouchGamepad::new(),
             present,
             active_points: 0,
+            active_pts_buf: [(0, 0); MAX_SLOTS],
             last_landscape: (0, 0),
             touch_frames: 0,
         }
@@ -83,6 +85,13 @@ impl<'d> TouchSt77922<'d> {
     #[must_use]
     pub const fn active_points(&self) -> u8 {
         self.active_points
+    }
+
+    /// Puntos táctiles activos `(xl, yl)` en el fotograma actual (`480×320`).
+    #[inline]
+    #[must_use]
+    pub fn active_landscape_points(&self) -> &[(u16, u16)] {
+        &self.active_pts_buf[..usize::from(self.active_points).min(MAX_SLOTS)]
     }
 
     /// Última coordenada apaisada `(xl, yl)` registrada (`480×320`).
@@ -146,6 +155,7 @@ impl<'d> TouchSt77922<'d> {
         }
 
         self.active_points = count as u8;
+        self.active_pts_buf = pts;
         if count > 0 {
             self.touch_frames = self.touch_frames.wrapping_add(1);
         }

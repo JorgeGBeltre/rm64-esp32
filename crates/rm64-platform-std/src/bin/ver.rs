@@ -23,7 +23,8 @@
 
 use std::process::ExitCode;
 
-use minifb::{Key, Window, WindowOptions};
+use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
+use rm64_core::console_flow::ConsolaN64;
 use rm64_core::{buttons, ControllerState};
 use rm64_platform_std::{HostRunner, Pantalla};
 use rm64_render::Renderer as _;
@@ -52,6 +53,8 @@ fn main() -> ExitCode {
         }
     }
 
+    let mut consola = Box::new(ConsolaN64::const_new());
+
     if let Some(n) = nivel {
         let Some(id) = rm64_core::level::LevelId::from_u8(n) else {
             eprintln!("nivel desconocido: {n}");
@@ -61,6 +64,14 @@ fn main() -> ExitCode {
         // Colisión, terreno y objetos, en ese orden y de una vez. Se hace UNA vez, al entrar:
         // llamarlo cada frame duplicaría el mundo.
         let (superficies, objetos, _) = runner.entrar_y_colocar(id, area, 0x0A);
+        consola.jump_to_gameplay(
+            &mut runner.sim,
+            &runner.save,
+            id,
+            area,
+            0x0A,
+            runner.assets.as_ref(),
+        );
         println!("nivel: {id:?} area {area}");
         println!("  colisión: {superficies} superficies");
         println!("  objetos : {objetos}");
@@ -90,20 +101,67 @@ fn main() -> ExitCode {
     ventana.set_target_fps(30);
     runner.renderer.set_backface_culling(true);
     runner.renderer.set_early_z(true);
+    let mut mem_botones = ControllerState::memoria();
+    let mut mouse_prev = false;
 
     while ventana.is_open() && !ventana.is_key_down(Key::Escape) {
-        let entrada = lee_teclado(&ventana);
+        let entrada = lee_teclado(&ventana, &mut mem_botones);
+        let mouse_down = ventana.get_mouse_down(MouseButton::Left);
+        let mouse_pt = ventana
+            .get_mouse_pos(MouseMode::Clamp)
+            .map(|(mx, my)| ((mx.max(0.0) as u16).min(479), (my.max(0.0) as u16).min(319)));
+        let mut touch_buf = [(0_u16, 0_u16); 1];
+        let raw_touch: &[(u16, u16)] = if mouse_down {
+            if let Some(pt) = mouse_pt {
+                touch_buf[0] = pt;
+                &touch_buf
+            } else {
+                &[]
+            }
+        } else {
+            &[]
+        };
+        let tap = if mouse_down && !mouse_prev {
+            mouse_pt
+        } else {
+            None
+        };
+        mouse_prev = mouse_down;
 
-        let mut lista = runner.step_frame(entrada).clone();
-        rm64_core::HudState::from_mario_y_partida(&runner.sim.mario, runner.save.file())
-            .emit_2d_elements(&mut lista.hud_2d);
+        let step_out = consola.step_and_build(
+            &mut runner.sim,
+            &mut runner.save,
+            runner.assets.as_ref(),
+            &entrada,
+            raw_touch,
+            tap,
+            &mut runner.draw_list,
+        );
+
         let (cielo_arriba, cielo_abajo) = runner.sim.level.level.sky_gradient();
         runner.renderer.set_sky_gradient(cielo_arriba, cielo_abajo);
+        runner.renderer.set_skybox(
+            runner
+                .sim
+                .level
+                .level
+                .skybox_for_area(runner.sim.level.area_index),
+            runner.sim.camera.yaw.0,
+            runner.sim.camera.sky_pitch(),
+        );
+        let uv_scroll = ((runner.sim.frame.wrapping_mul(2)) & 0x7FF) as i16;
+        runner.renderer.set_uv_scroll(uv_scroll, uv_scroll);
+        runner
+            .renderer
+            .set_view_and_projection(step_out.view, step_out.proj);
 
-        // `begin_frame` + `draw` y NO `end_frame`: componer la pantalla ya rasteriza los doce
-        // tiles, y llamar a los dos los rasterizaría dos veces por frame.
+        // `begin_frame` + `draw_with_dynamic` y NO `end_frame`: componer la pantalla ya rasteriza
+        // los doce tiles, y llamar a los dos los rasterizaría dos veces por frame.
         runner.renderer.begin_frame();
-        runner.renderer.draw(&lista);
+        let dyn_mesh = consola.dynamic_mesh(runner.assets.as_ref());
+        runner
+            .renderer
+            .draw_with_dynamic(&runner.draw_list, dyn_mesh);
         pantalla.componer(&mut runner.renderer);
 
         if ventana
@@ -128,30 +186,53 @@ fn main() -> ExitCode {
 ///
 /// El stick de la N64 llega a 80 en cada eje; las flechas dan el extremo, que es lo único que
 /// se puede expresar con teclas.
-fn lee_teclado(v: &Window) -> ControllerState {
-    let mut e = ControllerState::NEUTRAL;
+fn lee_teclado(v: &Window, mem: &mut rm64_core::Memoria) -> ControllerState {
+    let mut sx = 0_i8;
+    let mut sy = 0_i8;
+    let mut btn = 0_u16;
 
-    if v.is_key_down(Key::Left) {
-        e.stick_x = -80;
+    if v.is_key_down(Key::Left) || v.is_key_down(Key::A) {
+        sx = -80;
     }
-    if v.is_key_down(Key::Right) {
-        e.stick_x = 80;
+    if v.is_key_down(Key::Right) || v.is_key_down(Key::D) {
+        sx = 80;
     }
-    if v.is_key_down(Key::Down) {
-        e.stick_y = -80;
+    if v.is_key_down(Key::Down) || v.is_key_down(Key::S) {
+        sy = -80;
     }
-    if v.is_key_down(Key::Up) {
-        e.stick_y = 80;
+    if v.is_key_down(Key::Up) || v.is_key_down(Key::W) {
+        sy = 80;
     }
 
-    if v.is_key_down(Key::Z) {
-        e.buttons |= buttons::A;
+    if v.is_key_down(Key::Z) || v.is_key_down(Key::Space) {
+        btn |= buttons::A;
     }
     if v.is_key_down(Key::X) {
-        e.buttons |= buttons::B;
+        btn |= buttons::B;
+    }
+    if v.is_key_down(Key::C) {
+        btn |= buttons::Z;
+    }
+    if v.is_key_down(Key::Enter) {
+        btn |= buttons::START;
+    }
+    if v.is_key_down(Key::R) {
+        btn |= buttons::R;
+    }
+    if v.is_key_down(Key::J) {
+        btn |= buttons::C_LEFT;
+    }
+    if v.is_key_down(Key::L) {
+        btn |= buttons::C_RIGHT;
+    }
+    if v.is_key_down(Key::I) {
+        btn |= buttons::C_UP;
+    }
+    if v.is_key_down(Key::K) {
+        btn |= buttons::C_DOWN;
     }
 
-    e
+    mem.siguiente(sx, sy, btn)
 }
 
 /// El valor que sigue a una opción, si está.

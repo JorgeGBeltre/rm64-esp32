@@ -16,6 +16,7 @@ pub mod ejecutores;
 pub mod enemies;
 pub mod mechanisms;
 pub mod plataforma;
+pub mod quests_120;
 pub mod random;
 pub mod step;
 

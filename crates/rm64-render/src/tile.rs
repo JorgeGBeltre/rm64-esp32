@@ -145,6 +145,61 @@ impl TileBuffer {
         }
     }
 
+    /// Limpia el tile con la cuadrícula `4×3` de 12 mosaicos `80×80` de portada (`"SUPER MARIO 64"`
+    /// y `"GAME OVER"`, `src/menu/intro_geo.c:218-268`), remuestreando `320×240` a `240×160`.
+    pub fn clear_title_backdrop(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        cells_12: &[u8; 12],
+        sm64_tile: Option<&[u16]>,
+        gameover_tile: Option<&[u16]>,
+    ) {
+        use rm64_assets::{TITLE_BG_TILE_DIM, TITLE_BG_TILE_PIXELS};
+        let (Some(t0), Some(t1)) = (
+            sm64_tile.filter(|s| s.len() >= TITLE_BG_TILE_PIXELS),
+            gameover_tile.filter(|s| s.len() >= TITLE_BG_TILE_PIXELS),
+        ) else {
+            // Respaldo cromático determinista sin ROM (azul oscuro para SM64, carmesí para Game Over).
+            let es_go = cells_12.iter().filter(|&&c| c != 0).count() > 6;
+            self.clear_sky_gradient(ty, if es_go { 0x3000 } else { 0x0010 }, 0x0004);
+            return;
+        };
+
+        for fila in 0..TILE_HEIGHT {
+            let sy = ty + fila;
+            let ny = ((sy * 240) / crate::geometry::HEIGHT).min(239);
+            let cell_row = (ny / TITLE_BG_TILE_DIM).min(2);
+            let local_y = ny % TITLE_BG_TILE_DIM;
+            let dst = &mut self.color[fila * TILE_WIDTH..(fila + 1) * TILE_WIDTH];
+
+            for (fx, px) in dst.iter_mut().enumerate() {
+                let sx = tx + fx;
+                let nx = ((sx * 320) / crate::geometry::WIDTH).min(319);
+                let cell_col = (nx / TITLE_BG_TILE_DIM).min(3);
+                let local_x = nx % TITLE_BG_TILE_DIM;
+                let kind = cells_12[cell_row * 4 + cell_col];
+                let src_tile = if kind == 0 { t0 } else { t1 };
+                *px = src_tile[local_y * TITLE_BG_TILE_DIM + local_x];
+            }
+        }
+    }
+
+    /// Copia directamente la región `80×40` de la imagen final `cake.png` (`240×160` RGB565).
+    pub fn clear_ending_cake(&mut self, tx: usize, ty: usize, cake: Option<&[u16]>) {
+        let Some(cake) = cake.filter(|c| c.len() >= rm64_assets::ENDING_CAKE_PIXELS) else {
+            self.clear_sky_gradient(ty, 0x318C, 0x73AE);
+            return;
+        };
+        for fila in 0..TILE_HEIGHT {
+            let sy = (ty + fila).min(crate::geometry::HEIGHT - 1);
+            let ini_src = sy * crate::geometry::WIDTH + tx;
+            let fin_src = ini_src + TILE_WIDTH;
+            let dst = &mut self.color[fila * TILE_WIDTH..(fila + 1) * TILE_WIDTH];
+            dst.copy_from_slice(&cake[ini_src..fin_src]);
+        }
+    }
+
     /// Limpia solo el Z-buffer a `u16::MAX`.
     pub fn clear_depth(&mut self) {
         self.depth.fill(u16::MAX);

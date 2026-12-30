@@ -1,0 +1,667 @@
+//! Director unificado de flujo de consola N64 (`ConsolaN64`).
+//!
+//! Orquesta en una sola máquina de estados `no_std` (compartida idénticamente por `rm64_esp32`
+//! en silicio ESP32-S3, `ver` en escritorio y la batería de integración `estrellas_120`):
+//! 1. **Portada y Modo Atracción (`FrontScreen`)**: Logo 3D `"SUPER MARIO 64"` (`93` fotogramas) ->
+//!    Cabeza 3D elástica de Mario Goddard (`REGULAR_FACE` táctil/analógica + `"SUPER MARIO 64"`) <->
+//!    Reproducción de las 7 demos grabadas oficiales de N64.
+//! 2. **Sala 3D `File Select` (`FileSelect3D`)**: Botones biselados 3D `MARIO A..D`, `SCORE`,
+//!    `COPY`, `ERASE`, `SOUND (Stereo/Mono/Headset)` y cursor de guante blanco 3D.
+//! 3. **Cinemática de Apertura (`IntroCutscene`)** para archivos nuevos (`!exists()`): Carta
+//!    hablada de la Princesa Peach (`DIALOG_020`) -> Sobrevuelo B-spline de Lakitu + bandadas de
+//!    pájaros por `CastleGrounds` -> Aparición de Mario por la tubería verde + saludo + `DIALOG_033`.
+//! 4. **Juego Completo (`Gameplay`)**: Sala blanca 3D `Star Select` (`STAR 1..6` + estrella de 100
+//!    monedas), evaluación esquelética en tiempo real de las 526 animaciones + `mario_misc.c`,
+//!    ondulación 3D de cuadros, clima ambiental, HUD animado (`POWER`, cronómetro, insignia de
+//!    cámara), pausa con acceso a los 25 niveles y *Game Over* (`DIZZY_FACE` + mosaicos en espiral).
+//! 5. **Secuencia Final y Créditos (`Ending`)**: Rescate de Peach con sus 8 líneas de voz ->
+//!    Gira de créditos por las 20 paradas exactas de `sCreditsSequence` -> Pantalla `cake.png`
+//!    `"THE END"` con *"Thank you so much a-for-to playing my game!"*.
+
+#![allow(clippy::float_arithmetic)]
+
+use rm64_assets::{AssetArchive, DrawList, Vertex};
+use rm64_math::screen::{SCREEN_HEIGHT, SCREEN_WIDTH};
+use rm64_math::{Mat4, Vec3f};
+
+use crate::atmosphere::emit_weather_and_particles;
+use crate::audio::{MusicTrack, SoundEffect, SoundMode};
+use crate::camera::CameraMode;
+use crate::draw::FrameDrawListBuilder;
+use crate::ending::{EndingSequenceState, EndingStage};
+use crate::goddard::GoddardHeadState;
+use crate::hud::HudState;
+use crate::intro::{BootScreenPhase, IntroController, IntroOutcome};
+use crate::intro_cutscene::IntroCutsceneState;
+use crate::level::course_complete::CourseCompleteScreen;
+use crate::level::LevelId;
+use crate::mario::caps::CapState;
+use crate::mario::MarioState;
+use crate::menu::{FileSelectAction, FileSelectPage, PauseMenu, SaveSelectMenu};
+use crate::save::{SaveFile, SaveSession, SAVE_FLAG_FILE_EXISTS};
+use crate::simulacion::Simulacion;
+use crate::{buttons, ControllerState};
+
+/// Etapa principal en que se encuentra la consola N64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConsoleMode {
+    /// Logo 3D de encendido, cabeza 3D elástica Goddard (título o *Game Over*) o demo grabada.
+    #[default]
+    FrontScreen,
+    /// Sala 3D de selección y gestión de archivos (`MARIO A..D`, `SCORE/COPY/ERASE/SOUND`).
+    FileSelect3D,
+    /// Cinemática completa de apertura de nueva partida (Peach -> Lakitu -> Tubería).
+    IntroCutscene,
+    /// Partida jugable en el mundo (incluyendo la sala blanca 3D `Star Select` al entrar a cursos).
+    Gameplay,
+    /// Cinemática de rescate de Peach, gira de créditos por 20 niveles y pastel `"THE END"`.
+    Ending,
+}
+
+/// Operación sobre memoria no volátil (`FlashSave` o `DiskFlash`) solicitada por [`ConsolaN64`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConsoleSaveOp {
+    /// Sin operación de almacenamiento en este fotograma.
+    #[default]
+    None,
+    /// Apuntar el almacenamiento físico a la ranura `0..4` recién abierta.
+    SelectAndLoadSlot(u8),
+    /// Volcar `SaveSession` sucia en la ranura activa.
+    FlushActiveSlot,
+    /// Copiar en almacenamiento físico los datos de `src` (`0..4`) hacia `dst` (`0..4`).
+    CopySlot {
+        /// Ranura origen (`0..4`).
+        src: u8,
+        /// Ranura destino (`0..4`).
+        dst: u8,
+    },
+    /// Borrar en almacenamiento físico el sector de la ranura `0..4`.
+    EraseSlot(u8),
+}
+
+/// Salida por fotograma de [`ConsolaN64::step_and_build`] hacia el bucle de plataforma.
+#[derive(Clone, Copy, Debug)]
+pub struct ConsoleStepOutput {
+    /// Matriz de vista de cámara para el renderizador 3D.
+    pub view: Mat4,
+    /// Matriz de proyección para el renderizador 3D.
+    pub proj: Mat4,
+    /// Cambio opcional de pista musical `.m64`.
+    pub music: Option<MusicTrack>,
+    /// Efecto de sonido o clip de voz `VADPCM` disparado en este fotograma.
+    pub sfx: Option<SoundEffect>,
+    /// Nuevo modo de mezcla de salida de audio (`Stereo`, `Mono`, `Headset`).
+    pub sound_mode: Option<SoundMode>,
+    /// Petición de persistencia para `FlashSave` / disco.
+    pub save_op: ConsoleSaveOp,
+}
+
+/// Estado completo sin asignaciones dinámicas del flujo de consola de *Super Mario 64*.
+///
+/// Diseñado con [`ConsolaN64::const_new`] para inicializarse directamente en PSRAM Octal desde
+/// `.rodata` con `0 B` de impacto en la pila de Core 0.
+pub struct ConsolaN64 {
+    /// Modo global activo.
+    pub mode: ConsoleMode,
+    /// Controlador del splash 3D, cabeza Goddard, *Game Over* y las 7 demos N64.
+    pub intro: IntroController,
+    /// Malla y resortes faciales de la cabeza 3D elástica de Mario (`808` vértices, `19` juntas).
+    pub goddard: GoddardHeadState,
+    /// Sala 3D `SELECT FILE` (`MARIO A..D`, `SCORE`, `COPY`, `ERASE`, `SOUND`).
+    pub file_select: SaveSelectMenu,
+    /// Cinemática de apertura (carta de Peach, spline de Lakitu y salida de tubería).
+    pub intro_cutscene: IntroCutsceneState,
+    /// Cinemática final, gira de créditos de 20 paradas y pantalla `cake.png`.
+    pub ending: EndingSequenceState,
+    /// Menú de pausa in-game y selector rápido de los 25 cursos.
+    pub pause_menu: PauseMenu,
+    /// Pantalla de recuento de monedas y guardado al completar una estrella.
+    pub course_complete: Option<CourseCompleteScreen>,
+    /// Temporizador de respaldo para diálogos sin blob.
+    pub dialog_timer: u16,
+    /// Espejo en RAM de los 4 archivos `MARIO A..D` (`4 × 64 = 256 B`).
+    pub slot_files: [SaveFile; 4],
+    /// Índice `0..4` de la ranura activa.
+    pub active_slot: u8,
+}
+
+impl Default for ConsolaN64 {
+    fn default() -> Self {
+        Self::const_new()
+    }
+}
+
+impl ConsolaN64 {
+    /// Constructor `const` libre de pila temporal.
+    #[must_use]
+    pub const fn const_new() -> Self {
+        Self {
+            mode: ConsoleMode::FrontScreen,
+            intro: IntroController::const_new(),
+            goddard: GoddardHeadState::const_new(),
+            file_select: SaveSelectMenu::new_active([0; 4]),
+            intro_cutscene: IntroCutsceneState::const_new(),
+            ending: EndingSequenceState::const_new(),
+            pause_menu: PauseMenu::const_new(),
+            course_complete: None,
+            dialog_timer: 0,
+            slot_files: [SaveFile::const_new(); 4],
+            active_slot: 0,
+        }
+    }
+
+    /// Sincroniza al arrancar los 4 archivos `MARIO A..D` leídos desde `FlashSave` / disco.
+    pub fn sync_boot_slots(&mut self, files: [SaveFile; 4], active_slot: u8) {
+        self.slot_files = files;
+        self.active_slot = active_slot & 3;
+        self.file_select.sync_files(&self.slot_files);
+    }
+
+    /// Salta directamente a `Gameplay` en `(level, area, node)` (usado por `ver --nivel <n>`).
+    pub fn jump_to_gameplay(
+        &mut self,
+        sim: &mut Simulacion,
+        save_session: &SaveSession,
+        level: LevelId,
+        area: u8,
+        node: u8,
+        archive: Option<&AssetArchive<'static>>,
+    ) {
+        self.mode = ConsoleMode::Gameplay;
+        self.file_select.active = false;
+        self.pause_menu.paused = false;
+        self.course_complete = None;
+        self.dialog_timer = 0;
+        sim.mario = MarioState::new(Vec3f::ZERO);
+        sim.mario.num_stars = i16::from(save_session.file().total_stars());
+        sim.cap_state = CapState::default();
+        sim.entrar_en_area(level, area, archive);
+        sim.quests.reset_for_area(level, area, save_session.file());
+        sim.colocar_a_mario(level, area, node);
+        sim.camera.manual_yaw = 0;
+        sim.camera.update(sim.mario.pos, sim.mario.face_angle.0);
+    }
+
+    /// Devuelve la malla dinámica `(vertices, indices)` de la cabeza 3D de Mario cuando está en
+    /// pantalla, o `None` en el resto de modos para no pagar ningún coste adicional en el renderizador.
+    #[must_use]
+    pub fn dynamic_mesh<'a>(
+        &'a self,
+        archive: Option<&'a AssetArchive<'a>>,
+    ) -> Option<(&'a [Vertex], &'a [u16])> {
+        if self.mode == ConsoleMode::FrontScreen
+            && matches!(self.intro.phase, BootScreenPhase::MarioHead { .. })
+        {
+            self.goddard.dynamic_mesh(archive?)
+        } else {
+            None
+        }
+    }
+
+    fn open_file_select(&mut self) {
+        self.mode = ConsoleMode::FileSelect3D;
+        self.file_select.active = true;
+        self.file_select.grow_timer = 0;
+        self.file_select.page = FileSelectPage::Main;
+        self.file_select.sync_files(&self.slot_files);
+    }
+
+    /// Avanza un fotograma completo de la consola y rellena `list` lista para `draw_with_dynamic`.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn step_and_build(
+        &mut self,
+        sim: &mut Simulacion,
+        save_session: &mut SaveSession,
+        archive: Option<&AssetArchive<'static>>,
+        input: &ControllerState,
+        raw_touch_480x320: &[(u16, u16)],
+        tap_480x320: Option<(u16, u16)>,
+        list: &mut DrawList,
+    ) -> ConsoleStepOutput {
+        let default_proj =
+            Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 20_000.0, 1.0);
+        let mut out = ConsoleStepOutput {
+            view: Mat4::IDENTITY,
+            proj: default_proj,
+            music: None,
+            sfx: None,
+            sound_mode: None,
+            save_op: ConsoleSaveOp::None,
+        };
+
+        match self.mode {
+            ConsoleMode::FrontScreen => {
+                if matches!(self.intro.phase, BootScreenPhase::DemoPlayback { .. }) {
+                    if let Some(demo_in) =
+                        self.intro
+                            .poll_demo_frame(archive, input, !raw_touch_480x320.is_empty())
+                    {
+                        sim.paso(&demo_in, &SaveFile::const_new());
+                        if let Some(r) = sim
+                            .mario
+                            .floor
+                            .and_then(|s| sim.level_surfaces.surface_room(s))
+                            .filter(|&r| r > 0)
+                        {
+                            sim.level.current_room = r;
+                        }
+                        FrameDrawListBuilder::build_full(
+                            archive,
+                            sim.level.level as u8,
+                            sim.level.area_index,
+                            sim.level.current_room,
+                            sim.frame,
+                            &sim.mario,
+                            Some(&sim.cap_state),
+                            &sim.objects,
+                            list,
+                        );
+                        let _ = self
+                            .intro
+                            .build_front_draw_list(archive, &self.goddard, list);
+                        out.view = sim.camera.view_matrix();
+                        out.proj = default_proj;
+                        return out;
+                    }
+                    // La demo terminó o el jugador la interrumpió con START / toque.
+                    if input.just_pressed(buttons::START) || tap_480x320.is_some() {
+                        self.open_file_select();
+                        out.music = Some(MusicTrack::FileSelect);
+                        out.sfx = Some(SoundEffect::Star);
+                        let (v, p) =
+                            self.file_select
+                                .emit_3d_scene(archive, &self.slot_files, list);
+                        out.view = v;
+                        out.proj = p;
+                        return out;
+                    }
+                    self.intro.enter_title_head(&mut self.goddard);
+                    out.music = Some(MusicTrack::TitleTheme);
+                }
+
+                let (outcome, music, sfx) = self.intro.step_front_screen(
+                    archive,
+                    &mut self.goddard,
+                    input,
+                    raw_touch_480x320,
+                );
+                out.music = music;
+                out.sfx = sfx;
+
+                match outcome {
+                    IntroOutcome::Stay | IntroOutcome::EndDemoToTitle => {
+                        let (v, p) = self
+                            .intro
+                            .build_front_draw_list(archive, &self.goddard, list);
+                        out.view = v;
+                        out.proj = p;
+                    }
+                    IntroOutcome::OpenFileSelect => {
+                        self.open_file_select();
+                        out.music = Some(MusicTrack::FileSelect);
+                        let (v, p) =
+                            self.file_select
+                                .emit_3d_scene(archive, &self.slot_files, list);
+                        out.view = v;
+                        out.proj = p;
+                    }
+                    IntroOutcome::StartDemo { level, .. } => {
+                        sim.mario = MarioState::new(Vec3f::ZERO);
+                        sim.cap_state = CapState::default();
+                        sim.entrar_en_area(level, 1, archive);
+                        sim.quests.reset_for_area(level, 1, &SaveFile::const_new());
+                        sim.colocar_a_mario(level, 1, 0x0A);
+                        sim.camera.manual_yaw = 0;
+                        sim.camera.update(sim.mario.pos, sim.mario.face_angle.0);
+                        FrameDrawListBuilder::build_full(
+                            archive,
+                            sim.level.level as u8,
+                            sim.level.area_index,
+                            sim.level.current_room,
+                            sim.frame,
+                            &sim.mario,
+                            Some(&sim.cap_state),
+                            &sim.objects,
+                            list,
+                        );
+                        let _ = self
+                            .intro
+                            .build_front_draw_list(archive, &self.goddard, list);
+                        out.view = sim.camera.view_matrix();
+                        out.proj = default_proj;
+                    }
+                }
+            }
+
+            ConsoleMode::FileSelect3D => {
+                let tap_240 =
+                    tap_480x320.map(|(xl, yl)| ((xl / 2).min(239) as u8, (yl / 2).min(159) as u8));
+                if let Some(act) = self.file_select.step_3d(&self.slot_files, input, tap_240) {
+                    match act {
+                        FileSelectAction::PlaySfx(s) => out.sfx = Some(s),
+                        FileSelectAction::SetSoundMode(m) => {
+                            out.sound_mode = Some(m);
+                            out.sfx = Some(SoundEffect::MenuConfirm);
+                            save_session.set_sound_mode(m);
+                            self.slot_files[self.active_slot as usize] = *save_session.file();
+                            out.save_op = ConsoleSaveOp::FlushActiveSlot;
+                        }
+                        FileSelectAction::CopySlot { src, dst } => {
+                            let s_idx = src.index();
+                            let d_idx = dst.index();
+                            self.slot_files[d_idx as usize] = self.slot_files[s_idx as usize];
+                            self.file_select.sync_files(&self.slot_files);
+                            out.sfx = Some(SoundEffect::Star);
+                            out.save_op = ConsoleSaveOp::CopySlot {
+                                src: s_idx,
+                                dst: d_idx,
+                            };
+                        }
+                        FileSelectAction::EraseSlot(slot) => {
+                            let idx = slot.index();
+                            self.slot_files[idx as usize] = SaveFile::const_new();
+                            if idx == self.active_slot {
+                                *save_session = SaveSession::new();
+                            }
+                            self.file_select.sync_files(&self.slot_files);
+                            out.sfx = Some(SoundEffect::MarioMammaMia);
+                            out.save_op = ConsoleSaveOp::EraseSlot(idx);
+                        }
+                        FileSelectAction::StartGame(slot) => {
+                            let idx = slot.index();
+                            self.active_slot = idx;
+                            *save_session = SaveSession::from_loaded(self.slot_files[idx as usize]);
+                            out.sound_mode = Some(save_session.file().sound_mode());
+                            out.save_op = ConsoleSaveOp::SelectAndLoadSlot(idx);
+
+                            self.pause_menu.paused = false;
+                            self.course_complete = None;
+                            self.dialog_timer = 0;
+                            sim.mario = MarioState::new(Vec3f::ZERO);
+                            sim.mario.num_stars = i16::from(save_session.file().total_stars());
+                            sim.cap_state = CapState::default();
+                            sim.dialog_box.close();
+                            sim.act_select.active = false;
+                            sim.entrar_en_area(LevelId::CastleGrounds, 1, archive);
+                            sim.quests.reset_for_area(
+                                LevelId::CastleGrounds,
+                                1,
+                                save_session.file(),
+                            );
+                            sim.colocar_a_mario(LevelId::CastleGrounds, 1, 0x04);
+                            sim.camera.manual_yaw = 0;
+                            sim.camera.update(sim.mario.pos, sim.mario.face_angle.0);
+
+                            if !save_session.file().exists() {
+                                self.intro_cutscene.start();
+                                self.mode = ConsoleMode::IntroCutscene;
+                                out.music = Some(MusicTrack::None);
+                                Self::build_intro_cutscene_scene(
+                                    &self.intro_cutscene,
+                                    sim,
+                                    archive,
+                                    list,
+                                    &mut out,
+                                );
+                                return out;
+                            }
+
+                            self.mode = ConsoleMode::Gameplay;
+                            out.music = Some(MusicTrack::for_level(LevelId::CastleGrounds));
+                            out.sfx = Some(SoundEffect::MarioLetsAGo);
+                            self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
+                            return out;
+                        }
+                    }
+                }
+
+                let (v, p) = self
+                    .file_select
+                    .emit_3d_scene(archive, &self.slot_files, list);
+                out.view = v;
+                out.proj = p;
+            }
+
+            ConsoleMode::IntroCutscene => {
+                let (finished, music, sfx) = self.intro_cutscene.step(archive, input);
+                out.music = music;
+                out.sfx = sfx;
+
+                if finished {
+                    save_session.apply_flags(SAVE_FLAG_FILE_EXISTS, 0);
+                    self.slot_files[self.active_slot as usize] = *save_session.file();
+                    out.save_op = ConsoleSaveOp::FlushActiveSlot;
+                    sim.mario.visible = true;
+                    sim.colocar_a_mario(LevelId::CastleGrounds, 1, 0x04);
+                    sim.camera.manual_yaw = 0;
+                    sim.camera.update(sim.mario.pos, sim.mario.face_angle.0);
+                    self.mode = ConsoleMode::Gameplay;
+                    out.music = Some(MusicTrack::for_level(LevelId::CastleGrounds));
+                    self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
+                } else {
+                    Self::build_intro_cutscene_scene(
+                        &self.intro_cutscene,
+                        sim,
+                        archive,
+                        list,
+                        &mut out,
+                    );
+                }
+            }
+
+            ConsoleMode::Gameplay => {
+                let was_act_select = sim.act_select.active;
+                if was_act_select {
+                    if let Some((xl, yl)) = tap_480x320 {
+                        let tx = (xl / 2).min(239) as u8;
+                        let ty = (yl / 2).min(159) as u8;
+                        if let Some(act) = sim.act_select.tap_240x160(tx, ty) {
+                            sim.level.curr_act = act;
+                            out.sfx = Some(SoundEffect::MarioLetsAGo);
+                            out.music = Some(MusicTrack::for_level(sim.level.level));
+                        }
+                    }
+                }
+
+                let ev = sim.paso_interactivo(
+                    input,
+                    save_session,
+                    &mut self.pause_menu,
+                    &mut self.course_complete,
+                    &mut self.dialog_timer,
+                    archive,
+                );
+                self.slot_files[self.active_slot as usize] = *save_session.file();
+
+                if ev.guardar_partida {
+                    out.save_op = ConsoleSaveOp::FlushActiveSlot;
+                }
+                if ev.cambio_de_area {
+                    out.music = Some(if sim.act_select.active {
+                        MusicTrack::StarSelect
+                    } else {
+                        MusicTrack::for_level(sim.level.level)
+                    });
+                }
+                if let Some(m) = ev.music_override {
+                    out.music = Some(m);
+                }
+                if let Some(s) = ev.sfx {
+                    out.sfx = Some(s);
+                }
+
+                if ev.game_over {
+                    self.intro.enter_game_over(&mut self.goddard);
+                    self.mode = ConsoleMode::FrontScreen;
+                    out.music = Some(MusicTrack::GameOver);
+                    out.sfx = Some(SoundEffect::MarioGameOver);
+                    let (v, p) = self
+                        .intro
+                        .build_front_draw_list(archive, &self.goddard, list);
+                    out.view = v;
+                    out.proj = p;
+                    return out;
+                }
+
+                if ev.victoria_estrella_gigante {
+                    let end_ev = self.ending.start();
+                    if let Some((lvl, area)) = end_ev.load_area {
+                        sim.entrar_en_area(lvl, area, archive);
+                        sim.quests.reset_for_area(lvl, area, save_session.file());
+                        sim.colocar_a_mario(lvl, area, 0x04);
+                    }
+                    self.mode = ConsoleMode::Ending;
+                    out.music = end_ev.music;
+                    out.sfx = end_ev.sfx;
+                    Self::build_ending_scene(&self.ending, sim, archive, list, &mut out);
+                    return out;
+                }
+
+                if sim.act_select.active {
+                    let (v, p) = sim.act_select.emit_3d_scene(archive, list);
+                    out.view = v;
+                    out.proj = p;
+                } else {
+                    self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
+                }
+            }
+
+            ConsoleMode::Ending => {
+                let end_ev = self.ending.step(input, tap_480x320.is_some());
+                if let Some((lvl, area)) = end_ev.load_area {
+                    sim.entrar_en_area(lvl, area, archive);
+                    sim.quests.reset_for_area(lvl, area, save_session.file());
+                }
+                if end_ev.music.is_some() {
+                    out.music = end_ev.music;
+                }
+                if end_ev.sfx.is_some() {
+                    out.sfx = end_ev.sfx;
+                }
+                if end_ev.return_to_title {
+                    self.intro.enter_title_head(&mut self.goddard);
+                    self.mode = ConsoleMode::FrontScreen;
+                    out.music = Some(MusicTrack::TitleTheme);
+                    let (v, p) = self
+                        .intro
+                        .build_front_draw_list(archive, &self.goddard, list);
+                    out.view = v;
+                    out.proj = p;
+                } else {
+                    Self::build_ending_scene(&self.ending, sim, archive, list, &mut out);
+                }
+            }
+        }
+
+        out
+    }
+
+    fn build_intro_cutscene_scene(
+        cutscene: &IntroCutsceneState,
+        sim: &mut Simulacion,
+        archive: Option<&AssetArchive<'_>>,
+        list: &mut DrawList,
+        out: &mut ConsoleStepOutput,
+    ) {
+        let prev_vis = sim.mario.visible;
+        sim.mario.visible = false;
+        FrameDrawListBuilder::build_full(
+            archive,
+            LevelId::CastleGrounds as u8,
+            1,
+            0,
+            u32::from(cutscene.timer),
+            &sim.mario,
+            None,
+            &sim.objects,
+            list,
+        );
+        sim.mario.visible = prev_vis;
+        cutscene.append_cutscene_actors(archive, list);
+        let (v, p) = cutscene.camera_matrices();
+        out.view = v;
+        out.proj = p;
+    }
+
+    fn build_ending_scene(
+        ending: &EndingSequenceState,
+        sim: &mut Simulacion,
+        archive: Option<&AssetArchive<'_>>,
+        list: &mut DrawList,
+        out: &mut ConsoleStepOutput,
+    ) {
+        if !matches!(ending.stage, EndingStage::EndingCake) {
+            let prev_vis = sim.mario.visible;
+            sim.mario.visible = false;
+            FrameDrawListBuilder::build_full(
+                archive,
+                sim.level.level as u8,
+                sim.level.area_index,
+                0,
+                u32::from(ending.timer),
+                &sim.mario,
+                None,
+                &sim.objects,
+                list,
+            );
+            sim.mario.visible = prev_vis;
+        }
+        let (v, p) = ending.decorate_draw_list(archive, list);
+        out.view = v;
+        out.proj = p;
+    }
+
+    fn build_gameplay_scene(
+        &self,
+        sim: &Simulacion,
+        save_session: &SaveSession,
+        archive: Option<&AssetArchive<'_>>,
+        list: &mut DrawList,
+        out: &mut ConsoleStepOutput,
+    ) {
+        FrameDrawListBuilder::build_full(
+            archive,
+            sim.level.level as u8,
+            sim.level.area_index,
+            sim.level.current_room,
+            sim.frame,
+            &sim.mario,
+            Some(&sim.cap_state),
+            &sim.objects,
+            list,
+        );
+        sim.painting_ripple.apply_to_draw_list(list);
+
+        let view = sim.camera.view_matrix();
+        let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 20_000.0, 1.0);
+        out.view = view;
+        out.proj = proj;
+
+        let mut hud = HudState::from_mario_y_partida(&sim.mario, save_session.file());
+        hud.power_meter_y = sim.power_meter_y;
+        hud.stopwatch_frames = sim.quests.stopwatch_frames;
+        hud.camera_badge = match sim.camera.mode {
+            CameraMode::FirstPerson | CameraMode::InsideCannon { .. } => 3,
+            CameraMode::Radial8Dir => 2,
+            CameraMode::LakituRadial => 1,
+            _ => 0,
+        };
+        hud.emit_2d_elements(&mut list.hud_2d);
+
+        emit_weather_and_particles(
+            sim.level.level,
+            sim.frame,
+            &sim.mario,
+            sim.quests.floating_number,
+            &view,
+            &proj,
+            &mut list.hud_2d,
+        );
+
+        sim.dialog_box.emit_2d_elements(archive, &mut list.hud_2d);
+        if let Some(ref cc) = self.course_complete {
+            cc.emit_2d_elements(&mut list.hud_2d);
+        }
+        self.pause_menu.emit_2d_elements(&mut list.hud_2d);
+    }
+}

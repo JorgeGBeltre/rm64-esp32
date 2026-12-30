@@ -19,7 +19,10 @@ use crate::geometry::{TILE_COUNT, TILE_HEIGHT, TILE_WIDTH};
 use crate::raster;
 use crate::tile::TileBuffer;
 use crate::Renderer;
-use rm64_assets::{mesh_flags, AssetArchive, DrawList, Vertex};
+use rm64_assets::{
+    mesh_flags, AssetArchive, BackdropMode, DrawList, ScreenTransition, Vertex,
+    DYNAMIC_GODDARD_MESH,
+};
 use rm64_math::{Mat4, Vec3f, Viewport};
 
 /// Lo que el rasterizado de un tile necesita del frame y no vive en los arrays.
@@ -46,6 +49,8 @@ struct Ajustes {
     early_z: bool,
     hay_uv: bool,
     hay_translucido: bool,
+    backdrop: BackdropMode,
+    transition: ScreenTransition,
 }
 
 /// Vértice intermedio en espacio homogéneo de recorte `(cx, cy, cz, cw)`.
@@ -106,6 +111,7 @@ fn rasteriza_tile<const CORTE: u8>(
     atlas: Option<rm64_assets::TextureAtlas<'_>>,
     tex_defs: Option<&[rm64_assets::TextureDef]>,
     skybox: Option<&[u16]>,
+    archive: Option<AssetArchive<'_>>,
     hud: Option<&rm64_assets::Hud2DList>,
     ajustes: Ajustes,
 ) -> raster::RasterStats {
@@ -114,10 +120,23 @@ fn rasteriza_tile<const CORTE: u8>(
     let ty = (tile_idx / tiles_por_fila) * TILE_HEIGHT;
 
     let n = binning.tile_len(tile_idx);
-    if let Some(pano) = skybox {
-        tile.clear_skybox(tx, ty, pano, ajustes.sky_yaw, ajustes.sky_pitch);
-    } else {
-        tile.clear_sky_gradient(ty, ajustes.clear_color, ajustes.sky_bottom);
+    match ajustes.backdrop {
+        BackdropMode::Sky => {
+            if let Some(pano) = skybox {
+                tile.clear_skybox(tx, ty, pano, ajustes.sky_yaw, ajustes.sky_pitch);
+            } else {
+                tile.clear_sky_gradient(ty, ajustes.clear_color, ajustes.sky_bottom);
+            }
+        }
+        BackdropMode::SolidColor(c) => tile.clear_color(c),
+        BackdropMode::TitleTiles(ref table_12) => {
+            let sm64 = archive.and_then(|a| a.title_backdrop_tile(0));
+            let go = archive.and_then(|a| a.title_backdrop_tile(1));
+            tile.clear_title_backdrop(tx, ty, table_12, sm64, go);
+        }
+        BackdropMode::EndingCake => {
+            tile.clear_ending_cake(tx, ty, archive.and_then(|a| a.ending_cake_rgb565()));
+        }
     }
 
     if n > 0 {
@@ -171,6 +190,10 @@ fn rasteriza_tile<const CORTE: u8>(
 
     if let Some(hud) = hud {
         crate::hud2d::composite_tile(tile, tx, ty, hud);
+    }
+
+    if ajustes.transition != ScreenTransition::None {
+        crate::transition::apply_tile_transition(tile, tx, ty, ajustes.transition);
     }
 
     cuentas
@@ -262,6 +285,10 @@ pub struct SoftwareRenderer {
     texture_override: Option<&'static [u8]>,
     /// Desplazamiento animado `(du, dv)` en unidades `s10.5` aplicado a mallas con `UV_SCROLL`.
     uv_scroll: [i16; 2],
+    /// Modo de fondo 2D especial del frame (`Sky`, `TitleTiles`, `EndingCake`).
+    backdrop: BackdropMode,
+    /// Transición iris/esténcil o fundido del frame.
+    transition: ScreenTransition,
     /// Si se descartan las caras orientadas en sentido contrario (Backface Culling).
     pub enable_backface_culling: bool,
     /// Si se activa el rechazo temprano por Z a nivel de tile (Early-Z).
@@ -431,6 +458,8 @@ impl SoftwareRenderer {
             assets: None,
             texture_override: None,
             uv_scroll: [0, 0],
+            backdrop: BackdropMode::Sky,
+            transition: ScreenTransition::None,
             enable_backface_culling: false,
             enable_early_z: false,
             stats: FrameStats::new(),
@@ -827,6 +856,8 @@ impl SoftwareRenderer {
             layer,
             uv_offset,
             sombra_decal,
+            cromo_metal,
+            translucido_alpha,
         } = mat;
 
         let mut cache_luz: Option<(u16, rm64_assets::LightDef, [f32; 3])> = None;
@@ -836,7 +867,9 @@ impl SoftwareRenderer {
                 continue;
             };
 
-            let (mut color, mut alpha) = if v.light != Vertex::SIN_LUZ {
+            let (mut color, mut alpha) = if cromo_metal {
+                (ilumina_cromo_metal(modelo, v.color), 255)
+            } else if v.light != Vertex::SIN_LUZ {
                 if let Some((def, dir)) =
                     Self::resuelve_luz_vertice(archive, v.light, modelo, &mut cache_luz)
                 {
@@ -854,7 +887,7 @@ impl SoftwareRenderer {
                 (rgb565(v.color), v.color[3])
             };
 
-            let tex_id = if usar_uv {
+            let tex_id = if usar_uv && !cromo_metal {
                 match vertex_tex {
                     Some(vt) => vt
                         .get(tri[0] as usize)
@@ -865,7 +898,7 @@ impl SoftwareRenderer {
             } else {
                 None
             };
-            let tri_usa_uv = usar_uv && (vertex_tex.is_none() || tex_id.is_some());
+            let tri_usa_uv = usar_uv && !cromo_metal && (vertex_tex.is_none() || tex_id.is_some());
 
             // En SM64 las sombras de árboles/actores en `LAYER_TRANSPARENT_DECAL` traen vértices
             // blancos `{0xFF, 0xFF, 0xFF, 0xFF}` y confían la opacidad parcial a la textura `IA8`.
@@ -875,10 +908,18 @@ impl SoftwareRenderer {
                 if !tri_usa_uv {
                     color = 0x0841;
                 }
+            } else if translucido_alpha {
+                alpha = alpha.min(125);
             }
 
+            let capa_ef = if translucido_alpha && !layer.needs_blending() {
+                rm64_assets::Layer::Transparent
+            } else {
+                layer
+            };
+
             self.draw_mesh_recortada_tex(
-                mvp, verts, tri, color, alpha, layer, doble_cara, tri_usa_uv, tex_id, uv_offset,
+                mvp, verts, tri, color, alpha, capa_ef, doble_cara, tri_usa_uv, tex_id, uv_offset,
             );
         }
     }
@@ -1145,6 +1186,7 @@ impl SoftwareRenderer {
         let atlas = self.atlas_activo();
         let tex_defs = self.tex_defs_activos();
         let skybox = self.skybox_activo();
+        let archive = self.assets;
         let hud = self.hay_hud.then_some(&self.hud_2d);
         let cuentas = rasteriza_tile::<CORTE>(
             &mut self.tile_buffer,
@@ -1155,6 +1197,7 @@ impl SoftwareRenderer {
             atlas,
             tex_defs,
             skybox,
+            archive,
             hud,
             ajustes,
         );
@@ -1196,9 +1239,127 @@ impl SoftwareRenderer {
             self.atlas_activo(),
             self.tex_defs_activos(),
             self.skybox_activo(),
+            self.assets,
             self.hay_hud.then_some(&self.hud_2d),
             self.ajustes(),
         )
+    }
+
+    /// Dibuja una [`DrawList`] suministrando opcionalmente la malla dinámica deformada de Goddard.
+    pub fn draw_with_dynamic(
+        &mut self,
+        list: &DrawList,
+        dynamic_goddard: Option<(&[Vertex], &[u16])>,
+    ) {
+        self.backdrop = list.backdrop;
+        self.transition = list.transition;
+        for &elem in list.hud_2d.as_slice() {
+            self.hud_2d.push(elem);
+        }
+        self.hay_hud = !self.hud_2d.is_empty();
+
+        let Some(archive) = self.assets else {
+            self.stats.unresolved_cmds += list.cmds().len();
+            return;
+        };
+
+        let tiene_atlas = self.atlas_activo().is_some();
+        let n = self.orden_de_dibujo(list);
+
+        for k in 0..n {
+            let Some(cmd) = list.cmds().get(self.orden[k] as usize) else {
+                continue;
+            };
+
+            if cmd.mesh == DYNAMIC_GODDARD_MESH {
+                let Some((g_verts, g_indices)) = dynamic_goddard else {
+                    self.stats.unresolved_cmds += 1;
+                    continue;
+                };
+                let modelo = Mat4(cmd.transform);
+                let mvp = modelo.mul(&self.view_projection);
+                self.draw_mesh_coloreada(
+                    archive,
+                    &modelo,
+                    &mvp,
+                    g_verts,
+                    g_indices,
+                    None,
+                    Material {
+                        normales: false,
+                        doble_cara: false,
+                        usar_uv: false,
+                        luz_malla: None,
+                        layer: cmd.layer,
+                        uv_offset: [0, 0],
+                        sombra_decal: false,
+                        cromo_metal: false,
+                        translucido_alpha: false,
+                    },
+                );
+                continue;
+            }
+
+            let Some((verts, indices)) = archive.mesh(cmd.mesh) else {
+                self.stats.unresolved_cmds += 1;
+                continue;
+            };
+
+            let cabecera = archive.meshes().and_then(|m| m.get(cmd.mesh.0 as usize));
+            let banderas = cabecera.map_or(0, |m| m.flags);
+            let normales = banderas & mesh_flags::NORMALS != 0;
+            let texturada = banderas & mesh_flags::TEXTURED != 0;
+            let es_billboard = cmd.flags & rm64_assets::draw_flags::BILLBOARD != 0;
+            let es_ortho = cmd.flags & rm64_assets::draw_flags::ORTHO_320X240 != 0;
+            let doble_cara = (banderas & mesh_flags::TWO_SIDED != 0)
+                || es_billboard
+                || es_ortho
+                || cmd.layer == rm64_assets::Layer::Alpha;
+
+            let modelo = Mat4(cmd.transform);
+            let luz_malla = cabecera
+                .and_then(|m| archive.light(m.light))
+                .map(|l| (*l, direccion_en_modelo(l.dir, &modelo)));
+
+            let mvp = if es_ortho {
+                modelo.mul(&matriz_ortho_320x240())
+            } else if !es_billboard {
+                modelo.mul(&self.view_projection)
+            } else {
+                self.mvp_billboard(&modelo)
+            };
+            if texturada {
+                self.stats.textured_meshes += 1;
+            }
+            let vertex_tex = archive.mesh_vertex_textures(cmd.mesh);
+            let uv_offset = if cmd.flags & rm64_assets::draw_flags::UV_SCROLL != 0 {
+                self.uv_scroll
+            } else {
+                [0, 0]
+            };
+            let sombra_decal = cmd.flags & rm64_assets::draw_flags::SHADOW_DECAL != 0;
+            let cromo_metal = cmd.flags & rm64_assets::draw_flags::CHROME_METAL != 0;
+            let translucido_alpha = cmd.flags & rm64_assets::draw_flags::TRANSLUCENT_ALPHA != 0;
+            self.draw_mesh_coloreada(
+                archive,
+                &modelo,
+                &mvp,
+                verts,
+                indices,
+                vertex_tex,
+                Material {
+                    normales,
+                    doble_cara,
+                    usar_uv: tiene_atlas && (texturada || vertex_tex.is_some()),
+                    luz_malla,
+                    layer: cmd.layer,
+                    uv_offset,
+                    sombra_decal,
+                    cromo_metal,
+                    translucido_alpha,
+                },
+            );
+        }
     }
 
     /// Devuelve el atlas de texturas solo cuando el blob cargado contiene píxeles (`textures_size > 0`).
@@ -1244,6 +1405,8 @@ impl SoftwareRenderer {
             early_z: self.enable_early_z,
             hay_uv: self.hay_uv,
             hay_translucido: self.hay_translucido,
+            backdrop: self.backdrop,
+            transition: self.transition,
         }
     }
 
@@ -1289,90 +1452,12 @@ impl Renderer for SoftwareRenderer {
         self.hay_uv = false;
         self.hud_2d.clear();
         self.hay_hud = false;
+        self.backdrop = BackdropMode::Sky;
+        self.transition = ScreenTransition::None;
     }
 
     fn draw(&mut self, list: &DrawList) {
-        for &elem in list.hud_2d.as_slice() {
-            self.hud_2d.push(elem);
-        }
-        self.hay_hud = !self.hud_2d.is_empty();
-
-        let Some(archive) = self.assets else {
-            // Sin blob no se puede resolver ningún `MeshRef`. Se cuentan y no se dibuja nada:
-            // fingir un triángulo por orden daría una imagen que no significa nada.
-            self.stats.unresolved_cmds += list.cmds().len();
-            return;
-        };
-
-        // Solo se propagan UV al rasterizador cuando el blob trae de verdad un atlas de texturas.
-        // Sin ROM (`textures_size == 0`), pasar las UV crudas activaba `sample_checkerboard`
-        // (damero rojo/verde) y forzaba la división en perspectiva por píxel (14× más lenta).
-        let tiene_atlas = self.atlas_activo().is_some();
-
-        // Devuelve cuántas y las deja en `self.orden`: un slice prestado de `self` impediría
-        // tocar `self.stats` dentro del bucle.
-        let n = self.orden_de_dibujo(list);
-
-        for k in 0..n {
-            let Some(cmd) = list.cmds().get(self.orden[k] as usize) else {
-                continue;
-            };
-            let Some((verts, indices)) = archive.mesh(cmd.mesh) else {
-                // Una referencia rota es un dato malo, no un fallo del renderizador: se cuenta
-                // y se sigue dibujando el resto del frame.
-                self.stats.unresolved_cmds += 1;
-                continue;
-            };
-
-            let cabecera = archive.meshes().and_then(|m| m.get(cmd.mesh.0 as usize));
-            let banderas = cabecera.map_or(0, |m| m.flags);
-            let normales = banderas & mesh_flags::NORMALS != 0;
-            let texturada = banderas & mesh_flags::TEXTURED != 0;
-            let es_billboard = cmd.flags & rm64_assets::draw_flags::BILLBOARD != 0;
-            let doble_cara = (banderas & mesh_flags::TWO_SIDED != 0)
-                || es_billboard
-                || cmd.layer == rm64_assets::Layer::Alpha;
-
-            let modelo = Mat4(cmd.transform);
-
-            // La luz de cabecera de malla sirve como respaldo cuando el vértice no fija `v.light`.
-            let luz_malla = cabecera
-                .and_then(|m| archive.light(m.light))
-                .map(|l| (*l, direccion_en_modelo(l.dir, &modelo)));
-
-            let mvp = if !es_billboard {
-                modelo.mul(&self.view_projection)
-            } else {
-                self.mvp_billboard(&modelo)
-            };
-            if texturada {
-                self.stats.textured_meshes += 1;
-            }
-            let vertex_tex = archive.mesh_vertex_textures(cmd.mesh);
-            let uv_offset = if cmd.flags & rm64_assets::draw_flags::UV_SCROLL != 0 {
-                self.uv_scroll
-            } else {
-                [0, 0]
-            };
-            let sombra_decal = cmd.flags & rm64_assets::draw_flags::SHADOW_DECAL != 0;
-            self.draw_mesh_coloreada(
-                archive,
-                &modelo,
-                &mvp,
-                verts,
-                indices,
-                vertex_tex,
-                Material {
-                    normales,
-                    doble_cara,
-                    usar_uv: tiene_atlas && (texturada || vertex_tex.is_some()),
-                    luz_malla,
-                    layer: cmd.layer,
-                    uv_offset,
-                    sombra_decal,
-                },
-            );
-        }
+        self.draw_with_dynamic(list, None);
     }
 
     fn end_frame(&mut self) {
@@ -1403,6 +1488,37 @@ struct Material {
     uv_offset: [i16; 2],
     /// Marca explícita de calcomanía de sombra suave.
     sombra_decal: bool,
+    /// Sombreado metálico cromado (`Metal Mario`).
+    cromo_metal: bool,
+    /// Mezcla translúcida al 50 % (`Vanish Cap Mario`, fantasmas `Boo` y fundidos).
+    translucido_alpha: bool,
+}
+
+/// Matriz ortográfica `dl_proj_mtx_fullscreen` (`0..320` en X, `0..240` en Y hacia arriba).
+const fn matriz_ortho_320x240() -> Mat4 {
+    Mat4([
+        [2.0 / 320.0, 0.0, 0.0, 0.0],
+        [0.0, 2.0 / 240.0, 0.0, 0.0],
+        [0.0, 0.0, -0.01, 0.0],
+        [-1.0, -1.0, -0.95, 1.0],
+    ])
+}
+
+/// Sombreado especular cromado para `Metal Mario` (`mario_misc.c`).
+fn ilumina_cromo_metal(modelo: &Mat4, cn: [u8; 4]) -> u16 {
+    let dir = direccion_en_modelo([46, 82, 70], modelo);
+    let n = Vec3f::new(
+        f32::from(cn[0] as i8) / 127.0,
+        f32::from(cn[1] as i8) / 127.0,
+        f32::from(cn[2] as i8) / 127.0,
+    );
+    let d = (n.x * dir[0] + n.y * dir[1] + n.z * dir[2]).clamp(-0.3, 1.0);
+    let spec = d.max(0.0) * d.max(0.0);
+    let base = 68.0 + d.max(0.0) * 112.0 + spec * 75.0;
+    let r = base.clamp(38.0, 255.0) as u8;
+    let g = (base + 8.0).clamp(44.0, 255.0) as u8;
+    let b = (base + 22.0).clamp(58.0, 255.0) as u8;
+    rgb565([r, g, b, 0xFF])
 }
 
 /// La dirección de una luz, pasada del espacio del mundo al del modelo.

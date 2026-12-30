@@ -4,9 +4,19 @@
 //! acceso directo a los jardines del Castillo, al vestíbulo interior del Castillo y a los 19
 //! niveles principales/secretos de *Super Mario 64* para juego autónomo en ESP32-S3 y PC.
 
-use rm64_assets::{DrawElement2D, Hud2DList};
+#![allow(clippy::float_arithmetic)]
 
+use rm64_assets::{
+    draw_flags, menu_models, AssetArchive, BackdropMode, DrawCmd, DrawElement2D, DrawList,
+    Hud2DList, Layer, MaterialRef, MeshRef, MENU_MODEL_LEVEL, MODEL_LEVEL_GLOBAL,
+};
+use rm64_math::screen::{SCREEN_HEIGHT, SCREEN_WIDTH};
+use rm64_math::{Mat4, Vec3f, Vec3s};
+
+use crate::audio::{SoundEffect, SoundMode};
+use crate::goddard::emit_menu_hand_cursor;
 use crate::level::LevelId;
+use crate::save::{SaveFile, MAIN_COURSE_COUNT};
 use crate::{buttons, ControllerState};
 
 /// Destino seleccionable desde el selector rápido de niveles del menú de pausa.
@@ -219,6 +229,17 @@ pub struct PauseMenu {
 }
 
 impl PauseMenu {
+    /// Constructor `const` sin huella en pila para inicialización directa en `.rodata` / PSRAM.
+    #[must_use]
+    pub const fn const_new() -> Self {
+        Self {
+            option: PauseOption::Continue,
+            paused: false,
+            course_index: 0,
+            stick_cooldown: 0,
+        }
+    }
+
     /// Alterna la pausa del juego al pulsar START.
     pub fn toggle(&mut self) {
         self.paused = !self.paused;
@@ -391,8 +412,93 @@ impl SaveSlot {
     }
 }
 
-/// Menú de selección de partida inicial (`MARIO A / B / C / D` en 4 sectores Flash).
+/// Subpágina activa de la sala 3D `File Select` (`src/menu/file_select.c`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FileSelectPage {
+    /// Tablero principal con `MARIO A..D` y los 4 botones inferiores (`SCORE/COPY/ERASE/SOUND`).
+    #[default]
+    Main,
+    /// Elegir qué archivo inspeccionar en `CHECK SCORE`.
+    ScorePick,
+    /// Tabla de estrellas y récords de monedas por curso de una ranura (`page` `0..2`).
+    ScoreView {
+        /// Ranura inspeccionada.
+        slot: SaveSlot,
+        /// Página `0` (cursos 1..8) o `1` (cursos 9..15).
+        page: u8,
+    },
+    /// Elegir archivo origen para `COPY FILE`.
+    CopySource,
+    /// Elegir ranura vacía destino (`"COPY IT TO WHERE?"`).
+    CopyDest {
+        /// Ranura origen seleccionada.
+        src: SaveSlot,
+    },
+    /// Elegir archivo a borrar (`ERASE FILE`).
+    ErasePick,
+    /// Confirmación `"SURE? YES / NO"` antes de borrar `slot`.
+    EraseConfirm {
+        /// Ranura candidata a borrado.
+        slot: SaveSlot,
+        /// Si el cursor apunta a `YES`.
+        yes_selected: bool,
+    },
+    /// Selector 3D de modo de sonido (`STEREO / MONO / HEADSET`).
+    SoundSelect,
+}
+
+/// Evento emitido por la sala 3D `File Select` hacia la plataforma / gestor de Flash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileSelectAction {
+    /// Iniciar o continuar la partida en `SaveSlot`.
+    StartGame(SaveSlot),
+    /// Copiar los datos de `src` sobre la ranura vacía `dst`.
+    CopySlot {
+        /// Ranura origen.
+        src: SaveSlot,
+        /// Ranura destino vacía.
+        dst: SaveSlot,
+    },
+    /// Borrar permanentemente la ranura `SaveSlot`.
+    EraseSlot(SaveSlot),
+    /// Cambiar el modo global de salida de audio (`Stereo`, `Mono`, `Headset`).
+    SetSoundMode(SoundMode),
+    /// Efecto de sonido de interfaz sin cambio de ranura.
+    PlaySfx(SoundEffect),
+}
+
+/// Índice de los botones 3D del tablero principal de `File Select`.
+const BTN_FILE_A: u8 = 0;
+const BTN_SCORE: u8 = 4;
+const BTN_COPY: u8 = 5;
+const BTN_ERASE: u8 = 6;
+
+/// Coordenadas `(x, y)` en el plano `z = -19000` de los 8 botones 3D (`file_select.c:1335-1398`).
+const MAIN_MENU_BTN_POS: [(f32, f32); 8] = [
+    (-6_400.0, 2_800.0),
+    (1_500.0, 2_800.0),
+    (-6_400.0, 0.0),
+    (1_500.0, 0.0),
+    (-6_400.0, -3_500.0),
+    (-2_134.0, -3_500.0),
+    (2_134.0, -3_500.0),
+    (6_400.0, -3_500.0),
+];
+
+/// Cajas táctiles/cursor 2D en `240×160` `(x0, y0, x1, y1)` proyectadas desde `MAIN_MENU_BTN_POS`.
+const MAIN_MENU_HITBOX_2D: [(i16, i16, i16, i16); 8] = [
+    (24, 34, 114, 68),
+    (124, 34, 216, 68),
+    (24, 72, 114, 106),
+    (124, 72, 216, 106),
+    (20, 116, 66, 148),
+    (72, 116, 118, 148),
+    (124, 116, 170, 148),
+    (176, 116, 222, 148),
+];
+
+/// Sala 3D oficial `SELECT FILE` (`MARIO A / B / C / D` + `SCORE / COPY / ERASE / SOUND`).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SaveSelectMenu {
     /// Ranura de guardado resaltada.
     pub selected_slot: SaveSlot,
@@ -400,61 +506,428 @@ pub struct SaveSelectMenu {
     pub active: bool,
     /// Estrellas registradas en cada una de las 4 ranuras `[A, B, C, D]`.
     pub slot_stars: [u8; 4],
+    /// Máscara de 4 bits indicando qué ranuras existen (`SAVE_FLAG_FILE_EXISTS`).
+    pub slot_exists_mask: u8,
+    /// Subpágina activa (`Main`, `Score`, `Copy`, `Erase`, `Sound`).
+    pub page: FileSelectPage,
+    /// Botón `0..8` actualmente enfocado en el tablero principal.
+    pub focused_button: u8,
+    /// Modo de audio activo en el selector `SOUND`.
+    pub sound_mode: SoundMode,
+    /// Posición X del guante 3D en `240×160`.
+    pub cursor_x: f32,
+    /// Posición Y del guante 3D en `240×160`.
+    pub cursor_y: f32,
+    /// Temporizador de animación de clic del guante (`0..8`).
+    pub click_timer: u8,
+    /// Animación de zoom/giro de 16 fotogramas (`bhv_menu_button_growing_from_main_menu`).
+    pub grow_timer: u8,
+    /// Mensaje de estado temporal en la cabecera (`0` = por defecto, `1` = copiado, `2` = borrado, `3` = ocupado/vacío).
+    pub banner_status: u8,
+    /// Fotogramas restantes del mensaje temporal en la cabecera.
+    pub banner_timer: u8,
     stick_cooldown: u8,
+}
+
+impl Default for SaveSelectMenu {
+    fn default() -> Self {
+        Self::new_active([0; 4])
+    }
 }
 
 impl SaveSelectMenu {
     /// Crea el selector de archivos activo con el resumen de estrellas por ranura.
     #[must_use]
     pub const fn new_active(slot_stars: [u8; 4]) -> Self {
+        let mut mask = 0_u8;
+        let mut i = 0;
+        while i < 4 {
+            if slot_stars[i] > 0 {
+                mask |= 1 << i;
+            }
+            i += 1;
+        }
         Self {
             selected_slot: SaveSlot::SlotA,
             active: true,
             slot_stars,
+            slot_exists_mask: mask,
+            page: FileSelectPage::Main,
+            focused_button: BTN_FILE_A,
+            sound_mode: SoundMode::Stereo,
+            cursor_x: 64.0,
+            cursor_y: 52.0,
+            click_timer: 0,
+            grow_timer: 0,
+            banner_status: 0,
+            banner_timer: 0,
             stick_cooldown: 8,
         }
     }
 
-    /// Avanza un frame de entrada; devuelve `Some(SaveSlot)` cuando el jugador confirma con `A`/`START`.
-    pub fn step_input(&mut self, input: &ControllerState) -> Option<SaveSlot> {
+    /// Sincroniza el resumen de estrellas, existencia y modo de audio desde las 4 `SaveFile`.
+    pub fn sync_files(&mut self, files: &[SaveFile; 4]) {
+        let mut mask = 0_u8;
+        for (i, f) in files.iter().enumerate() {
+            self.slot_stars[i] = f.total_stars();
+            if f.exists() || self.slot_stars[i] > 0 {
+                mask |= 1 << i;
+            }
+        }
+        self.slot_exists_mask = mask;
+        self.sound_mode = files[self.selected_slot.index() as usize].sound_mode();
+    }
+
+    const fn slot_exists(&self, slot: SaveSlot) -> bool {
+        (self.slot_exists_mask & (1 << slot.index())) != 0
+    }
+
+    fn snap_cursor_to_button(&mut self, btn: u8) {
+        let (x0, y0, x1, y1) = MAIN_MENU_HITBOX_2D[(btn as usize) % 8];
+        self.cursor_x = f32::from((x0 + x1) / 2);
+        self.cursor_y = f32::from((y0 + y1) / 2);
+    }
+
+    /// Paso completo de la sala 3D `File Select` con soporte de submenús `SCORE/COPY/ERASE/SOUND`,
+    /// cursor analógico de guante blanco y pulsación táctil directa en `240×160`.
+    pub fn step_3d(
+        &mut self,
+        files: &[SaveFile; 4],
+        input: &ControllerState,
+        touch_tap_240x160: Option<(u8, u8)>,
+    ) -> Option<FileSelectAction> {
         if !self.active {
             return None;
+        }
+        self.sync_files(files);
+
+        if self.click_timer > 0 {
+            self.click_timer -= 1;
+        }
+        if self.banner_timer > 0 {
+            self.banner_timer -= 1;
+            if self.banner_timer == 0 {
+                self.banner_status = 0;
+            }
         }
         if self.stick_cooldown > 0 {
             self.stick_cooldown -= 1;
         }
-        if self.stick_cooldown == 0 {
-            if input.stick_y > 36 || input.stick_x < -36 {
-                self.selected_slot = SaveSlot::from_u8(self.selected_slot.index().wrapping_add(3));
-                self.stick_cooldown = 7;
-            } else if input.stick_y < -36 || input.stick_x > 36 {
-                self.selected_slot = SaveSlot::from_u8(self.selected_slot.index().wrapping_add(1));
-                self.stick_cooldown = 7;
+
+        // Animación de zoom de 16 fotogramas al abrir una partida `MARIO A..D`.
+        if self.grow_timer > 0 {
+            self.grow_timer += 1;
+            if self.grow_timer >= 16 {
+                self.grow_timer = 0;
+                self.active = false;
+                return Some(FileSelectAction::StartGame(self.selected_slot));
             }
-        }
-        if input.just_pressed(buttons::C_UP | buttons::C_LEFT) {
-            self.selected_slot = SaveSlot::from_u8(self.selected_slot.index().wrapping_add(3));
-        } else if input.just_pressed(buttons::C_DOWN | buttons::C_RIGHT) {
-            self.selected_slot = SaveSlot::from_u8(self.selected_slot.index().wrapping_add(1));
+            return None;
         }
 
-        if input.just_pressed(buttons::A | buttons::START) {
-            self.active = false;
-            return Some(self.selected_slot);
+        // Movimiento suave del guante con el stick o salto directo al tocar la pantalla.
+        let mut clicked = input.just_pressed(buttons::A | buttons::START);
+        if let Some((tx, ty)) = touch_tap_240x160 {
+            self.cursor_x = f32::from(tx).clamp(8.0, 232.0);
+            self.cursor_y = f32::from(ty).clamp(8.0, 152.0);
+            clicked = true;
+            self.click_timer = 6;
+            for (bi, &(x0, y0, x1, y1)) in MAIN_MENU_HITBOX_2D.iter().enumerate() {
+                if i16::from(tx) >= x0
+                    && i16::from(tx) <= x1
+                    && i16::from(ty) >= y0
+                    && i16::from(ty) <= y1
+                {
+                    self.focused_button = bi as u8;
+                    if bi < 4 {
+                        self.selected_slot = SaveSlot::from_u8(bi as u8);
+                    }
+                    break;
+                }
+            }
+        } else if self.stick_cooldown == 0 {
+            let mut moved = false;
+            if input.stick_x > 36 || input.just_pressed(buttons::C_RIGHT) {
+                self.focused_button = match self.focused_button {
+                    0 => 1,
+                    1 => 0,
+                    2 => 3,
+                    3 => 2,
+                    b => 4 + ((b - 4 + 1) & 3),
+                };
+                moved = true;
+            } else if input.stick_x < -36 || input.just_pressed(buttons::C_LEFT) {
+                self.focused_button = match self.focused_button {
+                    0 => 1,
+                    1 => 0,
+                    2 => 3,
+                    3 => 2,
+                    b => 4 + ((b - 4 + 3) & 3),
+                };
+                moved = true;
+            } else if input.stick_y < -36 || input.just_pressed(buttons::C_DOWN) {
+                self.focused_button = match self.focused_button {
+                    0 => 2,
+                    1 => 3,
+                    2 => 4,
+                    3 => 6,
+                    4 | 5 => 0,
+                    _ => 1,
+                };
+                moved = true;
+            } else if input.stick_y > 36 || input.just_pressed(buttons::C_UP) {
+                self.focused_button = match self.focused_button {
+                    0 => 4,
+                    1 => 6,
+                    2 => 0,
+                    3 => 1,
+                    4 | 5 => 2,
+                    _ => 3,
+                };
+                moved = true;
+            }
+            if moved {
+                if self.focused_button < 4 {
+                    self.selected_slot = SaveSlot::from_u8(self.focused_button);
+                }
+                self.snap_cursor_to_button(self.focused_button);
+                self.stick_cooldown = 7;
+                return Some(FileSelectAction::PlaySfx(SoundEffect::MenuMove));
+            }
         }
+
+        if input.just_pressed(buttons::B) && self.page != FileSelectPage::Main {
+            self.page = match self.page {
+                FileSelectPage::ScoreView { .. } => FileSelectPage::ScorePick,
+                FileSelectPage::CopyDest { .. } => FileSelectPage::CopySource,
+                FileSelectPage::EraseConfirm { .. } => FileSelectPage::ErasePick,
+                _ => FileSelectPage::Main,
+            };
+            return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+        }
+
+        match self.page {
+            FileSelectPage::Main => {
+                if clicked {
+                    self.click_timer = 6;
+                    match self.focused_button {
+                        b @ 0..=3 => {
+                            self.selected_slot = SaveSlot::from_u8(b);
+                            self.grow_timer = 1;
+                            return Some(FileSelectAction::PlaySfx(SoundEffect::MarioOkeyDokey));
+                        }
+                        BTN_SCORE => {
+                            self.page = FileSelectPage::ScorePick;
+                            self.focused_button = self.selected_slot.index();
+                            self.snap_cursor_to_button(self.focused_button);
+                            return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                        }
+                        BTN_COPY => {
+                            self.page = FileSelectPage::CopySource;
+                            self.focused_button = self.selected_slot.index();
+                            self.snap_cursor_to_button(self.focused_button);
+                            return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                        }
+                        BTN_ERASE => {
+                            self.page = FileSelectPage::ErasePick;
+                            self.focused_button = self.selected_slot.index();
+                            self.snap_cursor_to_button(self.focused_button);
+                            return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                        }
+                        _ => {
+                            self.page = FileSelectPage::SoundSelect;
+                            return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                        }
+                    }
+                }
+            }
+            FileSelectPage::ScorePick => {
+                if clicked {
+                    if self.focused_button < 4 {
+                        let slot = SaveSlot::from_u8(self.focused_button);
+                        if self.slot_exists(slot) {
+                            self.page = FileSelectPage::ScoreView { slot, page: 0 };
+                            return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                        }
+                        self.banner_status = 3;
+                        self.banner_timer = 45;
+                        return Some(FileSelectAction::PlaySfx(SoundEffect::MenuBuzz));
+                    }
+                    self.page = FileSelectPage::Main;
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                }
+            }
+            FileSelectPage::ScoreView { slot, page } => {
+                if input.just_pressed(buttons::L | buttons::R | buttons::C_LEFT | buttons::C_RIGHT)
+                {
+                    self.page = FileSelectPage::ScoreView {
+                        slot,
+                        page: (page + 1) % 2,
+                    };
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuMove));
+                }
+                if clicked {
+                    self.page = FileSelectPage::ScoreView {
+                        slot,
+                        page: (page + 1) % 2,
+                    };
+                    if page == 1 {
+                        self.page = FileSelectPage::ScorePick;
+                    }
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                }
+            }
+            FileSelectPage::CopySource => {
+                if clicked {
+                    if self.focused_button < 4 {
+                        let src = SaveSlot::from_u8(self.focused_button);
+                        if self.slot_exists(src) {
+                            self.page = FileSelectPage::CopyDest { src };
+                            return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                        }
+                        self.banner_status = 3;
+                        self.banner_timer = 45;
+                        return Some(FileSelectAction::PlaySfx(SoundEffect::MenuBuzz));
+                    }
+                    self.page = FileSelectPage::Main;
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                }
+            }
+            FileSelectPage::CopyDest { src } => {
+                if clicked {
+                    if self.focused_button < 4 {
+                        let dst = SaveSlot::from_u8(self.focused_button);
+                        if !self.slot_exists(dst) {
+                            self.page = FileSelectPage::CopySource;
+                            self.banner_status = 1;
+                            self.banner_timer = 60;
+                            return Some(FileSelectAction::CopySlot { src, dst });
+                        }
+                        self.banner_status = 3;
+                        self.banner_timer = 45;
+                        return Some(FileSelectAction::PlaySfx(SoundEffect::MenuBuzz));
+                    }
+                    self.page = FileSelectPage::Main;
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                }
+            }
+            FileSelectPage::ErasePick => {
+                if clicked {
+                    if self.focused_button < 4 {
+                        let slot = SaveSlot::from_u8(self.focused_button);
+                        if self.slot_exists(slot) {
+                            self.page = FileSelectPage::EraseConfirm {
+                                slot,
+                                yes_selected: false,
+                            };
+                            return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                        }
+                        self.banner_status = 3;
+                        self.banner_timer = 45;
+                        return Some(FileSelectAction::PlaySfx(SoundEffect::MenuBuzz));
+                    }
+                    self.page = FileSelectPage::Main;
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                }
+            }
+            FileSelectPage::EraseConfirm {
+                slot,
+                mut yes_selected,
+            } => {
+                if let Some((tx, _)) = touch_tap_240x160 {
+                    yes_selected = tx < 120;
+                } else if input.just_pressed(buttons::C_LEFT | buttons::C_RIGHT)
+                    || input.stick_x.abs() > 36
+                {
+                    yes_selected = !yes_selected;
+                    self.page = FileSelectPage::EraseConfirm { slot, yes_selected };
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuMove));
+                }
+                if clicked {
+                    self.page = FileSelectPage::ErasePick;
+                    if yes_selected {
+                        self.banner_status = 2;
+                        self.banner_timer = 60;
+                        return Some(FileSelectAction::EraseSlot(slot));
+                    }
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                }
+            }
+            FileSelectPage::SoundSelect => {
+                if let Some((tx, ty)) = touch_tap_240x160 {
+                    if ty < 112 {
+                        let idx = if tx < 84 {
+                            0
+                        } else if tx < 156 {
+                            1
+                        } else {
+                            2
+                        };
+                        self.sound_mode = SoundMode::from_u8(idx);
+                        self.page = FileSelectPage::Main;
+                        return Some(FileSelectAction::SetSoundMode(self.sound_mode));
+                    }
+                    self.page = FileSelectPage::Main;
+                    return Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm));
+                }
+                if input.just_pressed(buttons::C_LEFT)
+                    || (self.stick_cooldown == 0 && input.stick_x < -36)
+                {
+                    self.sound_mode = SoundMode::from_u8((self.sound_mode as u8 + 2) % 3);
+                    self.stick_cooldown = 7;
+                    return Some(FileSelectAction::SetSoundMode(self.sound_mode));
+                }
+                if input.just_pressed(buttons::C_RIGHT)
+                    || (self.stick_cooldown == 0 && input.stick_x > 36)
+                {
+                    self.sound_mode = SoundMode::from_u8((self.sound_mode as u8 + 1) % 3);
+                    self.stick_cooldown = 7;
+                    return Some(FileSelectAction::SetSoundMode(self.sound_mode));
+                }
+                if clicked {
+                    self.page = FileSelectPage::Main;
+                    return Some(FileSelectAction::SetSoundMode(self.sound_mode));
+                }
+            }
+        }
+
         None
     }
 
-    /// Selecciona y confirma directamente una ranura `MARIO A..D` al tocar su fila en coordenadas
-    /// apaisadas `480×320` del panel táctil capacitivo.
+    /// Avanza un frame de entrada simple; devuelve `Some(SaveSlot)` cuando el jugador confirma `MARIO A..D`.
+    pub fn step_input(&mut self, input: &ControllerState) -> Option<SaveSlot> {
+        let dummy = [SaveFile::default(); 4];
+        let mut files = dummy;
+        for (i, &stars) in self.slot_stars.iter().enumerate() {
+            if stars > 0 {
+                files[i].collect_star(0, 0);
+            }
+        }
+        match self.step_3d(&files, input, None) {
+            Some(FileSelectAction::StartGame(slot)) => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// Procesa un toque apaisado `480×320` en la sala `File Select`.
     pub fn tap_landscape(&mut self, xl: u16, yl: u16) -> Option<SaveSlot> {
         if !self.active {
             return None;
         }
-        let x = xl / 2;
-        let y = yl / 2;
-        if (24..=216).contains(&x) && (86..=150).contains(&y) {
-            let row = ((y - 86) / 16).min(3) as u8;
+        let x = (xl / 2).min(239) as u8;
+        let y = (yl / 2).min(159) as u8;
+        // Compatibilidad con las coordenadas de fila clásicas y con las 8 cajas 3D.
+        for (bi, &(x0, y0, x1, y1)) in MAIN_MENU_HITBOX_2D.iter().take(4).enumerate() {
+            if i16::from(x) >= x0 && i16::from(x) <= x1 && i16::from(y) >= y0 && i16::from(y) <= y1
+            {
+                let slot = SaveSlot::from_u8(bi as u8);
+                self.selected_slot = slot;
+                self.active = false;
+                return Some(slot);
+            }
+        }
+        if (24..=216).contains(&(xl / 2)) && (86..=150).contains(&(yl / 2)) {
+            let row = (((yl / 2) - 86) / 16).min(3) as u8;
             let slot = SaveSlot::from_u8(row);
             self.selected_slot = slot;
             self.active = false;
@@ -463,8 +936,262 @@ impl SaveSelectMenu {
         None
     }
 
-    /// Dibuja la pantalla `SUPER MARIO 64 - SELECT FILE` en la mitad inferior de `240×160`,
-    /// dejando visible en vivo el Castillo de Peach, la vidriera, las banderas y la cascada arriba.
+    /// Construye la escena 3D oficial de `levels/menu/script.c` (`geo_menu_file_select_strings_and_menu_cursor`):
+    /// pared amarilla biselada `YELLOW_FILE_BUTTON`, los 8 botones 3D, etiquetas y guante 3D.
+    /// Devuelve `(camera_view, camera_proj)`.
+    pub fn emit_3d_scene(
+        &self,
+        archive: Option<&AssetArchive<'_>>,
+        files: &[SaveFile; 4],
+        list: &mut DrawList,
+    ) -> (Mat4, Mat4) {
+        list.clear();
+        list.backdrop = BackdropMode::SolidColor(0x0001);
+        let view = Mat4::look_at(Vec3f::new(0.0, 0.0, 1_000.0), Vec3f::ZERO, 0);
+        let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 25_000.0, 1.0);
+
+        if let Some(archive) = archive {
+            // 1. Fondo biselado 3D según la página activa (`YELLOW/GREEN/BLUE/RED/PURPLE`).
+            let bg_model = match self.page {
+                FileSelectPage::Main => menu_models::YELLOW_FILE_BUTTON,
+                FileSelectPage::ScorePick | FileSelectPage::ScoreView { .. } => {
+                    menu_models::GREEN_SCORE_BUTTON
+                }
+                FileSelectPage::CopySource | FileSelectPage::CopyDest { .. } => {
+                    menu_models::BLUE_COPY_BUTTON
+                }
+                FileSelectPage::ErasePick | FileSelectPage::EraseConfirm { .. } => {
+                    menu_models::RED_ERASE_BUTTON
+                }
+                FileSelectPage::SoundSelect => menu_models::PURPLE_SOUND_BUTTON,
+            };
+            push_menu_model(
+                archive,
+                list,
+                bg_model,
+                Vec3f::new(0.0, 0.0, -19_000.0),
+                Vec3s::new(0, -0x8000, 0),
+                9.0,
+            );
+
+            match self.page {
+                FileSelectPage::ScoreView { .. } => {}
+                FileSelectPage::SoundSelect => {
+                    for (idx, x) in [(-5_200.0_f32), 0.0, 5_200.0].into_iter().enumerate() {
+                        let sel = (self.sound_mode as usize) == idx;
+                        push_menu_model(
+                            archive,
+                            list,
+                            menu_models::GENERIC_BUTTON,
+                            Vec3f::new(x, 600.0, if sel { -17_800.0 } else { -18_600.0 }),
+                            Vec3s::ZERO,
+                            1.05,
+                        );
+                    }
+                    push_menu_model(
+                        archive,
+                        list,
+                        menu_models::YELLOW_FILE_BUTTON,
+                        Vec3f::new(0.0, -3_600.0, -18_600.0),
+                        Vec3s::ZERO,
+                        1.0,
+                    );
+                }
+                _ => {
+                    // Los 4 botones 3D `MARIO A..D` + los 4 botones inferiores.
+                    let button_models: [u8; 8] = [
+                        if files[0].exists() || self.slot_stars[0] > 0 {
+                            menu_models::MARIO_SAVE_BUTTON_FADE
+                        } else {
+                            menu_models::MARIO_NEW_BUTTON_FADE
+                        },
+                        if files[1].exists() || self.slot_stars[1] > 0 {
+                            menu_models::MARIO_SAVE_BUTTON_FADE
+                        } else {
+                            menu_models::MARIO_NEW_BUTTON_FADE
+                        },
+                        if files[2].exists() || self.slot_stars[2] > 0 {
+                            menu_models::MARIO_SAVE_BUTTON_FADE
+                        } else {
+                            menu_models::MARIO_NEW_BUTTON_FADE
+                        },
+                        if files[3].exists() || self.slot_stars[3] > 0 {
+                            menu_models::MARIO_SAVE_BUTTON_FADE
+                        } else {
+                            menu_models::MARIO_NEW_BUTTON_FADE
+                        },
+                        menu_models::GREEN_SCORE_BUTTON,
+                        menu_models::BLUE_COPY_BUTTON,
+                        menu_models::RED_ERASE_BUTTON,
+                        menu_models::PURPLE_SOUND_BUTTON,
+                    ];
+
+                    for (bi, &model_id) in button_models.iter().enumerate() {
+                        let (mut bx, mut by) = MAIN_MENU_BTN_POS[bi];
+                        let mut bz = -18_600.0_f32;
+                        let mut rot = Vec3s::ZERO;
+
+                        if self.focused_button == bi as u8 {
+                            bz += 450.0;
+                        }
+                        if self.grow_timer > 0 && bi == self.selected_slot.index() as usize {
+                            let t = f32::from(self.grow_timer);
+                            bx *= 1.0 - t / 16.0;
+                            by *= 1.0 - t / 16.0;
+                            bz += t * 1_050.0;
+                            let yaw = (i32::from(self.grow_timer) * 0x800) as i16;
+                            let pitch = if self.grow_timer < 8 {
+                                (i32::from(self.grow_timer) * 0x800) as i16
+                            } else {
+                                (i32::from(16 - self.grow_timer) * 0x800) as i16
+                            };
+                            rot = Vec3s::new(pitch, yaw, 0);
+                        }
+                        push_menu_model(archive, list, model_id, Vec3f::new(bx, by, bz), rot, 1.0);
+                    }
+                }
+            }
+
+            // 3. Guante blanco 3D (`dl_menu_idle_hand` / `dl_menu_grabbing_hand`).
+            emit_menu_hand_cursor(
+                archive,
+                list,
+                self.cursor_x,
+                self.cursor_y,
+                self.click_timer > 0,
+            );
+        }
+
+        // 4. Textos 2D sobre los botones 3D y tablas de puntuación.
+        self.emit_3d_overlay_strings(files, &mut list.hud_2d);
+        (view, proj)
+    }
+
+    fn emit_3d_overlay_strings(&self, files: &[SaveFile; 4], hud: &mut Hud2DList) {
+        let title: &[u8] = match (self.banner_status, self.page) {
+            (1, _) => b"COPYING COMPLETED",
+            (2, _) => b"FILE JUST ERASED",
+            (3, _) => b"NO VALID SLOT HERE",
+            (_, FileSelectPage::Main) => b"SELECT FILE",
+            (_, FileSelectPage::ScorePick) => b"CHECK FILE",
+            (_, FileSelectPage::ScoreView { .. }) => b"COURSE SCORES",
+            (_, FileSelectPage::CopySource) => b"COPY FILE",
+            (_, FileSelectPage::CopyDest { .. }) => b"COPY IT TO WHERE?",
+            (_, FileSelectPage::ErasePick) => b"ERASE FILE",
+            (_, FileSelectPage::EraseConfirm { .. }) => b"SURE?  YES / NO",
+            (_, FileSelectPage::SoundSelect) => b"SOUND SELECT",
+        };
+        let tx = (120 - (title.len() as i16 * 4)).max(12);
+        escribir_texto_compacto(hud, tx, 14, title);
+
+        match self.page {
+            FileSelectPage::ScoreView { slot, page } => {
+                let f = &files[slot.index() as usize];
+                let head = [
+                    b'M',
+                    b'A',
+                    b'R',
+                    b'I',
+                    b'O',
+                    b' ',
+                    slot.letter(),
+                    b' ',
+                    b'*',
+                ];
+                let x_after = escribir_texto_compacto(hud, 24, 28, &head);
+                escribir_numero(hud, x_after + 2, 28, f.total_stars());
+                escribir_texto_compacto(hud, 134, 28, b"SECRET *");
+                escribir_numero(hud, 202, 28, f.castle_secret_stars());
+
+                let start_c = usize::from(page) * 8;
+                let end_c = (start_c + 8).min(MAIN_COURSE_COUNT);
+                for (row, c_idx) in (start_c..end_c).enumerate() {
+                    let y = 44 + (row as i16) * 12;
+                    let etiqueta = DESTINOS_RAPIDOS[c_idx].etiqueta;
+                    escribir_texto_compacto(hud, 18, y, &etiqueta[..etiqueta.len().min(8)]);
+                    // 6 estrellas + estrella de 100 monedas.
+                    let mut mask_txt = [b'-'; 7];
+                    for (s, cell) in mask_txt.iter_mut().enumerate() {
+                        if f.has_star(c_idx, s) {
+                            *cell = b'*';
+                        }
+                    }
+                    escribir_texto_compacto(hud, 94, y, &mask_txt);
+                    escribir_texto_compacto(hud, 162, y, b"C:");
+                    escribir_numero(hud, 180, y, f.coin_score(c_idx));
+                }
+                escribir_texto_compacto(hud, 36, 144, b"A:NEXT PAGE   B:RETURN");
+            }
+            FileSelectPage::SoundSelect => {
+                let modes: [(SoundMode, i16, &[u8]); 3] = [
+                    (SoundMode::Stereo, 24, b"STEREO"),
+                    (SoundMode::Mono, 98, b"MONO"),
+                    (SoundMode::Headset, 160, b"HEADSET"),
+                ];
+                for (m, x, label) in modes {
+                    if self.sound_mode == m {
+                        escribir_texto_compacto(hud, x - 8, 72, b">");
+                    }
+                    escribir_texto_compacto(hud, x, 72, label);
+                }
+                escribir_texto_compacto(hud, 88, 132, b"RETURN");
+            }
+            _ => {
+                // Etiquetas sobre los 4 bloques `MARIO A..D` y los 4 botones inferiores.
+                let coords: [(i16, i16); 4] = [(64, 42), (162, 42), (64, 80), (162, 80)];
+                for i in 0..4_u8 {
+                    let slot = SaveSlot::from_u8(i);
+                    let (lx, ly) = coords[i as usize];
+                    let header = [b'M', b'A', b'R', b'I', b'O', b' ', slot.letter()];
+                    escribir_texto_compacto(hud, lx, ly, &header);
+                    let exists = files[i as usize].exists() || self.slot_stars[i as usize] > 0;
+                    if exists {
+                        escribir_texto_compacto(hud, lx, ly + 12, b"*");
+                        escribir_numero(
+                            hud,
+                            lx + 12,
+                            ly + 12,
+                            files[i as usize]
+                                .total_stars()
+                                .max(self.slot_stars[i as usize]),
+                        );
+                    } else {
+                        escribir_texto_compacto(hud, lx + 4, ly + 12, b"NEW");
+                    }
+                }
+                if let FileSelectPage::EraseConfirm { yes_selected, .. } = self.page {
+                    escribir_texto_compacto(
+                        hud,
+                        56,
+                        126,
+                        if yes_selected { b">YES" } else { b" YES" },
+                    );
+                    escribir_texto_compacto(
+                        hud,
+                        140,
+                        126,
+                        if !yes_selected { b">NO" } else { b" NO" },
+                    );
+                } else {
+                    escribir_texto_compacto(hud, 24, 136, b"SCORE");
+                    escribir_texto_compacto(hud, 78, 136, b"COPY");
+                    escribir_texto_compacto(hud, 126, 136, b"ERASE");
+                    escribir_texto_compacto(
+                        hud,
+                        178,
+                        136,
+                        match self.sound_mode {
+                            SoundMode::Stereo => b"STEREO",
+                            SoundMode::Mono => b"MONO",
+                            SoundMode::Headset => b"HEADSET",
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Superposición 2D compacta de respaldo cuando no se renderiza la sala 3D independiente.
     pub fn emit_2d_elements(&self, list: &mut Hud2DList) {
         if !self.active {
             return;
@@ -485,43 +1212,99 @@ impl SaveSelectMenu {
             }
             let etiqueta = [b'M', b'A', b'R', b'I', b'O', b' ', slot.letter()];
             escribir_texto(list, 48, y, &etiqueta);
-
-            let stars = self.slot_stars[i as usize];
             escribir_texto(list, 138, y, b"*");
-            let centenas = stars / 100;
-            let decenas = (stars / 10) % 10;
-            let unidades = stars % 10;
-            let mut x = 152_i16;
-            if centenas > 0 {
-                list.push(DrawElement2D::Text {
-                    x,
-                    y,
-                    char_code: centenas,
-                    scale: 1,
-                });
-                x += 9;
-            }
-            if centenas > 0 || decenas > 0 {
-                list.push(DrawElement2D::Text {
-                    x,
-                    y,
-                    char_code: decenas,
-                    scale: 1,
-                });
-                x += 9;
-            }
-            list.push(DrawElement2D::Text {
-                x,
-                y,
-                char_code: unidades,
-                scale: 1,
-            });
+            escribir_numero(list, 152, y, self.slot_stars[i as usize]);
         }
     }
 }
 
-/// Pantalla de selección de estrella (`STAR 1..6`, `menu/star_select.c`) al entrar en los 15 cursos.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+fn escribir_numero(list: &mut Hud2DList, mut x: i16, y: i16, valor: u8) -> i16 {
+    let centenas = valor / 100;
+    let decenas = (valor / 10) % 10;
+    let unidades = valor % 10;
+    if centenas > 0 {
+        list.push(DrawElement2D::Text {
+            x,
+            y,
+            char_code: centenas,
+            scale: 1,
+        });
+        x += 9;
+    }
+    if centenas > 0 || decenas > 0 {
+        list.push(DrawElement2D::Text {
+            x,
+            y,
+            char_code: decenas,
+            scale: 1,
+        });
+        x += 9;
+    }
+    list.push(DrawElement2D::Text {
+        x,
+        y,
+        char_code: unidades,
+        scale: 1,
+    });
+    x + 9
+}
+
+fn push_menu_model(
+    archive: &AssetArchive<'_>,
+    list: &mut DrawList,
+    model_id: u8,
+    pos: Vec3f,
+    rot: Vec3s,
+    scale: f32,
+) {
+    let Some(parts) = archive.model_exact(MENU_MODEL_LEVEL, model_id) else {
+        return;
+    };
+    let rot_m = Mat4::rotate_zxy_and_translate(Vec3f::ZERO, rot);
+    let pos_m = Mat4::from_translation(pos.x, pos.y, pos.z);
+    for part in parts {
+        let s = ((f32::from(part.scale_q8) / 256.0) * scale)
+            / f32::from(rm64_assets::ModelPart::ROT_Q14_ONE);
+        let mut local = Mat4::IDENTITY;
+        for (fila_l, fila_r) in local.0.iter_mut().take(3).zip(part.rot_q14.iter()) {
+            for (celda_l, &q) in fila_l.iter_mut().take(3).zip(fila_r.iter()) {
+                *celda_l = f32::from(q) * s;
+            }
+        }
+        local.0[3][0] = f32::from(part.offset[0]) * scale;
+        local.0[3][1] = f32::from(part.offset[1]) * scale;
+        local.0[3][2] = f32::from(part.offset[2]) * scale;
+        let world = local.mul_affine(&rot_m).mul_affine(&pos_m);
+        list.push(DrawCmd {
+            transform: world.0,
+            mesh: MeshRef(part.mesh),
+            material: MaterialRef(0),
+            room: 0,
+            layer: menu_layer(part.layer),
+            flags: 0,
+        });
+    }
+}
+
+const fn menu_layer(n: u8) -> Layer {
+    match n {
+        0 => Layer::Force,
+        2 => Layer::OpaqueDecal,
+        3 => Layer::OpaqueInter,
+        4 => Layer::Alpha,
+        5 => Layer::Transparent,
+        6 => Layer::TransparentDecal,
+        7 => Layer::TransparentInter,
+        _ => Layer::Opaque,
+    }
+}
+
+/// IDs globales de `MODEL_TRANSPARENT_STAR` y `MODEL_STAR` (`include/model_ids.h`).
+const MODEL_TRANSPARENT_STAR_ID: u8 = 0x79;
+const MODEL_STAR_ID: u8 = 0x7A;
+
+/// Sala 3D de selección de estrella (`STAR 1..6`, `src/menu/star_select.c`) al entrar en los 15 cursos.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActSelectMenu {
     /// Si el selector de acto está abierto.
     pub active: bool,
@@ -529,53 +1312,155 @@ pub struct ActSelectMenu {
     pub course_idx: u8,
     /// Índice de estrella seleccionada `0..6` (`Act 1..6`).
     pub selected_act: u8,
-    /// Máscara de 7 bits de estrellas ya conseguidas en este curso.
+    /// Número de estrellas visibles en fila (`1..=6`, según `bhv_act_selector_init`).
+    pub visible_stars: u8,
+    /// Máscara de 7 bits de estrellas ya conseguidas en este curso (bit 6 = 100 monedas).
     pub star_flags: u8,
+    /// Récord de monedas del curso (`MY SCORE`).
+    pub coin_high_score: u8,
+    /// Contador de fotogramas de animación en la sala blanca 3D.
+    pub frame: u16,
+    /// Escala animada `1.0..=1.3` de cada una de las 6 estrellas (`oStarSelectorSize`).
+    pub star_scales: [f32; 6],
+    /// Giro `oFaceAngleYaw` de cada estrella (`+0x800`/frame en la seleccionada).
+    pub star_yaws: [i16; 6],
     stick_cooldown: u8,
 }
 
+impl Default for ActSelectMenu {
+    fn default() -> Self {
+        Self::const_new()
+    }
+}
+
 impl ActSelectMenu {
-    /// Abre el selector para `course_id` (`1..=15`) resaltando por defecto la primera estrella pendiente.
+    /// Constructor `const` sin huella en pila para inicialización directa en Octal PSRAM.
+    #[must_use]
+    pub const fn const_new() -> Self {
+        Self {
+            active: false,
+            course_idx: 0,
+            selected_act: 0,
+            visible_stars: 1,
+            star_flags: 0,
+            coin_high_score: 0,
+            frame: 0,
+            star_scales: [1.0; 6],
+            star_yaws: [0; 6],
+            stick_cooldown: 0,
+        }
+    }
+
+    /// Abre el selector para `course_id` (`1..=15`) calculando `visible_stars` y la estrella inicial
+    /// con la misma regla exacta de `star_select.c:bhv_act_selector_init`.
     pub fn open(&mut self, course_id_1based: u8, star_flags: u8) {
+        self.open_with_coins(course_id_1based, star_flags, 0);
+    }
+
+    /// Abre el selector con el récord de monedas `coin_high_score` del curso.
+    pub fn open_with_coins(&mut self, course_id_1based: u8, star_flags: u8, coin_high_score: u8) {
         if !(1..=15).contains(&course_id_1based) {
             self.active = false;
             return;
         }
         self.course_idx = course_id_1based - 1;
         self.star_flags = star_flags;
-        let mut default_act = 0_u8;
-        for i in 0..6_u8 {
-            if (star_flags & (1 << i)) == 0 {
-                default_act = i;
-                break;
+        self.coin_high_score = coin_high_score;
+
+        let obtained_6 = (star_flags & 0x3F).count_ones() as u8;
+        let mut counted = 0_u8;
+        let mut vis = 0_u8;
+        let mut init_act: Option<u8> = None;
+
+        while counted < obtained_6 && vis < 6 {
+            if (star_flags & (1 << vis)) != 0 {
+                counted += 1;
+            } else if init_act.is_none() {
+                init_act = Some(vis);
             }
+            vis += 1;
         }
-        self.selected_act = default_act;
+        if vis == obtained_6 && vis < 6 {
+            init_act = Some(vis);
+            vis += 1;
+        }
+        if obtained_6 == 6 {
+            vis = 6;
+            init_act = Some(5);
+        }
+        self.visible_stars = vis.clamp(1, 6);
+        self.selected_act = init_act.unwrap_or(0).min(self.visible_stars - 1);
+        self.frame = 0;
+        self.star_scales = [1.0; 6];
+        self.star_yaws = [0; 6];
         self.stick_cooldown = 8;
         self.active = true;
     }
 
-    /// Procesa el mando y devuelve `Some(act_1based)` (`1..=6`) al confirmar con `A` o `START`.
+    /// Selección táctil directa en coordenadas `240×160` sobre las estrellas 3D o el cartel inferior.
+    pub fn tap_240x160(&mut self, tx: u8, ty: u8) -> Option<u8> {
+        if !self.active {
+            return None;
+        }
+        let vis = self.visible_stars.clamp(1, 6);
+        if (26..=92).contains(&ty) {
+            let span_w = i16::from(vis) * 34;
+            let x_left = 120 - span_w / 2;
+            let rel = i16::from(tx) - x_left;
+            if rel >= 0 && rel < span_w {
+                let idx = ((rel / 34) as u8).min(vis - 1);
+                if self.selected_act == idx {
+                    self.active = false;
+                    return Some(self.selected_act + 1);
+                }
+                self.selected_act = idx;
+                return None;
+            }
+        }
+        if ty > 96 {
+            self.active = false;
+            return Some(self.selected_act + 1);
+        }
+        None
+    }
+
+    /// Procesa el mando, anima la rotación/escala 3D de las estrellas y devuelve `Some(act_1based)` (`1..=6`).
     pub fn step_input(&mut self, input: &ControllerState) -> Option<u8> {
         if !self.active {
             return None;
         }
+        self.frame = self.frame.wrapping_add(1);
+        let vis = self.visible_stars.clamp(1, 6);
+
         if self.stick_cooldown > 0 {
             self.stick_cooldown -= 1;
         }
-        if self.stick_cooldown == 0 {
+        if self.stick_cooldown == 0 && vis > 1 {
             if input.stick_x < -36 || input.stick_y > 36 {
-                self.selected_act = (self.selected_act + 5) % 6;
+                self.selected_act = (self.selected_act + vis - 1) % vis;
                 self.stick_cooldown = 6;
             } else if input.stick_x > 36 || input.stick_y < -36 {
-                self.selected_act = (self.selected_act + 1) % 6;
+                self.selected_act = (self.selected_act + 1) % vis;
                 self.stick_cooldown = 6;
             }
         }
-        if input.just_pressed(buttons::C_LEFT | buttons::C_UP) {
-            self.selected_act = (self.selected_act + 5) % 6;
-        } else if input.just_pressed(buttons::C_RIGHT | buttons::C_DOWN) {
-            self.selected_act = (self.selected_act + 1) % 6;
+        if vis > 1 {
+            if input.just_pressed(buttons::C_LEFT | buttons::C_UP) {
+                self.selected_act = (self.selected_act + vis - 1) % vis;
+            } else if input.just_pressed(buttons::C_RIGHT | buttons::C_DOWN) {
+                self.selected_act = (self.selected_act + 1) % vis;
+            }
+        }
+
+        // `bhv_act_selector_star_type_loop`: la seleccionada gira a `0x800`/frame y crece a `1.3`.
+        for i in 0..6_usize {
+            if i == self.selected_act as usize {
+                self.star_scales[i] = (self.star_scales[i] + 0.1).min(1.3);
+                self.star_yaws[i] = self.star_yaws[i].wrapping_add(0x800);
+            } else {
+                self.star_scales[i] = (self.star_scales[i] - 0.1).max(1.0);
+                self.star_yaws[i] = 0;
+            }
         }
 
         if input.just_pressed(buttons::A | buttons::B | buttons::START) {
@@ -585,16 +1470,105 @@ impl ActSelectMenu {
         None
     }
 
-    /// Dibuja la tarjeta pergamino del `Act Selector` con los títulos US reales de `courses.h`.
-    pub fn emit_2d_elements(
+    /// Emite la sala blanca 3D oficial de `Star Select` (`levels/menu/geo.c:geo_menu_act_selector_strings`)
+    /// con los modelos 3D giratorios `MODEL_STAR` (`0x7A`) / `MODEL_TRANSPARENT_STAR` (`0x79`) y la
+    /// estrella extra de 100 monedas. Devuelve `(camera_view, camera_proj)`.
+    pub fn emit_3d_scene(
         &self,
-        archive: Option<&rm64_assets::AssetArchive<'_>>,
-        list: &mut Hud2DList,
-    ) {
+        archive: Option<&AssetArchive<'_>>,
+        list: &mut DrawList,
+    ) -> (Mat4, Mat4) {
+        let view = Mat4::look_at(Vec3f::new(0.0, 0.0, 1_000.0), Vec3f::ZERO, 0);
+        let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 25_000.0, 1.0);
+        if !self.active {
+            return (view, proj);
+        }
+        list.clear();
+        list.backdrop = BackdropMode::SolidColor(0xFFFF);
+
+        if let Some(archive) = archive {
+            let vis = i32::from(self.visible_stars.clamp(1, 6));
+            for i in 0..vis {
+                let obtained = (self.star_flags & (1 << i)) != 0;
+                let model_id = if obtained {
+                    MODEL_STAR_ID
+                } else {
+                    MODEL_TRANSPARENT_STAR_ID
+                };
+                let x = ((vis - 1) * -75 + i * 152) as f32;
+                let scale = self.star_scales[i as usize];
+                let yaw = self.star_yaws[i as usize];
+                push_star_select_model(
+                    archive,
+                    list,
+                    model_id,
+                    Vec3f::new(x, 210.0, -300.0),
+                    yaw,
+                    scale,
+                    !obtained,
+                );
+            }
+            // Estrella 3D giratoria de 100 monedas (`render_100_coin_star`).
+            if (self.star_flags & (1 << 6)) != 0 {
+                let coin_yaw = (self.frame as i16).wrapping_mul(0x800);
+                push_star_select_model(
+                    archive,
+                    list,
+                    MODEL_STAR_ID,
+                    Vec3f::new(370.0, 24.0, -300.0),
+                    coin_yaw,
+                    0.8,
+                    false,
+                );
+            }
+        }
+
+        // Textos de curso, números 1..6 bajo cada estrella, récord de monedas y nombre de la misión.
+        let c_idx = usize::from(self.course_idx.min(14));
+        if let Some(title) = archive.and_then(|a| a.course_title(c_idx)) {
+            let n = title.len().min(26);
+            let x = (120 - (n as i16 * 4)).max(12);
+            escribir_texto_compacto(&mut list.hud_2d, x, 16, &title[..n]);
+        } else {
+            escribir_texto_compacto(&mut list.hud_2d, 72, 16, b"SELECT STAR");
+        }
+
+        let vis = i16::from(self.visible_stars.clamp(1, 6));
+        for i in 0..vis {
+            let x_world = (vis - 1) * -75 + i * 152;
+            // Proyección exacta a `z = -300` con cámara en `z = +1000` (`dz = 1300`, `FOV = 45°`).
+            let sx = 120 + (x_world * 120) / 718;
+            if i as u8 == self.selected_act {
+                escribir_texto_compacto(&mut list.hud_2d, sx - 10, 68, b">");
+            }
+            list.hud_2d.push(DrawElement2D::Text {
+                x: sx - 2,
+                y: 68,
+                char_code: (i + 1) as u8,
+                scale: 1,
+            });
+        }
+
+        if self.coin_high_score > 0 {
+            escribir_texto_compacto(&mut list.hud_2d, 132, 86, b"MY SCORE *");
+            escribir_numero(&mut list.hud_2d, 212, 86, self.coin_high_score);
+        }
+
+        let act_idx = usize::from(self.selected_act.min(5));
+        if let Some(act_title) = archive.and_then(|a| a.act_title(c_idx, act_idx)) {
+            let n = act_title.len().min(26);
+            let x = (120 - (n as i16 * 4)).max(12);
+            escribir_texto_compacto(&mut list.hud_2d, x, 112, &act_title[..n]);
+        }
+        escribir_texto_compacto(&mut list.hud_2d, 80, 136, b"LET'S-A GO!");
+        (view, proj)
+    }
+
+    /// Dibuja la tarjeta pergamino 2D del `Act Selector` (respaldo sin cambio de escena 3D).
+    pub fn emit_2d_elements(&self, archive: Option<&AssetArchive<'_>>, list: &mut Hud2DList) {
         if !self.active {
             return;
         }
-        // `h | 0x80` selecciona el estilo pergamino claro en `hud2d::pinta_panel`.
         list.push(DrawElement2D::Panel {
             x: 12,
             y: 24,
@@ -609,8 +1583,8 @@ impl ActSelectMenu {
             escribir_texto(list, 48, 34, b"SELECT STAR");
         }
 
-        // Fila de las 6 estrellas del curso (`*` obtenida, `O` pendiente, `>` bajo la activa).
-        for i in 0..6_u8 {
+        let vis = self.visible_stars.clamp(1, 6);
+        for i in 0..vis {
             let x = 42 + i16::from(i) * 26;
             let obtenida = (self.star_flags & (1 << i)) != 0;
             if i == self.selected_act {
@@ -632,6 +1606,49 @@ impl ActSelectMenu {
             escribir_texto_compacto(list, x, 102, &act_title[..n]);
         }
         escribir_texto_compacto(list, 72, 120, b"PRESS A TO START");
+    }
+}
+
+fn push_star_select_model(
+    archive: &AssetArchive<'_>,
+    list: &mut DrawList,
+    model_id: u8,
+    pos: Vec3f,
+    yaw: i16,
+    scale: f32,
+    translucent: bool,
+) {
+    let Some(parts) = archive.model(MODEL_LEVEL_GLOBAL, model_id) else {
+        return;
+    };
+    let rot_m = Mat4::from_rotation_y(yaw);
+    let pos_m = Mat4::from_translation(pos.x, pos.y, pos.z);
+    let extra_flags = if translucent {
+        draw_flags::TRANSLUCENT_ALPHA
+    } else {
+        0
+    };
+    for part in parts {
+        let s = ((f32::from(part.scale_q8) / 256.0) * scale)
+            / f32::from(rm64_assets::ModelPart::ROT_Q14_ONE);
+        let mut local = Mat4::IDENTITY;
+        for (fila_l, fila_r) in local.0.iter_mut().take(3).zip(part.rot_q14.iter()) {
+            for (celda_l, &q) in fila_l.iter_mut().take(3).zip(fila_r.iter()) {
+                *celda_l = f32::from(q) * s;
+            }
+        }
+        local.0[3][0] = f32::from(part.offset[0]) * scale;
+        local.0[3][1] = f32::from(part.offset[1]) * scale;
+        local.0[3][2] = f32::from(part.offset[2]) * scale;
+        let world = local.mul_affine(&rot_m).mul_affine(&pos_m);
+        list.push(DrawCmd {
+            transform: world.0,
+            mesh: MeshRef(part.mesh),
+            material: MaterialRef(0),
+            room: 0,
+            layer: menu_layer(part.layer),
+            flags: extra_flags,
+        });
     }
 }
 
@@ -676,5 +1693,71 @@ mod tests {
         let dest = menu.step_input(&mem.siguiente(0, 0, buttons::A));
         assert_eq!(dest, Some((LevelId::Wf, 1, 0x0A)));
         assert!(!menu.paused);
+    }
+
+    #[test]
+    fn file_select_3d_copia_borra_sonido_y_arranca_con_zoom() {
+        let mut files = [SaveFile::default(); 4];
+        files[0].collect_star(0, 0);
+        files[0].update_coin_score(0, 104);
+
+        let mut menu = SaveSelectMenu::new_active([1, 0, 0, 0]);
+        let mut mem = ControllerState::memoria();
+
+        // Entrar a COPY (botón 5): toque directo sobre COPY (x=95, y=132).
+        assert_eq!(
+            menu.step_3d(&files, &mem.siguiente(0, 0, 0), Some((95, 132))),
+            Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm))
+        );
+        assert_eq!(menu.page, FileSelectPage::CopySource);
+
+        // Seleccionar MARIO A (x=64, y=50) y copiar a MARIO B (x=162, y=50).
+        assert_eq!(
+            menu.step_3d(&files, &mem.siguiente(0, 0, 0), Some((64, 50))),
+            Some(FileSelectAction::PlaySfx(SoundEffect::MenuConfirm))
+        );
+        assert_eq!(
+            menu.step_3d(&files, &mem.siguiente(0, 0, 0), Some((162, 50))),
+            Some(FileSelectAction::CopySlot {
+                src: SaveSlot::SlotA,
+                dst: SaveSlot::SlotB,
+            })
+        );
+        files[1] = files[0];
+
+        // Volver a Main con B y abrir MARIO B con animación de 16 fotogramas.
+        let _ = menu.step_3d(&files, &mem.siguiente(0, 0, buttons::B), None);
+        assert_eq!(menu.page, FileSelectPage::Main);
+        assert_eq!(
+            menu.step_3d(&files, &mem.siguiente(0, 0, 0), Some((162, 50))),
+            Some(FileSelectAction::PlaySfx(SoundEffect::MarioOkeyDokey))
+        );
+        let mut started = None;
+        for _ in 0..16 {
+            if let Some(act) = menu.step_3d(&files, &mem.siguiente(0, 0, 0), None) {
+                started = Some(act);
+            }
+        }
+        assert_eq!(started, Some(FileSelectAction::StartGame(SaveSlot::SlotB)));
+    }
+
+    #[test]
+    fn act_select_3d_calcula_estrellas_visibles_y_gira_seleccionada() {
+        let mut act = ActSelectMenu::const_new();
+        // Estrellas 1 y 3 conseguidas (`0b0000_0101`): debe mostrar 3 estrellas y apuntar a la 2 (`idx = 1`).
+        act.open_with_coins(1, 0b0100_0101, 102);
+        assert!(act.active);
+        assert_eq!(act.visible_stars, 3);
+        assert_eq!(act.selected_act, 1);
+
+        let mut mem = ControllerState::memoria();
+        assert_eq!(act.step_input(&mem.siguiente(0, 0, 0)), None);
+        assert!(act.star_scales[1] > 1.0);
+        assert_ne!(act.star_yaws[1], 0);
+
+        let mut dl = DrawList::new();
+        let _ = act.emit_3d_scene(None, &mut dl);
+        assert_eq!(dl.backdrop, BackdropMode::SolidColor(0xFFFF));
+        assert!(!dl.hud_2d.is_empty());
     }
 }

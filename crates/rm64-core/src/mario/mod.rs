@@ -11,6 +11,7 @@ pub mod caps;
 pub mod climbing;
 pub mod cutscene;
 pub mod death;
+pub mod full_actions;
 pub mod health;
 pub mod holding;
 pub mod interaction;
@@ -70,6 +71,10 @@ pub mod actions {
     pub const ACT_GROUP_SUBMERGED: u32 = 3 << 6;
     /// Grupo: Escena / Cinemática.
     pub const ACT_GROUP_CUTSCENE: u32 = 4 << 6;
+    /// Grupo: Automático (mástiles, cornisas, rejillas, cañón, tornado).
+    pub const ACT_GROUP_AUTOMATIC: u32 = 5 << 6;
+    /// Grupo: Objetos y ataques en suelo (`ACT_PUNCHING`, recoger/lanzar, cola de Bowser).
+    pub const ACT_GROUP_OBJECT: u32 = 6 << 6;
 
     /// Flag: Acción estacionaria.
     pub const ACT_FLAG_STATIONARY: u32 = 1 << 9;
@@ -499,6 +504,14 @@ pub struct MarioState {
     pub slide_vel_x: f32,
     /// Velocidad de deslizamiento en Z.
     pub slide_vel_z: f32,
+    /// Si Mario lleva activa la Gorra Alada (`Wing Cap`).
+    pub wing_cap: bool,
+    /// Si Mario va subido a un caparazón Koopa (`ACT_RIDING_SHELL_*`).
+    pub riding_shell: bool,
+    /// Si Yoshi desbloqueó el triple salto brillante de las 120 estrellas.
+    pub special_triple_jump: bool,
+    /// Contador interno de reposo puro para bostezar y dormirse a los 900 frames (~30 s) sin alterar `action_timer`.
+    pub idle_sleep_frames: u16,
 }
 
 impl Default for MarioState {
@@ -562,6 +575,10 @@ impl Default for MarioState {
             ceil_height: step::CELL_HEIGHT_LIMIT,
             slide_vel_x: 0.0,
             slide_vel_z: 0.0,
+            wing_cap: false,
+            riding_shell: false,
+            special_triple_jump: false,
+            idle_sleep_frames: 0,
         }
     }
 }
@@ -937,7 +954,7 @@ impl MarioState {
 
     /// Ejecuta la física de Mario para un frame.
     /// Vuelca el estado a la forma que consumen los pasos de tierra y aire.
-    fn to_step_state(&self) -> StepState {
+    pub(crate) fn to_step_state(&self) -> StepState {
         StepState {
             pos: self.pos,
             vel: self.vel,
@@ -956,7 +973,7 @@ impl MarioState {
     }
 
     /// Aplica de vuelta el resultado de un paso.
-    fn apply_step_state(&mut self, st: StepState) {
+    pub(crate) fn apply_step_state(&mut self, st: StepState) {
         self.pos = st.pos;
         self.vel = st.vel;
         self.face_angle.0 = Angle(st.face_yaw);
@@ -1310,11 +1327,10 @@ impl MarioState {
                 self.step_unlocking_star_door(bandera)
             }
             cutscene::door_ids::ACT_UNLOCKING_KEY_DOOR => self.step_unlocking_key_door(),
-            // Una acción de escena que aún no existe deja a Mario quieto en el suelo en vez
-            // de caer al despacho estacionario, que lo mandaría a caída libre. La referencia
-            // lee una variable sin inicializar en este caso, así que no hay nada que copiar:
-            // quedarse quieto es lo que menos daño hace.
             _ => {
+                if let Some(cancel) = full_actions::try_step_extended_cutscene(self, grid) {
+                    return cancel;
+                }
                 self.stop_and_set_height_to_floor();
                 false
             }
@@ -2182,7 +2198,20 @@ impl MarioState {
             actions::ACT_GROUP_AIRBORNE => self.step_airborne(grid),
             actions::ACT_GROUP_SUBMERGED => self.step_submerged(grid),
             actions::ACT_GROUP_CUTSCENE => self.step_cutscene(grid),
-            // Estacionario y cualquier grupo aun no implementado.
+            actions::ACT_GROUP_AUTOMATIC => {
+                if self.check_water_plunge() {
+                    true
+                } else {
+                    full_actions::step_automatic_group(self, grid)
+                }
+            }
+            actions::ACT_GROUP_OBJECT => {
+                if self.check_water_plunge() {
+                    true
+                } else {
+                    full_actions::step_object_group(self, grid)
+                }
+            }
             _ => self.step_stationary(grid),
         };
 
@@ -2231,6 +2260,35 @@ impl MarioState {
     fn step_stationary(&mut self, grid: &SpatialCollisionGrid) -> bool {
         // Antes de tocar las velocidades. Ver `check_water_plunge`.
         if self.check_water_plunge() {
+            return true;
+        }
+
+        if let Some(cancel) = full_actions::try_step_extended_stationary(self, grid) {
+            self.idle_sleep_frames = 0;
+            return cancel;
+        }
+
+        // Bostezo y sueño tras 900 frames (~30 s) de reposo puro (estrictamente > 600 frames de `idle.csv`).
+        if self.action == actions::ACT_IDLE && self.input == 0 {
+            self.idle_sleep_frames = self.idle_sleep_frames.saturating_add(1);
+            if self.idle_sleep_frames >= 900 {
+                self.idle_sleep_frames = 0;
+                self.set_action(full_actions::catalog::ACT_START_SLEEPING);
+                return true;
+            }
+        } else {
+            self.idle_sleep_frames = 0;
+        }
+
+        // Gateo desde agachado (`Z` mantenido + stick analógico).
+        if self.action == actions::ACT_CROUCHING
+            && (self.input & stationary::input_flags::Z_DOWN) != 0
+            && (self.input & stationary::input_flags::NONZERO_ANALOG) != 0
+            && (self.input
+                & (stationary::input_flags::A_PRESSED | stationary::input_flags::B_PRESSED))
+                == 0
+        {
+            self.set_action(full_actions::catalog::ACT_START_CRAWLING);
             return true;
         }
 
@@ -2314,6 +2372,10 @@ impl MarioState {
         // La primera cancelación del grupo. Ver `check_water_plunge`.
         if self.check_water_plunge() {
             return true;
+        }
+
+        if let Some(cancel) = full_actions::try_step_extended_moving(self, grid) {
+            return cancel;
         }
 
         // El aterrizaje de la muerte por aviso es de movimiento, no de escena: la referencia
@@ -2683,7 +2745,7 @@ impl MarioState {
     }
 
     /// Vuelca el estado a la forma que consume el modelo de velocidad.
-    fn to_move_state(&self) -> moving::MoveState {
+    pub(crate) fn to_move_state(&self) -> moving::MoveState {
         moving::MoveState {
             forward_vel: self.forward_vel,
             face_yaw: self.face_angle.0 .0,
@@ -2695,7 +2757,7 @@ impl MarioState {
     }
 
     /// Recoge lo que el modelo de velocidad escribió.
-    fn apply_move_state(&mut self, mv: moving::MoveState) {
+    pub(crate) fn apply_move_state(&mut self, mv: moving::MoveState) {
         self.forward_vel = mv.forward_vel;
         self.face_angle.0 = Angle(mv.face_yaw);
         self.slide_vel_x = mv.slide_vel_x;
@@ -2714,6 +2776,10 @@ impl MarioState {
         // La primera cancelación del grupo. Ver `check_water_plunge`.
         if self.check_water_plunge() {
             return true;
+        }
+
+        if let Some(cancel) = full_actions::try_step_extended_airborne(self, grid) {
+            return cancel;
         }
 
         // Los retrocesos aéreos no tienen control: velocidad impuesta y a esperar el suelo.
@@ -2821,6 +2887,9 @@ impl MarioState {
     /// profundidad, la velocidad se reparte en **tres** ejes usando el cabeceo, y el giro
     /// pasa por una velocidad angular con inercia.
     fn step_submerged(&mut self, grid: &SpatialCollisionGrid) -> bool {
+        if let Some(cancel) = full_actions::try_step_extended_submerged(self, grid) {
+            return cancel;
+        }
         let metal_cap = self.metal_cap;
 
         // Con la gorra metálica Mario se hunde y anda por el lecho: esas acciones usan el
@@ -3241,7 +3310,7 @@ impl MarioState {
     }
 
     /// Vuelca el estado a la forma que consume la lógica acuática.
-    fn to_swim_state(&self) -> water::SwimState {
+    pub(crate) fn to_swim_state(&self) -> water::SwimState {
         water::SwimState {
             forward_vel: self.forward_vel,
             vel: (self.vel.x, self.vel.y, self.vel.z),
@@ -3254,7 +3323,7 @@ impl MarioState {
     }
 
     /// Recoge lo que la lógica acuática escribió.
-    fn apply_swim_state(&mut self, sw: water::SwimState) {
+    pub(crate) fn apply_swim_state(&mut self, sw: water::SwimState) {
         self.forward_vel = sw.forward_vel;
         self.vel = Vec3f::new(sw.vel.0, sw.vel.1, sw.vel.2);
         self.face_angle.1 = Angle(sw.pitch);

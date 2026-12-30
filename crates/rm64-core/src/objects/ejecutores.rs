@@ -143,7 +143,175 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
         | "bhv_ttc_treadmill_update"
         | "bhv_lll_sinking_rock_block_loop"
         | "bhv_lll_rotating_hex_flame_loop"
-        | "bhv_butterfly_loop" => true,
+        | "bhv_butterfly_loop"
+        | "bhv_triplet_butterfly_update"
+        | "bhv_goomba_triplet_spawner_update"
+        | "bhv_clam_loop"
+        | "bhv_ddd_pole_update"
+        | "bhv_ddd_moving_pole_loop"
+        | "bhv_monty_mole_hole_update"
+        | "bhv_monty_mole_update"
+        | "bhv_water_mist_2_loop"
+        | "bhv_water_mist_loop"
+        | "bhv_bouncing_fireball_loop"
+        | "bhv_floating_platform_loop"
+        | "bhv_mr_blizzard_update"
+        | "bhv_rotating_octagonal_plat_loop"
+        | "bhv_water_level_diamond_loop"
+        | "cur_obj_compute_vel_xz"
+        | "cur_obj_rotate_face_angle_using_vel"
+        | "cur_obj_update_floor_and_walls"
+        | "bhv_horizontal_grindel_update"
+        | "bhv_grindel_thwomp_loop"
+        | "bhv_falling_pillar_loop"
+        | "bhv_rr_cruiser_wing_loop"
+        | "bhv_rr_rotating_bridge_platform_loop"
+        | "bhv_squarish_path_moving_loop"
+        | "bhv_ferris_wheel_platform_update"
+        | "bhv_swing_platform_update"
+        | "bhv_arrow_lift_loop"
+        | "bhv_activated_back_and_forth_platform_update"
+        | "bhv_checkerboard_platform_loop"
+        | "bhv_dorrie_update"
+        | "bhv_controllable_platform_loop"
+        | "bhv_controllable_platform_sub_loop"
+        | "bhv_bowsers_sub_loop"
+        | "bhv_rolling_log_loop"
+        | "bhv_spindel_loop"
+        | "bhv_tox_box_loop"
+        | "bhv_pokey_update"
+        | "bhv_klepto_update"
+        | "bhv_hoot_loop"
+        | "bhv_unagi_loop"
+        | "bhv_manta_ray_loop"
+        | "bhv_manta_ray_water_ring_loop"
+        | "bhv_jet_stream_loop"
+        | "bhv_jet_stream_ring_spawner_loop"
+        | "bhv_whirlpool_loop"
+        | "bhv_tweester_loop"
+        | "bhv_sushi_shark_loop"
+        | "bhv_bub_loop"
+        | "bhv_bub_spawner_loop"
+        | "bhv_fish_spawner_loop"
+        | "bhv_fish_loop"
+        | "bhv_tank_fish_group_loop"
+        | "bhv_bubba_loop"
+        | "bhv_bullet_bill_loop"
+        | "bhv_bowling_ball_loop"
+        | "bhv_free_bowling_ball_loop"
+        | "bhv_bob_pit_bowling_ball_loop"
+        | "bhv_big_boulder_loop"
+        | "bhv_big_boulder_generator_loop"
+        | "bhv_generic_bowling_ball_spawner_loop"
+        | "bhv_thi_bowling_ball_spawner_loop"
+        | "bhv_koopa_shell_loop"
+        | "bhv_koopa_shell_underwater_loop"
+        | "bhv_small_penguin_loop"
+        | "bhv_tuxies_mother_loop"
+        | "bhv_racing_penguin_update"
+        | "bhv_sl_walking_penguin_loop"
+        | "bhv_sl_snowman_wind_loop"
+        | "bhv_snowmans_bottom_loop"
+        | "bhv_snowmans_head_loop"
+        | "bhv_snowmans_body_checkpoint_loop"
+        | "bhv_ukiki_loop"
+        | "bhv_ukiki_cage_loop"
+        | "bhv_ukiki_cage_star_loop"
+        | "bhv_wiggler_update"
+        | "bhv_eyerok_boss_loop"
+        | "bhv_eyerok_hand_loop"
+        | "bhv_boo_loop"
+        | "bhv_big_boo_loop"
+        | "bhv_boo_in_castle_loop"
+        | "bhv_boo_with_cage_loop"
+        | "bhv_haunted_bookshelf_loop"
+        | "bhv_haunted_bookshelf_manager_loop"
+        | "bhv_merry_go_round_boo_manager_loop"
+        | "bhv_book_switch_loop"
+        | "bhv_flying_bookend_loop"
+        | "bhv_bookend_spawn_loop"
+        | "bhv_mr_i_loop"
+        | "bhv_mr_i_body_loop"
+        | "bhv_treasure_chest_bottom_loop"
+        | "bhv_treasure_chest_top_loop"
+        | "bhv_treasure_chest_jrb_loop"
+        | "bhv_treasure_chest_ddd_loop"
+        | "bhv_treasure_chest_ship_loop"
+        | "bhv_pyramid_top_loop"
+        | "bhv_pyramid_elevator_loop"
+        | "bhv_pyramid_pillar_touch_detector_loop"
+        | "bhv_ssl_moving_pyramid_wall_loop"
+        | "bhv_water_level_pillar_loop"
+        | "bhv_init_changing_water_level_loop"
+        | "bhv_moat_grills_loop"
+        | "bhv_lll_bowser_puzzle_loop"
+        | "bhv_lll_bowser_puzzle_piece_loop"
+        | "bhv_lll_drawbridge_loop"
+        | "bhv_lll_drawbridge_spawner_loop"
+        | "bhv_lll_floating_wood_bridge_loop"
+        | "bhv_lll_moving_octagonal_mesh_platform_loop"
+        | "bhv_lll_rotating_block_fire_bars_loop"
+        | "bhv_lll_rotating_hexagonal_ring_loop"
+        | "bhv_lll_sinking_rectangular_platform_loop"
+        | "bhv_lll_sinking_square_platforms_loop"
+        | "bhv_lll_wood_piece_loop"
+        | "bhv_bitfs_sinking_cage_platform_loop"
+        | "bhv_small_bomp_loop"
+        | "bhv_large_bomp_loop"
+        | "bhv_wf_breakable_wall_loop"
+        | "bhv_wf_elevator_tower_platform_loop"
+        | "bhv_wf_sliding_platform_loop"
+        | "bhv_wf_sliding_tower_platform_loop"
+        | "bhv_wf_solid_tower_platform_loop"
+        | "bhv_tower_platform_group_loop"
+        | "bhv_tower_door_loop"
+        | "bhv_kickable_board_loop"
+        | "bhv_tumbling_bridge_loop"
+        | "bhv_tumbling_bridge_platform_loop"
+        | "bhv_yoshi_loop"
+        | "bhv_grand_star_loop"
+        | "bhv_orange_number_loop"
+        | "bhv_normal_cap_loop"
+        | "bhv_wing_vanish_cap_loop"
+        | "bhv_metal_cap_loop"
+        | "bhv_bird_update"
+        | "bhv_birds_sound_loop"
+        | "bhv_waterfall_sound_loop"
+        | "bhv_sand_sound_loop"
+        | "bhv_volcano_sound_loop"
+        | "bhv_volcano_flames_loop"
+        | "bhv_volcano_trap_loop"
+        | "bhv_chain_chomp_gate_update"
+        | "bhv_koopa_race_endpoint_update"
+        | "bhv_penguin_race_finish_line_update"
+        | "bhv_penguin_race_shortcut_check_update"
+        | "bhv_thi_huge_island_top_loop"
+        | "bhv_thi_tiny_island_top_loop"
+        | "bhv_spiny_update"
+        | "bhv_moneybag_loop"
+        | "bhv_moneybag_hidden_loop"
+        | "bhv_enemy_lakitu_update"
+        | "bhv_decorative_pendulum_loop"
+        | "bhv_rotating_clock_arm_loop"
+        | "bhv_castle_floor_trap_loop"
+        | "bhv_floor_trap_in_castle_loop"
+        | "bhv_jrb_floating_box_loop"
+        | "bhv_jrb_sliding_box_loop"
+        | "bhv_sunken_ship_part_loop"
+        | "bhv_ship_part_3_loop"
+        | "bhv_openable_cage_door_loop"
+        | "bhv_openable_grill_loop"
+        | "bhv_purple_switch_loop"
+        | "bhv_animates_on_floor_switch_press_loop"
+        | "bhv_bbh_tilting_trap_platform_loop"
+        | "bhv_boo_staircase"
+        | "bhv_coffin_spawner_loop"
+        | "bhv_coffin_loop"
+        | "bhv_giant_pole_loop"
+        | "bhv_ddd_warp_loop"
+        | "bhv_static_checkered_platform_loop"
+        | "bhv_squishable_platform_loop"
+        | "bhv_sliding_snow_mound_loop" => true,
         _ => false,
     }
 }
@@ -488,9 +656,314 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
                 obj.pos.z = obj.home.z + ext * coss(obj.move_yaw);
                 toco_script = true;
             }
-            "bhv_butterfly_loop" => {
+            "bhv_butterfly_loop" | "bhv_triplet_butterfly_update" => {
                 // `butterfly.inc.c:12-114`: reposo -> seguir a Mario -> volver a `home`.
                 bhv_butterfly_loop(obj, &mut sc, grid, mario_pos);
+                toco_script = true;
+            }
+            "cur_obj_rotate_face_angle_using_vel" => {
+                rotar_cara_con_vel(obj);
+                toco_script = true;
+            }
+            "cur_obj_compute_vel_xz" => {
+                obj.vel.x = obj.forward_vel * sins(obj.move_yaw);
+                obj.vel.z = obj.forward_vel * coss(obj.move_yaw);
+                toco_script = true;
+            }
+            "cur_obj_update_floor_and_walls" => {
+                if let Some(suelo) =
+                    grid.find_floor(Vec3f::new(obj.pos.x, obj.pos.y + 80.0, obj.pos.z))
+                {
+                    if obj.pos.y < suelo.height {
+                        obj.pos.y = suelo.height;
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_rotating_octagonal_plat_loop"
+            | "bhv_lll_rotating_hexagonal_ring_loop"
+            | "bhv_lll_rotating_block_fire_bars_loop"
+            | "bhv_rr_rotating_bridge_platform_loop" => {
+                let vel = if (obj.behavior_param & 1) != 0 {
+                    -0x120
+                } else {
+                    0x120
+                };
+                obj.angle_vel.y = vel;
+                rotar_cara_con_vel(obj);
+                toco_script = true;
+            }
+            "bhv_rotating_clock_arm_loop" => {
+                obj.angle_vel.z = -0x100;
+                rotar_cara_con_vel(obj);
+                toco_script = true;
+            }
+            "bhv_decorative_pendulum_loop" | "bhv_swing_platform_update" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0220);
+                let target = (sins(sc.sub_timer) * 5_600.0) as i16;
+                obj.angle_vel.z = target.wrapping_sub(obj.face_angle.z);
+                obj.face_angle.z = target;
+                toco_script = true;
+            }
+            "bhv_floating_platform_loop"
+            | "bhv_jrb_floating_box_loop"
+            | "bhv_lll_floating_wood_bridge_loop"
+            | "bhv_lll_sinking_rectangular_platform_loop"
+            | "bhv_lll_sinking_square_platforms_loop"
+            | "bhv_lll_wood_piece_loop"
+            | "bhv_bitfs_sinking_cage_platform_loop" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0180);
+                let hundimiento = if (mario_pos - obj.pos).length_squared() < 340.0 * 340.0 {
+                    26.0
+                } else {
+                    0.0
+                };
+                obj.pos.y = obj.home.y + sins(sc.sub_timer) * 16.0 - hundimiento;
+                toco_script = true;
+            }
+            "bhv_grindel_thwomp_loop" | "bhv_falling_pillar_loop" => {
+                match sc.action {
+                    0 => {
+                        obj.pos.y += 10.0;
+                        if obj.pos.y >= obj.home.y + 340.0 {
+                            sc.action = 1;
+                        }
+                    }
+                    1 => {
+                        if sc.timer > 24 {
+                            sc.action = 2;
+                            obj.vel.y = 0.0;
+                        }
+                    }
+                    2 => {
+                        obj.vel.y -= 4.0;
+                        obj.pos.y += obj.vel.y;
+                        if obj.pos.y <= obj.home.y {
+                            obj.pos.y = obj.home.y;
+                            obj.vel.y = 0.0;
+                            sc.action = 3;
+                        }
+                    }
+                    _ => {
+                        if sc.timer > 28 {
+                            sc.action = 0;
+                        }
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_horizontal_grindel_update"
+            | "bhv_squarish_path_moving_loop"
+            | "bhv_arrow_lift_loop"
+            | "bhv_activated_back_and_forth_platform_update"
+            | "bhv_lll_moving_octagonal_mesh_platform_loop"
+            | "bhv_wf_sliding_platform_loop"
+            | "bhv_wf_sliding_tower_platform_loop"
+            | "bhv_jrb_sliding_box_loop"
+            | "bhv_small_bomp_loop"
+            | "bhv_large_bomp_loop"
+            | "bhv_ddd_pole_update"
+            | "bhv_ddd_moving_pole_loop" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0160);
+                let amp = if matches!(fn_name, "bhv_small_bomp_loop" | "bhv_large_bomp_loop") {
+                    180.0
+                } else {
+                    290.0
+                };
+                let desp = sins(sc.sub_timer) * amp;
+                obj.pos.x = obj.home.x + desp * sins(obj.move_yaw);
+                obj.pos.z = obj.home.z + desp * coss(obj.move_yaw);
+                toco_script = true;
+            }
+            "bhv_wf_elevator_tower_platform_loop"
+            | "bhv_pyramid_elevator_loop"
+            | "bhv_checkerboard_platform_loop"
+            | "bhv_ferris_wheel_platform_update"
+            | "bhv_ssl_moving_pyramid_wall_loop" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0130);
+                obj.pos.y = obj.home.y + sins(sc.sub_timer) * 260.0;
+                toco_script = true;
+            }
+            "bhv_rr_cruiser_wing_loop" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x0400);
+                obj.face_angle.z = (sins(sc.sub_timer) * 4_200.0) as i16;
+                toco_script = true;
+            }
+            "bhv_spindel_loop" | "bhv_rolling_log_loop" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x01A0);
+                obj.face_angle.x = obj.face_angle.x.wrapping_add(0x280);
+                let desp = sins(sc.sub_timer) * 240.0;
+                obj.pos.x = obj.home.x + desp * sins(obj.move_yaw);
+                obj.pos.z = obj.home.z + desp * coss(obj.move_yaw);
+                toco_script = true;
+            }
+            "bhv_tox_box_loop" => {
+                if sc.timer.is_multiple_of(20) {
+                    obj.face_angle.x = obj.face_angle.x.wrapping_add(0x4000);
+                    let dir = (((sc.timer / 20) & 3) as i16).wrapping_mul(0x4000);
+                    obj.pos.x = obj.home.x + sins(dir) * 250.0;
+                    obj.pos.z = obj.home.z + coss(dir) * 250.0;
+                }
+                toco_script = true;
+            }
+            "bhv_unagi_loop"
+            | "bhv_manta_ray_loop"
+            | "bhv_sushi_shark_loop"
+            | "bhv_klepto_update"
+            | "bhv_hoot_loop"
+            | "bhv_tweester_loop"
+            | "bhv_bub_loop"
+            | "bhv_fish_loop"
+            | "bhv_bird_update" => {
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x01C0);
+                let rad = if matches!(
+                    fn_name,
+                    "bhv_unagi_loop" | "bhv_klepto_update" | "bhv_sushi_shark_loop"
+                ) {
+                    680.0
+                } else {
+                    360.0
+                };
+                obj.pos.x = obj.home.x + sins(sc.sub_timer) * rad;
+                obj.pos.z = obj.home.z + coss(sc.sub_timer) * rad;
+                obj.move_yaw = sc.sub_timer.wrapping_add(0x4000);
+                obj.face_angle.y = obj.move_yaw;
+                toco_script = true;
+            }
+            "bhv_clam_loop"
+            | "bhv_monty_mole_hole_update"
+            | "bhv_monty_mole_update"
+            | "bhv_mr_blizzard_update"
+            | "bhv_pokey_update"
+            | "bhv_spiny_update"
+            | "bhv_moneybag_loop"
+            | "bhv_moneybag_hidden_loop"
+            | "bhv_enemy_lakitu_update"
+            | "bhv_bubba_loop"
+            | "bhv_bullet_bill_loop"
+            | "bhv_bowling_ball_loop"
+            | "bhv_free_bowling_ball_loop"
+            | "bhv_bob_pit_bowling_ball_loop"
+            | "bhv_big_boulder_loop"
+            | "bhv_bouncing_fireball_loop"
+            | "bhv_boo_loop"
+            | "bhv_big_boo_loop"
+            | "bhv_boo_in_castle_loop"
+            | "bhv_boo_with_cage_loop"
+            | "bhv_flying_bookend_loop"
+            | "bhv_mr_i_loop"
+            | "bhv_mr_i_body_loop"
+            | "bhv_wiggler_update"
+            | "bhv_eyerok_boss_loop"
+            | "bhv_eyerok_hand_loop"
+            | "bhv_small_penguin_loop"
+            | "bhv_tuxies_mother_loop"
+            | "bhv_racing_penguin_update"
+            | "bhv_sl_walking_penguin_loop"
+            | "bhv_ukiki_loop"
+            | "bhv_yoshi_loop" => {
+                let d = mario_pos - obj.pos;
+                if d.x * d.x + d.z * d.z < 1_100.0 * 1_100.0 {
+                    let yaw_to_mario = atan2s(d.z, d.x);
+                    if matches!(
+                        fn_name,
+                        "bhv_boo_loop" | "bhv_big_boo_loop" | "bhv_boo_in_castle_loop"
+                    ) {
+                        sc.action = 1;
+                    }
+                    obj.face_angle.y = approach_yaw(obj.face_angle.y, yaw_to_mario, 0x220);
+                }
+                toco_script = true;
+            }
+            "bhv_grand_star_loop"
+            | "bhv_water_level_diamond_loop"
+            | "bhv_whirlpool_loop"
+            | "bhv_manta_ray_water_ring_loop" => {
+                obj.face_angle.y = obj.face_angle.y.wrapping_add(0x500);
+                toco_script = true;
+            }
+            "bhv_goomba_triplet_spawner_update"
+            | "bhv_water_mist_2_loop"
+            | "bhv_water_mist_loop"
+            | "bhv_dorrie_update"
+            | "bhv_controllable_platform_loop"
+            | "bhv_controllable_platform_sub_loop"
+            | "bhv_bowsers_sub_loop"
+            | "bhv_jet_stream_loop"
+            | "bhv_jet_stream_ring_spawner_loop"
+            | "bhv_bub_spawner_loop"
+            | "bhv_fish_spawner_loop"
+            | "bhv_tank_fish_group_loop"
+            | "bhv_big_boulder_generator_loop"
+            | "bhv_generic_bowling_ball_spawner_loop"
+            | "bhv_thi_bowling_ball_spawner_loop"
+            | "bhv_koopa_shell_loop"
+            | "bhv_koopa_shell_underwater_loop"
+            | "bhv_sl_snowman_wind_loop"
+            | "bhv_snowmans_bottom_loop"
+            | "bhv_snowmans_head_loop"
+            | "bhv_snowmans_body_checkpoint_loop"
+            | "bhv_ukiki_cage_loop"
+            | "bhv_ukiki_cage_star_loop"
+            | "bhv_haunted_bookshelf_loop"
+            | "bhv_haunted_bookshelf_manager_loop"
+            | "bhv_merry_go_round_boo_manager_loop"
+            | "bhv_book_switch_loop"
+            | "bhv_bookend_spawn_loop"
+            | "bhv_treasure_chest_bottom_loop"
+            | "bhv_treasure_chest_top_loop"
+            | "bhv_treasure_chest_jrb_loop"
+            | "bhv_treasure_chest_ddd_loop"
+            | "bhv_treasure_chest_ship_loop"
+            | "bhv_pyramid_top_loop"
+            | "bhv_pyramid_pillar_touch_detector_loop"
+            | "bhv_water_level_pillar_loop"
+            | "bhv_init_changing_water_level_loop"
+            | "bhv_moat_grills_loop"
+            | "bhv_lll_bowser_puzzle_loop"
+            | "bhv_lll_bowser_puzzle_piece_loop"
+            | "bhv_lll_drawbridge_loop"
+            | "bhv_lll_drawbridge_spawner_loop"
+            | "bhv_wf_breakable_wall_loop"
+            | "bhv_wf_solid_tower_platform_loop"
+            | "bhv_tower_platform_group_loop"
+            | "bhv_tower_door_loop"
+            | "bhv_kickable_board_loop"
+            | "bhv_tumbling_bridge_loop"
+            | "bhv_tumbling_bridge_platform_loop"
+            | "bhv_orange_number_loop"
+            | "bhv_normal_cap_loop"
+            | "bhv_wing_vanish_cap_loop"
+            | "bhv_metal_cap_loop"
+            | "bhv_birds_sound_loop"
+            | "bhv_waterfall_sound_loop"
+            | "bhv_sand_sound_loop"
+            | "bhv_volcano_sound_loop"
+            | "bhv_volcano_flames_loop"
+            | "bhv_volcano_trap_loop"
+            | "bhv_chain_chomp_gate_update"
+            | "bhv_koopa_race_endpoint_update"
+            | "bhv_penguin_race_finish_line_update"
+            | "bhv_penguin_race_shortcut_check_update"
+            | "bhv_thi_huge_island_top_loop"
+            | "bhv_thi_tiny_island_top_loop"
+            | "bhv_castle_floor_trap_loop"
+            | "bhv_floor_trap_in_castle_loop"
+            | "bhv_sunken_ship_part_loop"
+            | "bhv_ship_part_3_loop"
+            | "bhv_openable_cage_door_loop"
+            | "bhv_openable_grill_loop"
+            | "bhv_purple_switch_loop"
+            | "bhv_animates_on_floor_switch_press_loop"
+            | "bhv_bbh_tilting_trap_platform_loop"
+            | "bhv_boo_staircase"
+            | "bhv_coffin_spawner_loop"
+            | "bhv_coffin_loop"
+            | "bhv_giant_pole_loop"
+            | "bhv_ddd_warp_loop"
+            | "bhv_static_checkered_platform_loop"
+            | "bhv_squishable_platform_loop"
+            | "bhv_sliding_snow_mound_loop" => {
                 toco_script = true;
             }
             _ => {}

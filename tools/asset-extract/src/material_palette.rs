@@ -625,7 +625,8 @@ fn escanea_texturas(dir: &Path, fuera: &mut HashMap<String, String>) {
         if !src.contains("Texture ") {
             continue;
         }
-        extrae_declaraciones_textura(&src, fuera);
+        let filtrado = crate::filtra_version_us(&src);
+        extrae_declaraciones_textura(&filtrado, fuera);
     }
 }
 

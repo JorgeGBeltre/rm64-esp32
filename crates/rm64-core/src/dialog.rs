@@ -36,7 +36,7 @@ pub fn star_collection_dialog(prev_stars: &mut i16, num_stars: i16) -> i16 {
 }
 
 /// Cuadro de diálogo de texto in-game.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialogBox {
     /// ID del mensaje de texto en el blob.
     pub dialog_id: u16,
@@ -52,6 +52,14 @@ pub struct DialogBox {
 
 impl Default for DialogBox {
     fn default() -> Self {
+        Self::const_new()
+    }
+}
+
+impl DialogBox {
+    /// Constructor `const` sin asignaciones para estructuras en `.rodata` / PSRAM.
+    #[must_use]
+    pub const fn const_new() -> Self {
         Self {
             dialog_id: 0,
             current_page: 0,
@@ -60,9 +68,12 @@ impl Default for DialogBox {
             active: false,
         }
     }
-}
 
-impl DialogBox {
+    /// Devuelve `true` mientras el cuadro de diálogo está abierto.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.active
+    }
     /// Inicia la presentación de un cuadro de diálogo.
     pub fn open(&mut self, dialog_id: u16, total_pages: u8) {
         self.dialog_id = dialog_id;

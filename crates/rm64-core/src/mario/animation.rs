@@ -49,85 +49,427 @@ pub mod flags {
 /// aquí. Una sola definición, como con el `DrawList`.
 pub use rm64_assets::anim::{anim_metadata, AnimMetadata, ANIM_METADATA_COUNT};
 
-/// Identificadores de animación, verificados contra `include/mario_animation_ids.h`.
-///
-/// Son la posición en el `enum` de la referencia, que no asigna valores explícitos. Solo
-/// están los que usan las acciones ya implementadas; el resto se añade al implementarlas.
+/// Catálogo completo de los 209 identificadores de animación de Mario (`0x00..=0xD0`),
+/// verificados 1 a 1 contra `include/mario_animation_ids.h`.
 pub mod ids {
-    /// Caerse de espaldas. `0x01`.
+    /// Agarrarse despacio a cornisa (`0x00`).
+    pub const SLOW_LEDGE_GRAB: u16 = 0x00;
+    /// Caerse de espaldas (`0x01`).
     pub const FALL_OVER_BACKWARDS: u16 = 0x01;
-    /// Despedido hacia atrás por el aire.
+    /// Despedido hacia atrás por el aire (`0x02`).
     pub const BACKWARD_AIR_KB: u16 = 0x02;
-    /// Derrapar por el suelo. `0x0F`.
+    /// Muriendo de espaldas (`0x03`).
+    pub const DYING_ON_BACK: u16 = 0x03;
+    /// Mortal hacia atrás (`0x04`).
+    pub const BACKFLIP: u16 = 0x04;
+    /// Trepar por mástil/árbol (`0x05`).
+    pub const CLIMB_UP_POLE: u16 = 0x05;
+    /// Agarrar mástil corto (`0x06`).
+    pub const GRAB_POLE_SHORT: u16 = 0x06;
+    /// Balancearse al agarrar mástil, parte 1 (`0x07`).
+    pub const GRAB_POLE_SWING_PART1: u16 = 0x07;
+    /// Balancearse al agarrar mástil, parte 2 (`0x08`).
+    pub const GRAB_POLE_SWING_PART2: u16 = 0x08;
+    /// Haciendo el pino en la punta del mástil (`0x09`).
+    pub const HANDSTAND_IDLE: u16 = 0x09;
+    /// Salto desde el pino (`0x0A`).
+    pub const HANDSTAND_JUMP: u16 = 0x0A;
+    /// Subirse a hacer el pino (`0x0B`).
+    pub const START_HANDSTAND: u16 = 0x0B;
+    /// Bajar de hacer el pino (`0x0C`).
+    pub const RETURN_FROM_HANDSTAND: u16 = 0x0C;
+    /// Quieto agarrado al mástil (`0x0D`).
+    pub const IDLE_ON_POLE: u16 = 0x0D;
+    /// Postura en A (`0x0E`).
+    pub const A_POSE: u16 = 0x0E;
+    /// Derrapar por el suelo (`0x0F`).
     pub const SKID_ON_GROUND: u16 = 0x0F;
-    /// Terminar de derrapar. `0x10`.
+    /// Terminar de derrapar (`0x10`).
     pub const STOP_SKID: u16 = 0x10;
-    /// Aterrizar de bruces. `0x2C`.
+    /// Agacharse tras salto largo rápido (`0x11`).
+    pub const CROUCH_FROM_FAST_LONGJUMP: u16 = 0x11;
+    /// Agacharse tras salto largo lento (`0x12`).
+    pub const CROUCH_FROM_SLOW_LONGJUMP: u16 = 0x12;
+    /// Salto largo rápido (`0x13`).
+    pub const FAST_LONGJUMP: u16 = 0x13;
+    /// Salto largo lento (`0x14`).
+    pub const SLOW_LONGJUMP: u16 = 0x14;
+    /// Volando boca abajo (`0x15`).
+    pub const AIRBORNE_ON_STOMACH: u16 = 0x15;
+    /// Caminar con objeto ligero (`0x16`).
+    pub const WALK_WITH_LIGHT_OBJ: u16 = 0x16;
+    /// Correr con objeto ligero (`0x17`).
+    pub const RUN_WITH_LIGHT_OBJ: u16 = 0x17;
+    /// Caminar despacio con objeto ligero (`0x18`).
+    pub const SLOW_WALK_WITH_LIGHT_OBJ: u16 = 0x18;
+    /// Tiritar calentándose las manos (`0x19`).
+    pub const SHIVERING_WARMING_HAND: u16 = 0x19;
+    /// Dejar de tiritar (`0x1A`).
+    pub const SHIVERING_RETURN_TO_IDLE: u16 = 0x1A;
+    /// Tiritar de frío (`0x1B`).
+    pub const SHIVERING: u16 = 0x1B;
+    /// Bajar de una cornisa (`0x1C`).
+    pub const CLIMB_DOWN_LEDGE: u16 = 0x1C;
+    /// Saludar en los créditos (`0x1D`).
+    pub const CREDITS_WAVING: u16 = 0x1D;
+    /// Mirar arriba en créditos (`0x1E`).
+    pub const CREDITS_LOOK_UP: u16 = 0x1E;
+    /// Volver de mirar arriba en créditos (`0x1F`).
+    pub const CREDITS_RETURN_FROM_LOOK_UP: u16 = 0x1F;
+    /// Levantar la mano en créditos (`0x20`).
+    pub const CREDITS_RAISE_HAND: u16 = 0x20;
+    /// Bajar la mano en créditos (`0x21`).
+    pub const CREDITS_LOWER_HAND: u16 = 0x21;
+    /// Quitarse la gorra en créditos (`0x22`).
+    pub const CREDITS_TAKE_OFF_CAP: u16 = 0x22;
+    /// Empezar a caminar mirando arriba en créditos (`0x23`).
+    pub const CREDITS_START_WALK_LOOK_UP: u16 = 0x23;
+    /// Mirar atrás y correr hacia el Castillo (`0x24`).
+    pub const CREDITS_LOOK_BACK_THEN_RUN: u16 = 0x24;
+    /// Girar levantando el brazo ante la Estrella Gigante (`0x25`).
+    pub const FINAL_BOWSER_RAISE_HAND_SPIN: u16 = 0x25;
+    /// Despegue alado con la Estrella Gigante (`0x26`).
+    pub const FINAL_BOWSER_WING_CAP_TAKE_OFF: u16 = 0x26;
+    /// Signo de victoria final en créditos (`0x27`).
+    pub const CREDITS_PEACE_SIGN: u16 = 0x27;
+    /// Levantarse tras quemarse con lava (`0x28`).
+    pub const STAND_UP_FROM_LAVA_BOOST: u16 = 0x28;
+    /// Quemándose en el aire por lava/fuego (`0x29`).
+    pub const FIRE_LAVA_BURN: u16 = 0x29;
+    /// Vuelo con Gorra Alada (`0x2A`).
+    pub const WING_CAP_FLY: u16 = 0x2A;
+    /// Colgado de las patas del búho Hoot (`0x2B`).
+    pub const HANG_ON_OWL: u16 = 0x2B;
+    /// Aterrizar de bruces (`0x2C`).
     pub const LAND_ON_STOMACH: u16 = 0x2C;
-    /// Lanzar y recoger la llave de Bowser. La celebración de salir de su curso.
+    /// Despedido hacia adelante en el aire (`0x2D`).
+    pub const AIR_FORWARD_KB: u16 = 0x2D;
+    /// Muriendo boca abajo (`0x2E`).
+    pub const DYING_ON_STOMACH: u16 = 0x2E;
+    /// Asfixiándose por gas tóxico (`0x2F`).
+    pub const SUFFOCATING: u16 = 0x2F;
+    /// Tosiendo en gas tóxico (`0x30`).
+    pub const COUGHING: u16 = 0x30;
+    /// Lanzar y atrapar la llave de Bowser (`0x31`).
     pub const THROW_CATCH_KEY: u16 = 0x31;
-    /// Quitarse la gorra y volver a ponérsela. La celebración normal de salida.
+    /// Desplomarse sin vida (`0x32`).
+    pub const DYING_FALL_OVER: u16 = 0x32;
+    /// Colgado quieto de una cornisa (`0x33`).
+    pub const IDLE_ON_LEDGE: u16 = 0x33;
+    /// Subir rápido una cornisa (`0x34`).
+    pub const FAST_LEDGE_GRAB: u16 = 0x34;
+    /// Colgado de rejilla del techo (`0x35`).
+    pub const HANG_ON_CEILING: u16 = 0x35;
+    /// Ponerse la gorra recuperada (`0x36`).
+    pub const PUT_CAP_ON: u16 = 0x36;
+    /// Quitarse la gorra y volver a ponérsela (`0x37`).
     pub const TAKE_CAP_OFF_THEN_ON: u16 = 0x37;
-    /// Aterrizar de un salto doble. `0x4B`.
-    pub const LAND_FROM_DOUBLE_JUMP: u16 = 0x4B;
-    /// Salto simple. La usan la tubería y la salida lanzada.
-    pub const SINGLE_JUMP: u16 = 0x4D;
-    /// Aterrizar de un salto simple. `0x4E`.
-    pub const LAND_FROM_SINGLE_JUMP: u16 = 0x4E;
-    /// Girando hacia adelante. La aparición con giro.
-    pub const FORWARD_SPINNING: u16 = 0x6F;
-    /// Caminar.
+    /// Ponerse rápido la gorra (`0x38`).
+    pub const QUICKLY_PUT_CAP_ON: u16 = 0x38;
+    /// Cabeza clavada en nieve/arena (`0x39`).
+    pub const HEAD_STUCK_IN_GROUND: u16 = 0x39;
+    /// Impacto de salto bomba en el suelo (`0x3A`).
+    pub const GROUND_POUND_LANDING: u16 = 0x3A;
+    /// Salto bomba tras triple salto (`0x3B`).
+    pub const TRIPLE_JUMP_GROUND_POUND: u16 = 0x3B;
+    /// Giro inicial del salto bomba (`0x3C`).
+    pub const START_GROUND_POUND: u16 = 0x3C;
+    /// Caída vertical del salto bomba (`0x3D`).
+    pub const GROUND_POUND: u16 = 0x3D;
+    /// Trasero clavado en nieve/arena (`0x3E`).
+    pub const BOTTOM_STUCK_IN_GROUND: u16 = 0x3E;
+    /// Quieto sujetando objeto ligero (`0x3F`).
+    pub const IDLE_WITH_LIGHT_OBJ: u16 = 0x3F;
+    /// Aterrizaje de salto con objeto ligero (`0x40`).
+    pub const JUMP_LAND_WITH_LIGHT_OBJ: u16 = 0x40;
+    /// Salto con objeto ligero (`0x41`).
+    pub const JUMP_WITH_LIGHT_OBJ: u16 = 0x41;
+    /// Aterrizaje de caída con objeto ligero (`0x42`).
+    pub const FALL_LAND_WITH_LIGHT_OBJ: u16 = 0x42;
+    /// Caída con objeto ligero (`0x43`).
+    pub const FALL_WITH_LIGHT_OBJ: u16 = 0x43;
+    /// Caer de pendiente con objeto ligero (`0x44`).
+    pub const FALL_FROM_SLIDING_WITH_LIGHT_OBJ: u16 = 0x44;
+    /// Deslizarse sentado con objeto ligero (`0x45`).
+    pub const SLIDING_ON_BOTTOM_WITH_LIGHT_OBJ: u16 = 0x45;
+    /// Levantarse de deslizarse con objeto ligero (`0x46`).
+    pub const STAND_UP_FROM_SLIDING_WITH_LIGHT_OBJ: u16 = 0x46;
+    /// Surfeando sobre caparazón Koopa (`0x47`).
+    pub const RIDING_SHELL: u16 = 0x47;
+    /// Caminar (`0x48`).
     pub const WALKING: u16 = 0x48;
-    /// Abrir una puerta con llave.
-    pub const UNLOCK_DOOR: u16 = 0x61;
-    /// Invocar la estrella que abre una puerta.
-    pub const SUMMON_STAR: u16 = 0x9C;
-    /// Devolver la estrella a la puerta.
-    pub const RETURN_STAR_APPROACH_DOOR: u16 = 0x9D;
-    /// Cruzar una puerta tirando de ella.
-    pub const PULL_DOOR_WALK_IN: u16 = 0x5F;
-    /// Cruzar una puerta empujándola.
-    pub const PUSH_DOOR_WALK_IN: u16 = 0x60;
-    /// Flotar quieto en el agua. Se lee con ella tras un baile de estrella acuático.
-    pub const WATER_IDLE: u16 = 0xB2;
-    /// Cámara en primera persona: la postura quieta de las escenas de puerta y teletransporte.
-    pub const FIRST_PERSON: u16 = 0xC2;
-    /// Caída genérica. `0x56`.
+    /// Voltereta frontal (`0x49`).
+    pub const FORWARD_FLIP: u16 = 0x49;
+    /// Salto sobre caparazón Koopa (`0x4A`).
+    pub const JUMP_RIDING_SHELL: u16 = 0x4A;
+    /// Aterrizar de un salto doble (`0x4B`).
+    pub const LAND_FROM_DOUBLE_JUMP: u16 = 0x4B;
+    /// Bajada del salto doble (`0x4C`).
+    pub const DOUBLE_JUMP_FALL: u16 = 0x4C;
+    /// Salto simple (`0x4D`).
+    pub const SINGLE_JUMP: u16 = 0x4D;
+    /// Aterrizar de un salto simple (`0x4E`).
+    pub const LAND_FROM_SINGLE_JUMP: u16 = 0x4E;
+    /// Patada en el aire (`0x4F`).
+    pub const AIR_KICK: u16 = 0x4F;
+    /// Subida del salto doble (`0x50`).
+    pub const DOUBLE_JUMP_RISE: u16 = 0x50;
+    /// Inicio de giro frontal (`0x51`).
+    pub const START_FORWARD_SPINNING: u16 = 0x51;
+    /// Lanzar objeto ligero (`0x52`).
+    pub const THROW_LIGHT_OBJECT: u16 = 0x52;
+    /// Caer tras patada deslizante (`0x53`).
+    pub const FALL_FROM_SLIDE_KICK: u16 = 0x53;
+    /// Flexionar rodillas sobre caparazón (`0x54`).
+    pub const BEND_KNESS_RIDING_SHELL: u16 = 0x54;
+    /// Piernas clavadas en nieve/arena (`0x55`).
+    pub const LEGS_STUCK_IN_GROUND: u16 = 0x55;
+    /// Caída genérica (`0x56`).
     pub const GENERAL_FALL: u16 = 0x56;
-    /// Aterrizaje genérico. `0x57`.
+    /// Aterrizaje genérico (`0x57`).
     pub const GENERAL_LAND: u16 = 0x57;
-    /// Buscarse la gorra que no está. La celebración de salir sin ella.
+    /// Agarrado por Chuckya / Rey Bob-omb (`0x58`).
+    pub const BEING_GRABBED: u16 = 0x58;
+    /// Levantar objeto pesado (`0x59`).
+    pub const GRAB_HEAVY_OBJECT: u16 = 0x59;
+    /// Levantarse despacio tras plancha (`0x5A`).
+    pub const SLOW_LAND_FROM_DIVE: u16 = 0x5A;
+    /// Disparado desde cañón (`0x5B`).
+    pub const FLY_FROM_CANNON: u16 = 0x5B;
+    /// Desplazarse a la derecha colgado de rejilla (`0x5C`).
+    pub const MOVE_ON_WIRE_NET_RIGHT: u16 = 0x5C;
+    /// Desplazarse a la izquierda colgado de rejilla (`0x5D`).
+    pub const MOVE_ON_WIRE_NET_LEFT: u16 = 0x5D;
+    /// Buscarse la gorra que falta (`0x5E`).
     pub const MISSING_CAP: u16 = 0x5E;
-    /// Retroceso flojo hacia atrás. `0x74`.
+    /// Cruzar una puerta tirando de ella (`0x5F`).
+    pub const PULL_DOOR_WALK_IN: u16 = 0x5F;
+    /// Cruzar una puerta empujándola (`0x60`).
+    pub const PUSH_DOOR_WALK_IN: u16 = 0x60;
+    /// Abrir una puerta con llave (`0x61`).
+    pub const UNLOCK_DOOR: u16 = 0x61;
+    /// Inicio de gesto al bolsillo (`0x62`).
+    pub const START_REACH_POCKET: u16 = 0x62;
+    /// Mano en el bolsillo (`0x63`).
+    pub const REACH_POCKET: u16 = 0x63;
+    /// Sacar mano del bolsillo (`0x64`).
+    pub const STOP_REACH_POCKET: u16 = 0x64;
+    /// Lanzar en el suelo (`0x65`).
+    pub const GROUND_THROW: u16 = 0x65;
+    /// Patada en el suelo (`0x66`).
+    pub const GROUND_KICK: u16 = 0x66;
+    /// Primer puñetazo (`0x67`).
+    pub const FIRST_PUNCH: u16 = 0x67;
+    /// Segundo puñetazo (`0x68`).
+    pub const SECOND_PUNCH: u16 = 0x68;
+    /// Primer puñetazo rápido (`0x69`).
+    pub const FIRST_PUNCH_FAST: u16 = 0x69;
+    /// Segundo puñetazo rápido (`0x6A`).
+    pub const SECOND_PUNCH_FAST: u16 = 0x6A;
+    /// Recoger objeto ligero (`0x6B`).
+    pub const PICK_UP_LIGHT_OBJ: u16 = 0x6B;
+    /// Empujando pared (`0x6C`).
+    pub const PUSHING: u16 = 0x6C;
+    /// Montarse al caparazón Koopa (`0x6D`).
+    pub const START_RIDING_SHELL: u16 = 0x6D;
+    /// Soltar objeto ligero en el suelo (`0x6E`).
+    pub const PLACE_LIGHT_OBJ: u16 = 0x6E;
+    /// Girando hacia adelante (`0x6F`).
+    pub const FORWARD_SPINNING: u16 = 0x6F;
+    /// Girando hacia atrás (`0x70`).
+    pub const BACKWARD_SPINNING: u16 = 0x70;
+    /// Patada giratoria *breakdance* agachado (`0x71`).
+    pub const BREAKDANCE: u16 = 0x71;
+    /// Correr a máxima velocidad (`0x72`).
+    pub const RUNNING: u16 = 0x72;
+    /// Variante duplicada de correr (`0x73`).
+    pub const RUNNING_UNUSED: u16 = 0x73;
+    /// Retroceso flojo hacia atrás (`0x74`).
     pub const SOFT_BACK_KB: u16 = 0x74;
-    /// Retroceso flojo hacia adelante. `0x75`.
+    /// Retroceso flojo hacia adelante (`0x75`).
     pub const SOFT_FRONT_KB: u16 = 0x75;
-    /// Retroceso hacia atrás. `0x7B`.
+    /// Tragado por arenas movedizas (`0x76`).
+    pub const DYING_IN_QUICKSAND: u16 = 0x76;
+    /// Quieto en arenas movedizas (`0x77`).
+    pub const IDLE_IN_QUICKSAND: u16 = 0x77;
+    /// Avanzando en arenas movedizas (`0x78`).
+    pub const MOVE_IN_QUICKSAND: u16 = 0x78;
+    /// Electrocutado (`0x79`).
+    pub const ELECTROCUTION: u16 = 0x79;
+    /// Sacudido por descarga eléctrica (`0x7A`).
+    pub const SHOCKED: u16 = 0x7A;
+    /// Retroceso hacia atrás (`0x7B`).
     pub const BACKWARD_KB: u16 = 0x7B;
-    /// Retroceso hacia adelante. `0x7C`.
+    /// Retroceso hacia adelante (`0x7C`).
     pub const FORWARD_KB: u16 = 0x7C;
-    /// Zambullida. `0x88`.
+    /// Quieto con objeto pesado (`0x7D`).
+    pub const IDLE_HEAVY_OBJ: u16 = 0x7D;
+    /// Pegado de espaldas a pared (`0x7E`).
+    pub const STAND_AGAINST_WALL: u16 = 0x7E;
+    /// Paso lateral a la izquierda pegado a pared (`0x7F`).
+    pub const SIDESTEP_LEFT: u16 = 0x7F;
+    /// Paso lateral a la derecha pegado a pared (`0x80`).
+    pub const SIDESTEP_RIGHT: u16 = 0x80;
+    /// Cabecear de sueño de pie (`0x81`).
+    pub const START_SLEEP_IDLE: u16 = 0x81;
+    /// Rascarse antes de dormir (`0x82`).
+    pub const START_SLEEP_SCRATCH: u16 = 0x82;
+    /// Bostezar (`0x83`).
+    pub const START_SLEEP_YAWN: u16 = 0x83;
+    /// Sentarse a dormir (`0x84`).
+    pub const START_SLEEP_SITTING: u16 = 0x84;
+    /// Durmiendo sentado (`0x85`).
+    pub const SLEEP_IDLE: u16 = 0x85;
+    /// Tumbarse a dormir (`0x86`).
+    pub const SLEEP_START_LYING: u16 = 0x86;
+    /// Durmiendo tumbado soñando con pasta (`0x87`).
+    pub const SLEEP_LYING: u16 = 0x87;
+    /// Zambullida (`0x88`).
     pub const DIVE: u16 = 0x88;
-    /// Deslizarse tras zambullirse. `0x89`.
+    /// Deslizarse boca abajo tras zambullirse (`0x89`).
     pub const SLIDE_DIVE: u16 = 0x89;
-    /// Golpe contra el suelo. `0x8A`.
+    /// Rebote contra el suelo (`0x8A`).
     pub const GROUND_BONK: u16 = 0x8A;
-    /// Patada deslizante. `0x8C`.
+    /// Frenar deslizamiento con objeto ligero (`0x8B`).
+    pub const STOP_SLIDE_LIGHT_OBJ: u16 = 0x8B;
+    /// Patada deslizante (`0x8C`).
     pub const SLIDE_KICK: u16 = 0x8C;
-    /// Deslizarse. `0x91`.
+    /// Incorporarse tras patada deslizante (`0x8D`).
+    pub const CROUCH_FROM_SLIDE_KICK: u16 = 0x8D;
+    /// Postura quieta deslizándose (`0x8E`).
+    pub const SLIDE_MOTIONLESS: u16 = 0x8E;
+    /// Levantarse al terminar de deslizarse (`0x8F`).
+    pub const STOP_SLIDE: u16 = 0x8F;
+    /// Caer al vacío desde tobogán (`0x90`).
+    pub const FALL_FROM_SLIDE: u16 = 0x90;
+    /// Deslizarse sentado (`0x91`).
     pub const SLIDE: u16 = 0x91;
-    /// Empezar a agacharse. `0x97`.
+    /// Caminar de puntillas (`0x92`).
+    pub const TIPTOE: u16 = 0x92;
+    /// Aterrizaje girando en helicóptero (`0x93`).
+    pub const TWIRL_LAND: u16 = 0x93;
+    /// Descenso girando en helicóptero (`0x94`).
+    pub const TWIRL: u16 = 0x94;
+    /// Inicio de giro en helicóptero (`0x95`).
+    pub const START_TWIRL: u16 = 0x95;
+    /// Levantarse de estar agachado (`0x96`).
+    pub const STOP_CROUCHING: u16 = 0x96;
+    /// Empezar a agacharse (`0x97`).
     pub const START_CROUCHING: u16 = 0x97;
-    /// Darse la vuelta, primera parte. `0xBC`.
+    /// Agachado (`0x98`).
+    pub const CROUCHING: u16 = 0x98;
+    /// Gateando (`0x99`).
+    pub const CRAWLING: u16 = 0x99;
+    /// Dejar de gatear (`0x9A`).
+    pub const STOP_CRAWLING: u16 = 0x9A;
+    /// Empezar a gatear (`0x9B`).
+    pub const START_CRAWLING: u16 = 0x9B;
+    /// Invocar la estrella que abre una puerta (`0x9C`).
+    pub const SUMMON_STAR: u16 = 0x9C;
+    /// Devolver la estrella a la puerta (`0x9D`).
+    pub const RETURN_STAR_APPROACH_DOOR: u16 = 0x9D;
+    /// Golpe hacia atrás bajo el agua (`0x9E`).
+    pub const BACKWARDS_WATER_KB: u16 = 0x9E;
+    /// Brazada con objeto, parte 1 (`0x9F`).
+    pub const SWIM_WITH_OBJ_PART1: u16 = 0x9F;
+    /// Brazada con objeto, parte 2 (`0xA0`).
+    pub const SWIM_WITH_OBJ_PART2: u16 = 0xA0;
+    /// Pataleo bajo el agua con objeto (`0xA1`).
+    pub const FLUTTERKICK_WITH_OBJ: u16 = 0xA1;
+    /// Fin de brazada con objeto (`0xA2`).
+    pub const WATER_ACTION_END_WITH_OBJ: u16 = 0xA2;
+    /// Terminar de agarrar objeto bajo el agua (`0xA3`).
+    pub const STOP_GRAB_OBJ_WATER: u16 = 0xA3;
+    /// Flotar quieto con objeto (`0xA4`).
+    pub const WATER_IDLE_WITH_OBJ: u16 = 0xA4;
+    /// Ahogándose, parte 1 (`0xA5`).
+    pub const DROWNING_PART1: u16 = 0xA5;
+    /// Ahogándose, parte 2 (`0xA6`).
+    pub const DROWNING_PART2: u16 = 0xA6;
+    /// Muerte bajo el agua (`0xA7`).
+    pub const WATER_DYING: u16 = 0xA7;
+    /// Golpe hacia adelante bajo el agua (`0xA8`).
+    pub const WATER_FORWARD_KB: u16 = 0xA8;
+    /// Caer fuera de caja de agua suspendida (`0xA9`).
+    pub const FALL_FROM_WATER: u16 = 0xA9;
+    /// Brazada de natación, parte 1 (`0xAA`).
+    pub const SWIM_PART1: u16 = 0xAA;
+    /// Brazada de natación, parte 2 (`0xAB`).
+    pub const SWIM_PART2: u16 = 0xAB;
+    /// Pataleo rápido bajo el agua (`0xAC`).
+    pub const FLUTTERKICK: u16 = 0xAC;
+    /// Recuperación de brazada bajo el agua (`0xAD`).
+    pub const WATER_ACTION_END: u16 = 0xAD;
+    /// Agarrar objeto bajo el agua (`0xAE`).
+    pub const WATER_PICK_UP_OBJ: u16 = 0xAE;
+    /// Agarrar objeto bajo el agua, fase 2 (`0xAF`).
+    pub const WATER_GRAB_OBJ_PART2: u16 = 0xAF;
+    /// Agarrar objeto bajo el agua, fase 1 (`0xB0`).
+    pub const WATER_GRAB_OBJ_PART1: u16 = 0xB0;
+    /// Soltar/lanzar objeto bajo el agua (`0xB1`).
+    pub const WATER_THROW_OBJ: u16 = 0xB1;
+    /// Flotar quieto en el agua (`0xB2`).
+    pub const WATER_IDLE: u16 = 0xB2;
+    /// Celebración de estrella bajo el agua (`0xB3`).
+    pub const WATER_STAR_DANCE: u16 = 0xB3;
+    /// Fin de celebración de estrella bajo el agua (`0xB4`).
+    pub const RETURN_FROM_WATER_STAR_DANCE: u16 = 0xB4;
+    /// Agarrar la cola de Bowser (`0xB5`).
+    pub const GRAB_BOWSER: u16 = 0xB5;
+    /// Girar a Bowser por la cola (`0xB6`).
+    pub const SWINGING_BOWSER: u16 = 0xB6;
+    /// Lanzar a Bowser (`0xB7`).
+    pub const RELEASE_BOWSER: u16 = 0xB7;
+    /// Sujetar la cola de Bowser (`0xB8`).
+    pub const HOLDING_BOWSER: u16 = 0xB8;
+    /// Lanzar objeto pesado (`0xB9`).
+    pub const HEAVY_THROW: u16 = 0xB9;
+    /// Caminar jadeando con poca vida (`0xBA`).
+    pub const WALK_PANTING: u16 = 0xBA;
+    /// Caminar cargando objeto pesado (`0xBB`).
+    pub const WALK_WITH_HEAVY_OBJ: u16 = 0xBB;
+    /// Darse la vuelta, primera parte (`0xBC`).
     pub const TURNING_PART1: u16 = 0xBC;
-    /// Darse la vuelta, segunda parte. `0xBD`.
+    /// Darse la vuelta, segunda parte (`0xBD`).
     pub const TURNING_PART2: u16 = 0xBD;
-    /// Aterrizar de un salto lateral. `0xBE`.
+    /// Aterrizar de salto lateral (`0xBE`).
     pub const SLIDEFLIP_LAND: u16 = 0xBE;
-    /// Aterrizar de un salto triple. `0xC0`.
+    /// Voltereta lateral (`0xBF`).
+    pub const SLIDEFLIP: u16 = 0xBF;
+    /// Aterrizar de salto triple (`0xC0`).
     pub const TRIPLE_JUMP_LAND: u16 = 0xC0;
-    /// Reposo, cabeza a la izquierda. `0xC3`.
+    /// Salto triple (`0xC1`).
+    pub const TRIPLE_JUMP: u16 = 0xC1;
+    /// Vista en primera persona (`0xC2`).
+    pub const FIRST_PERSON: u16 = 0xC2;
+    /// Reposo mirando a la izquierda (`0xC3`).
     pub const IDLE_HEAD_LEFT: u16 = 0xC3;
+    /// Reposo mirando a la derecha (`0xC4`).
+    pub const IDLE_HEAD_RIGHT: u16 = 0xC4;
+    /// Reposo mirando al centro (`0xC5`).
+    pub const IDLE_HEAD_CENTER: u16 = 0xC5;
+    /// Giro haciendo el pino a la izquierda (`0xC6`).
+    pub const HANDSTAND_LEFT: u16 = 0xC6;
+    /// Giro haciendo el pino a la derecha (`0xC7`).
+    pub const HANDSTAND_RIGHT: u16 = 0xC7;
+    /// Despertarse sentado (`0xC8`).
+    pub const WAKE_FROM_SLEEP: u16 = 0xC8;
+    /// Despertarse tumbado (`0xC9`).
+    pub const WAKE_FROM_LYING: u16 = 0xC9;
+    /// Empezar a caminar de puntillas (`0xCA`).
+    pub const START_TIPTOE: u16 = 0xCA;
+    /// Salto desde mástil o rebote en pared (`0xCB`).
+    pub const SLIDEJUMP: u16 = 0xCB;
+    /// Contacto con pared antes de wall-kick (`0xCC`).
+    pub const START_WALLKICK: u16 = 0xCC;
+    /// Baile de victoria al recoger estrella (`0xCD`).
+    pub const STAR_DANCE: u16 = 0xCD;
+    /// Incorporarse tras baile de estrella (`0xCE`).
+    pub const RETURN_FROM_STAR_DANCE: u16 = 0xCE;
+    /// Pirueta aérea con giro frontal (`0xCF`).
+    pub const FORWARD_SPINNING_FLIP: u16 = 0xCF;
+    /// Despegue de vuelo desde triple salto (`0xD0`).
+    pub const TRIPLE_JUMP_FLY: u16 = 0xD0;
 }
 
 /// Si la animación está congelada.

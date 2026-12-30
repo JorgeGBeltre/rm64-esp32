@@ -247,6 +247,113 @@ const RECIP_TRAMO_Q15: [i32; 17] = [
     2048,
 ];
 
+/// Parámetros invariantes por triángulo para el kernel entero de tramos POT opacos en IRAM.
+#[derive(Clone, Copy)]
+struct TramoPotParams {
+    inicio: usize,
+    tramo: usize,
+    shift_w: u32,
+    mask_w: i32,
+    mask_h: i32,
+    tri_color: u16,
+    tri_r: u32,
+    tri_g: u32,
+    tri_b: u32,
+    dz_q15: i32,
+    du_q16: i32,
+    dv_q16: i32,
+    blend_shade: bool,
+    sin_modular: bool,
+}
+
+/// Kernel hoja 100 % entero para tramos texturados POT opacos (`<= 16` píxeles).
+///
+/// En `xtensa-esp32s3-none-elf` se aloja en `.rwtext` (IRAM interna de 1 ciclo, `ADR-024`) sin
+/// constantes en coma flotante ni comprobaciones redundantes de límites por píxel.
+#[cfg_attr(
+    target_arch = "xtensa",
+    unsafe(link_section = ".rwtext"),
+    inline(never)
+)]
+fn pintar_tramo_pot_opaco(
+    tile: &mut TileBuffer,
+    texels: &[u16],
+    p: TramoPotParams,
+    z_q15: &mut i32,
+    u_act: &mut i32,
+    v_act: &mut i32,
+) -> u32 {
+    use rm64_assets::TRANSPARENT_TEXEL;
+
+    let tex_len = (1_usize << p.shift_w) * ((p.mask_h as usize) + 1);
+    if texels.len() < tex_len || p.inicio + p.tramo > tile.depth.len() {
+        return 0;
+    }
+    let tex_pot = &texels[..tex_len];
+    let tex_mask = tex_len - 1;
+    let depth_span = &mut tile.depth[p.inicio..p.inicio + p.tramo];
+    let color_span = &mut tile.color[p.inicio..p.inicio + p.tramo];
+
+    let mut written = 0_u32;
+    let mut new_opaque = 0_u16;
+    let mut max_d = tile.max_depth;
+    let mut z = *z_q15;
+    let mut u = *u_act;
+    let mut v = *v_act;
+
+    for (d_slot, c_slot) in depth_span.iter_mut().zip(color_span.iter_mut()) {
+        let d = (z.max(0) >> 15) as u16;
+        z = z.wrapping_add(p.dz_q15);
+        let ux = u;
+        let vx = v;
+        u = u.wrapping_add(p.du_q16);
+        v = v.wrapping_add(p.dv_q16);
+
+        let prev_d = *d_slot;
+        if d > prev_d {
+            continue;
+        }
+
+        let tx_i = ((ux >> 16) & p.mask_w) as usize;
+        let ty_i = ((vx >> 16) & p.mask_h) as usize;
+        let texel = tex_pot[((ty_i << p.shift_w) | tx_i) & tex_mask];
+        let color_pixel = if texel == TRANSPARENT_TEXEL {
+            if p.blend_shade {
+                p.tri_color
+            } else {
+                continue;
+            }
+        } else if p.sin_modular {
+            texel
+        } else {
+            let r2 = u32::from((texel >> 11) & 0x1F);
+            let g2 = u32::from((texel >> 5) & 0x3F);
+            let b2 = u32::from(texel & 0x1F);
+            let r = ((p.tri_r * r2) >> 5) as u16;
+            let g = ((p.tri_g * g2) >> 6) as u16;
+            let b = ((p.tri_b * b2) >> 5) as u16;
+            (r << 11) | (g << 5) | b
+        };
+
+        if prev_d == u16::MAX {
+            new_opaque = new_opaque.wrapping_add(1);
+        }
+        *d_slot = d;
+        *c_slot = color_pixel;
+        if d > max_d {
+            max_d = d;
+        }
+        written += 1;
+    }
+
+    tile.opaque_pixels = tile.opaque_pixels.saturating_add(new_opaque);
+    tile.max_depth = max_d;
+    *z_q15 = z;
+    *u_act = u;
+    *v_act = v;
+    written
+}
+
 /// Resuelve una coordenada Q16.16 a índice de téxel aplicando `CLAMP`, `MIRROR` o `WRAP`.
 #[inline(always)]
 fn direcciona_texel(
@@ -632,6 +739,11 @@ pub fn rasterize_con_texturas<const CORTE: u8>(
                 let mut u_q16 = (uz * inv0 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
                 let mut v_q16 = (vz * inv0 * 65_536.0).clamp(-1.0e9, 1.0e9) as i32;
 
+                let tri_r = u32::from((tri.color >> 11) & 0x1F);
+                let tri_g = u32::from((tri.color >> 5) & 0x3F);
+                let tri_b = u32::from(tri.color & 0x1F);
+                let shift_w = (w.max(1) as u32).trailing_zeros();
+
                 let mut px = min_x + lo;
                 let px_fin = min_x + hi;
                 while px < px_fin {
@@ -657,38 +769,29 @@ pub fn rasterize_con_texturas<const CORTE: u8>(
                     let mut u_act = u_q16;
                     let mut v_act = v_q16;
                     if rapido_wrap_opaco {
-                        // Ruta rápida sin divisiones ni FPU por píxel: test Z temprano en SRAM
-                        // antes de tocar XIP Flash (`texels`) y direccionamiento por máscara POT.
-                        for x in px..(px + tramo) {
-                            let pixel_idx = row_offset + x;
-                            let d = (z_q15.clamp(0, 0x7FFF_FFFF) >> 15) as u16;
-                            z_q15 = z_q15.wrapping_add(dz_q15);
-                            let ux = u_act;
-                            let vx = v_act;
-                            u_act = u_act.wrapping_add(du_q16);
-                            v_act = v_act.wrapping_add(dv_q16);
-
-                            if d > tile.depth[pixel_idx] {
-                                continue;
-                            }
-
-                            let tx_i = ((ux >> 16) & mask_w) as usize;
-                            let ty_i = ((vx >> 16) & mask_h) as usize;
-                            let texel = texels[ty_i * w_usize + tx_i];
-                            let color_pixel = if texel == TRANSPARENT_TEXEL {
-                                if blend_shade {
-                                    tri.color
-                                } else {
-                                    continue;
-                                }
-                            } else if sin_modular {
-                                texel
-                            } else {
-                                modulate_color(tri.color, texel)
-                            };
-                            written +=
-                                u32::from(tile.draw_pixel_idx_contado(pixel_idx, d, color_pixel));
-                        }
+                        written += pintar_tramo_pot_opaco(
+                            tile,
+                            texels,
+                            TramoPotParams {
+                                inicio: row_offset + px,
+                                tramo,
+                                shift_w,
+                                mask_w,
+                                mask_h,
+                                tri_color: tri.color,
+                                tri_r,
+                                tri_g,
+                                tri_b,
+                                dz_q15,
+                                du_q16,
+                                dv_q16,
+                                blend_shade,
+                                sin_modular,
+                            },
+                            &mut z_q15,
+                            &mut u_act,
+                            &mut v_act,
+                        );
                     } else {
                         for x in px..(px + tramo) {
                             let pixel_idx = row_offset + x;

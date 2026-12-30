@@ -238,8 +238,13 @@ unsafe fn inicializa_el_juego(
     addr_of_mut!((*p).red_coins).write(0);
     addr_of_mut!((*p).hundred_coin_spawned).write(false);
     addr_of_mut!((*p).cannon_aim).write(None);
-    addr_of_mut!((*p).dialog_box).write(rm64_core::dialog::DialogBox::default());
-    addr_of_mut!((*p).act_select).write(rm64_core::menu::ActSelectMenu::default());
+    addr_of_mut!((*p).dialog_box).write(rm64_core::dialog::DialogBox::const_new());
+    addr_of_mut!((*p).act_select).write(rm64_core::menu::ActSelectMenu::const_new());
+    addr_of_mut!((*p).quests).write(rm64_core::objects::quests_120::QuestTracker::const_new());
+    addr_of_mut!((*p).painting_ripple)
+        .write(rm64_core::atmosphere::PaintingRippleState::const_new());
+    addr_of_mut!((*p).power_meter_y).write(20);
+    addr_of_mut!((*p).power_full_timer).write(0);
     addr_of_mut!((*p).rng).write(rm64_core::objects::random::Rng::new(0));
     addr_of_mut!((*p).plataforma_de_mario).write(None);
     addr_of_mut!((*p).frame).write(0);
@@ -292,42 +297,82 @@ fn inicializa_guardado(
 ) -> (
     Option<rm64_platform_esp::save_flash::FlashSave<'static>>,
     rm64_core::save::SaveSession,
-    [u8; 4],
+    [rm64_core::save::SaveFile; 4],
     Option<rm64_platform_esp::save_flash::SetupError>,
 ) {
     match rm64_platform_esp::save_flash::FlashSave::new(flash) {
         Ok(mut fs) => {
-            let mut stars = [0_u8; 4];
-            for (i, st) in stars.iter_mut().enumerate() {
+            let mut files = [rm64_core::save::SaveFile::const_new(); 4];
+            for (i, slot_file) in files.iter_mut().enumerate() {
                 if fs.set_slot(i as u8) {
                     if let Ok(s) = rm64_core::save::SaveSession::load(&mut fs) {
-                        *st = s.file().total_stars();
+                        *slot_file = *s.file();
                     }
                 }
             }
             let _ = fs.set_slot(0);
             match rm64_core::save::SaveSession::load(&mut fs) {
-                Ok(sesion) => (Some(fs), sesion, stars, None),
-                Err(_) => (Some(fs), rm64_core::save::SaveSession::new(), stars, None),
+                Ok(sesion) => (Some(fs), sesion, files, None),
+                Err(_) => (Some(fs), rm64_core::save::SaveSession::new(), files, None),
             }
         }
-        Err(err) => (None, rm64_core::save::SaveSession::new(), [0; 4], Some(err)),
+        Err(err) => (
+            None,
+            rm64_core::save::SaveSession::new(),
+            [rm64_core::save::SaveFile::const_new(); 4],
+            Some(err),
+        ),
     }
 }
 
-/// Cambia de ranura `MARIO A..D` (`0..4`) y carga su `SaveSession` desde el sector correspondiente.
+/// Cambia de ranura `MARIO A..D` (`0..4`) en `FlashSave`.
 #[inline(never)]
-fn seleccionar_ranura_guardado(
+fn apuntar_ranura_guardado(
     flash_save: &mut Option<rm64_platform_esp::save_flash::FlashSave<'static>>,
-    sesion: &mut rm64_core::save::SaveSession,
     slot: u8,
 ) {
     if let Some(fs) = flash_save.as_mut() {
-        if fs.set_slot(slot) {
-            *sesion = rm64_core::save::SaveSession::load(fs)
-                .unwrap_or_else(|_| rm64_core::save::SaveSession::new());
+        let _ = fs.set_slot(slot);
+    }
+}
+
+/// Copia una `SaveFile` en la ranura `dst` de `FlashSave` y restaura `active_slot`.
+#[inline(never)]
+fn copiar_ranura_guardado(
+    flash_save: &mut Option<rm64_platform_esp::save_flash::FlashSave<'static>>,
+    dst: u8,
+    datos: &rm64_core::save::SaveFile,
+    active_slot: u8,
+    guardados_ok: &mut u32,
+) {
+    let Some(fs) = flash_save.as_mut() else {
+        return;
+    };
+    if fs.set_slot(dst) {
+        let mut ses = rm64_core::save::SaveSession::new();
+        ses.copy_from(datos);
+        if matches!(ses.flush(fs), Ok(Some(_))) {
+            *guardados_ok = guardados_ok.wrapping_add(1);
         }
     }
+    let _ = fs.set_slot(active_slot);
+}
+
+/// Borra el sector de la ranura `slot` en `FlashSave` y restaura `active_slot`.
+#[inline(never)]
+fn borrar_ranura_guardado(
+    flash_save: &mut Option<rm64_platform_esp::save_flash::FlashSave<'static>>,
+    slot: u8,
+    active_slot: u8,
+) {
+    use rm64_core::save::store::SaveStorage as _;
+    let Some(fs) = flash_save.as_mut() else {
+        return;
+    };
+    if fs.set_slot(slot) {
+        let _ = fs.erase_sector();
+    }
+    let _ = fs.set_slot(active_slot);
 }
 
 /// Vuelca los cambios pendientes de la partida en la partición `savegame` usando un marco de pila
@@ -493,33 +538,16 @@ const CICLOS_ESPERA_BARRERA: u32 = 480_000_000;
 /// mismo que el juego — ver `rm64_core::simulacion::color_de_superficie`.
 fn dibuja_el_mundo(
     r: &mut SoftwareRenderer,
-    juego: &rm64_core::simulacion::Simulacion,
+    vista: rm64_math::Mat4,
+    proy: rm64_math::Mat4,
     lista: &rm64_assets::DrawList,
+    dyn_mesh: Option<(&[rm64_assets::Vertex], &[u16])>,
 ) {
-    use rm64_math::Mat4;
-
-    // La cámara del juego, no una órbita de bench.
-    let vista = Mat4::look_at(juego.camera.pos, juego.camera.focus, 0);
-    let proy = Mat4::perspective(
-        45.0,
-        rm64_render::geometry::WIDTH as f32 / rm64_render::geometry::HEIGHT as f32,
-        100.0,
-        20_000.0,
-        1.0,
-    );
-
-    // **`set_view_and_projection`, no `set_view_projection`.**
-    //
-    // El renderizador necesita la vista SUELTA para dos cosas que el producto ya hecho no permite
-    // deshacer: ordenar de delante hacia atrás —la clave del ordenado es la profundidad en
-    // cámara— y construir la matriz de billboard, que se hace *desde* la de cámara descartando su
-    // orientación. Pasando solo el producto, el orden de dibujo sale arbitrario y las monedas,
-    // que son cuadrados planos, aparecen de canto.
     r.set_view_and_projection(vista, proy);
 
     let t_dibujo = profiler::ccount();
     r.begin_frame();
-    r.draw(lista);
+    r.draw_with_dynamic(lista, dyn_mesh);
     GEOM_DIBUJO.store(profiler::cycles_since(t_dibujo), Ordering::Relaxed);
 
     // **Perdidos son los que la lista no admitió, no los que se descartaron.**
@@ -758,7 +786,7 @@ fn main() -> ! {
 
     // 2 bis. Cargar `FlashSave` (`savegame` + 4 ranuras `MARIO A..D`) ANTES de ensuciar líneas de
     // PSRAM Octal en DCache (y además `FlashSave` ejecuta `Cache_WriteBack_All` en cada operación).
-    let (mut flash_save, mut save_session, slot_stars, err_save) =
+    let (mut flash_save, mut save_session, slot_files, err_save) =
         inicializa_guardado(peripherals.FLASH);
 
     // 2 ter. Inicializar los 8 MB de PSRAM (`PsramConfig::default()`, igual que `EspressoOS`:
@@ -891,7 +919,7 @@ fn main() -> ! {
             let h = a.header();
             let _ = writeln!(
                 uart0,
-                "Recursos: {} B, v{} | {} verts, {} mallas, {} modelos, {} apariciones | {} texturas, {} skyboxes | {} dialogos, {} inst VADPCM, {} seq m64",
+                "Recursos: {} B, v{} | {} verts, {} mallas, {} modelos, {} apariciones | {} texturas, {} skyboxes | {} dialogos, {} inst VADPCM, {} seq m64 | Goddard {} vtx, {} esqueletos, {} clips anim, {} demos",
                 rm64_platform_esp::assets_flash::bytes().len(),
                 h.version,
                 h.vertices_count,
@@ -902,7 +930,11 @@ fn main() -> ! {
                 h.skyboxes_count,
                 h.dialogs_count,
                 h.audio_insts_count,
-                h.audio_seqs_count
+                h.audio_seqs_count,
+                h.goddard_verts_count,
+                h.skel_models_count,
+                h.anim_clips_count,
+                h.demos_count,
             );
         }
         None => {
@@ -991,10 +1023,10 @@ fn main() -> ! {
                 "Guardado FlashSave: particion 'savegame' en {:#08x} ({} B) | MARIO A..D estrellas: [{}, {}, {}, {}]",
                 fs.addr(),
                 fs.len(),
-                slot_stars[0],
-                slot_stars[1],
-                slot_stars[2],
-                slot_stars[3],
+                slot_files[0].total_stars(),
+                slot_files[1].total_stars(),
+                slot_files[2].total_stars(),
+                slot_files[3].total_stars(),
             );
         }
         (None, Some(e)) => {
@@ -1093,8 +1125,26 @@ fn main() -> ! {
     if let Some(a) = archivo {
         audio_engine.set_assets(a);
     }
-    audio_engine.play_music(rm64_core::audio::MusicTrack::FileSelect);
-    audio_engine.play_sfx(rm64_core::audio::SoundEffect::MarioItsAMe);
+    audio_engine.set_sound_mode(save_session.file().sound_mode());
+
+    // Director de flujo completo N64 (`ConsolaN64`, ~15 KiB con la malla Goddard) alojado en
+    // PSRAM Octal con `0 B` en la pila de Core 0.
+    static CONSOLA_INICIAL: rm64_core::console_flow::ConsolaN64 =
+        rm64_core::console_flow::ConsolaN64::const_new();
+    let Some(consola_ptr) = psram_arena.alloc_uninit::<rm64_core::console_flow::ConsolaN64>()
+    else {
+        let _ = writeln!(uart0, "FALLO: sin espacio en PSRAM para ConsolaN64.");
+        loop {
+            core::hint::spin_loop();
+        }
+    };
+    // SAFETY: `consola_ptr` es región exclusiva en PSRAM y `CONSOLA_INICIAL` vive en `.rodata`.
+    let consola: &'static mut rm64_core::console_flow::ConsolaN64 = unsafe {
+        core::ptr::copy_nonoverlapping(core::ptr::addr_of!(CONSOLA_INICIAL), consola_ptr, 1);
+        &mut *consola_ptr
+    };
+    consola.sync_boot_slots(slot_files, 0);
+
     if let Some(a) = audio_hw.as_mut() {
         a.pump(audio_engine);
     }
@@ -1176,11 +1226,6 @@ fn main() -> ! {
     let mut last_ccount = profiler::ccount();
     let mut guardados_ok: u32 = 0;
 
-    let mut pause_menu = rm64_core::menu::PauseMenu::default();
-    let mut save_select = rm64_core::menu::SaveSelectMenu::new_active(slot_stars);
-    let mut course_complete: Option<rm64_core::level::course_complete::CourseCompleteScreen> = None;
-    let mut dialog_timer: u16 = 0;
-
     let mut teclado = rm64_core::teclas::Teclado::nuevo();
     let mut buzon = [0_u8; 32];
     let mut bytes_entrados = 0_u32;
@@ -1190,7 +1235,7 @@ fn main() -> ! {
         profiler::reset_subsystem_cycles();
         let t0 = profiler::ccount();
 
-        let (input, tap_xy) = {
+        let (input, tap_xy, raw_touch_pts, raw_touch_len) = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Objects);
             let n = uart0.lee_no_bloqueante(&mut buzon);
             for &b in &buzon[..n] {
@@ -1199,85 +1244,61 @@ fn main() -> ! {
                 ultimo_byte = b;
             }
             let serial_input = teclado.frame();
-            let (touch_input, tap) =
-                touch_hw
-                    .as_mut()
-                    .map_or((rm64_core::ControllerState::NEUTRAL, None), |t| {
-                        let prev_pts = t.active_points();
-                        let st = t.poll();
-                        let nuevo_toque = if prev_pts == 0 && t.active_points() > 0 {
-                            Some(t.last_landscape())
-                        } else {
-                            None
-                        };
-                        (st, nuevo_toque)
-                    });
+            let (touch_input, tap, pts_arr, pts_n) = touch_hw.as_mut().map_or(
+                (
+                    rm64_core::ControllerState::NEUTRAL,
+                    None,
+                    [(0_u16, 0_u16); 2],
+                    0_usize,
+                ),
+                |t| {
+                    let prev_pts = t.active_points();
+                    let st = t.poll();
+                    let nuevo_toque = if prev_pts == 0 && t.active_points() > 0 {
+                        Some(t.last_landscape())
+                    } else {
+                        None
+                    };
+                    let mut buf = [(0_u16, 0_u16); 2];
+                    let slice = t.active_landscape_points();
+                    let count = slice.len().min(2);
+                    buf[..count].copy_from_slice(&slice[..count]);
+                    (st, nuevo_toque, buf, count)
+                },
+            );
             (
                 rm64_core::touch::merge_controllers(touch_input, serial_input),
                 tap,
+                pts_arr,
+                pts_n,
             )
         };
 
-        let ev = {
+        let save_op = {
             let _guard = profiler::ProfileGuard::new(profiler::Subsystem::Mario);
             // SAFETY: Core 1 está parado esperando `FRAME_LISTO`, por lo que Core 0 tiene acceso
             // exclusivo a `Simulacion`, `LISTA` y `RENDER` durante la fase de simulación y binning.
             let j = unsafe { &mut *JUEGO_PTR.load(Ordering::Relaxed) };
-            let ev = if save_select.active {
-                let elegido = tap_xy
-                    .and_then(|(xl, yl)| save_select.tap_landscape(xl, yl))
-                    .or_else(|| save_select.step_input(&input));
-                if let Some(slot) = elegido {
-                    seleccionar_ranura_guardado(&mut flash_save, &mut save_session, slot.index());
-                    j.mario.num_stars = i16::from(save_session.file().total_stars());
-                    audio_engine.play_music(rm64_core::audio::MusicTrack::for_level(j.level.level));
-                    audio_engine.play_sfx(rm64_core::audio::SoundEffect::MarioLetsAGo);
-                }
-                j.frame = j.frame.wrapping_add(1);
-                rm64_core::simulacion::EventosFrame::default()
-            } else {
-                let ev = j.paso_interactivo(
-                    &input,
-                    &mut save_session,
-                    &mut pause_menu,
-                    &mut course_complete,
-                    &mut dialog_timer,
-                    archivo.as_ref(),
-                );
-
-                if ev.cambio_de_area {
-                    audio_engine.play_music(rm64_core::audio::MusicTrack::for_level(j.level.level));
-                }
-                if let Some(sfx) = ev.sfx {
-                    audio_engine.play_sfx(sfx);
-                }
-                ev
-            };
-
             let lista = unsafe { (*core::ptr::addr_of_mut!(LISTA)).assume_init_mut() };
-            rm64_core::draw::FrameDrawListBuilder::build_ext(
+
+            let step_out = consola.step_and_build(
+                j,
+                &mut save_session,
                 archivo.as_ref(),
-                j.level.level as u8,
-                j.level.area_index,
-                j.level.current_room,
-                j.frame,
-                &j.mario,
-                &j.objects,
+                &input,
+                &raw_touch_pts[..raw_touch_len],
+                tap_xy,
                 lista,
             );
-            rm64_core::HudState::from_mario_y_partida(&j.mario, save_session.file())
-                .emit_2d_elements(&mut lista.hud_2d);
-            if save_select.active {
-                save_select.emit_2d_elements(&mut lista.hud_2d);
-            } else {
-                j.act_select
-                    .emit_2d_elements(archivo.as_ref(), &mut lista.hud_2d);
-                j.dialog_box
-                    .emit_2d_elements(archivo.as_ref(), &mut lista.hud_2d);
-                if let Some(ref cc) = course_complete {
-                    cc.emit_2d_elements(&mut lista.hud_2d);
-                }
-                pause_menu.emit_2d_elements(&mut lista.hud_2d);
+
+            if let Some(mode) = step_out.sound_mode {
+                audio_engine.set_sound_mode(mode);
+            }
+            if let Some(track) = step_out.music {
+                audio_engine.play_music(track);
+            }
+            if let Some(sfx) = step_out.sfx {
+                audio_engine.play_sfx(sfx);
             }
 
             // Transformación 3D, recorte, descarte de caras y clasificación por tiles (Binning)
@@ -1295,10 +1316,11 @@ fn main() -> ! {
             );
             let uv_scroll = ((j.frame.wrapping_mul(2)) & 0x7FF) as i16;
             render_mut.set_uv_scroll(uv_scroll, uv_scroll);
+            let dyn_mesh = consola.dynamic_mesh(archivo.as_ref());
             let t_geom = profiler::ccount();
-            dibuja_el_mundo(render_mut, j, lista);
+            dibuja_el_mundo(render_mut, step_out.view, step_out.proj, lista, dyn_mesh);
             GEOM_TOTAL.store(profiler::cycles_since(t_geom), Ordering::Relaxed);
-            ev
+            step_out.save_op
         };
 
         if let Some(a) = audio_hw.as_mut() {
@@ -1361,11 +1383,30 @@ fn main() -> ! {
             core::hint::spin_loop();
         }
 
-        if ev.guardar_partida {
-            if let Some(Err(e)) =
-                volcar_guardado(&mut flash_save, &mut save_session, &mut guardados_ok)
-            {
-                let _ = writeln!(uart0, "AVISO: fallo al guardar en flash: {e:?}");
+        match save_op {
+            rm64_core::console_flow::ConsoleSaveOp::None => {}
+            rm64_core::console_flow::ConsoleSaveOp::SelectAndLoadSlot(slot) => {
+                apuntar_ranura_guardado(&mut flash_save, slot);
+            }
+            rm64_core::console_flow::ConsoleSaveOp::FlushActiveSlot => {
+                if let Some(Err(e)) =
+                    volcar_guardado(&mut flash_save, &mut save_session, &mut guardados_ok)
+                {
+                    let _ = writeln!(uart0, "AVISO: fallo al guardar en flash: {e:?}");
+                }
+            }
+            rm64_core::console_flow::ConsoleSaveOp::CopySlot { src, dst } => {
+                let datos = consola.slot_files[src as usize];
+                copiar_ranura_guardado(
+                    &mut flash_save,
+                    dst,
+                    &datos,
+                    consola.active_slot,
+                    &mut guardados_ok,
+                );
+            }
+            rm64_core::console_flow::ConsoleSaveOp::EraseSlot(slot) => {
+                borrar_ranura_guardado(&mut flash_save, slot, consola.active_slot);
             }
         }
 
