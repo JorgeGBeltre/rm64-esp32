@@ -69,6 +69,14 @@ pub struct Simulacion {
     pub dialog_box: crate::dialog::DialogBox,
     /// Selector de acto (`STAR 1..6`) al entrar en los 15 cursos principales.
     pub act_select: crate::menu::ActSelectMenu,
+    /// Seguimiento de misiones de las 120 estrellas (carreras, cronómetro, cofres, WDW, TTC, Yoshi).
+    pub quests: crate::objects::quests_120::QuestTracker,
+    /// Oscilador armónico amortiguado para la ondulación 3D de los cuadros del Castillo.
+    pub painting_ripple: crate::atmosphere::PaintingRippleState,
+    /// Posición Y animada del medidor `POWER` en el HUD (`-24..=20`).
+    pub power_meter_y: i16,
+    /// Fotogramas consecutivos con las 8 cuñas llenas en tierra firme.
+    pub power_full_timer: u8,
     /// Generador aleatorio del juego.
     ///
     /// En el estado y no en un global: es lo que decide hacia dónde gira un Goomba, así que sin
@@ -118,10 +126,16 @@ pub fn color_de_superficie(tipo: u8) -> u16 {
 pub struct EventosFrame {
     /// Sonido puntual a reproducir en este frame.
     pub sfx: Option<crate::audio::SoundEffect>,
+    /// Pista musical dinámica solicitada por una misión o por la Escalera Infinita.
+    pub music_override: Option<crate::audio::MusicTrack>,
     /// Si el nivel o área activa cambió (actualizar pista musical y telemetría).
     pub cambio_de_area: bool,
     /// Si Mario pidió persistir la partida en memoria no volátil.
     pub guardar_partida: bool,
+    /// Si Mario acaba de recoger la Estrella Gigante de Bowser 3 (lanza escena final + créditos).
+    pub victoria_estrella_gigante: bool,
+    /// Si Mario agotó todas sus vidas (`num_lives < 0` al morir -> pantalla *Game Over* Goddard).
+    pub game_over: bool,
 }
 
 impl Default for Simulacion {
@@ -160,6 +174,10 @@ impl Simulacion {
             cannon_aim: None,
             dialog_box: crate::dialog::DialogBox::default(),
             act_select: crate::menu::ActSelectMenu::default(),
+            quests: crate::objects::quests_120::QuestTracker::const_new(),
+            painting_ripple: crate::atmosphere::PaintingRippleState::const_new(),
+            power_meter_y: 20,
+            power_full_timer: 0,
             rng: crate::objects::random::Rng::new(0),
             frame: 0,
         }
@@ -248,6 +266,8 @@ impl Simulacion {
         self.hundred_coin_spawned = false;
         self.cannon_aim = None;
         self.dialog_box.close();
+        self.quests
+            .reset_for_area(nivel, area, &crate::save::SaveFile::default());
 
         let superficies = match nivel.folder() {
             Some(carpeta) => self.level_surfaces.load_area(carpeta, area),
@@ -338,13 +358,10 @@ impl Simulacion {
                 self.camera.manual_yaw = 0;
                 self.camera.update(self.mario.pos, self.mario.face_angle.0);
                 if let Some(course) = dest_nivel.course().filter(|c| c.is_main_course()) {
-                    let flags = save
-                        .file()
-                        .course_stars
-                        .get(course as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    self.act_select.open(course as u8, flags);
+                    let c_idx = (course as usize).saturating_sub(1);
+                    let flags = save.file().course_stars.get(c_idx).copied().unwrap_or(0);
+                    let coins = save.file().coin_score(c_idx);
+                    self.act_select.open_with_coins(course as u8, flags, coins);
                 }
                 ev.cambio_de_area = true;
                 ev.sfx = Some(crate::audio::SoundEffect::PowerUp);
@@ -427,6 +444,7 @@ impl Simulacion {
         // 2. Actualizar temporizadores de gorras especiales y cámara Lakitu antes del paso físico.
         self.cap_state.update();
         self.mario.metal_cap = self.cap_state.is_metal_active();
+        self.mario.wing_cap = self.cap_state.is_wing_active();
         self.camera.apply_c_buttons(input);
 
         // Si Mario está en vuelo con Gorra Alada, avanzamos `caps::act_flying`; si hace un triple
@@ -491,6 +509,8 @@ impl Simulacion {
             self.red_coins = 0;
             self.hundred_coin_spawned = false;
             self.cannon_aim = None;
+            self.quests
+                .reset_for_area(self.level.level, self.level.area_index, save.file());
             if let Some(a) = archivo {
                 self.poblar_area(a, self.level.level as u8, self.level.area_index);
             } else {
@@ -535,6 +555,77 @@ impl Simulacion {
             ev.sfx = Some(s);
         }
 
+        // 3c. Misiones específicas de curso (carreras, cronómetro PSS, cofres 1..4, WDW, Tuxie, Yoshi 120*).
+        let quest_ev = self.quests.step_quests(
+            self.level.level,
+            self.level.area_index,
+            self.frame,
+            &mut self.mario,
+            input,
+            save.file(),
+            &mut self.objects,
+        );
+        if quest_ev.set_save_flags != 0 || quest_ev.clear_save_flags != 0 {
+            save.apply_flags(quest_ev.set_save_flags, quest_ev.clear_save_flags);
+            ev.guardar_partida = true;
+        }
+        if let Some(dlg_id) = quest_ev.opened_dialog {
+            self.dialog_box.open_from_archive(dlg_id, archivo);
+        }
+        if let Some((pl, pa, pn)) = quest_ev.area_pipe_warp {
+            self.entrar_en_area(pl, pa, archivo);
+            self.quests.reset_for_area(pl, pa, save.file());
+            self.colocar_a_mario(pl, pa, pn);
+            ev.cambio_de_area = true;
+        }
+        if let Some(s) = quest_ev.sfx {
+            ev.sfx = Some(s);
+        }
+        if let Some(m) = quest_ev.music_override {
+            ev.music_override = Some(m);
+        }
+
+        // Escalera Infinita del 3.er piso del Castillo (`check_instant_warp`, `level_update.c:534`):
+        // con `< 70` estrellas, pisar `SURFACE_INSTANT_WARP_1B..=1E` devuelve a Mario escalones abajo
+        // de forma continua y activa la música ilusoria de Shepard (`MusicTrack::EndlessStairs`).
+        if self.level.level == crate::level::LevelId::CastleInside
+            && save.file().total_stars() < 70
+            && self
+                .mario
+                .floor
+                .and_then(|s| self.level_surfaces.surface_type_raw(s))
+                .is_some_and(|t| (0x1B..=0x1E).contains(&t))
+        {
+            self.mario.pos.y -= 205.0;
+            self.mario.pos.z += 410.0;
+            self.camera.pos.y -= 205.0;
+            self.camera.pos.z += 410.0;
+            self.camera.focus.y -= 205.0;
+            self.camera.focus.z += 410.0;
+            ev.music_override = Some(crate::audio::MusicTrack::EndlessStairs);
+        }
+
+        // Actualizar animación vertical del medidor `POWER` y onda 3D de cuadros cercanos.
+        self.power_meter_y = crate::hud::HudState::animate_power_meter_y(
+            self.power_meter_y,
+            &self.mario,
+            &mut self.power_full_timer,
+        );
+        let cerca_cuadro = self
+            .mario
+            .wall
+            .and_then(|s| self.level_surfaces.surface_type_raw(s))
+            .is_some_and(|t| (0xD3..=0xFD).contains(&t));
+        self.painting_ripple
+            .step(self.level.level, cerca_cuadro, self.mario.forward_vel.abs());
+
+        // Detectar Game Over cuando Mario pierde su última vida (`num_lives < 0`).
+        if self.mario.num_lives < 0 && self.mario.health <= 0xFF {
+            self.mario.num_lives = 4;
+            self.mario.health = 0x0800;
+            ev.game_over = true;
+        }
+
         // Estrella de las 100 monedas en cualquiera de los 15 cursos principales.
         if !self.hundred_coin_spawned
             && self.mario.num_coins >= 100
@@ -546,12 +637,9 @@ impl Simulacion {
             ev.sfx = Some(crate::audio::SoundEffect::Star);
         }
 
-        // Victoria final sobre Bowser 3: viajar a la escena final en el exterior del Castillo.
+        // Victoria final sobre Bowser 3: activar la secuencia final completa + gira de créditos + cake.png.
         if world_ev.grand_star_victory {
-            self.entrar_en_area(crate::level::LevelId::CastleGrounds, 1, archivo);
-            self.colocar_a_mario(crate::level::LevelId::CastleGrounds, 1, 0x04);
-            self.dialog_box.open_from_archive(164, archivo);
-            ev.cambio_de_area = true;
+            ev.victoria_estrella_gigante = true;
             ev.guardar_partida = true;
         }
 
@@ -636,13 +724,10 @@ impl Simulacion {
                 self.camera.manual_yaw = 0;
                 self.camera.update(self.mario.pos, self.mario.face_angle.0);
                 if let Some(course) = dest_l.course().filter(|c| c.is_main_course()) {
-                    let flags = save
-                        .file()
-                        .course_stars
-                        .get(course as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    self.act_select.open(course as u8, flags);
+                    let c_idx = (course as usize).saturating_sub(1);
+                    let flags = save.file().course_stars.get(c_idx).copied().unwrap_or(0);
+                    let coins = save.file().coin_score(c_idx);
+                    self.act_select.open_with_coins(course as u8, flags, coins);
                 }
                 ev.cambio_de_area = true;
                 ev.sfx = Some(crate::audio::SoundEffect::PowerUp);
@@ -660,17 +745,29 @@ impl Simulacion {
             }
         }
 
-        // 8. Sincronizar estrellas recolectadas con `SaveSession` y disparar SFX reactivos.
+        // 8. Sincronizar estrellas y récords de monedas con `SaveSession` y disparar SFX reactivos.
+        if self.mario.num_coins > prev_coins {
+            if let Some(course) = self.level.level.course() {
+                if course.is_main_course() {
+                    let c_idx = (course as usize).saturating_sub(1);
+                    let coins = self.mario.num_coins.clamp(0, 255) as u8;
+                    if save.record_coin_score(c_idx, coins) {
+                        ev.guardar_partida = true;
+                    }
+                }
+            }
+        }
         if self.mario.num_stars > prev_stars {
             if let Some(course) = self.level.level.course() {
                 if course as usize > 0 {
+                    let c_idx = (course as usize).saturating_sub(1);
                     let star_idx = usize::from(
                         world_ev
                             .collected_star_slot
                             .unwrap_or_else(|| self.level.curr_act.saturating_sub(1))
                             .min(6),
                     );
-                    save.collect_star(course as usize, star_idx);
+                    save.collect_star(c_idx, star_idx);
                     self.mario.num_stars = i16::from(save.file().total_stars());
                 }
             }

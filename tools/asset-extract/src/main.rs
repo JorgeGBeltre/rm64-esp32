@@ -11,10 +11,13 @@
 //!
 //! En el target (ESP32-S3) no hay código C, ni intérpretes, ni parsers de texto.
 
+mod anim_bank;
 mod anim_compiler;
 mod bhv_compiler;
 mod blob_writer;
 mod geo_compiler;
+mod goddard_extract;
+mod intro_menu_extract;
 mod level_compiler;
 mod material_palette;
 mod mesh_compiler;
@@ -71,6 +74,7 @@ fn main() {
     // Las display lists que un geo layout dibuja directamente. Son puntos de entrada tan
     // válidos como las que no llama nadie, y sin ellas 17 piezas se quedaban sin malla.
     let mut raices_geo = std::collections::HashSet::new();
+    intro_menu_extract::register_special_dl_roots(&mut raices_geo);
     for dir in [&levels_dir, &decomp_path.join("actors")] {
         recoge_raices_geo(dir, &mut raices_geo);
     }
@@ -107,13 +111,21 @@ fn main() {
     }
 
     // Los modelos: qué display lists dibuja cada uno, con sus rotaciones esqueléticas y luces RSP.
-    let modelos = recoge_modelos(decomp_path, &geo);
+    let (modelos, anim_bank) = recoge_modelos(decomp_path, &mut geo);
     let (resueltas, huerfanas) = cuenta_resolucion(&modelos, &geo.por_nombre);
 
     println!(
         "  [M11] Resueltos {} modelos/poses con {} piezas; {resueltas} apuntan a una malla y {huerfanas} no.",
         modelos.len(),
         modelos.iter().map(|m| m.piezas.len()).sum::<usize>(),
+    );
+    println!(
+        "  [M17] Banco esquelético: {} esqueletos ({} nodos) y {} clips de animación ({} KiB idx + {} KiB vals).",
+        anim_bank.skel_models.len(),
+        anim_bank.skel_nodes.len(),
+        anim_bank.anim_clips.len(),
+        (anim_bank.anim_indices.len() * 2) / 1024,
+        (anim_bank.anim_values.len() * 2) / 1024,
     );
 
     // **El blob NO se escribe dentro de la referencia.** `$RM64_DECOMP` es de solo lectura por
@@ -220,6 +232,33 @@ fn main() {
         );
     }
 
+    // Fondos de portada `"SUPER MARIO 64"`/`"GAME OVER"`, tarta final `cake.png` y 7 demos N64.
+    let intro_rom = intro_menu_extract::extract_intro_ending_and_demos(rom_builder.as_mut());
+    if !intro_rom.title_bg_tiles.is_empty()
+        || !intro_rom.cake_rgb565.is_empty()
+        || !intro_rom.demos.is_empty()
+    {
+        println!(
+            "  [M18] Portada/Final/Demos ROM: title_bg={} KiB, cake={} KiB, {} demos ({} registros).",
+            (intro_rom.title_bg_tiles.len() * 2) / 1024,
+            (intro_rom.cake_rgb565.len() * 2) / 1024,
+            intro_rom.demos.len(),
+            intro_rom.demo_records.len(),
+        );
+    }
+
+    // Cabeza 3D elástica interactiva de Mario (Goddard, 100 % desde código C sin requerir ROM).
+    let goddard = goddard_extract::extract_goddard_head(decomp_path);
+    if !goddard.vertices.is_empty() {
+        println!(
+            "  [M19] Cabeza 3D Goddard: {} vértices, {} triángulos, {} articulaciones ({} pesos).",
+            goddard.vertices.len(),
+            goddard.indices.len() / 3,
+            goddard.joints.len(),
+            goddard.weights.len(),
+        );
+    }
+
     let (atlas_bytes, tex_defs, skyboxes): (&[u8], &[TextureDef], &[u16]) = match rom_builder {
         Some(ref rb) => (&rb.atlas_bytes, &rb.tex_defs, &rb.skyboxes),
         None => (&[], &[], &[]),
@@ -229,22 +268,36 @@ fn main() {
     } else {
         &vertex_tex
     };
-    let extra = match audio_rom {
-        Some(ref ar) => ExtraSections {
-            dialogs: &dialogs,
-            course_names: &course_names,
-            text_pool: &text_pool,
-            audio_insts: &ar.instruments,
-            audio_seqs: &ar.sequences,
-            audio_seq_data: &ar.seq_data,
-            audio_tbl: &ar.audio_tbl,
-        },
-        None => ExtraSections {
-            dialogs: &dialogs,
-            course_names: &course_names,
-            text_pool: &text_pool,
-            ..ExtraSections::default()
-        },
+    let (audio_insts, audio_seqs, audio_seq_data, audio_tbl): (
+        &[rm64_assets::VadpcmInstrument],
+        &[rm64_assets::SeqEntry],
+        &[u8],
+        &[u8],
+    ) = match audio_rom {
+        Some(ref ar) => (&ar.instruments, &ar.sequences, &ar.seq_data, &ar.audio_tbl),
+        None => (&[], &[], &[], &[]),
+    };
+    let extra = ExtraSections {
+        dialogs: &dialogs,
+        course_names: &course_names,
+        text_pool: &text_pool,
+        audio_insts,
+        audio_seqs,
+        audio_seq_data,
+        audio_tbl,
+        title_bg_tiles: &intro_rom.title_bg_tiles,
+        cake_rgb565: &intro_rom.cake_rgb565,
+        demos: &intro_rom.demos,
+        demo_records: &intro_rom.demo_records,
+        goddard_verts: &goddard.vertices,
+        goddard_indices: &goddard.indices,
+        goddard_joints: &goddard.joints,
+        goddard_weights: &goddard.weights,
+        skel_models: &anim_bank.skel_models,
+        skel_nodes: &anim_bank.skel_nodes,
+        anim_clips: &anim_bank.anim_clips,
+        anim_indices: &anim_bank.anim_indices,
+        anim_values: &anim_bank.anim_values,
     };
 
     // **La colisión no va en este blob.** La extrae `rm64-assets/build.rs` a `collision.bin`.
@@ -315,7 +368,7 @@ pub(crate) struct Geometria {
     /// Que luz pidio cada malla, por su indice en `meshes`.
     pub(crate) luz_de_malla: Vec<Option<String>>,
     /// Último `Lights1` que cada display list deja cargado en el RSP al terminar.
-    luces_finales: std::collections::HashMap<String, Option<String>>,
+    pub(crate) luces_finales: std::collections::HashMap<String, Option<String>>,
     /// De nombre de display list a índice de malla.
     pub(crate) por_nombre: std::collections::HashMap<String, u16>,
     /// Caché de mallas clonadas con una luz RSP heredada `(mesh_base, simbolo_luz) -> mesh_id`.
@@ -385,7 +438,7 @@ impl Geometria {
 
     /// Si la malla `base` contiene vértices con normales sin luz propia y la pieza trae
     /// `luz_heredada` del hermano anterior del `GeoLayout`, especializa una copia con esa luz.
-    fn especializa_con_luz(&mut self, base: u16, luz_heredada: Option<&str>) -> u16 {
+    pub(crate) fn especializa_con_luz(&mut self, base: u16, luz_heredada: Option<&str>) -> u16 {
         let Some(sim_luz) = luz_heredada else {
             return base;
         };
@@ -513,6 +566,7 @@ fn recoge_mallas(
         if !contenido.contains("Gfx ") {
             continue;
         }
+        let contenido = filtra_version_us(&contenido);
 
         geo.ficheros += 1;
 
@@ -635,9 +689,12 @@ fn scan_directory_recursive(dir: &Path, total_spawns: &mut usize, total_scripts:
     }
 }
 
-/// Recorre la referencia montando los modelos (`MODEL_*` → piezas colocadas y animadas) y el banco
-/// de poses esqueléticas de Mario (`MARIO_POSE_LEVEL`).
-fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
+/// Recorre la referencia montando los modelos (`MODEL_*` → piezas colocadas y animadas), los
+/// modelos de `levels/intro` + `levels/menu` y el banco completo de animación esquelética en tiempo real.
+fn recoge_modelos(
+    decomp: &Path,
+    geo: &mut Geometria,
+) -> (Vec<Modelo>, anim_bank::CompiledAnimBank) {
     let ids = std::fs::read_to_string(decomp.join("include/model_ids.h"))
         .map(|s| GeoCompiler::parse_model_ids(&s))
         .unwrap_or_default();
@@ -664,6 +721,7 @@ fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
         &mut cargas_dl,
     );
 
+    let mut cargas_resueltas: Vec<(u16, String, u8)> = Vec::new();
     let mut fuera = Vec::new();
     for (modelo, layout, nivel) in cargas {
         let Some(&id) = ids.get(&modelo) else {
@@ -672,6 +730,7 @@ fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
         if id == 0 {
             continue;
         }
+        cargas_resueltas.push((id, layout.clone(), nivel));
         let anim_actor = if layout == "mario_geo" {
             None
         } else {
@@ -783,10 +842,29 @@ fn recoge_modelos(decomp: &Path, geo: &Geometria) -> Vec<Modelo> {
         });
     }
 
-    // Banco de 24 poses esqueléticas reales de Mario (`MARIO_POSE_LEVEL = 0xFE`).
+    // Modelos 3D de `levels/intro` (`INTRO_MODEL_LEVEL`) y `levels/menu` (`MENU_MODEL_LEVEL`).
+    intro_menu_extract::collect_intro_and_menu_models(
+        decomp,
+        &layouts,
+        &geo.luces_finales,
+        &ids,
+        &geo.por_nombre,
+        &mut fuera,
+    );
+
+    // Banco de poses precalculadas de Mario (`MARIO_POSE_LEVEL = 0xFE`, conservado como respaldo rápido).
     genera_poses_mario(decomp, &layouts, &geo.luces_finales, &mut fuera);
 
-    fuera
+    // Banco completo de animación esquelética jerárquica en tiempo real (`526` clips C).
+    let anim_bank = anim_bank::compile_full_anim_bank(
+        decomp,
+        &layouts,
+        &actor_de_layout,
+        &cargas_resueltas,
+        geo,
+    );
+
+    (fuera, anim_bank)
 }
 
 /// Evalúa `mario_geo` sobre las animaciones C clave de Mario y las guarda bajo `MARIO_POSE_LEVEL`.
@@ -1453,11 +1531,139 @@ pub(crate) fn sin_comentarios(s: &str) -> String {
     fuera
 }
 
+/// Filtra bloques condicionales de región de C (`#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`)
+/// asumiendo `VERSION_US = true` y `VERSION_JP = VERSION_EU = VERSION_SH = VERSION_CN = false`.
+pub(crate) fn filtra_version_us(src: &str) -> String {
+    #[derive(Clone, Copy)]
+    struct NivelIf {
+        activo: bool,
+        ya_tomado: bool,
+        desconocido: bool,
+    }
+
+    fn evalua_cond(expr: &str) -> Option<bool> {
+        let limpia = sin_comentarios(expr);
+        let t = limpia.trim();
+        let menciones = [
+            "VERSION_US",
+            "VERSION_JP",
+            "VERSION_EU",
+            "VERSION_SH",
+            "VERSION_CN",
+        ];
+        if !menciones.iter().any(|m| t.contains(m)) {
+            return None;
+        }
+        // Evaluador booleano ligero por cláusulas `||` y `&&` sobre `VERSION_*` y `!`.
+        let eval_or = t.split("||").any(|or_part| {
+            or_part.split("&&").all(|and_part| {
+                let a = and_part.trim();
+                let neg = a.starts_with('!');
+                if a.contains("VERSION_US") {
+                    !neg
+                } else if a.contains("VERSION_JP")
+                    || a.contains("VERSION_EU")
+                    || a.contains("VERSION_SH")
+                    || a.contains("VERSION_CN")
+                {
+                    neg
+                } else {
+                    !neg
+                }
+            })
+        });
+        Some(eval_or)
+    }
+
+    let mut pila: Vec<NivelIf> = Vec::new();
+    let mut out = String::with_capacity(src.len());
+
+    for (idx, linea) in src.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trim = linea.trim_start();
+        let padre_activo = pila.iter().all(|n| n.activo);
+
+        if let Some(rest) = trim.strip_prefix("#ifdef ") {
+            match evalua_cond(rest) {
+                Some(v) => pila.push(NivelIf {
+                    activo: padre_activo && v,
+                    ya_tomado: v,
+                    desconocido: false,
+                }),
+                None => pila.push(NivelIf {
+                    activo: padre_activo,
+                    ya_tomado: false,
+                    desconocido: true,
+                }),
+            }
+        } else if let Some(rest) = trim.strip_prefix("#ifndef ") {
+            match evalua_cond(rest) {
+                Some(v) => pila.push(NivelIf {
+                    activo: padre_activo && !v,
+                    ya_tomado: !v,
+                    desconocido: false,
+                }),
+                None => pila.push(NivelIf {
+                    activo: padre_activo,
+                    ya_tomado: false,
+                    desconocido: true,
+                }),
+            }
+        } else if let Some(rest) = trim.strip_prefix("#if ") {
+            match evalua_cond(rest) {
+                Some(v) => pila.push(NivelIf {
+                    activo: padre_activo && v,
+                    ya_tomado: v,
+                    desconocido: false,
+                }),
+                None => pila.push(NivelIf {
+                    activo: padre_activo,
+                    ya_tomado: false,
+                    desconocido: true,
+                }),
+            }
+        } else if let Some(rest) = trim.strip_prefix("#elif ") {
+            let padre_ext = pila.iter().rev().skip(1).all(|n| n.activo);
+            if let Some(top) = pila.last_mut() {
+                if top.desconocido {
+                    top.activo = padre_ext;
+                } else if top.ya_tomado {
+                    top.activo = false;
+                } else {
+                    let v = evalua_cond(rest).unwrap_or(true);
+                    top.activo = padre_ext && v;
+                    if v {
+                        top.ya_tomado = true;
+                    }
+                }
+            }
+        } else if trim.starts_with("#else") {
+            let padre_ext = pila.iter().rev().skip(1).all(|n| n.activo);
+            if let Some(top) = pila.last_mut() {
+                if top.desconocido {
+                    top.activo = padre_ext;
+                } else {
+                    top.activo = padre_ext && !top.ya_tomado;
+                    top.ya_tomado = true;
+                }
+            }
+        } else if trim.starts_with("#endif") {
+            pila.pop();
+        } else if padre_activo {
+            out.push_str(linea);
+        }
+    }
+
+    out
+}
+
 /// El número de una capa de render a partir de su nombre.
 ///
 /// El orden **es** la semántica de dibujo del original (`include/sm64.h`), así que los números
 /// no se pueden reasignar: decidirían qué geometría tapa a cuál.
-fn capa_a_numero(nombre: &str) -> u8 {
+pub(crate) fn capa_a_numero(nombre: &str) -> u8 {
     match nombre.trim() {
         "LAYER_FORCE" => 0,
         "LAYER_OPAQUE_DECAL" => 2,

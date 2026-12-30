@@ -32,6 +32,10 @@ pub struct RawAnimation {
     pub flags: i16,
     /// Divisor de la traslación de raíz (`animYTransDivisor`).
     pub y_trans_divisor: i16,
+    /// Fotograma inicial (`startFrame`).
+    pub start_frame: i16,
+    /// Inicio del bucle (`loopStart`).
+    pub loop_start: i16,
     /// Fin exclusivo del bucle (`loopEnd`).
     pub loop_end: i16,
     /// Tabla de pares `(max_frame, offset)` por componente (`u16[]`).
@@ -242,6 +246,8 @@ pub fn parse_animations_in_src(src: &str) -> HashMap<String, RawAnimation> {
             RawAnimation {
                 flags: lee_i16(campos[0]),
                 y_trans_divisor: lee_i16(campos[1]),
+                start_frame: lee_i16(campos[2]),
+                loop_start: lee_i16(campos[3]),
                 loop_end: lee_i16(campos[4]),
                 indices: indices.clone(),
                 values: values.clone(),

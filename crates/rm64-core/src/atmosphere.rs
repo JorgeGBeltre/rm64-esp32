@@ -1,0 +1,185 @@
+//! Ondulación elástica 3D de cuadros del Castillo (`src/game/paintings.c`), clima ambiental
+//! (`src/game/envfx_snow.c` / `envfx_bubbles.c`: nieve en `CCM`/`SL`, pavesas volcánicas en
+//! `LLL`/`BitFS`, burbujas submarinas en `JRB`/`DDD`/`SA`/`WDW`) y números naranjas flotantes
+//! `1..=8` proyectados en espacio de pantalla (`bhvOrangeNumber`).
+
+#![allow(clippy::float_arithmetic)]
+
+use rm64_assets::{DrawElement2D, DrawList, Hud2DList};
+use rm64_math::{coss, sins, Mat4, Vec3f, Viewport};
+
+use crate::level::LevelId;
+use crate::mario::{actions, particulas, MarioState};
+
+/// Estado sin montón de la onda amortiguada de los cuadros del Castillo (`12 B`, `Copy`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PaintingRippleState {
+    /// Amplitud actual de la onda (`0.0..=28.0`).
+    pub amplitude: f32,
+    /// Fase angular `s16` del oscilador armónico.
+    pub phase: i16,
+    /// Si Mario ya estaba dentro del umbral de proximidad en el fotograma previo.
+    pub near_painting: bool,
+}
+
+impl PaintingRippleState {
+    /// Constructor `const` para estructuras estáticas.
+    #[must_use]
+    pub const fn const_new() -> Self {
+        Self {
+            amplitude: 0.0,
+            phase: 0,
+            near_painting: false,
+        }
+    }
+
+    /// Actualiza el oscilador armónico amortiguado cuando Mario se acerca o toca un cuadro
+    /// en `CastleInside`, `Hmc` o `Ttm`.
+    pub fn step(&mut self, level: LevelId, touching_painting: bool, mario_speed: f32) {
+        if !matches!(level, LevelId::CastleInside | LevelId::Hmc | LevelId::Ttm) {
+            self.amplitude = 0.0;
+            self.near_painting = false;
+            return;
+        }
+        if touching_painting && !self.near_painting {
+            self.amplitude = (10.0 + mario_speed * 0.45).min(28.0);
+        }
+        self.near_painting = touching_painting;
+        if self.amplitude > 0.2 {
+            self.phase = self.phase.wrapping_add(0x1600);
+            self.amplitude *= 0.93;
+        } else {
+            self.amplitude = 0.0;
+        }
+    }
+
+    /// Aplica una deformación elástica 3D suave a las órdenes `UV_SCROLL` / cuadros de la `DrawList`.
+    pub fn apply_to_draw_list(&self, list: &mut DrawList) {
+        if self.amplitude <= 0.2 {
+            return;
+        }
+        let wave = sins(self.phase) * self.amplitude;
+        let scale_bulge = 1.0 + (coss(self.phase) * self.amplitude * 0.0025);
+        for cmd in list.cmds_mut() {
+            // Los cuadros 3D se emiten en capa opaca sin billboard en las salas del Castillo.
+            if cmd.room != 0 && cmd.flags == 0 {
+                cmd.transform[0][0] *= scale_bulge;
+                cmd.transform[1][1] *= scale_bulge;
+                cmd.transform[3][2] += wave * 0.35;
+            }
+        }
+    }
+}
+
+/// Emite partículas ambientales 2D sin coste de triángulos 3D (nieve en `CCM`/`SL`, pavesas en
+/// `LLL`/`BitFS`, burbujas bajo el agua, polvo/destellos de Mario y números naranjas `1..=8`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_weather_and_particles(
+    level: LevelId,
+    frame: u32,
+    mario: &MarioState,
+    floating_number: Option<(u8, u8, Vec3f)>,
+    view: &Mat4,
+    proj: &Mat4,
+    hud: &mut Hud2DList,
+) {
+    // 1. Clima ambiental del nivel (`envfx_snow.c` / `envfx_bubbles.c`).
+    let submerged = (mario.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_SUBMERGED
+        || mario.pos.y < mario.water_level - 90.0;
+
+    if matches!(level, LevelId::Ccm | LevelId::Sl) {
+        // 18 copos de nieve con paralaje determinista.
+        for i in 0..18_u32 {
+            let seed = i.wrapping_mul(73).wrapping_add(19);
+            let drift =
+                (sins(((frame.wrapping_mul(380)).wrapping_add(i * 0x1500)) as i16) * 8.0) as i32;
+            let x = (((seed * 13 + frame + (i % 3)) as i32 + drift).rem_euclid(232) + 4) as i16;
+            let speed = 1 + (i % 2);
+            let y = (((seed * 29 + frame * speed) % 152) + 4) as i16;
+            hud.push(DrawElement2D::Text {
+                x,
+                y,
+                char_code: b'.',
+                scale: 0,
+            });
+        }
+    } else if submerged || matches!(level, LevelId::Sa) {
+        // Burbujas ascendentes bajo el agua.
+        for i in 0..10_u32 {
+            let seed = i.wrapping_mul(97).wrapping_add(31);
+            let x = (((seed * 17) % 224) + 8) as i16;
+            let y = (154_u32.saturating_sub((seed * 23 + frame * 2) % 148)) as i16;
+            hud.push(DrawElement2D::Text {
+                x,
+                y,
+                char_code: b'o',
+                scale: 0,
+            });
+        }
+    } else if matches!(level, LevelId::Lll | LevelId::Bitfs) {
+        // Pavesas volcánicas ascendentes.
+        for i in 0..10_u32 {
+            let seed = i.wrapping_mul(61).wrapping_add(11);
+            let x = (((seed * 19 + frame) % 228) + 6) as i16;
+            let y = (154_u32.saturating_sub((seed * 31 + frame) % 146)) as i16;
+            hud.push(DrawElement2D::Text {
+                x,
+                y,
+                char_code: b'\'',
+                scale: 0,
+            });
+        }
+    }
+
+    // 2. Destellos / fuego / polvo inmediatos alrededor de Mario (`mario.particle_flags`).
+    let mvp = view.mul(proj);
+    let vp = Viewport::centrado(240.0, 160.0);
+    if mario.particle_flags
+        & (particulas::flags::SPARKLES | particulas::flags::FIRE | particulas::flags::DUST)
+        != 0
+    {
+        if let Some((sx, sy)) = project_world(&mvp, &vp, mario.pos + Vec3f::new(0.0, 70.0, 0.0)) {
+            let glyph = if (mario.particle_flags & particulas::flags::SPARKLES) != 0 {
+                b'*'
+            } else {
+                b'.'
+            };
+            for k in 0..3_i16 {
+                let ang = ((frame as i16).wrapping_mul(0x1800)).wrapping_add(k * 0x5500);
+                let ox = (sins(ang) * 14.0) as i16;
+                let oy = (coss(ang) * 10.0) as i16;
+                hud.push(DrawElement2D::Text {
+                    x: (sx + ox).clamp(4, 232),
+                    y: (sy + oy).clamp(4, 152),
+                    char_code: glyph,
+                    scale: 0,
+                });
+            }
+        }
+    }
+
+    // 3. Número naranja flotante `1..=8` (`bhvOrangeNumber`) al recoger monedas rojas, anillos o secretos.
+    if let Some((num, _rem, wpos)) = floating_number {
+        let (sx, sy) = project_world(&mvp, &vp, wpos).unwrap_or((116, 62));
+        hud.push(DrawElement2D::Text {
+            x: sx.clamp(8, 228),
+            y: sy.clamp(12, 144),
+            char_code: num.clamp(1, 9),
+            scale: 1,
+        });
+    }
+}
+
+fn project_world(mvp: &Mat4, vp: &Viewport, p: Vec3f) -> Option<(i16, i16)> {
+    let m = &mvp.0;
+    let cx = p.x * m[0][0] + p.y * m[1][0] + p.z * m[2][0] + m[3][0];
+    let cy = p.x * m[0][1] + p.y * m[1][1] + p.z * m[2][1] + m[3][1];
+    let cz = p.x * m[0][2] + p.y * m[1][2] + p.z * m[2][2] + m[3][2];
+    let cw = p.x * m[0][3] + p.y * m[1][3] + p.z * m[2][3] + m[3][3];
+    if cw <= 1e-3 {
+        return None;
+    }
+    let inv = 1.0 / cw;
+    let scr = vp.to_screen(Vec3f::new(cx * inv, cy * inv, cz * inv));
+    Some((scr.x as i16, scr.y as i16))
+}

@@ -33,6 +33,7 @@ pub mod raster;
 pub mod rejilla;
 pub mod software;
 pub mod tile;
+pub mod transition;
 
 pub use software::{SoftwareRenderer, RENDERIZADOR_INICIAL};
 pub use tile::TileBuffer;

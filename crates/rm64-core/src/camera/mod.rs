@@ -40,6 +40,18 @@ pub enum CameraMode {
         /// Posición del jefe en el mapa.
         boss_pos: Vec3f,
     },
+    /// Seguimiento helicoidal para torres y escaleras de caracol (`CAMERA_MODE_SPIRAL_STAIRS`).
+    SpiralStairs {
+        /// Centro X del eje de la torre/escalera.
+        center_x: f32,
+        /// Centro Z del eje de la torre/escalera.
+        center_z: f32,
+    },
+    /// Cámara rasante sobre la superficie del agua (`CAMERA_MODE_WATER_SURFACE`).
+    WaterSurface {
+        /// Nivel Y de la lámina de agua.
+        water_y: f32,
+    },
 }
 
 /// Estado y transformación de la cámara.
@@ -126,6 +138,14 @@ impl Camera {
                 self.manual_pitch = 0;
             }
             return;
+        }
+
+        // Botón `R`: alterna entre cámara libre Lakitu y cámara Mario de 8 direcciones (`camera.c`).
+        if input.just_pressed(crate::buttons::R) {
+            self.mode = match self.mode {
+                CameraMode::Radial8Dir => CameraMode::LakituRadial,
+                _ => CameraMode::Radial8Dir,
+            };
         }
 
         if input.held(crate::buttons::C_LEFT) {
@@ -283,6 +303,26 @@ impl Camera {
                     self.focus.z - dist * cos_y,
                 );
                 self.yaw = Self::yaw_hacia_camara(self.focus, self.pos);
+            }
+            CameraMode::SpiralStairs { center_x, center_z } => {
+                self.focus = mario_pos + Vec3f::new(0.0, 110.0, 0.0);
+                let out_yaw = atan2s(mario_pos.z - center_z, mario_pos.x - center_x);
+                self.pos = Vec3f::new(
+                    mario_pos.x + sins(out_yaw) * 640.0,
+                    self.focus.y + 160.0,
+                    mario_pos.z + coss(out_yaw) * 640.0,
+                );
+                self.yaw = Self::yaw_hacia_camara(self.focus, self.pos);
+            }
+            CameraMode::WaterSurface { water_y } => {
+                self.focus = Vec3f::new(mario_pos.x, mario_pos.y + 90.0, mario_pos.z);
+                let rumbo = mario_face_yaw.0.wrapping_add(self.manual_yaw);
+                self.pos = Vec3f::new(
+                    self.focus.x - self.distance * sins(rumbo),
+                    (water_y + 150.0).max(self.focus.y + 60.0),
+                    self.focus.z - self.distance * coss(rumbo),
+                );
+                self.yaw = Angle(rumbo).wrapping_add(Angle(HALF_TURN));
             }
         }
     }

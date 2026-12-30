@@ -123,6 +123,52 @@ impl SaveSession {
         self.dirty |= self.file != antes;
     }
 
+    /// Marca una estrella secreta del Castillo (`0..7`).
+    pub fn collect_castle_secret_star(&mut self, secret_idx: u8) {
+        let antes = self.file;
+        self.file.collect_castle_secret_star(secret_idx);
+        self.dirty |= self.file != antes;
+    }
+
+    /// Actualiza el récord de monedas del curso si `coins` supera la marca previa.
+    pub fn record_coin_score(&mut self, course_idx: usize, coins: u8) -> bool {
+        let antes = self.file;
+        let nuevo_record = self.file.update_coin_score(course_idx, coins);
+        self.dirty |= self.file != antes;
+        nuevo_record
+    }
+
+    /// Marca el cañón del curso como abierto por un Bob-omb Buddy.
+    pub fn unlock_cannon(&mut self, course_idx: usize) {
+        let antes = self.file;
+        self.file.set_cannon_unlocked(course_idx);
+        self.dirty |= self.file != antes;
+    }
+
+    /// Cambia el modo de audio (`Stereo / Mono / Headset`) en la ranura.
+    pub fn set_sound_mode(&mut self, mode: crate::audio::SoundMode) {
+        let antes = self.file;
+        self.file.set_sound_mode(mode);
+        self.dirty |= self.file != antes;
+    }
+
+    /// Borra todos los datos de la ranura (`ERASE FILE`, dejando `SAVE_FLAG_FILE_EXISTS = 0`).
+    pub fn erase(&mut self) {
+        let vacio = SaveFile::new();
+        if self.file != vacio {
+            self.file = vacio;
+            self.dirty = true;
+        }
+    }
+
+    /// Copia el contenido íntegro de `src` sobre esta sesión (`COPY FILE`).
+    pub fn copy_from(&mut self, src: &SaveFile) {
+        if self.file != *src {
+            self.file = *src;
+            self.dirty = true;
+        }
+    }
+
     /// Vuelca la partida si hace falta.
     ///
     /// Equivalente a `save_file_do_save`. Devuelve `None` si no había nada que escribir, que es

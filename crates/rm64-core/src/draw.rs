@@ -73,6 +73,34 @@ impl FrameDrawListBuilder {
         objects: &ObjectPool,
         target_list: &mut DrawList,
     ) {
+        Self::build_full(
+            archive,
+            nivel,
+            area,
+            current_room,
+            frame,
+            mario,
+            None,
+            objects,
+            target_list,
+        );
+    }
+
+    /// Construye la `DrawList` completa evaluando en tiempo real el banco de 526 animaciones
+    /// (`BlobHeader v4`) con `mario_misc.c` (gorras Alada/Metálica/Invisible, parpadeo, manos e
+    /// inclinación de torso), cayendo de forma transparente a las poses estáticas en blobs `v1..v3`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_full(
+        archive: Option<&AssetArchive<'_>>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        frame: u32,
+        mario: &MarioState,
+        caps: Option<&crate::mario::caps::CapState>,
+        objects: &ObjectPool,
+        target_list: &mut DrawList,
+    ) {
         target_list.clear();
 
         let Some(archive) = archive else {
@@ -83,18 +111,25 @@ impl FrameDrawListBuilder {
         Self::push_area_room(archive, nivel, area, current_room, target_list);
 
         if mario.visible {
-            Self::push_mario(archive, nivel, mario, target_list);
+            let visual = crate::skeleton::MarioVisualParams::from_mario_and_caps(mario, caps);
+            if crate::skeleton::try_push_mario_realtime(
+                archive,
+                mario,
+                visual,
+                frame,
+                current_room,
+                target_list,
+            )
+            .is_none()
+            {
+                Self::push_mario(archive, nivel, mario, target_list);
+            }
         }
 
         for (obj_ord, obj) in objects.active_objects().enumerate() {
             if obj.model == MODEL_NONE {
                 continue;
             }
-            // Descarte por habitación (`ACTIVE_FLAG_IN_DIFFERENT_ROOM`, `object_list_processor.c`):
-            // en niveles con salas (`CastleInside`, `Bbh`, `Hmc`), un objeto con `oRoom` asignado
-            // (`1..14`) solo se dibuja cuando coincide con la sala activa de Mario (`current_room`,
-            // o `1` en el frame de entrada si `current_room == 0`). Los marcos de puerta (`room == 0`
-            // o `room >= 15`) se dibujan desde ambas salas contiguas.
             let sala_mario = if current_room == 0 { 1 } else { current_room };
             if obj.room != 0 && obj.room < 15 && obj.room != sala_mario {
                 continue;
@@ -105,6 +140,20 @@ impl FrameDrawListBuilder {
             let dy = obj.pos.y - mario.pos.y;
             let dz = obj.pos.z - mario.pos.z;
             if dx * dx + dy * dy + dz * dz > max_dist * max_dist {
+                continue;
+            }
+
+            if crate::skeleton::try_push_actor_realtime(
+                archive,
+                nivel,
+                obj,
+                obj_ord,
+                frame,
+                current_room,
+                target_list,
+            )
+            .is_some()
+            {
                 continue;
             }
 

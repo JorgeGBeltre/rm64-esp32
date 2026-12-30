@@ -11,8 +11,33 @@
 #![allow(clippy::float_arithmetic)] // Cálculo puntual de paso Q16.16 en `note_on`; lazo PCM 100 % entero.
 
 use rm64_assets::{AssetArchive, VadpcmInstrument};
+use rm64_math::{coss, sins, Vec3f};
 
 use crate::level::LevelId;
+
+/// Modo de salida de sonido configurable desde la sala 3D `File Select` (`SOUND: STEREO/MONO/HEADSET`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SoundMode {
+    /// Panorama estéreo completo (`gSoundMode = 0`).
+    #[default]
+    Stereo = 0,
+    /// Mezcla monofónica en ambos canales (`gSoundMode = 3`).
+    Mono = 1,
+    /// Estéreo binaural suavizado para auriculares (`gSoundMode = 1`).
+    Headset = 2,
+}
+
+impl SoundMode {
+    /// Convierte un byte persistido (`0..=2`) en [`SoundMode`].
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v % 3 {
+            0 => Self::Stereo,
+            1 => Self::Mono,
+            _ => Self::Headset,
+        }
+    }
+}
 
 /// Muestra de audio estéreo a 16 bits PCM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -64,6 +89,32 @@ pub enum SoundEffect {
     DoorOpen,
     /// Obturador de pausa / cámara Lakitu
     PauseOpen,
+    /// Desplazamiento de cursor en menú (`SOUND_MENU_CHANGE_SELECT`)
+    MenuMove,
+    /// Confirmación / clic en menú (`SOUND_MENU_CLICK_FILE_SELECT`)
+    MenuConfirm,
+    /// Zumbido de opción inválida en menú (`SOUND_MENU_CAMERA_BUZZ`)
+    MenuBuzz,
+    /// *"Hello!"* (Mario Goddard al encender la consola, `08_mario` inst 18)
+    MarioHello,
+    /// *"Press Start to play!"* (Mario Goddard al volver al título, `08_mario` inst 19)
+    MarioPressStart,
+    /// *"Game Over!"* (Mario Goddard mareado, `08_mario` inst 17)
+    MarioGameOver,
+    /// Rebote elástico al soltar la cara 3D de Mario (*boing*, `08_mario` inst 20)
+    GoddardBoing,
+    /// *"Okey-dokey!"* (Mario al iniciar aventura / salir de tubería, `0A_mario_peach` inst 12)
+    MarioOkeyDokey,
+    /// *"I'm-a tired..."* / ronquido (`08_mario` inst 23)
+    MarioTired,
+    /// *"Ah, spaghetti... ah, ravioli..."* (`08_mario` inst 21)
+    MarioDreaming,
+    /// *"Thank you so much a-for-to playing my game!"* (`0A_mario_peach` inst 14)
+    MarioThankYouPlaying,
+    /// Carta hablada de la Princesa Peach (*"Dear Mario: Please come to the castle..."*, `0A` inst 15)
+    PeachDearMario,
+    /// Líneas habladas de la Princesa Peach en el rescate final (`0..=7` -> `0A` inst `16..=23`)
+    PeachEndingLine(u8),
 }
 
 /// Temas musicales de fondo por nivel.
@@ -108,6 +159,24 @@ pub enum MusicTrack {
     StarTheme,
     /// Créditos finales (*Staff Roll*, `0x1A`).
     CreditsTheme,
+    /// Pantalla de *Game Over* (`SEQ_MENU_TITLE_SCREEN | SEQ_VARIATION`, `0x82`).
+    GameOver,
+    /// Lectura de la carta de la Princesa Peach (`SEQ_EVENT_PEACH_MESSAGE`, `0x1D`).
+    PeachMessage,
+    /// Vuelo de Lakitu sobre los jardines del Castillo (`SEQ_EVENT_CUTSCENE_INTRO`, `0x1E`).
+    IntroCutscene,
+    /// Fanfarria de la Gran Estrella tras derrotar a Bowser 3 (`SEQ_EVENT_CUTSCENE_VICTORY`, `0x1F`).
+    VictoryFanfare,
+    /// Cinemática de rescate de la Princesa Peach frente a la vidriera (`SEQ_EVENT_CUTSCENE_ENDING`, `0x20`).
+    EndingCutscene,
+    /// Escalera Infinita con escala de Shepard (`SEQ_EVENT_ENDLESS_STAIRS`, `0x18`).
+    EndlessStairs,
+    /// Carrusel subterráneo de Big Boo's Haunt (`SEQ_EVENT_MERRY_GO_ROUND`, `0x13`).
+    MerryGoRound,
+    /// Carrera contra Koopa the Quick / Racing Penguin (`SEQ_EVENT_RACE`, `0x14`).
+    RaceTheme,
+    /// Nana de la Planta Piraña dormida (`SEQ_EVENT_PIRANHA_PLANT`, `0x0B`).
+    PiranhaLullaby,
 }
 
 impl MusicTrack {
@@ -157,6 +226,15 @@ impl MusicTrack {
             Self::FinalBowserTheme => 0x19,
             Self::CreditsTheme => 0x1A,
             Self::FileSelect => 0x21,
+            Self::GameOver => 0x02,
+            Self::PeachMessage => 0x1D,
+            Self::IntroCutscene => 0x1E,
+            Self::VictoryFanfare => 0x1F,
+            Self::EndingCutscene => 0x20,
+            Self::EndlessStairs => 0x18,
+            Self::MerryGoRound => 0x13,
+            Self::RaceTheme => 0x14,
+            Self::PiranhaLullaby => 0x0B,
         })
     }
 }
@@ -558,6 +636,7 @@ struct M64Sequencer {
     short_vel_off: u16,
     short_dur_off: u16,
     tick_sample_acc: u32,
+    channel_mute_mask: u16,
     state: ScriptState,
     channels: [M64Channel; MAX_SEQ_CHANNELS],
 }
@@ -577,6 +656,7 @@ impl M64Sequencer {
         short_vel_off: u16::MAX,
         short_dur_off: u16::MAX,
         tick_sample_acc: 0,
+        channel_mute_mask: 0,
         state: ScriptState::INACTIVO,
         channels: [M64Channel::INACTIVO; MAX_SEQ_CHANNELS],
     };
@@ -1449,6 +1529,9 @@ impl M64Sequencer {
         let step_q16 = ((inst.tuning_q16 as f32) * freq_note * ch_fscale * rate_scale) as u32;
 
         let vel = i32::from(self.channels[ch_idx].layers[ly_idx].vel_q7);
+        if (self.channel_mute_mask & (1_u16 << (ch_idx as u16))) != 0 {
+            return;
+        }
         let ch_vol = (i32::from(self.channels[ch_idx].vol_q7)
             * i32::from(self.channels[ch_idx].vol_scale_q7))
             >> 7;
@@ -1657,6 +1740,8 @@ pub struct AudioEngine {
     sfx_osc: u32,
     /// Tema musical de fondo activo.
     pub current_track: MusicTrack,
+    /// Modo de mezcla estéreo/mono/auriculares seleccionado en `File Select`.
+    pub sound_mode: SoundMode,
     track_step_sample: u32,
     track_note_idx: u16,
     lead_osc: u32,
@@ -1695,6 +1780,7 @@ impl AudioEngine {
             sfx_sample: 0,
             sfx_osc: 0,
             current_track: MusicTrack::None,
+            sound_mode: SoundMode::Stereo,
             track_step_sample: 0,
             track_note_idx: 0,
             lead_osc: 0,
@@ -1727,21 +1813,39 @@ impl AudioEngine {
 
     /// Dispara directamente una secuencia `.m64` por su `seq_id` (`0x01..=0x22`).
     pub fn play_seq_id(&mut self, seq_id: u8) {
+        self.play_seq_id_with_variation(seq_id, 0);
+    }
+
+    /// Igual que [`AudioEngine::play_seq_id`], fijando `SEQ_VARIATION` (p. ej. `-1` en `SEQ_MENU_GAME_OVER`).
+    pub fn play_seq_id_with_variation(&mut self, seq_id: u8, variation: i8) {
         let Some(archive) = self.assets else {
             return;
         };
         let Some((entry, _)) = archive.audio_sequence_bytes(seq_id) else {
             return;
         };
-        if self.seq.enabled && self.seq.active_seq_id == seq_id {
+        if self.seq.enabled && self.seq.active_seq_id == seq_id && self.seq.variation == variation {
             return;
         }
+        let keep_mute = self.seq.channel_mute_mask;
         self.seq.start(
             seq_id,
             entry.primary_bank,
             entry.secondary_bank,
             &mut self.voices,
         );
+        self.seq.variation = variation;
+        self.seq.channel_mute_mask = keep_mute;
+    }
+
+    /// Configura el modo de salida (`Stereo`, `Mono`, `Headset`).
+    pub fn set_sound_mode(&mut self, mode: SoundMode) {
+        self.sound_mode = mode;
+    }
+
+    /// Silencia dinámicamente canales `.m64` concretos (p. ej. bajo el agua, nana Piranha o carrusel BBH).
+    pub fn set_channel_mute_mask(&mut self, mask: u16) {
+        self.seq.channel_mute_mask = mask;
     }
 
     /// Cambia el tema musical de fondo sólo si difiere del actual.
@@ -1756,16 +1860,17 @@ impl AudioEngine {
         self.bass_osc = 0;
 
         if self.has_n64_rom_audio() {
+            let variation = if track == MusicTrack::GameOver { -1 } else { 0 };
             match track.seq_id() {
-                Some(id) => self.play_seq_id(id),
+                Some(id) => self.play_seq_id_with_variation(id, variation),
                 None => self.seq.stop(&mut self.voices),
             }
         }
     }
 
-    /// Dispara una voz de Mario o un efecto de sonido (usando `VADPCM` N64 real si hay ROM).
+    /// Dispara una voz de Mario o un efecto de sonido centrado (`vol = 26 000, pan = 64`).
     pub fn play_sfx(&mut self, sfx: SoundEffect) {
-        if self.try_play_vadpcm_sfx(sfx) {
+        if self.try_play_vadpcm_sfx_spatial(sfx, 26_000, 64) {
             return;
         }
         self.active_sfx = Some(sfx);
@@ -1773,7 +1878,33 @@ impl AudioEngine {
         self.sfx_osc = 0;
     }
 
-    fn try_play_vadpcm_sfx(&mut self, sfx: SoundEffect) -> bool {
+    /// Dispara un efecto de sonido 3D atenuado por distancia y panoramizado respecto a la cámara Lakitu.
+    pub fn play_sfx_3d(&mut self, sfx: SoundEffect, emitter: Vec3f, cam_pos: Vec3f, cam_yaw: i16) {
+        let diff = emitter - cam_pos;
+        let dist = diff.length();
+        if dist > 4_800.0 {
+            return;
+        }
+        let atten = (1.0 - (dist / 4_800.0)).clamp(0.12, 1.0);
+        let vol = (26_000.0 * atten) as i32;
+        // Proyección sobre el vector derecha de la cámara (`right = (coss(yaw), 0, -sins(yaw))`).
+        let right_x = coss(cam_yaw);
+        let right_z = -sins(cam_yaw);
+        let lateral = if dist > 1.0 {
+            ((diff.x * right_x + diff.z * right_z) / dist).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let pan = (64.0 + lateral * 52.0).clamp(8.0, 120.0) as u8;
+        if self.try_play_vadpcm_sfx_spatial(sfx, vol, pan) {
+            return;
+        }
+        self.active_sfx = Some(sfx);
+        self.sfx_sample = 0;
+        self.sfx_osc = 0;
+    }
+
+    fn try_play_vadpcm_sfx_spatial(&mut self, sfx: SoundEffect, vol_q15: i32, pan: u8) -> bool {
         let Some(archive) = self.assets else {
             return false;
         };
@@ -1816,6 +1947,19 @@ impl AudioEngine {
             SoundEffect::CannonFire => (VOICE_SLOT_SFX, 0x05, 2, 0.9),
             SoundEffect::DoorOpen => (VOICE_SLOT_SFX, 0x05, 4, 1.0),
             SoundEffect::PauseOpen => (VOICE_SLOT_SFX, 0x09, 5, 1.0),
+            SoundEffect::MenuMove => (VOICE_SLOT_SFX, 0x09, 0, 1.15),
+            SoundEffect::MenuConfirm => (VOICE_SLOT_SFX, 0x09, 1, 1.0),
+            SoundEffect::MenuBuzz => (VOICE_SLOT_SFX, 0x09, 4, 0.85),
+            SoundEffect::MarioHello => (VOICE_SLOT_MARIO, 0x08, 18, 1.0),
+            SoundEffect::MarioPressStart => (VOICE_SLOT_MARIO, 0x08, 19, 1.0),
+            SoundEffect::MarioGameOver => (VOICE_SLOT_MARIO, 0x08, 17, 1.0),
+            SoundEffect::GoddardBoing => (VOICE_SLOT_MARIO, 0x08, 20, 1.0),
+            SoundEffect::MarioOkeyDokey => (VOICE_SLOT_MARIO, 0x0A, 12, 1.0),
+            SoundEffect::MarioTired => (VOICE_SLOT_MARIO, 0x08, 23, 1.0),
+            SoundEffect::MarioDreaming => (VOICE_SLOT_MARIO, 0x08, 21, 1.0),
+            SoundEffect::MarioThankYouPlaying => (VOICE_SLOT_MARIO, 0x0A, 14, 1.0),
+            SoundEffect::PeachDearMario => (VOICE_SLOT_MARIO, 0x0A, 15, 1.0),
+            SoundEffect::PeachEndingLine(idx) => (VOICE_SLOT_MARIO, 0x0A, 16 + (idx.min(7)), 1.0),
         };
 
         let Some((inst_idx, inst)) = find_vadpcm_zone(insts, bank_id, inst_id, 39) else {
@@ -1823,7 +1967,7 @@ impl AudioEngine {
         };
         let rate_scale = N64_BASE_RATE_HZ / (self.sample_rate.max(8_000) as f32);
         let step_q16 = ((inst.tuning_q16 as f32) * pitch_mul * rate_scale) as u32;
-        self.voices[slot].trigger(inst_idx, inst, tbl, step_q16, 26_000, 64);
+        self.voices[slot].trigger(inst_idx, inst, tbl, step_q16, vol_q15, pan);
         true
     }
 
@@ -1896,23 +2040,41 @@ impl AudioEngine {
             mix_r += p;
         }
 
+        let (out_l, out_r) = match self.sound_mode {
+            SoundMode::Stereo => (mix_l, mix_r),
+            SoundMode::Mono => {
+                let m = (mix_l + mix_r) / 2;
+                (m, m)
+            }
+            SoundMode::Headset => ((mix_l * 3 + mix_r) / 4, (mix_r * 3 + mix_l) / 4),
+        };
+
         AudioSample {
-            left: mix_l.clamp(-30_000, 30_000) as i16,
-            right: mix_r.clamp(-30_000, 30_000) as i16,
+            left: out_l.clamp(-30_000, 30_000) as i16,
+            right: out_r.clamp(-30_000, 30_000) as i16,
         }
     }
 
     fn sample_music_procedural(&mut self, sr: u32) -> i16 {
         let (seq, dur_divisor): (&[PasoMusical], u32) = match self.current_track {
             MusicTrack::None => return 0,
-            MusicTrack::MainTheme | MusicTrack::TitleTheme => (&SEQ_MAIN_THEME, 6),
-            MusicTrack::CastleTheme | MusicTrack::FileSelect | MusicTrack::CreditsTheme => {
-                (&SEQ_CASTLE_THEME, 5)
-            }
+            MusicTrack::MainTheme
+            | MusicTrack::TitleTheme
+            | MusicTrack::IntroCutscene
+            | MusicTrack::RaceTheme => (&SEQ_MAIN_THEME, 6),
+            MusicTrack::CastleTheme
+            | MusicTrack::FileSelect
+            | MusicTrack::CreditsTheme
+            | MusicTrack::PeachMessage
+            | MusicTrack::EndingCutscene
+            | MusicTrack::PiranhaLullaby => (&SEQ_CASTLE_THEME, 5),
             MusicTrack::WaterTheme | MusicTrack::SnowTheme => (&SEQ_WATER_THEME, 4),
-            MusicTrack::CaveTheme | MusicTrack::SpookyTheme | MusicTrack::HotTheme => {
-                (&SEQ_CAVE_THEME, 5)
-            }
+            MusicTrack::CaveTheme
+            | MusicTrack::SpookyTheme
+            | MusicTrack::HotTheme
+            | MusicTrack::MerryGoRound
+            | MusicTrack::EndlessStairs
+            | MusicTrack::GameOver => (&SEQ_CAVE_THEME, 5),
             MusicTrack::BowserTheme
             | MusicTrack::BossTheme
             | MusicTrack::KoopaBossTheme
@@ -1920,7 +2082,8 @@ impl AudioEngine {
             MusicTrack::StarTheme
             | MusicTrack::StarSelect
             | MusicTrack::PowerCapTheme
-            | MusicTrack::MetalCapTheme => (&SEQ_STAR_THEME, 8),
+            | MusicTrack::MetalCapTheme
+            | MusicTrack::VictoryFanfare => (&SEQ_STAR_THEME, 8),
         };
 
         let step_len = (sr / dur_divisor).max(1);
@@ -1966,25 +2129,38 @@ impl AudioEngine {
             SoundEffect::MarioLand | SoundEffect::DoorOpen => {
                 (150_u32.saturating_sub(t_ms), 65, 3_000)
             }
-            SoundEffect::Coin | SoundEffect::RedCoin | SoundEffect::PauseOpen => {
-                (if t_ms < 70 { 988 } else { 1_319 }, 220, 6_000)
-            }
+            SoundEffect::Coin
+            | SoundEffect::RedCoin
+            | SoundEffect::PauseOpen
+            | SoundEffect::MenuMove
+            | SoundEffect::MenuConfirm => (if t_ms < 70 { 988 } else { 1_319 }, 140, 5_200),
+            SoundEffect::MenuBuzz => (135, 160, 5_200),
             SoundEffect::Star
             | SoundEffect::MarioItsAMe
             | SoundEffect::MarioHereWeGo
             | SoundEffect::MarioLetsAGo
-            | SoundEffect::MarioSoLongBowser => {
+            | SoundEffect::MarioSoLongBowser
+            | SoundEffect::MarioHello
+            | SoundEffect::MarioPressStart
+            | SoundEffect::MarioOkeyDokey
+            | SoundEffect::MarioThankYouPlaying
+            | SoundEffect::PeachDearMario
+            | SoundEffect::PeachEndingLine(_) => {
                 let notas = [523_u32, 659, 784, 1_047, 1_319, 1_568];
                 (notas[((t_ms / 85) as usize).min(5)], 520, 6_200)
             }
+            SoundEffect::GoddardBoing => (220 + (t_ms * 4) % 280, 240, 5_600),
             SoundEffect::OneUp => {
                 let notas = [659_u32, 784, 1_319, 1_047, 1_175, 1_568];
                 (notas[((t_ms / 75) as usize).min(5)], 450, 5_800)
             }
             SoundEffect::PowerUp => (440 + (t_ms % 90) * 6, 270, 5_000),
-            SoundEffect::MarioDamage | SoundEffect::MarioOof | SoundEffect::MarioMammaMia => {
-                (420_u32.saturating_sub(t_ms * 2).max(110), 200, 5_500)
-            }
+            SoundEffect::MarioDamage
+            | SoundEffect::MarioOof
+            | SoundEffect::MarioMammaMia
+            | SoundEffect::MarioGameOver
+            | SoundEffect::MarioTired
+            | SoundEffect::MarioDreaming => (420_u32.saturating_sub(t_ms * 2).max(110), 200, 5_500),
             SoundEffect::BowserRoar | SoundEffect::CannonFire => {
                 (95 + ((self.sfx_sample * 17) & 31), 360, 5_500)
             }
