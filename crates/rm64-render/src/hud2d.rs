@@ -13,7 +13,7 @@
 //! vacía. `SoftwareRenderer` guarda una bandera `hay_hud` por frame y ni siquiera llama a este
 //! módulo cuando vale `false`, conservando intactos los checksums y las cuentas de ciclos.
 
-use rm64_assets::{DrawElement2D, Hud2DList};
+use rm64_assets::{hud_tex, DrawElement2D, Hud2DList, TextureAtlas, TextureDef, TRANSPARENT_TEXEL};
 
 use crate::geometry::{TILE_HEIGHT, TILE_WIDTH};
 use crate::tile::TileBuffer;
@@ -92,34 +92,151 @@ const SPRITE_MARIO: [u8; 64] = [
     0, 0, 1, 1, 1, 1, 0, 0, //
 ];
 
-/// Compone sobre `tile` los elementos 2D que intersecten `[tile_x..tile_x+80, tile_y..tile_y+40)`.
-///
-/// Opera exclusivamente con enteros y no modifica el Z-buffer: el HUD vive en el plano de pantalla
-/// por encima de toda la geometría 3D.
-#[cfg_attr(
-    target_arch = "xtensa",
-    unsafe(link_section = ".rwtext"),
-    inline(never)
-)]
+/// Sprite `3`: Cámara de cine metálica (`8×8`, respaldo sin ROM).
+const SPRITE_CAMARA: [u8; 64] = [
+    0, 1, 4, 1, 0, 1, 4, 1, //
+    1, 4, 3, 4, 1, 4, 3, 4, //
+    0, 1, 4, 1, 1, 1, 4, 1, //
+    0, 1, 6, 4, 4, 4, 1, 1, //
+    0, 1, 4, 6, 4, 4, 1, 4, //
+    0, 1, 4, 4, 4, 4, 1, 1, //
+    0, 0, 1, 1, 1, 1, 0, 0, //
+    0, 0, 1, 0, 0, 1, 0, 0, //
+];
+
+/// Sprite `4`: Camarógrafo Lakitu con gafas (`8×8`, respaldo sin ROM).
+const SPRITE_LAKITU: [u8; 64] = [
+    0, 0, 0, 1, 1, 0, 0, 0, //
+    0, 0, 1, 2, 2, 1, 0, 0, //
+    0, 1, 1, 6, 1, 6, 1, 0, //
+    1, 2, 1, 1, 2, 1, 2, 1, //
+    1, 2, 2, 2, 2, 2, 2, 1, //
+    0, 1, 2, 1, 1, 2, 1, 0, //
+    0, 0, 1, 2, 2, 1, 0, 0, //
+    0, 0, 0, 1, 1, 0, 0, 0, //
+];
+
+/// Sprite `5`: Cámara fija / sin cámara (`8×8`, respaldo sin ROM).
+const SPRITE_NO_CAM: [u8; 64] = [
+    1, 5, 0, 0, 0, 0, 5, 1, //
+    5, 1, 5, 0, 0, 5, 1, 5, //
+    0, 5, 1, 5, 5, 1, 5, 0, //
+    0, 0, 5, 1, 1, 5, 0, 0, //
+    0, 0, 5, 1, 1, 5, 0, 0, //
+    0, 5, 1, 5, 5, 1, 5, 0, //
+    5, 1, 5, 0, 0, 5, 1, 5, //
+    1, 5, 0, 0, 0, 0, 5, 1, //
+];
+
+/// Compone sobre `tile` los elementos 2D que intersecten `[tile_x..tile_x+80, tile_y..tile_y+40)`
+/// usando el respaldo procedural (útil en tests sin atlas ROM).
 pub fn composite_tile(tile: &mut TileBuffer, tile_x: usize, tile_y: usize, hud: &Hud2DList) {
+    composite_tile_with_atlas(tile, tile_x, tile_y, hud, None, &[]);
+}
+
+/// Compone sobre `tile` los elementos 2D empleando automáticamente los sprites `RGBA16` originales
+/// de SM64 (`main_hud_lut`, `main_hud_camera_lut`, `power_meter` y `bubble`) cuando `tex_defs`
+/// contiene el banco canónico de la ROM US, o el respaldo procedural en CI sin ROM.
+pub fn composite_tile_with_atlas(
+    tile: &mut TileBuffer,
+    tile_x: usize,
+    tile_y: usize,
+    hud: &Hud2DList,
+    atlas: Option<&TextureAtlas<'_>>,
+    tex_defs: &[TextureDef],
+) {
     let tx0 = tile_x as i32;
     let ty0 = tile_y as i32;
     let tx1 = tx0 + TILE_WIDTH as i32;
     let ty1 = ty0 + TILE_HEIGHT as i32;
+    let rom_hud = atlas.filter(|_| hud_tex::has_rom_hud(tex_defs));
 
     for &elem in hud.as_slice() {
         match elem {
             DrawElement2D::Sprite { x, y, sprite_id } => {
-                pinta_sprite(
-                    tile,
-                    tx0,
-                    ty0,
-                    tx1,
-                    ty1,
-                    i32::from(x),
-                    i32::from(y),
-                    sprite_id,
-                );
+                if let Some(atl) = rom_hud {
+                    let (slot, dst_w, dst_h) = match sprite_id {
+                        0 => (hud_tex::ICON_COIN, 12, 12),
+                        1 => (hud_tex::ICON_STAR, 12, 12),
+                        2 => (hud_tex::ICON_MARIO_HEAD, 12, 12),
+                        3 => (hud_tex::CAM_MOVIE, 12, 12),
+                        4 => (hud_tex::CAM_LAKITU, 12, 12),
+                        5 => (hud_tex::CAM_NO_CAMERA, 12, 12),
+                        6 => (hud_tex::CAM_ARROW_UP, 6, 6),
+                        _ => (hud_tex::CAM_ARROW_DOWN, 6, 6),
+                    };
+                    pinta_tex_hud(
+                        tile,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        i32::from(x),
+                        i32::from(y),
+                        dst_w,
+                        dst_h,
+                        atl,
+                        &tex_defs[slot as usize],
+                    );
+                } else {
+                    pinta_sprite(
+                        tile,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        i32::from(x),
+                        i32::from(y),
+                        sprite_id,
+                    );
+                }
+            }
+            DrawElement2D::HudIcon {
+                x,
+                y,
+                tex_slot,
+                size_px,
+            } => {
+                let lado = i32::from(size_px.clamp(4, 48));
+                if let (Some(atl), Some(def)) = (rom_hud, tex_defs.get(tex_slot as usize)) {
+                    pinta_tex_hud(
+                        tile,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        i32::from(x),
+                        i32::from(y),
+                        lado,
+                        lado,
+                        atl,
+                        def,
+                    );
+                } else if tex_slot == hud_tex::EFFECT_BUBBLE {
+                    pinta_burbuja_procedural(
+                        tile,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        i32::from(x),
+                        i32::from(y),
+                        lado,
+                    );
+                } else if tex_slot <= 9 {
+                    let s = ((lado + 4) / 8).clamp(1, 3) as u8;
+                    pinta_glifo(
+                        tile,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        i32::from(x),
+                        i32::from(y),
+                        b'0' + tex_slot,
+                        s,
+                    );
+                }
             }
             DrawElement2D::Text {
                 x,
@@ -127,6 +244,25 @@ pub fn composite_tile(tile: &mut TileBuffer, tile_x: usize, tile_y: usize, hud: 
                 char_code,
                 scale,
             } => {
+                if scale >= 1 {
+                    if let (Some(atl), Some(slot)) = (rom_hud, hud_slot_de_caracter(char_code)) {
+                        let lado = 11 * i32::from(scale);
+                        pinta_tex_hud(
+                            tile,
+                            tx0,
+                            ty0,
+                            tx1,
+                            ty1,
+                            i32::from(x),
+                            i32::from(y),
+                            lado,
+                            lado,
+                            atl,
+                            &tex_defs[slot as usize],
+                        );
+                        continue;
+                    }
+                }
                 pinta_glifo(
                     tile,
                     tx0,
@@ -144,19 +280,229 @@ pub fn composite_tile(tile: &mut TileBuffer, tile_x: usize, tile_y: usize, hud: 
                 y,
                 health_wedges,
             } => {
-                pinta_pastel(
-                    tile,
-                    tx0,
-                    ty0,
-                    tx1,
-                    ty1,
-                    i32::from(x),
-                    i32::from(y),
-                    health_wedges,
-                );
+                if let Some(atl) = rom_hud {
+                    pinta_power_meter_rom(
+                        tile,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        i32::from(x),
+                        i32::from(y),
+                        health_wedges,
+                        atl,
+                        tex_defs,
+                    );
+                } else {
+                    pinta_pastel(
+                        tile,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        i32::from(x),
+                        i32::from(y),
+                        health_wedges,
+                    );
+                }
             }
             DrawElement2D::Panel { x, y, w, h } => {
                 pinta_panel(tile, tx0, ty0, tx1, ty1, i32::from(x), i32::from(y), w, h);
+            }
+        }
+    }
+}
+
+/// Traduce un carácter del HUD principal a su ranura `RGBA16` en `main_hud_lut`.
+#[inline]
+const fn hud_slot_de_caracter(ch: u8) -> Option<u8> {
+    match ch {
+        0..=9 => Some(hud_tex::CHAR_0 + ch),
+        b'0'..=b'9' => Some(hud_tex::CHAR_0 + (ch - b'0')),
+        b'*' => Some(hud_tex::CHAR_MULTIPLY),
+        b'\'' => Some(hud_tex::CHAR_APOSTROPHE),
+        b'"' => Some(hud_tex::CHAR_DOUBLE_QUOTE),
+        b'T' | b't' => Some(hud_tex::CHAR_T),
+        b'I' | b'i' => Some(hud_tex::CHAR_I),
+        b'M' | b'm' => Some(hud_tex::CHAR_M),
+        b'E' | b'e' => Some(hud_tex::CHAR_E),
+        _ => None,
+    }
+}
+
+/// Escala y compone una textura `RGBA16` del atlas (`TRANSPARENT_TEXEL` recortado) en `[dx0..dx0+dw, dy0..dy0+dh)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pinta_tex_hud(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    dx0: i32,
+    dy0: i32,
+    dw: i32,
+    dh: i32,
+    atlas: &TextureAtlas<'_>,
+    def: &TextureDef,
+) {
+    if dw <= 0 || dh <= 0 || def.width == 0 || def.height == 0 {
+        return;
+    }
+    let dx1 = dx0 + dw;
+    let dy1 = dy0 + dh;
+    if dx1 <= tx0 || dx0 >= tx1 || dy1 <= ty0 || dy0 >= ty1 {
+        return;
+    }
+    let Some(texels) = atlas.texels(def) else {
+        return;
+    };
+    let sw = i32::from(def.width);
+    let sh = i32::from(def.height);
+
+    let x_ini = dx0.max(tx0);
+    let x_fin = dx1.min(tx1);
+    let y_ini = dy0.max(ty0);
+    let y_fin = dy1.min(ty1);
+
+    // Vía rápida `1:1` sin escalado cuando las dimensiones coinciden exactamente.
+    if sw == dw && sh == dh {
+        for py in y_ini..y_fin {
+            let row_off = ((py - dy0) as usize) * (sw as usize);
+            let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+            for px in x_ini..x_fin {
+                let raw = texels[row_off + (px - dx0) as usize];
+                if raw != TRANSPARENT_TEXEL {
+                    tile.color[fila_tile + (px - tx0) as usize] = raw;
+                }
+            }
+        }
+        return;
+    }
+
+    // Paso en coma fija Q16.16: una sola división por eje fuera de los bucles en lugar de
+    // una división entera `QUOS` por cada píxel del medallón `POWER`, HUD y burbujas 3D.
+    let step_u_q16 = (sw << 16) / dw;
+    let step_v_q16 = (sh << 16) / dh;
+    let u0_q16 = (x_ini - dx0) * step_u_q16 + (step_u_q16 >> 1);
+    let mut v_q16 = (y_ini - dy0) * step_v_q16 + (step_v_q16 >> 1);
+    let max_u = (sw - 1) as usize;
+    let max_v = (sh - 1) as usize;
+
+    for py in y_ini..y_fin {
+        let v = ((v_q16.max(0) >> 16) as usize).min(max_v);
+        v_q16 += step_v_q16;
+        let row_off = v * (sw as usize);
+        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        let mut u_q16 = u0_q16;
+        for px in x_ini..x_fin {
+            let u = ((u_q16.max(0) >> 16) as usize).min(max_u);
+            u_q16 += step_u_q16;
+            let raw = texels[row_off + u];
+            if raw != TRANSPARENT_TEXEL {
+                tile.color[fila_tile + (px - tx0) as usize] = raw;
+            }
+        }
+    }
+}
+
+/// Pinta el medallón `POWER` original (`64×64 -> 44×44` nube dorada + letras `"POWER"` multicolor
+/// y dial interior `32×32 -> 22×22` con las 8 cuñas sombreadas y sus radios negros).
+#[allow(clippy::too_many_arguments)]
+fn pinta_power_meter_rom(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    cx: i32,
+    cy: i32,
+    health_wedges: u8,
+    atlas: &TextureAtlas<'_>,
+    tex_defs: &[TextureDef],
+) {
+    // Emblema base izquierdo (`22×44`) + derecho (`22×44`) = `44×44` centrado en `(cx, cy)`.
+    pinta_tex_hud(
+        tile,
+        tx0,
+        ty0,
+        tx1,
+        ty1,
+        cx - 22,
+        cy - 22,
+        22,
+        44,
+        atlas,
+        &tex_defs[hud_tex::POWER_LEFT as usize],
+    );
+    pinta_tex_hud(
+        tile,
+        tx0,
+        ty0,
+        tx1,
+        ty1,
+        cx,
+        cy - 22,
+        22,
+        44,
+        atlas,
+        &tex_defs[hud_tex::POWER_RIGHT as usize],
+    );
+    let cunas = health_wedges.min(8);
+    if cunas > 0 {
+        let slot = (hud_tex::POWER_WEDGE_1 + (cunas - 1)) as usize;
+        pinta_tex_hud(
+            tile,
+            tx0,
+            ty0,
+            tx1,
+            ty1,
+            cx - 11,
+            cy - 11,
+            22,
+            22,
+            atlas,
+            &tex_defs[slot],
+        );
+    }
+}
+
+/// Respaldo procedural sin ROM para burbuja submarina con anillo translúcido y brillo blanco.
+#[allow(clippy::too_many_arguments)]
+fn pinta_burbuja_procedural(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    bx0: i32,
+    by0: i32,
+    lado: i32,
+) {
+    let bx1 = bx0 + lado;
+    let by1 = by0 + lado;
+    if bx1 <= tx0 || bx0 >= tx1 || by1 <= ty0 || by0 >= ty1 {
+        return;
+    }
+    let r = (lado / 2).max(2);
+    let cx = bx0 + r;
+    let cy = by0 + r;
+    let r_ext2 = r * r;
+    let r_int2 = (r - 1).max(1) * (r - 1).max(1);
+    let x_ini = bx0.max(tx0);
+    let x_fin = bx1.min(tx1);
+    let y_ini = by0.max(ty0);
+    let y_fin = by1.min(ty1);
+    for py in y_ini..y_fin {
+        let dy = py - cy;
+        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        for px in x_ini..x_fin {
+            let dx = px - cx;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= r_ext2 && d2 >= r_int2 {
+                tile.color[fila_tile + (px - tx0) as usize] = 0xDFDF;
+            } else if dx == -r / 3 && dy == -r / 3 {
+                tile.color[fila_tile + (px - tx0) as usize] = 0xFFFF;
             }
         }
     }
@@ -242,7 +588,10 @@ fn pinta_sprite(
     let pixeles = match sprite_id {
         0 => &SPRITE_MONEDA,
         1 => &SPRITE_ESTRELLA,
-        _ => &SPRITE_MARIO,
+        2 => &SPRITE_MARIO,
+        3 => &SPRITE_CAMARA,
+        4 => &SPRITE_LAKITU,
+        _ => &SPRITE_NO_CAM,
     };
 
     let x_ini = sx.max(tx0);

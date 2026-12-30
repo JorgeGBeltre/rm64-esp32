@@ -97,11 +97,13 @@ impl MarioVisualParams {
         let metal_cap = mario.metal_cap || caps.is_some_and(CapState::is_metal_active);
         let vanish_cap = caps.is_some_and(CapState::is_vanish_active);
         let damage_blink = mario.invinc_timer > 0 && (mario.invinc_timer & 2) != 0;
+        let submerged = (mario.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_SUBMERGED
+            && (mario.action & crate::mario::water::action_flags::METAL_WATER) == 0;
         Self {
             wing_cap,
             metal_cap,
             vanish_translucent: vanish_cap || damage_blink,
-            head_pitch: 0,
+            head_pitch: if submerged { mario.water_head_pitch } else { 0 },
             head_yaw: 0,
         }
     }
@@ -767,6 +769,9 @@ fn mario_visual_root_pos_and_pitch(mario: &MarioState) -> (Vec3f, i16) {
             gfx_pitch = (gfx_pitch * 10) / 8;
         } else if gfx_pitch < 0 {
             gfx_pitch = (gfx_pitch * 6) / 10;
+        }
+        if mario.swim_bob_inc != 0 && mario.swim_bob_timer >= 0 {
+            pos.y += mario.swim_bob_height * sins(mario.swim_bob_timer);
         }
         (
             pos,

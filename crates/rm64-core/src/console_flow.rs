@@ -314,21 +314,25 @@ impl ConsolaN64 {
                         out.proj = p;
                     }
                     IntroOutcome::StartDemo { level, .. } => {
+                        let start_area =
+                            rm64_assets::warps::mario_start_pos(level as u8).map_or(1, |m| m.area);
                         sim.mario = MarioState::new(Vec3f::ZERO);
                         sim.cap_state = CapState::default();
-                        sim.entrar_en_area(level, 1, archive);
-                        sim.quests.reset_for_area(level, 1, &SaveFile::const_new());
-                        // `init_level` (`level_update.c:1174-1182`): las demos arrancan en `MARIO_POS`
-                        // (`nodo 0x00`) y en `ACT_IDLE`, no cayendo 1.000 unidades desde `WARP_NODE_0A`.
-                        if !sim.colocar_a_mario(level, 1, 0x00) {
-                            sim.colocar_a_mario(level, 1, 0x0A);
+                        sim.entrar_en_area(level, start_area, archive);
+                        sim.quests
+                            .reset_for_area(level, start_area, &SaveFile::const_new());
+                        // `init_level` (`level_update.c:1174-1182`): las 7 demos oficiales arrancan
+                        // en la tabla `MARIO_POS(area, yaw, x, y, z)` de `levels/*/script.c`, nunca
+                        // sobre objetos con `BPARAM2 == 0` (estrellas) ni cayendo desde `WARP_NODE_0A`.
+                        if !sim.colocar_a_mario_inicio(level) {
+                            sim.colocar_a_mario(level, start_area, 0x0A);
                         }
                         if (sim.mario.action & crate::mario::actions::ACT_GROUP_MASK)
                             != crate::mario::actions::ACT_GROUP_SUBMERGED
                         {
                             sim.mario.set_action(crate::mario::actions::ACT_IDLE);
                         }
-                        sim.camera.snap_for_area(level, 1, &sim.mario);
+                        sim.camera.snap_for_area(level, start_area, &sim.mario);
                         FrameDrawListBuilder::build_full(
                             archive,
                             sim.level.level as u8,
@@ -658,12 +662,17 @@ impl ConsolaN64 {
         let mut hud = HudState::from_mario_y_partida(&sim.mario, save_session.file());
         hud.power_meter_y = sim.power_meter_y;
         hud.stopwatch_frames = sim.quests.stopwatch_frames;
-        hud.camera_badge = match sim.camera.mode {
-            CameraMode::FirstPerson | CameraMode::InsideCannon { .. } => 3,
+        let cam_base = match sim.camera.mode {
+            CameraMode::Fixed | CameraMode::FirstPerson | CameraMode::InsideCannon { .. } => 3,
             CameraMode::Radial8Dir => 2,
-            CameraMode::LakituRadial | CameraMode::AreaRadial { .. } => 1,
-            _ => 0,
+            _ => 1,
         };
+        let zoom_arrow = match sim.camera.zoom_mode {
+            1 => 0x10,
+            2 => 0x20,
+            _ => 0x00,
+        };
+        hud.camera_badge = cam_base | zoom_arrow;
         hud.emit_2d_elements(&mut list.hud_2d);
 
         emit_weather_and_particles(

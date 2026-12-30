@@ -185,6 +185,23 @@ impl FrameDrawListBuilder {
             {
                 Self::push_mario(archive, nivel, mario, target_list);
             }
+            // Sombra circular proyectada sobre el suelo / fondo marino (`GEO_SHADOW_CIRCLE_PLAYER`,
+            // `shadow.c`), atenuando su radio con la altura de Mario sobre `floor_height`.
+            let dy_floor = mario.pos.y - mario.floor_height;
+            if (-15.0..=950.0).contains(&dy_floor) {
+                let shadow_scale = (1.0 - dy_floor.max(0.0) / 1_150.0).clamp(0.45, 1.0);
+                let shadow_pos = Vec3f::new(mario.pos.x, mario.floor_height + 3.0, mario.pos.z);
+                Self::push_model_con_rot_y_escala(
+                    archive,
+                    MODEL_LEVEL_GLOBAL,
+                    rm64_assets::MODEL_MARIO_SHADOW,
+                    shadow_pos,
+                    rm64_math::Vec3s::new(0, 0, 0),
+                    shadow_scale,
+                    false,
+                    target_list,
+                );
+            }
         }
 
         for (obj_ord, obj) in objects.active_objects().enumerate() {
@@ -259,6 +276,43 @@ impl FrameDrawListBuilder {
             }
 
             let nivel_anim = Self::nivel_pose_actor(archive, nivel, obj.model, frame, obj_ord);
+            if obj.model == 0x65 {
+                // `MODEL_TREASURE_CHEST_BASE` (`0x65`) + tapa hija articulada `MODEL_TREASURE_CHEST_LID`
+                // (`0x66`, `treasure_chest.inc.c:35,61`: bisagra en `(0, 102, -77)` que rota hasta `-90°`).
+                Self::push_model_con_rot(
+                    archive,
+                    nivel_anim,
+                    0x65,
+                    obj.pos,
+                    obj.face_angle,
+                    false,
+                    target_list,
+                );
+                let yaw = obj.face_angle.y;
+                let sy = rm64_math::sins(yaw);
+                let cy = rm64_math::coss(yaw);
+                let hinge_pos = Vec3f::new(
+                    obj.pos.x - 77.0 * sy,
+                    obj.pos.y + 102.0,
+                    obj.pos.z - 77.0 * cy,
+                );
+                let lid_pitch: i16 = match obj.state {
+                    crate::objects::ObjectState::Script(sc) if sc.action >= 1 => {
+                        -((i32::from(sc.timer.min(32)) * 0x0200).min(0x4000) as i16)
+                    }
+                    _ => 0,
+                };
+                Self::push_model_con_rot(
+                    archive,
+                    nivel_anim,
+                    0x66,
+                    hinge_pos,
+                    rm64_math::Vec3s::new(lid_pitch, yaw, 0),
+                    false,
+                    target_list,
+                );
+                continue;
+            }
             if obj.model == 0x80 {
                 // `MODEL_CANNON_BASE` (`0x80`) mantiene su cureña azul nivelada sobre el terreno y
                 // acopla su hijo `MODEL_CANNON_BARREL` (`0x7F`, `bhvCannonBarrel` / `bhvCannonBarrelBubbles`)

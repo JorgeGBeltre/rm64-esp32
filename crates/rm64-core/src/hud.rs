@@ -23,11 +23,12 @@ pub struct HudState {
     pub stars: u8,
     /// Cuñas del medidor de vida (0 = muerto, 8 = salud máxima).
     pub health_wedges: u8,
-    /// Posición Y animada del medidor `POWER` (`20` visible, `-20` oculto arriba cuando `health == 8`).
+    /// Posición Y animada del medidor `POWER` (`48` enfatizado, `25` barra superior, `-28` oculto).
     pub power_meter_y: i16,
     /// Cronómetro opcional en fotogramas a 30 Hz (`TIME M'SS"CC` en `PSS` y carreras).
     pub stopwatch_frames: Option<u16>,
-    /// Etiqueta corta del modo de cámara (`0` = sin etiqueta, `1` = Lakitu, `2` = Mario 8-Dir, `3` = 1ª persona).
+    /// Estado del indicador de cámara abajo a la derecha (`bits 0..3`: `1`=Lakitu, `2`=Mario, `3`=Fija;
+    /// `0x10`=flecha `C-Up`, `0x20`=flecha `C-Down`).
     pub camera_badge: u8,
     /// Si el HUD está visible en este frame.
     pub visible: bool,
@@ -40,7 +41,7 @@ impl Default for HudState {
             coins: 0,
             stars: 0,
             health_wedges: 8,
-            power_meter_y: 20,
+            power_meter_y: 25,
             stopwatch_frames: None,
             camera_badge: 0,
             visible: true,
@@ -72,32 +73,65 @@ impl HudState {
             coins: mario.num_coins.clamp(0, 999) as u16,
             stars: mario.num_stars.clamp(0, 120) as u8,
             health_wedges,
-            power_meter_y: 20,
+            power_meter_y: 25,
             stopwatch_frames: None,
             camera_badge: 0,
             visible: true,
         }
     }
 
-    /// Calcula la posición Y animada del medidor `POWER` (`src/game/hud.c:animate_power_meter`):
-    /// baja suavemente a `y = 20` al perder vida o sumergirse, y se repliega hacia `y = -24` tras
-    /// recuperar las 8 cuñas en tierra firme.
+    /// Calcula la posición Y animada del medidor `POWER` replicando las 3 fases de `src/game/hud.c`
+    /// (`HIDDEN (-28)` -> `EMPHASIZED (48)` durante 45 fotogramas -> deslizamiento desacelerado
+    /// `animate_power_meter_deemphasizing` hacia `VISIBLE (25)` -> `HIDING (-28)` tras 45 fotogramas
+    /// con las 8 cuñas llenas en tierra firme).
     #[must_use]
     #[allow(clippy::float_arithmetic)]
     pub fn animate_power_meter_y(prev_y: i16, mario: &MarioState, full_timer: &mut u8) -> i16 {
+        const Y_HIDDEN: i16 = -28;
+        const Y_TOP: i16 = 25;
+        const Y_EMPHASIZED: i16 = 48;
+
         let in_water = (mario.action & crate::mario::actions::ACT_GROUP_MASK)
             == crate::mario::actions::ACT_GROUP_SUBMERGED
             || mario.pos.y < mario.water_level - 80.0;
         let full = mario.health >= 0x0800;
+
         if !full || in_water {
-            *full_timer = 0;
-            (prev_y + 5).min(20)
-        } else {
-            *full_timer = full_timer.saturating_add(1);
-            if *full_timer > 45 {
-                (prev_y - 4).max(-24)
+            // Si venía oculto o en fase de curación (`>= 100`), arranca los 45 fotogramas enfatizados.
+            if prev_y < 0 || *full_timer >= 100 || mario.hurt_counter > 0 {
+                *full_timer = 0;
+                return Y_EMPHASIZED;
+            }
+            if *full_timer < 45 {
+                *full_timer += 1;
+                return (prev_y + 8).min(Y_EMPHASIZED);
+            }
+            // `animate_power_meter_deemphasizing` (`hud.c:139-156`): velocidades `4, 3, 2, 1`.
+            let step = if prev_y >= 42 {
+                4
+            } else if prev_y >= 35 {
+                3
+            } else if prev_y >= 29 {
+                2
             } else {
-                (prev_y + 5).min(20)
+                1
+            };
+            (prev_y - step).max(Y_TOP)
+        } else {
+            if prev_y <= Y_HIDDEN {
+                *full_timer = 150;
+                return Y_HIDDEN;
+            }
+            if *full_timer < 100 {
+                *full_timer = 100;
+            }
+            *full_timer = (*full_timer).saturating_add(1).min(200);
+            if *full_timer > 145 {
+                (prev_y - 10).max(Y_HIDDEN)
+            } else if prev_y > Y_TOP {
+                (prev_y - 3).max(Y_TOP)
+            } else {
+                Y_TOP
             }
         }
     }
@@ -136,50 +170,49 @@ impl HudState {
         self.health_wedges = 8;
     }
 
-    /// Emite los elementos 2D a la lista de dibujo (vidas, medidor de salud, estrellas y monedas).
-    ///
-    /// Todos los elementos quedan en la banda superior (`y < 40`, tiles 0..=2) para concentrar la
-    /// composición 2D en tres de los doce tiles del frame y dejar despejada la vista central.
-    /// Igual que `render_hud_stars` en `src/game/hud.c:292`, el símbolo `×` (`'*'`) se omite
-    /// cuando el contador alcanza tres dígitos (`>= 100`).
+    /// Emite los elementos 2D del HUD replicando la disposición exacta de una sola fila superior
+    /// de *Super Mario 64* (`src/game/hud.c:268-407`, escalada `3:4` de `320×240` a `240×160`):
+    /// `[Mario × Vidas]` izq. | medallón `POWER` centro-izq. | `[Moneda × Monedas]` centro-der. |
+    /// `[Estrella × Estrellas]` der., más el icono `[Cámara de cine][Lakitu]` abajo a la derecha.
     pub fn emit_2d_elements(&self, list: &mut Hud2DList) {
         if !self.visible {
             return;
         }
 
-        // 1. Vidas arriba a la izquierda (tile 0: x = 0..80, y = 0..40).
+        // 1. Vidas arriba a la izquierda (`HUD_TOP_Y`: `x = 14, y = 9`).
         list.push(DrawElement2D::Sprite {
-            x: 10,
-            y: 10,
-            sprite_id: 2, // Mario
+            x: 14,
+            y: 9,
+            sprite_id: 2, // Cabeza de Mario
         });
-        emitir_contador_con_signo(list, 21, 10, i32::from(self.lives));
+        emitir_contador_con_signo(list, 27, 9, i32::from(self.lives));
 
-        // 2. Medidor de salud (8 cuñas) centrado arriba con deslizamiento vertical suave.
-        if self.power_meter_y > -16 {
+        // 2. Medallón `POWER` + 8 cuñas en centro-izquierda (`x = 98` -> `130/320` de SM64).
+        if self.power_meter_y > -24 {
             list.push(DrawElement2D::HealthPie {
-                x: 120,
+                x: 98,
                 y: self.power_meter_y,
                 health_wedges: self.health_wedges.min(8),
             });
         }
 
-        // 3. Estrellas y monedas arriba a la derecha (tile 2: x = 160..240, y = 0..40).
+        // 3. Monedas en la MISMA fila superior a la derecha de `POWER` (`x = 126, y = 9`).
         list.push(DrawElement2D::Sprite {
-            x: 184,
-            y: 10,
-            sprite_id: 1, // Estrella
+            x: 126,
+            y: 9,
+            sprite_id: 0, // Moneda dorada
         });
-        emitir_contador(list, 195, 10, u32::from(self.stars.min(120)));
+        emitir_contador(list, 139, 9, u32::from(self.coins.min(999)));
 
+        // 4. Estrellas en el extremo superior derecho (`x = 180, y = 9`).
         list.push(DrawElement2D::Sprite {
-            x: 184,
-            y: 22,
-            sprite_id: 0, // Moneda
+            x: 180,
+            y: 9,
+            sprite_id: 1, // Super Estrella
         });
-        emitir_contador(list, 195, 22, u32::from(self.coins.min(999)));
+        emitir_contador(list, 193, 9, u32::from(self.stars.min(120)));
 
-        // 4. Cronómetro oficial `TIME M'SS"CC` (`hud.c:render_hud_timer`) en `PSS` y carreras.
+        // 5. Cronómetro oficial `TIME M'SS"CC` (`hud.c:render_hud_timer`) con glifos `main_hud_lut`.
         if let Some(frames) = self.stopwatch_frames {
             let mins = (frames / 1_800).min(9) as u8;
             let secs = ((frames / 30) % 60) as u8;
@@ -198,37 +231,50 @@ impl HudState {
                 b'0' + (centis / 10),
                 b'0' + (centis % 10),
             ];
-            let mut tx = 134_i16;
+            let mut tx = 122_i16;
             for &ch in &txt {
                 if ch != b' ' {
                     list.push(DrawElement2D::Text {
                         x: tx,
-                        y: 34,
+                        y: 24,
                         char_code: ch,
-                        scale: 0,
+                        scale: 1,
                     });
                 }
-                tx += 8;
+                tx += AVANCE_GLIFO_X;
             }
         }
 
-        // 5. Indicador de modo de cámara Lakitu / Mario / 1ª persona abajo a la derecha.
-        let badge: &[u8] = match self.camera_badge {
-            1 => b"CAM:LAK",
-            2 => b"CAM:MAR",
-            3 => b"CAM:1ST",
-            _ => b"",
-        };
-        if !badge.is_empty() {
-            let mut bx = 178_i16;
-            for &ch in badge {
-                list.push(DrawElement2D::Text {
-                    x: bx,
-                    y: 148,
-                    char_code: ch,
-                    scale: 0,
+        // 6. Icono de cámara de cine + camarógrafo Lakitu / Mario / cámara fija (`hud.c:369-407`).
+        let cam_mode = self.camera_badge & 0x0F;
+        if cam_mode != 0 {
+            list.push(DrawElement2D::Sprite {
+                x: 202,
+                y: 136,
+                sprite_id: 3, // Cámara de cine metálica con 2 bobinas
+            });
+            let operador = match cam_mode {
+                1 => 4, // Cabeza de Lakitu con gafas
+                2 => 2, // Cabeza de Mario
+                _ => 5, // Icono sin cámara / cámara fija
+            };
+            list.push(DrawElement2D::Sprite {
+                x: 215,
+                y: 136,
+                sprite_id: operador,
+            });
+            if (self.camera_badge & 0x10) != 0 {
+                list.push(DrawElement2D::Sprite {
+                    x: 205,
+                    y: 130,
+                    sprite_id: 6, // Flecha C-Up
                 });
-                bx += 8;
+            } else if (self.camera_badge & 0x20) != 0 {
+                list.push(DrawElement2D::Sprite {
+                    x: 205,
+                    y: 148,
+                    sprite_id: 7, // Flecha C-Down
+                });
             }
         }
     }
@@ -347,16 +393,17 @@ mod tests {
                     i += 1;
                 }
             }
-            assert_eq!(i, 8, "vidas '*4' + estrellas '120' + monedas '257'");
+            assert_eq!(i, 8, "vidas '*4' + monedas '257' + estrellas '120'");
             out
         };
 
-        assert_eq!(&textos, b"*4120257");
+        assert_eq!(&textos, b"*4257120");
 
         // Todo cabe dentro del frame interno 240×160 con margen de seguridad.
         for elem in list.as_slice() {
             match *elem {
                 DrawElement2D::Sprite { x, y, .. }
+                | DrawElement2D::HudIcon { x, y, .. }
                 | DrawElement2D::Text { x, y, .. }
                 | DrawElement2D::HealthPie { x, y, .. }
                 | DrawElement2D::Panel { x, y, .. } => {

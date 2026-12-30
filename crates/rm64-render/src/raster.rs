@@ -995,6 +995,75 @@ fn pintar_tramo_pot_general(
                 let z_end64 =
                     i64::from(z) + i64::from(dz) * i64::from(p.tramo.saturating_sub(1) as u32);
                 if z >= 0 && (0..=0x7FFF_0000).contains(&z_end64) && p.tramo <= 0x0FFF {
+                    // Especialización `32×32` (`w_log2 == 5 && h_log2 == 5`, 100 % de las láminas de
+                    // agua, lava y niebla de SM64): extrae `(u>>16)&31` y `(v>>16)&31` en 2 `extui`,
+                    // precalcula `ia5 = 32 - a5` en `cfg[18..23]` y adelanta la carga de `color[i]`
+                    // para ocultar la latencia de memoria de 2 ciclos (`-6` instrucciones/píxel).
+                    if w_log2 == 5 && h_log2 == 5 {
+                        let mut cnt_cfg32: u32 = (a5 << 12) | (ia5 << 18);
+                        // SAFETY:
+                        // - `p.inicio + p.tramo <= 3200`, `offset_of!(depth) - offset_of!(color) == 6400`.
+                        // - `(ty * 32) | tx < 1024 <= texels.len()`.
+                        unsafe {
+                            let p_d_init = tile.depth.as_mut_ptr().add(p.inicio);
+                            core::arch::asm!(
+                                "loopnez {t0}, 9f",
+                                "    l16ui   {t0}, {p_d}, 0",
+                                "    extui   {t1}, {z}, 15, 16",
+                                "    bltu    {t0}, {t1}, 8f",
+                                "    extui   {t1}, {v}, 16, 5",
+                                "    extui   {t2}, {u}, 16, 5",
+                                "    slli    {t1}, {t1}, 5",
+                                "    or      {t1}, {t1}, {t2}",
+                                "    addx2   {t1}, {t1}, {tex}",
+                                "    l16ui   {t2}, {t1}, 0",
+                                "    beqi    {t2}, 32, 8f",
+                                "    addmi   {t0}, {p_d}, -6400",
+                                "    l16ui   {t0}, {t0}, 0",
+                                "    slli    {t1}, {t2}, 16",
+                                "    or      {t2}, {t2}, {t1}",
+                                "    and     {t2}, {t2}, {swar}",
+                                "    extui   {t1}, {cfg}, 12, 6",
+                                "    mull    {t2}, {t2}, {t1}",
+                                "    slli    {t1}, {t0}, 16",
+                                "    or      {t0}, {t0}, {t1}",
+                                "    and     {t0}, {t0}, {swar}",
+                                "    extui   {t1}, {cfg}, 18, 6",
+                                "    mull    {t0}, {t0}, {t1}",
+                                "    add.n   {t2}, {t2}, {t0}",
+                                "    srli    {t2}, {t2}, 5",
+                                "    and     {t2}, {t2}, {swar}",
+                                "    extui   {t1}, {t2}, 16, 16",
+                                "    or      {t2}, {t2}, {t1}",
+                                "    addmi   {t0}, {p_d}, -6400",
+                                "    s16i    {t2}, {t0}, 0",
+                                "    addi.n  {cfg}, {cfg}, 1",
+                                "8:",
+                                "    add.n   {z}, {z}, {dz}",
+                                "    add.n   {u}, {u}, {du}",
+                                "    add.n   {v}, {v}, {dv}",
+                                "    addi.n  {p_d}, {p_d}, 2",
+                                "9:",
+                                p_d = inout(reg) p_d_init => _,
+                                tex = in(reg) tex_ptr,
+                                z = inout(reg) z,
+                                dz = in(reg) dz,
+                                u = inout(reg) u,
+                                du = in(reg) du,
+                                v = inout(reg) v,
+                                dv = in(reg) dv,
+                                cfg = inout(reg) cnt_cfg32,
+                                swar = in(reg) SWAR_MASK,
+                                t0 = inout(reg) p.tramo => _,
+                                t1 = out(reg) _,
+                                t2 = out(reg) _,
+                                options(nostack),
+                            );
+                        }
+                        *step = [z, u, v];
+                        return cnt_cfg32 & 0x0FFF;
+                    }
+
                     let mut cnt_cfg: u32 = (a5 << 12)
                         | (((mask_w as u32) & 0x3F) << 18)
                         | (((mask_h as u32) & 0x3F) << 24);

@@ -623,7 +623,14 @@ fn rasteriza_tile<const CORTE: u8>(
     }
 
     if let Some(hud) = hud {
-        crate::hud2d::composite_tile(tile, tx, ty, hud);
+        crate::hud2d::composite_tile_with_atlas(
+            tile,
+            tx,
+            ty,
+            hud,
+            atlas.as_ref(),
+            tex_defs.unwrap_or(&[]),
+        );
     }
 
     if ajustes.transition != ScreenTransition::None {
@@ -2384,14 +2391,20 @@ impl SoftwareRenderer {
             );
             let tex_h = raw_id.wrapping_mul(40_503) & 0xFFFF;
 
+            let z0 = tri.v0[2];
+            let z1 = tri.v1[2];
+            let z2 = tri.v2[2];
+            let min_z = z0.min(z1).min(z2);
+            let avg_z = (z0 + z1 + z2) * (1.0 / 3.0);
+            let eff_z = (min_z + avg_z) * 0.5;
+            let z_u32 = crate::fclamp(eff_z, 0.0, 32_704.0) as u32;
+            let rem = 32_705_u32 - z_u32;
+
             let b = if tri.layer == rm64_assets::Layer::Force as u8 {
                 0
             } else if tri.layer == rm64_assets::Layer::Opaque as u8
                 || tri.layer == rm64_assets::Layer::OpaqueInter as u8
             {
-                let avg_z = (tri.v0[2] + tri.v1[2] + tri.v2[2]) * (1.0 / 3.0);
-                let z_u32 = crate::fclamp(avg_z, 0.0, 32_704.0) as u32;
-                let rem = 32_705_u32 - z_u32;
                 let band: u32 = if rem >= 6_800 {
                     0
                 } else if rem >= 3_600 {
@@ -2411,7 +2424,20 @@ impl SoftwareRenderer {
                 };
                 (1 + band * 6 + ((tex_h * 6) >> 16)) as u8
             } else {
-                (49 + ((tex_h * 15) >> 16)) as u8
+                // Ordenar también `Layer::Alpha` / `OpaqueDecal` en 5 bandas de profundidad × 3
+                // subcubetas de textura (`49..=63`) para recortar sobredibujo en arcos y rocas de JRB.
+                let alpha_band: u32 = if rem >= 4_200 {
+                    0
+                } else if rem >= 1_800 {
+                    1
+                } else if rem >= 800 {
+                    2
+                } else if rem >= 320 {
+                    3
+                } else {
+                    4
+                };
+                (49 + alpha_band * 3 + ((tex_h * 3) >> 16)) as u8
             };
             b_dst.write(b);
         }

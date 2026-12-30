@@ -1689,8 +1689,13 @@ fn main() -> ! {
     let mut area_frames: u32 = 0;
     let mut area_act_sum: u64 = 0;
     let mut area_act_worst: u32 = 0;
-    let mut area_act_p99: u32 = 0;
+    // Histograma acumulativo real de 128 cubetas de `0,5 ms` (`120 000` ciclos @ 240 MHz -> `0..64 ms`)
+    // para calcular el percentil 99 empírico real (`p99`) en toda la visita al área (`O(1)` por frame).
+    let mut area_act_hist = [0_u32; 128];
     let mut te_pulsos: u32 = 0;
+    let mut last_te_edge: u32 = 0;
+    let mut tiene_fase_te = false;
+    let mut te_prev_global = lcd_te.is_high();
 
     let mut en_vuelo = false;
     let mut marca_vuelo: u32 = 0;
@@ -1935,10 +1940,18 @@ fn main() -> ! {
                 Ordering::Relaxed,
             );
 
-            // Etapa 4: Retirar `marca_vuelo` (`FRAME_HECHO`) y regular cadencia N64 (`32,50 ms`).
+            // Etapa 4: Retirar `marca_vuelo` (`FRAME_HECHO`) y regular cadencia N64 (`33,33 ms` = `30,00 Hz`)
+            // enganchada en fase bidireccional (`±0,67 ms`) al pulso `TE` (`VBLANK` del ST77922).
             if en_vuelo {
                 let t_espera_gdma = profiler::ccount();
                 while FRAME_HECHO.load(Ordering::Acquire) != marca_vuelo {
+                    let te_now = lcd_te.is_high();
+                    if !te_prev_global && te_now {
+                        te_pulsos = te_pulsos.wrapping_add(1);
+                        last_te_edge = profiler::ccount();
+                        tiene_fase_te = true;
+                    }
+                    te_prev_global = te_now;
                     if profiler::cycles_since(t_espera_gdma) > CICLOS_ESPERA_BARRERA {
                         let e = CORE1_ETAPA.load(Ordering::Relaxed);
                         let _ = writeln!(
@@ -1952,54 +1965,63 @@ fn main() -> ! {
                 }
 
                 let t_pacer0 = profiler::ccount();
-                let mut te_prev = lcd_te.is_high();
-                let mut te_ajustado = false;
                 while (pacer_deadline.wrapping_sub(profiler::ccount()) as i32) > 0 {
                     let te_now = lcd_te.is_high();
-                    if !te_prev && te_now {
+                    if !te_prev_global && te_now {
+                        let c_te = profiler::ccount();
                         te_pulsos = te_pulsos.wrapping_add(1);
-                        if !te_ajustado {
-                            te_ajustado = true;
-                            let rem = pacer_deadline.wrapping_sub(profiler::ccount());
-                            if rem <= 360_000 {
-                                // El flanco ascendente de `TE` (`VBLANK` del ST77922) llegó en los
-                                // últimos 1,5 ms de holgura: liberar en fase con `VBLANK` y ajustar
-                                // suavemente el reloj de 30 Hz (`±0,5 ms` máx.) al múltiplo `2×60 Hz`.
-                                pacer_deadline = pacer_deadline.wrapping_sub(rem.min(120_000));
-                                break;
-                            }
+                        last_te_edge = c_te;
+                        tiene_fase_te = true;
+                        let rem = pacer_deadline.wrapping_sub(c_te);
+                        if rem <= 280_000 {
+                            break;
                         }
                     }
-                    te_prev = te_now;
+                    te_prev_global = te_now;
                     core::hint::spin_loop();
                 }
                 let ciclos_pacer = profiler::cycles_since(t_pacer0);
                 let ahora = profiler::ccount();
-                let siguiente = pacer_deadline.wrapping_add(CICLOS_META_30FPS);
-                pacer_deadline =
-                    if (ahora.wrapping_sub(siguiente) as i32) > (CICLOS_META_30FPS as i32) {
-                        ahora.wrapping_add(CICLOS_META_30FPS)
+                let mut siguiente = pacer_deadline.wrapping_add(CICLOS_META_30FPS);
+                if (ahora.wrapping_sub(siguiente) as i32) > 0 {
+                    // El fotograma superó `33,33 ms`: rearmar desde `ahora` conservando enganche PLL a `TE`.
+                    siguiente = ahora.wrapping_add(CICLOS_META_30FPS);
+                }
+                if tiene_fase_te && ahora.wrapping_sub(last_te_edge) < 12_000_000 {
+                    // PLL bidireccional (`-160 000 .. +160 000` ciclos = `±0,67 ms`) hacia el múltiplo
+                    // de `VBLANK` (`~4 000 000` c @ 60 Hz): adelanta o retrasa suavemente para seguir
+                    // paneles ligeramente por debajo o por encima de 60 Hz y reenganchar tras retrasos.
+                    const PERIODO_TE_NOM: u32 = 4_000_000;
+                    let fase = siguiente.wrapping_sub(last_te_edge) % PERIODO_TE_NOM;
+                    let err = if fase > (PERIODO_TE_NOM / 2) {
+                        (fase as i32) - (PERIODO_TE_NOM as i32)
                     } else {
-                        siguiente
+                        fase as i32
                     };
+                    let ajuste = (-err / 4).clamp(-160_000, 160_000);
+                    siguiente = siguiente.wrapping_add(ajuste as u32);
+                }
+                pacer_deadline = siguiente;
 
                 let el = profiler::cycles_since(t0_vuelo);
                 let el_act = el.saturating_sub(ciclos_pacer);
                 let cur_key = (j.level.level as u8, j.level.area_index);
                 if cur_key != area_stats_key {
+                    // El fotograma de transición incluye `load_area` + `poblar_area` (carga única de nivel);
+                    // reiniciamos el acumulador aquí para medir exclusivamente fotogramas reales del área.
                     area_stats_key = cur_key;
                     area_frames = 0;
                     area_act_sum = 0;
                     area_act_worst = 0;
-                    area_act_p99 = 0;
-                }
-                area_frames = area_frames.saturating_add(1);
-                area_act_sum = area_act_sum.saturating_add(u64::from(el_act));
-                if el_act > area_act_worst {
-                    area_act_p99 = area_act_worst.max(area_act_p99);
-                    area_act_worst = el_act;
-                } else if el_act > area_act_p99 {
-                    area_act_p99 = el_act;
+                    area_act_hist = [0_u32; 128];
+                } else {
+                    area_frames = area_frames.saturating_add(1);
+                    area_act_sum = area_act_sum.saturating_add(u64::from(el_act));
+                    if el_act > area_act_worst {
+                        area_act_worst = el_act;
+                    }
+                    let bin = ((el_act / 120_000) as usize).min(area_act_hist.len() - 1);
+                    area_act_hist[bin] = area_act_hist[bin].saturating_add(1);
                 }
                 frame_count = marca_vuelo;
                 t0_vuelo = profiler::ccount();
@@ -2106,12 +2128,22 @@ fn main() -> ! {
             } else {
                 act_ms_x10
             };
-            let area_p99_x10 = (if area_act_p99 > 0 {
-                area_act_p99
-            } else {
-                area_act_worst
-            }) / 24_000;
             let area_worst_x10 = area_act_worst / 24_000;
+            let area_p99_x10 = if area_frames > 0 {
+                let umbral = (u64::from(area_frames) * 99).div_ceil(100);
+                let mut acc = 0_u64;
+                let mut p99_bin = area_act_hist.len() - 1;
+                for (b_idx, &cnt) in area_act_hist.iter().enumerate() {
+                    acc += u64::from(cnt);
+                    if acc >= umbral {
+                        p99_bin = b_idx;
+                        break;
+                    }
+                }
+                ((p99_bin as u32) * 5 + 5).min(area_worst_x10)
+            } else {
+                area_worst_x10
+            };
 
             let _ = writeln!(
                 uart0,
