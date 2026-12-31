@@ -76,6 +76,7 @@ fn main() {
             if superficies == 0 && objetos == 0 {
                 continue;
             }
+            let declarados = runner.spawns_declarados();
 
             let antes: Vec<Info> = runner.sim.objects.active_objects().map(Info::de).collect();
 
@@ -112,7 +113,7 @@ fn main() {
                 .count();
             t.con_caja += con_caja;
             t.con_bucle += con_bucle;
-            t.declarados += runner.spawns_declarados();
+            t.declarados += declarados;
 
             t.dinamica
                 .push((carpeta.to_string(), area, colision_del_area(&runner)));

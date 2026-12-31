@@ -63,11 +63,19 @@ impl TtcClockSpeed {
     }
 }
 
-/// Estado por visita de área para todas las misiones de las 120 estrellas (`36 B`, `Copy`).
+/// Estado por visita de área para todas las misiones de las 120 estrellas (`44 B`, `Copy`).
 #[derive(Clone, Copy, Debug)]
 pub struct QuestTracker {
-    /// Nivel de agua dinámico fijado por los cristales `bhvWaterLevelDiamond` en `WDW`.
+    /// Nivel de agua objetivo fijado por un cristal `bhvWaterLevelDiamond` en `WDW` (`±10 u/frame`).
     pub water_level_override: Option<f32>,
+    /// Fase `oWaterLevelTriggerUnkF4` de la ondulación suave del agua en `WDW` (`sins * 20`).
+    pub wdw_wave_phase: i16,
+    /// Cota base de agua en `WDW` alrededor de la cual oscila `wdw_wave_phase`.
+    pub wdw_base_water: Option<i16>,
+    /// Si el barco hundido de `JRB` Área 2 está vaciándose tras abrir sus 4 cofres (`AGU-11`).
+    pub jrb_ship_draining: bool,
+    /// Cuenta atrás de 60 fotogramas para emitir la estrella de los cofres de la cueva de `JRB` / `DDD`.
+    pub chest_star_delay: Option<(u8, u8, Vec3f)>,
     /// Velocidad activa de los mecanismos de `Tick Tock Clock`.
     pub ttc_speed: TtcClockSpeed,
     /// Cronómetro visible en el HUD (`Some(frames)` en `PSS` y carreras contra *Koopa*/*Penguin*).
@@ -94,6 +102,14 @@ pub struct QuestTracker {
     pub thi_secrets_mask: u8,
     /// Pilares del sótano del Castillo hundidos (`0..=2` -> `SAVE_FLAG_MOAT_DRAINED`).
     pub moat_pillars_pounded: u8,
+    /// Si Mario llegó a la cabaña inferior del tobogán de `CCM` Área 2 (`#8` `ES1-05`).
+    pub ccm_slide_finished: bool,
+    /// Si ya apareció la estrella de meta del tobogán en `CCM` Área 1 `(2500, -4350, 5750)` (`#8`).
+    pub ccm_slide_star_spawned: bool,
+    /// Contador interno de cuadros de carrera del tobogán de `CCM` Área 2 (sin mostrar reloj HUD, `#11`).
+    pub ccm_race_frames: u16,
+    /// Temporizador de `400` cuadros para las cajas/plataformas ocultas (`bhvHiddenObject`, `CAJ-06`).
+    pub hidden_boxes_timer: u16,
     /// Último número naranja flotante emitido (`1..=8`, `timer` restante en fotogramas).
     pub floating_number: Option<(u8, u8, Vec3f)>,
 }
@@ -110,6 +126,10 @@ impl QuestTracker {
     pub const fn const_new() -> Self {
         Self {
             water_level_override: None,
+            wdw_wave_phase: 0,
+            wdw_base_water: None,
+            jrb_ship_draining: false,
+            chest_star_delay: None,
             ttc_speed: TtcClockSpeed::Slow,
             stopwatch_frames: None,
             race_active: false,
@@ -123,25 +143,27 @@ impl QuestTracker {
             ssl_pillars_mask: 0,
             thi_secrets_mask: 0,
             moat_pillars_pounded: 0,
+            ccm_slide_finished: false,
+            ccm_slide_star_spawned: false,
+            ccm_race_frames: 0,
+            hidden_boxes_timer: 0,
             floating_number: None,
         }
     }
 
     /// Reinicia contadores locales al entrar en una nueva área.
-    pub fn reset_for_area(&mut self, level: LevelId, area: u8, save: &SaveFile) {
+    ///
+    /// En `PSS` el cronómetro **no** arranca al cargar el nivel, sino al pisar la banda de salida
+    /// `SURFACE_TIMER_START` (`0x33`, `HUD-01`); y en `CCM` se conserva `ccm_slide_finished` al
+    /// volver de Área 2 a Área 1 para que aparezca la Estrella #1 fuera de la cabaña (`#8` `ES1-05`).
+    pub fn reset_for_area(&mut self, level: LevelId, area: u8, _save: &SaveFile) {
         let keep_ttc = self.ttc_speed;
+        let keep_ccm_slide = level == LevelId::Ccm && area == 1 && self.ccm_slide_finished;
         *self = Self::const_new();
         self.ttc_speed = keep_ttc;
-        if level == LevelId::Pss {
-            self.stopwatch_frames = Some(0);
+        self.ccm_slide_finished = keep_ccm_slide;
+        if level == LevelId::Ccm && area == 2 {
             self.race_active = true;
-        } else if level == LevelId::Ccm && area == 2 {
-            // Tobogán interior de Cool, Cool Mountain (carrera contra el Gran Pingüino).
-            self.stopwatch_frames = Some(0);
-            self.race_active = true;
-        } else if level == LevelId::CastleGrounds && (save.flags & SAVE_FLAG_MOAT_DRAINED) != 0 {
-            // Foso exterior drenado permanentemente: descubre la entrada a Vanish Cap Under the Moat.
-            self.water_level_override = Some(-2_400.0);
         }
     }
 }
@@ -172,25 +194,80 @@ impl QuestTracker {
     )]
     pub fn step_quests(
         &mut self,
-        level: LevelId,
-        area: u8,
+        level_state: &mut crate::level::ActiveLevel,
         frame: u32,
         mario: &mut MarioState,
         input: &ControllerState,
         save: &SaveFile,
         pool: &mut ObjectPool,
     ) -> QuestStepOutcome {
+        let level = level_state.level;
+        let area = level_state.area_index;
         let mut out = QuestStepOutcome::default();
 
-        // Actualizar nivel de agua en vivo si `WDW` o el foso drenado del Castillo fijaron altura.
-        if let Some(wl) = self.water_level_override {
-            mario.water_level = wl;
+        // Actualizar nivel de agua en vivo en Wet-Dry World en AMBAS áreas (`#5` `AGU-01`: zona 1 y
+        // ciudad sumergida de zona 2) y vaciado del barco hundido de JRB Área 2 (`AGU-11`).
+        if level == LevelId::Wdw {
+            if self.wdw_base_water.is_none() {
+                self.wdw_base_water = level_state.water_box_height(0);
+            }
+            if let Some(target_f) = self.water_level_override {
+                let target = target_f as i16;
+                let cur = self.wdw_base_water.unwrap_or(31);
+                let next = if (target - cur).abs() <= 10 {
+                    self.water_level_override = None;
+                    target
+                } else if target > cur {
+                    cur + 10
+                } else {
+                    cur - 10
+                };
+                self.wdw_base_water = Some(next);
+                for i in 0..usize::from(level_state.water_box_count) {
+                    if level_state.water_boxes[i].0 < rm64_assets::collision::WATER_TYPE_LIMIT {
+                        level_state.water_boxes[i].5 = next;
+                    }
+                }
+            } else if frame > 10 {
+                if let Some(base) = self.wdw_base_water {
+                    let wave = (sins(self.wdw_wave_phase) * 20.0) as i16;
+                    self.wdw_wave_phase = self.wdw_wave_phase.wrapping_add(0x200);
+                    for i in 0..usize::from(level_state.water_box_count) {
+                        if level_state.water_boxes[i].0 < rm64_assets::collision::WATER_TYPE_LIMIT {
+                            level_state.water_boxes[i].5 = base.saturating_add(wave);
+                        }
+                    }
+                }
+            }
+            mario.water_level = level_state.find_water_level(mario.pos.x, mario.pos.z);
+        } else if self.jrb_ship_draining && level == LevelId::Jrb && area == 2 {
+            if let Some(cur) = level_state.water_box_height(0) {
+                let next = (cur - 5).max(-335);
+                level_state.set_water_box_height(0, next);
+                if next <= -335 {
+                    self.jrb_ship_draining = false;
+                }
+            }
+            mario.water_level = level_state.find_water_level(mario.pos.x, mario.pos.z);
         }
 
-        // Con 120 estrellas en `CastleGrounds`, garantizar la presencia de `bhvYoshi` en su
-        // coordenada exacta del tejado (`(0, 3174, -5625)`, `levels/castle_grounds/script.c:87`)
-        // incluso cuando se ejecuta en CI sin `assets.bin`.
-        if level == LevelId::CastleGrounds && area == 1 && save.total_stars() >= 120 {
+        if let Some((rem, slot, spos)) = self.chest_star_delay {
+            if rem <= 1 {
+                self.chest_star_delay = None;
+                let _ = pool.spawn_power_star(spos, slot);
+                out.sfx = Some(SoundEffect::Star);
+            } else {
+                self.chest_star_delay = Some((rem - 1, slot, spos));
+            }
+        }
+
+        // Con 120 estrellas en un nivel poblado de `CastleGrounds`, garantizar `bhvYoshi` en el tejado
+        // (`(0, 3174, -5625)`, `levels/castle_grounds/script.c:87`, `PRU-21`).
+        if level == LevelId::CastleGrounds
+            && area == 1
+            && save.total_stars() >= 120
+            && pool.active_count > 0
+        {
             let tiene_yoshi = pool.active_objects().any(|o| {
                 matches!(
                     rm64_assets::behaviors::BEHAVIORS.get(o.bhv as usize),
@@ -221,20 +298,48 @@ impl QuestTracker {
             }
         }
 
-        // Avance del cronómetro oficial `TIME 0'00"00` mientras una carrera o tobogán esté activo.
+        // Estrella #1 de `Cool, Cool Mountain` (`#8` `ES1-05`, `spawn_star_exit.inc.c:3-24`):
+        // llegar a la cabaña inferior de `CCM` Área 2 activa `ccm_slide_finished`, y al salir por
+        // la puerta a `CCM` Área 1 aparece la estrella `0` fuera de la cabaña en `(2500, -4350, 5750)`.
+        if level == LevelId::Ccm && area == 2 && mario.pos.x < -5_300.0 && mario.pos.y < -4_200.0 {
+            self.ccm_slide_finished = true;
+        } else if level == LevelId::Ccm
+            && area == 1
+            && self.ccm_slide_finished
+            && !self.ccm_slide_star_spawned
+        {
+            self.ccm_slide_star_spawned = true;
+            let _ = pool.spawn_power_star(Vec3f::new(2_500.0, -4_350.0, 5_750.0), 0);
+            out.sfx = Some(SoundEffect::Star);
+        }
+
+        // Bandas de cronómetro de `The Princess's Secret Slide` (`0x33` START / `0x34` END, `HUD-01`).
+        if level == LevelId::Pss && mario.pss_timer_event == 1 && self.stopwatch_frames.is_none() {
+            self.stopwatch_frames = Some(0);
+            self.race_active = true;
+        }
+
+        // Avance del cronómetro oficial `TIME 0'00"00` y del contador oculto de `CCM` Área 2 (`#11`).
         if self.race_active {
             if let Some(t) = self.stopwatch_frames {
                 self.stopwatch_frames = Some(t.saturating_add(1));
             }
+            if level == LevelId::Ccm && area == 2 {
+                self.ccm_race_frames = self.ccm_race_frames.saturating_add(1);
+            }
         }
 
-        // Meta del tobogán secreto de la Princesa (`PSS`): al llegar al salón inferior (`y <= -4300, z <= -4600`)
-        // con `< 630` fotogramas (`21,0 s`), aparece la segunda estrella secreta del nivel.
-        if level == LevelId::Pss && self.race_active && mario.pos.y <= -4_200.0 {
+        // Meta del tobogán secreto de la Princesa (`PSS`, `interaction.c:1845-1855`): al pisar
+        // `SURFACE_TIMER_END` (`0x34`, con respaldo geométrico `y <= -4300` para pruebas sin banda),
+        // con `< 630` fotogramas (`21,0 s`), aparece la segunda estrella secreta en `(-6358, -4300, 4700)`.
+        if level == LevelId::Pss
+            && self.race_active
+            && (mario.pss_timer_event == 2 || (mario.floor.is_none() && mario.pos.y <= -4_200.0))
+        {
             self.race_active = false;
             if let Some(elapsed) = self.stopwatch_frames {
                 if elapsed < 630 {
-                    let _ = pool.spawn_power_star(mario.pos + Vec3f::new(0.0, 200.0, -240.0), 1);
+                    let _ = pool.spawn_power_star(Vec3f::new(-6_358.0, -4_300.0, 4_700.0), 1);
                     out.sfx = Some(SoundEffect::Star);
                 }
             }
@@ -287,15 +392,22 @@ impl QuestTracker {
             let dy_abs = d.y.abs();
 
             match bhv_name {
-                // 1. Árboles y mástiles escalables (`bhvTree`, `bhvPoleGrabbing`, `bhvGiantPole`, `bhvDDDPole`).
-                "bhvTree" | "bhvPoleGrabbing" | "bhvGiantPole" | "bhvDDDPole" => {
+                // 1. Árboles y mástiles escalables (`bhvTree`, `bhvPoleGrabbing`, `bhvGiantPole`,
+                //    `bhvDDDPole`, `bhvDDDMovingPole`, `#2` `PLA-02` / `#62` `MAW-04`).
+                "bhvTree" | "bhvPoleGrabbing" | "bhvGiantPole" | "bhvDDDPole"
+                | "bhvDDDMovingPole" => {
                     let en_aire = (mario.action & actions::ACT_FLAG_AIR) != 0;
+                    let down_off = if bhv_name == "bhvDDDPole" {
+                        100.0
+                    } else {
+                        20.0
+                    };
                     if en_aire
                         && mario.action != act_cat::ACT_TOP_OF_POLE_JUMP
                         && mario.action != actions::ACT_WALL_KICK_AIR
-                        && dist_xz_sq < 78.0 * 78.0
-                        && mario.pos.y >= obj_pos.y - 20.0
-                        && mario.pos.y <= obj_pos.y + 520.0
+                        && dist_xz_sq < 80.0 * 80.0
+                        && mario.pos.y >= obj_pos.y - down_off
+                        && mario.pos.y <= obj_pos.y + 710.0
                     {
                         mario.pos.x = obj_pos.x;
                         mario.pos.z = obj_pos.z;
@@ -365,38 +477,103 @@ impl QuestTracker {
                     }
                 }
 
-                // 4. Cristales de nivel de agua en vivo de Wet-Dry World (`bhvWaterLevelDiamond`).
+                // 4. Cristales de nivel de agua en vivo de Wet-Dry World (`bhvWaterLevelDiamond`, `AGU-01`).
                 "bhvWaterLevelDiamond" => {
-                    if dist_xz_sq < 135.0 * 135.0 && dy_abs < 150.0 {
-                        let target_y = obj_pos.y + 30.0;
-                        if self
-                            .water_level_override
-                            .is_none_or(|cur| (cur - target_y).abs() > 16.0)
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if sc.action == 0 {
+                        if dist_xz_sq < 135.0 * 135.0
+                            && dy_abs < 150.0
+                            && self.water_level_override.is_none()
                         {
-                            self.water_level_override = Some(target_y);
-                            mario.water_level = target_y;
+                            self.water_level_override = Some(obj_pos.y);
+                            sc.action = 1;
+                            pool.objects[idx].state = ObjectState::Script(sc);
                             out.sfx = Some(SoundEffect::PowerUp);
+                        }
+                    } else {
+                        pool.objects[idx].face_angle.y =
+                            pool.objects[idx].face_angle.y.wrapping_add(0x800);
+                        if self.water_level_override.is_none()
+                            && (dist_xz_sq >= 150.0 * 150.0 || dy_abs >= 165.0)
+                        {
+                            sc.action = 0;
+                            pool.objects[idx].face_angle.y = 0;
+                            pool.objects[idx].state = ObjectState::Script(sc);
                         }
                     }
                 }
 
-                // 5. Pilares del sótano del Castillo (`bhvWaterLevelPillar`) -> drenan el foso (`VCutM`).
+                // 5. Pilares del sótano del Castillo (`bhvWaterLevelPillar`, `water_pillar.inc.c:1-84`, `AGU-02`)
+                //    y rejillas exteriores del foso (`bhvMoatGrills`, `moat_grill.inc.c:3-8`).
+                "bhvMoatGrills" => {
+                    if (save.flags & SAVE_FLAG_MOAT_DRAINED) != 0 {
+                        pool.objects[idx].model = modelos::NONE;
+                        pool.objects[idx].anim_state = 0xFF;
+                    }
+                }
+                "bhvDDDWarp" => {
+                    let sub_beaten = save.has_star(crate::level::CourseId::Ddd as usize - 1, 0)
+                        || (save.flags & (1 << 8)) != 0;
+                    pool.objects[idx].anim_state = u8::from(sub_beaten);
+                    if sub_beaten && (save.flags & (1 << 8)) == 0 {
+                        out.set_save_flags |= 1 << 8; // `SAVE_FLAG_DDD_MOVED_BACK`
+                    }
+                }
                 "bhvWaterLevelPillar" => {
                     let mut sc = script_of(&pool.objects[idx]);
-                    if sc.action == 0
-                        && dist_xz_sq < 160.0 * 160.0
-                        && dy_abs < 220.0
-                        && ground_pound
-                    {
-                        sc.action = 1;
-                        pool.objects[idx].pos.y -= 120.0;
+                    if (save.flags & SAVE_FLAG_MOAT_DRAINED) != 0 && sc.action == 0 {
+                        pool.objects[idx].pos.y = pool.objects[idx].home.y - 80.0;
+                        sc.action = 5;
                         pool.objects[idx].state = ObjectState::Script(sc);
-                        self.moat_pillars_pounded = self.moat_pillars_pounded.saturating_add(1);
-                        out.sfx = Some(SoundEffect::DoorOpen);
-                        if self.moat_pillars_pounded >= 2 {
-                            out.set_save_flags |= SAVE_FLAG_MOAT_DRAINED;
-                            out.sfx = Some(SoundEffect::PowerUp);
+                        level_state.set_water_box_height(0, -2_450);
+                        level_state.set_water_box_height(2, -2_450);
+                    } else {
+                        match sc.action {
+                            0 => {
+                                if dist_xz_sq < 160.0 * 160.0 && dy_abs < 220.0 && ground_pound {
+                                    sc.action = 1;
+                                    sc.timer = 0;
+                                    out.sfx = Some(SoundEffect::DoorOpen);
+                                }
+                            }
+                            1 => {
+                                // `ejecutores.rs` ya incrementa `sc.timer` +1 cada cuadro (`AGU-02`):
+                                // no volver a incrementarlo aquí para que el pilar baje las `80 u` completas (`4 * 20`).
+                                if sc.timer <= 4 {
+                                    pool.objects[idx].pos.y -= 20.0;
+                                } else {
+                                    self.moat_pillars_pounded =
+                                        self.moat_pillars_pounded.saturating_add(1);
+                                    if self.moat_pillars_pounded >= 2 {
+                                        sc.action = 4;
+                                        sc.timer = 0;
+                                        out.set_save_flags |= SAVE_FLAG_MOAT_DRAINED;
+                                        out.sfx = Some(SoundEffect::PowerUp);
+                                    } else {
+                                        sc.action = 2;
+                                    }
+                                }
+                            }
+                            2 | 3 => {
+                                // El primer pilar permanece en `action = 2` para que solo el segundo
+                                // drene las cajas `0` y `2` a `-5 u/frame` (`water_pillar.inc.c`, `AGU-02`).
+                            }
+                            4 => {
+                                if sc.timer <= 300 {
+                                    for b in [0_usize, 2_usize] {
+                                        if let Some(cur) = level_state.water_box_height(b) {
+                                            level_state
+                                                .set_water_box_height(b, (cur - 5).max(-2_450));
+                                        }
+                                    }
+                                } else {
+                                    sc.action = 5;
+                                }
+                            }
+                            _ => {}
                         }
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                        mario.water_level = level_state.find_water_level(mario.pos.x, mario.pos.z);
                     }
                 }
 
@@ -421,17 +598,26 @@ impl QuestTracker {
                     pool.objects[idx].state = ObjectState::Script(sc);
                 }
 
-                // 7. Muro rompible de Whomp's Fortress (`WF` #4 *Blast Away the Wall*).
-                "bhvWfBreakableWallRight" => {
-                    if dist_xz_sq < 240.0 * 240.0
-                        && dy_abs < 260.0
-                        && (mario.action == act_cat::ACT_SHOT_FROM_CANNON || atacando)
+                // 7. Muros rompibles de Whomp's Fortress (`#53` `MAA-23` / `ES1-11`: `WF` mayúsculas,
+                //    solo con disparo de cañón, revelando la Estrella #6 ya situada detrás sin duplicarla).
+                "bhvWFBreakableWallRight" | "bhvWfBreakableWallRight" => {
+                    if dist_xz_sq < 300.0 * 300.0
+                        && dy_abs < 300.0
+                        && mario.action == act_cat::ACT_SHOT_FROM_CANNON
                     {
-                        let spos = obj_pos + Vec3f::new(0.0, 120.0, 0.0);
                         pool.objects[idx].active = false;
                         pool.active_count = pool.active_count.saturating_sub(1);
-                        spawn_star = Some((spos, 3));
                         out.sfx = Some(SoundEffect::Star);
+                    }
+                }
+                "bhvWFBreakableWallLeft" => {
+                    if dist_xz_sq < 300.0 * 300.0
+                        && dy_abs < 300.0
+                        && mario.action == act_cat::ACT_SHOT_FROM_CANNON
+                    {
+                        pool.objects[idx].active = false;
+                        pool.active_count = pool.active_count.saturating_sub(1);
+                        out.sfx = Some(SoundEffect::CannonFire);
                     }
                 }
 
@@ -451,7 +637,12 @@ impl QuestTracker {
                 }
 
                 // 9. Carrera contra Koopa the Quick (`bhvKoopa` + `bhvKoopaRaceEndpoint`, `BoB` #2 & `THI` #3).
-                "bhvKoopa" if matches!(level, LevelId::Bob | LevelId::Thi) => {
+                //    `MUS-18`: filtrar estrictamente `bparam2 in {2, 3}` (`KOOPA_THE_QUICK_*`) para
+                //    que los Koopas pequeños normales (`bparam2 == 1`) nunca arranquen una carrera.
+                "bhvKoopa"
+                    if matches!(level, LevelId::Bob | LevelId::Thi)
+                        && matches!(pool.objects[idx].bparam2(), 2 | 3) =>
+                {
                     if !self.race_active
                         && dist_xz_sq < 220.0 * 220.0
                         && dy_abs < 180.0
@@ -460,7 +651,7 @@ impl QuestTracker {
                         self.race_active = true;
                         self.stopwatch_frames = Some(0);
                         out.music_override = Some(MusicTrack::RaceTheme);
-                        out.opened_dialog = Some(if level == LevelId::Bob { 5 } else { 7 });
+                        out.opened_dialog = Some(if level == LevelId::Bob { 5 } else { 9 });
                     }
                 }
                 "bhvKoopaRaceEndpoint" => {
@@ -484,11 +675,19 @@ impl QuestTracker {
                 "bhvPenguinRaceFinishLine" => {
                     if self.race_active && dist_xz_sq < 360.0 * 360.0 && dy_abs < 260.0 {
                         self.race_active = false;
-                        if !self.race_cheated && self.stopwatch_frames.unwrap_or(9_999) <= 1_650 {
+                        let elapsed = if self.stopwatch_frames.is_some() {
+                            self.stopwatch_frames.unwrap_or(0)
+                        } else {
+                            self.ccm_race_frames
+                        };
+                        if self.race_cheated {
+                            out.opened_dialog = Some(132);
+                        } else if elapsed <= 1_650 {
                             spawn_star = Some((obj_pos + Vec3f::new(0.0, 180.0, 0.0), 2));
+                            out.opened_dialog = Some(56);
                             out.sfx = Some(SoundEffect::Star);
                         } else {
-                            out.opened_dialog = Some(56);
+                            out.opened_dialog = Some(37);
                         }
                     }
                 }
@@ -510,8 +709,31 @@ impl QuestTracker {
                     }
                 }
                 "bhvTuxiesMother" => {
-                    if self.carrying_tuxie && dist_xz_sq < 260.0 * 260.0 && dy_abs < 200.0 {
+                    let holding_penguin = self.carrying_tuxie
+                        || mario.held.is_some_and(|c| {
+                            pool.objects
+                                .get(c.id().0 as usize)
+                                .filter(|o| o.active)
+                                .and_then(|o| rm64_assets::behaviors::BEHAVIORS.get(o.bhv as usize))
+                                .is_some_and(|(nm, _)| *nm == "bhvSmallPenguin")
+                        })
+                        || pool.objects.iter().any(|o| {
+                            o.active
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(o.bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvSmallPenguin")
+                                && (o.pos - obj_pos).length_squared() < 220.0 * 220.0
+                        });
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if sc.action == 0
+                        && holding_penguin
+                        && dist_xz_sq < 260.0 * 260.0
+                        && dy_abs < 200.0
+                    {
                         self.carrying_tuxie = false;
+                        mario.held = None;
+                        sc.action = 1;
+                        pool.objects[idx].state = ObjectState::Script(sc);
                         spawn_star = Some((obj_pos + Vec3f::new(0.0, 200.0, 140.0), 1));
                         out.opened_dialog = Some(58);
                         out.sfx = Some(SoundEffect::Star);
@@ -553,15 +775,22 @@ impl QuestTracker {
                     }
                 }
 
-                // 12. 4 Cofres del tesoro ordenados `1..=4` (`JRB` #2/#3, `DDD` #5, `THI`).
+                // 12. 4 Cofres del tesoro ordenados `1..=4` (`JRB` #1 barco / #3 cueva, `DDD` #2, `AGU-11`, `PAR-03`).
                 "bhvTreasureChestBottom" => {
                     let mut sc = script_of(&pool.objects[idx]);
-                    if sc.action >= 1 && sc.timer < 32 {
+                    if sc.action == 1 && sc.timer < 32 {
                         sc.timer += 1;
                         pool.objects[idx].state = ObjectState::Script(sc);
-                    }
-                    if sc.action == 0 && dist_xz_sq < 140.0 * 140.0 && dy_abs < 160.0 {
-                        let order = pool.objects[idx].behavior_param.clamp(1, 4);
+                    } else if sc.action == 2 {
+                        // Estado 2 (`treasure_chest.inc.c:96-103`, `PAR-03`): espera a que Mario se
+                        // aleje `> 500 u` antes de rearmar los cofres, evitando electrocutarlo en bucle.
+                        if dist_xz_sq > 500.0 * 500.0 {
+                            sc.action = 0;
+                            sc.timer = 0;
+                            pool.objects[idx].state = ObjectState::Script(sc);
+                        }
+                    } else if sc.action == 0 && dist_xz_sq < 140.0 * 140.0 && dy_abs < 160.0 {
+                        let order = pool.objects[idx].bparam2().clamp(1, 4);
                         if order == self.next_chest_order {
                             sc.action = 1;
                             sc.timer = 1;
@@ -570,15 +799,40 @@ impl QuestTracker {
                                 Some((order, 45, obj_pos + Vec3f::new(0.0, 140.0, 0.0)));
                             if self.next_chest_order >= 4 {
                                 self.next_chest_order = 5;
-                                spawn_star = Some((obj_pos + Vec3f::new(0.0, 220.0, 0.0), 2));
-                                out.sfx = Some(SoundEffect::Star);
+                                if level == LevelId::Jrb && area == 2 {
+                                    // `bhv_treasure_chest_ship_loop` (`AGU-11`): en el barco hundido
+                                    // vacía el agua hasta `-335` sin generar una estrella duplicada.
+                                    self.jrb_ship_draining = true;
+                                    out.sfx = Some(SoundEffect::PowerUp);
+                                } else {
+                                    // Cueva de `JRB` Área 1 -> estrella índice `2` en `(-1800,-2500,-1700)`;
+                                    // `DDD` Área 1 -> estrella índice `1` en `(-1900,-4000,-1400)` (`ES3-19`).
+                                    let (slot, spos) = if level == LevelId::Jrb {
+                                        (2, Vec3f::new(-1_800.0, -2_500.0, -1_700.0))
+                                    } else {
+                                        (1, Vec3f::new(-1_900.0, -4_000.0, -1_400.0))
+                                    };
+                                    self.chest_star_delay = Some((60, slot, spos));
+                                    out.sfx = Some(SoundEffect::PowerUp);
+                                }
                             } else {
                                 self.next_chest_order += 1;
                                 out.sfx = Some(SoundEffect::Coin);
                             }
                         } else {
-                            let _ = mario.take_damage_and_knock_back(obj_pos, 1, false);
-                            mario.set_action(act_cat::ACT_SHOCKED);
+                            // `interact_shock` (`interaction.c:1276-1303`, `PAR-03`): 1 cuña (`4` ticks)
+                            // y `ACT_WATER_SHOCKED` si está sumergido (sin sacar a Mario del agua).
+                            if mario.invinc_timer == 0 {
+                                mario.hurt_counter = mario.hurt_counter.saturating_add(4);
+                                mario.invinc_timer = 30;
+                                let sumergido = (mario.action & actions::ACT_GROUP_MASK)
+                                    == actions::ACT_GROUP_SUBMERGED;
+                                mario.set_action(if sumergido {
+                                    act_cat::ACT_WATER_SHOCKED
+                                } else {
+                                    act_cat::ACT_SHOCKED
+                                });
+                            }
                             self.next_chest_order = 1;
                             reset_chests = true;
                             out.sfx = Some(SoundEffect::MarioDamage);
@@ -586,13 +840,11 @@ impl QuestTracker {
                     }
                 }
 
-                // 13. Anillos acuáticos de la mantarraya / Jet Stream (`DDD` #4: 5 anillos).
+                // 13. Anillos acuáticos de la mantarraya (`DDD` #5 -> slot `4`) y Jet Stream (`DDD` #4 -> slot `3`).
                 "bhvMantaRay" | "bhvJetStreamRingSpawner" => {
-                    if frame.is_multiple_of(90) && dist_xz_sq < 1_800.0 * 1_800.0 {
-                        // Comprobar paso cercano por la estela de anillos.
-                    }
-                    if dist_xz_sq < 220.0 * 220.0 && dy_abs < 220.0 && frame.is_multiple_of(24) {
+                    if dist_xz_sq < 240.0 * 240.0 && dy_abs < 240.0 && frame.is_multiple_of(24) {
                         self.water_rings = (self.water_rings + 1).min(5);
+                        mario.heal_counter = mario.heal_counter.saturating_add(8);
                         self.floating_number = Some((
                             self.water_rings,
                             45,
@@ -601,13 +853,111 @@ impl QuestTracker {
                         out.sfx = Some(SoundEffect::RedCoin);
                         if self.water_rings == 5 {
                             self.water_rings = 6;
-                            spawn_star = Some((obj_pos + Vec3f::new(0.0, 180.0, 0.0), 3));
+                            let b1 = pool.objects[idx].bparam1();
+                            let slot = if pool.objects[idx].bhv_params != 0 {
+                                b1
+                            } else if bhv_name == "bhvMantaRay" {
+                                4
+                            } else {
+                                3
+                            };
+                            let spos = if bhv_name == "bhvJetStreamRingSpawner" {
+                                Vec3f::new(3_400.0, -3_200.0, -500.0)
+                            } else {
+                                obj_pos + Vec3f::new(0.0, 180.0, 0.0)
+                            };
+                            spawn_star = Some((spos, slot));
                             out.sfx = Some(SoundEffect::Star);
                         }
                     }
                 }
 
-                // 14. Big Boo's Haunt (`BBH`): caza de Boos, carrusel, 3 libros y Mr. I giratorio.
+                // 14. Big Boo's Haunt (`BBH`): gestor del carrusel (`#15` `JEF-26`), caza de Boos (`#29` `JEF-27`,
+                //     `MODEL_BOO = 0x54`), 3 libros ordenados (`OEB-02`) y Mr. I (`ES2-05`).
+                "bhvMerryGoRoundBooManager" => {
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if sc.action == 0 {
+                        if dist_xz_sq + d.y * d.y < 1_000.0 * 1_000.0 {
+                            let killed = self.bbh_mgr_boos;
+                            let spawned = sc.sub_timer.max(0) as u8;
+                            if killed < 5 {
+                                if spawned < 5 && spawned.saturating_sub(killed) < 2 {
+                                    if let Ok(boo_bhv) = rm64_assets::behaviors::BEHAVIORS
+                                        .binary_search_by_key(&"bhvMerryGoRoundBoo", |(n, _)| n)
+                                    {
+                                        let ang = i16::from(spawned).wrapping_mul(0x3333);
+                                        let bpos = Vec3f::new(
+                                            obj_pos.x + sins(ang) * 320.0,
+                                            obj_pos.y + 40.0,
+                                            obj_pos.z + coss(ang) * 320.0,
+                                        );
+                                        let room = pool.objects[idx].room;
+                                        if let Some(bid) = pool.spawn_del_nivel(
+                                            bpos,
+                                            super::BehaviorType::Static,
+                                            0x54,
+                                            ang,
+                                            boo_bhv as u16,
+                                        ) {
+                                            if let Some(bo) = pool.get_mut(bid) {
+                                                bo.room = room;
+                                            }
+                                            sc.sub_timer += 1;
+                                        }
+                                    }
+                                }
+                                sc.action = 1;
+                                sc.timer = 0;
+                            } else {
+                                let mgr_params = pool.objects[idx].bhv_params;
+                                let mgr_room = pool.objects[idx].room;
+                                let mut revealed = false;
+                                for b in &mut pool.objects {
+                                    if b.active
+                                        && rm64_assets::behaviors::BEHAVIORS
+                                            .get(b.bhv as usize)
+                                            .is_some_and(|(nm, _)| *nm == "bhvMerryGoRoundBigBoo")
+                                    {
+                                        b.model = 0x54;
+                                        b.scale = [3.0, 3.0, 3.0];
+                                        revealed = true;
+                                    }
+                                }
+                                if !revealed {
+                                    if let Ok(bb_bhv) = rm64_assets::behaviors::BEHAVIORS
+                                        .binary_search_by_key(&"bhvMerryGoRoundBigBoo", |(n, _)| n)
+                                    {
+                                        if let Some(bb_id) = pool.spawn_del_nivel_con_param(
+                                            obj_pos,
+                                            super::BehaviorType::Static,
+                                            0x54,
+                                            0,
+                                            bb_bhv as u16,
+                                            1,
+                                        ) {
+                                            if let Some(bbo) = pool.get_mut(bb_id) {
+                                                bbo.room = mgr_room;
+                                                bbo.scale = [3.0, 3.0, 3.0];
+                                                bbo.bhv_params = if mgr_params != 0 {
+                                                    mgr_params
+                                                } else {
+                                                    1_u32 << 24
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                                sc.action = 2;
+                                out.sfx = Some(SoundEffect::PowerUp);
+                            }
+                            pool.objects[idx].state = ObjectState::Script(sc);
+                        }
+                    } else if sc.action == 1 && sc.timer > 60 {
+                        sc.action = 0;
+                        sc.timer = 0;
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                    }
+                }
                 "bhvGhostHuntBoo" | "bhvMerryGoRoundBoo" | "bhvBoo" | "bhvBooWithCage" => {
                     if dist_xz_sq < 165.0 * 165.0 && dy_abs < 170.0 && atacando {
                         pool.objects[idx].active = false;
@@ -615,55 +965,134 @@ impl QuestTracker {
                         out.sfx = Some(SoundEffect::MarioYahoo);
                         if bhv_name == "bhvBooWithCage" {
                             out.area_pipe_warp = Some((LevelId::Bbh, 1, 0x0A));
-                        } else if bhv_name == "bhvGhostHuntBoo" {
-                            self.bbh_boos_hunted = self.bbh_boos_hunted.saturating_add(1);
-                            self.floating_number = Some((
-                                self.bbh_boos_hunted,
-                                45,
-                                obj_pos + Vec3f::new(0.0, 120.0, 0.0),
-                            ));
-                            if self.bbh_boos_hunted == 5 {
-                                spawn_star = Some((Vec3f::new(0.0, 220.0, 0.0), 0));
+                        } else {
+                            for _ in 0..5 {
+                                let _ = pool.cola.pedir(
+                                    obj_pos,
+                                    super::BehaviorType::Coin,
+                                    super::enemies::BOTIN_VEL_Y,
+                                );
                             }
-                        } else if bhv_name == "bhvMerryGoRoundBoo" {
-                            self.bbh_mgr_boos = self.bbh_mgr_boos.saturating_add(1);
-                            if self.bbh_mgr_boos >= 5 {
-                                spawn_star = Some((obj_pos + Vec3f::new(0.0, 200.0, 0.0), 1));
-                                out.music_override = Some(MusicTrack::for_level(LevelId::Bbh));
+                            if bhv_name == "bhvGhostHuntBoo" {
+                                self.bbh_boos_hunted = self.bbh_boos_hunted.saturating_add(1);
+                                self.floating_number = Some((
+                                    self.bbh_boos_hunted,
+                                    45,
+                                    obj_pos + Vec3f::new(0.0, 120.0, 0.0),
+                                ));
+                                if self.bbh_boos_hunted == 5 {
+                                    let mut revealed = false;
+                                    for b in &mut pool.objects {
+                                        if b.active
+                                            && rm64_assets::behaviors::BEHAVIORS
+                                                .get(b.bhv as usize)
+                                                .is_some_and(|(nm, _)| *nm == "bhvGhostHuntBigBoo")
+                                        {
+                                            b.model = 0x54; // `MODEL_BOO` (`#29` `JEF-27`)
+                                            b.scale = [3.0, 3.0, 3.0];
+                                            revealed = true;
+                                        }
+                                    }
+                                    if !revealed {
+                                        spawn_star = Some((Vec3f::new(980.0, 1_100.0, 250.0), 0));
+                                    }
+                                }
+                            } else if bhv_name == "bhvMerryGoRoundBoo" {
+                                self.bbh_mgr_boos = self.bbh_mgr_boos.saturating_add(1);
+                                self.floating_number = Some((
+                                    self.bbh_mgr_boos,
+                                    45,
+                                    obj_pos + Vec3f::new(0.0, 120.0, 0.0),
+                                ));
+                                if self.bbh_mgr_boos == 5 {
+                                    for b in &mut pool.objects {
+                                        if b.active
+                                            && rm64_assets::behaviors::BEHAVIORS
+                                                .get(b.bhv as usize)
+                                                .is_some_and(|(nm, _)| {
+                                                    *nm == "bhvMerryGoRoundBigBoo"
+                                                })
+                                        {
+                                            b.model = 0x54; // `MODEL_BOO` (`#29` `JEF-27`)
+                                            b.scale = [3.0, 3.0, 3.0];
+                                        }
+                                    }
+                                    out.music_override = Some(MusicTrack::for_level(LevelId::Bbh));
+                                }
                             }
                         }
                     }
                 }
                 "bhvBookSwitch" => {
                     let mut sc = script_of(&pool.objects[idx]);
-                    if sc.action == 0 && dist_xz_sq < 145.0 * 145.0 && dy_abs < 160.0 && atacando {
-                        sc.action = 1;
-                        pool.objects[idx].state = ObjectState::Script(sc);
-                        self.bbh_books_hit = self.bbh_books_hit.saturating_add(1);
-                        out.sfx = Some(SoundEffect::Coin);
-                        if self.bbh_books_hit >= 3 {
-                            open_bookshelf = true;
+                    let hit_book = atacando || (mario.vel.y > 4.0 && mario.pos.y < obj_pos.y);
+                    if sc.action == 0 && dist_xz_sq < 145.0 * 145.0 && dy_abs < 160.0 && hit_book {
+                        let expected = self.bbh_books_hit;
+                        let order = pool.objects[idx].bparam2();
+                        if order == expected {
+                            sc.action = 1;
+                            pool.objects[idx].state = ObjectState::Script(sc);
+                            self.bbh_books_hit = self.bbh_books_hit.saturating_add(1);
+                            out.sfx = Some(SoundEffect::Coin);
+                            if self.bbh_books_hit >= 3 {
+                                open_bookshelf = true;
+                            }
+                        } else {
+                            // Orden incorrecto (`flying_bookend_switch.inc.c:236`, `OEB-02`): reinicia los 3 libros.
+                            self.bbh_books_hit = 0;
+                            for b in &mut pool.objects {
+                                if b.active
+                                    && rm64_assets::behaviors::BEHAVIORS
+                                        .get(b.bhv as usize)
+                                        .is_some_and(|(nm, _)| *nm == "bhvBookSwitch")
+                                {
+                                    b.state =
+                                        ObjectState::Script(ejecutores::EstadoScript::default());
+                                }
+                            }
+                            out.sfx = Some(SoundEffect::MenuBuzz);
                         }
                     }
                 }
                 "bhvMrI" => {
-                    // Correr alrededor de Mr. I acumula giro en `sub_timer` hasta marearlo (3 vueltas).
-                    if dist_xz_sq < 420.0 * 420.0 && dy_abs < 200.0 {
+                    // `mr_i.inc.c:130-205` (`ES2-05`): guarda el rumbo previo de Mario en `move_pitch`
+                    // (sin pisarlo antes de medir) y marea al ojo tras una vuelta completa en un sentido.
+                    if dist_xz_sq < 460.0 * 460.0 && dy_abs < 220.0 {
                         let mut sc = script_of(&pool.objects[idx]);
-                        let prev_yaw = pool.objects[idx].face_angle.y;
                         let new_yaw = atan2s(-d.z, -d.x);
-                        let delta = (new_yaw.wrapping_sub(prev_yaw)).unsigned_abs() >> 8;
                         pool.objects[idx].face_angle.y = new_yaw;
-                        sc.sub_timer = sc.sub_timer.saturating_add(delta as i16);
-                        if sc.sub_timer >= 768 {
-                            let is_big = pool.objects[idx].behavior_param != 0;
+                        if sc.action == 0 {
+                            sc.action = 1;
+                            sc.move_pitch = new_yaw;
+                        }
+                        let signed_delta = new_yaw.wrapping_sub(sc.move_pitch) >> 7;
+                        sc.move_pitch = new_yaw;
+                        sc.sub_timer = sc.sub_timer.saturating_add(signed_delta);
+                        if sc.sub_timer.unsigned_abs() >= 512 {
+                            let is_big = pool.objects[idx].bparam2() != 0;
+                            let slot = if pool.objects[idx].bhv_params != 0 {
+                                pool.objects[idx].bparam1()
+                            } else {
+                                5
+                            };
                             pool.objects[idx].active = false;
                             pool.active_count = pool.active_count.saturating_sub(1);
                             if is_big {
-                                spawn_star = Some((obj_pos + Vec3f::new(0.0, 160.0, 0.0), 5));
+                                let spos = if level == LevelId::Bbh {
+                                    Vec3f::new(1_370.0, 2_000.0, -320.0)
+                                } else {
+                                    obj_pos + Vec3f::new(0.0, 160.0, 0.0)
+                                };
+                                spawn_star = Some((spos, slot));
                                 out.sfx = Some(SoundEffect::Star);
                             } else {
-                                mario.num_coins = mario.num_coins.saturating_add(5);
+                                for _ in 0..5 {
+                                    let _ = pool.cola.pedir(
+                                        obj_pos,
+                                        super::BehaviorType::Coin,
+                                        super::enemies::BOTIN_VEL_Y,
+                                    );
+                                }
                                 out.sfx = Some(SoundEffect::Coin);
                             }
                         } else {
@@ -711,17 +1140,20 @@ impl QuestTracker {
                 // 16. Klepto el cóndor (`SSL` #1 + robo/devolución de gorra) y 4 pilares de la pirámide.
                 "bhvKlepto" => {
                     if dist_xz_sq < 190.0 * 190.0 && dy_abs < 200.0 {
+                        let holds_star = pool.objects[idx].bparam2() != 0;
                         if atacando {
-                            if pool.objects[idx].behavior_param != 0 {
+                            if holds_star {
+                                let slot = pool.objects[idx].bparam1();
                                 pool.objects[idx].behavior_param = 0;
-                                spawn_star = Some((obj_pos, 0));
+                                pool.objects[idx].bhv_params = 0;
+                                spawn_star = Some((obj_pos, slot));
                                 out.sfx = Some(SoundEffect::Star);
                             } else if !mario.cap_on_head {
                                 mario.cap_on_head = true;
                                 out.clear_save_flags |= SAVE_FLAG_CAP_ON_KLEPTO;
                                 out.sfx = Some(SoundEffect::PowerUp);
                             }
-                        } else if mario.cap_on_head && pool.objects[idx].behavior_param == 0 {
+                        } else if mario.cap_on_head && !holds_star {
                             mario.cap_on_head = false;
                             out.set_save_flags |= SAVE_FLAG_CAP_ON_KLEPTO;
                             out.sfx = Some(SoundEffect::MarioMammaMia);
@@ -730,7 +1162,9 @@ impl QuestTracker {
                 }
                 "bhvPyramidPillarTouchDetector" => {
                     if dist_xz_sq < 220.0 * 220.0 && dy_abs < 220.0 {
-                        let bit = 1_u8 << (idx & 3);
+                        let bit = 1_u8 << (pool.objects[idx].bparam2() & 3);
+                        pool.objects[idx].active = false;
+                        pool.active_count = pool.active_count.saturating_sub(1);
                         if (self.ssl_pillars_mask & bit) == 0 {
                             self.ssl_pillars_mask |= bit;
                             out.sfx = Some(SoundEffect::Coin);
@@ -799,9 +1233,159 @@ impl QuestTracker {
                     }
                 }
 
-                // 19. Tiny-Huge Island (`THI`): 5 secretos diminutos (#4), drenaje de cima -> Wiggler y tuberías.
+                // 19. Secretos `bhvHiddenStarTrigger` (`THI`, `WDW`, `SSL`), cajas empujables (`ES3-06`) e interruptores morados (`CAJ-06`).
+                "bhvPushableMetalBox" => {
+                    if dist_xz_sq < 220.0 * 220.0
+                        && dy_abs < 190.0
+                        && mario.forward_vel > 1.0
+                        && (mario.action & actions::ACT_FLAG_AIR) == 0
+                    {
+                        let (sx, sz) = if d.x.abs() > d.z.abs() {
+                            (if d.x >= 0.0 { 4.0 } else { -4.0 }, 0.0)
+                        } else {
+                            (0.0, if d.z >= 0.0 { 4.0 } else { -4.0 })
+                        };
+                        pool.objects[idx].pos.x += sx;
+                        pool.objects[idx].pos.z += sz;
+                    }
+                }
+                "bhvFloorSwitchHiddenObjects"
+                | "bhvFloorSwitchGrills"
+                | "bhvFloorSwitchAnimatesObject" => {
+                    let en_suelo = (mario.action & actions::ACT_FLAG_AIR) == 0;
+                    let rel_y = mario.pos.y - obj_pos.y;
+                    let pisado =
+                        en_suelo && dist_xz_sq < 130.0 * 130.0 && (-30.0..=150.0).contains(&rel_y);
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if bhv_name == "bhvFloorSwitchAnimatesObject" {
+                        // `animated_floor_switch.inc.c:1-60` (`CAJ-06`): al pisarlo arranca una
+                        // cuenta atrás de `[250, 200, 200]` fotogramas que sigue contando al bajarse,
+                        // avanzando `f8` `0..=9` (`stage = (f8 / 2)` en `0..=4`) sobre `D_80331A54`.
+                        let dur: u16 = match pool.objects[idx].bparam2() {
+                            0 => 250,
+                            _ => 200,
+                        };
+                        if pisado && sc.action == 0 {
+                            sc.action = 1;
+                            sc.timer = 1;
+                            out.sfx = Some(SoundEffect::DoorOpen);
+                        }
+                        if sc.action == 1 {
+                            pool.objects[idx].scale = [1.0, 0.2, 1.0];
+                            sc.sub_timer = (sc.sub_timer + 1).min(9);
+                            if sc.timer >= dur && !pisado {
+                                sc.action = 0;
+                                sc.timer = 0;
+                            }
+                        } else {
+                            pool.objects[idx].scale = [1.0, 1.0, 1.0];
+                            sc.sub_timer = (sc.sub_timer - 1).max(0);
+                        }
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                        let stage = ((sc.sub_timer / 2).clamp(0, 4)) as u8;
+                        for ao in &mut pool.objects {
+                            if ao.active
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(ao.bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvAnimatesOnFloorSwitchPress")
+                            {
+                                ao.anim_state = stage;
+                                ao.model = if ao.bparam2() == 1 {
+                                    [0x3F, 0x3E, 0x3D, 0x3C, 0x3B][usize::from(stage)]
+                                } else {
+                                    [0x45, 0x44, 0x43, 0x42, 0x41][usize::from(stage)]
+                                };
+                            }
+                        }
+                    } else if bhv_name == "bhvFloorSwitchHiddenObjects" {
+                        // `#37` `VNB-25` & `CAJ-06`: temporizador propio de `400` cuadros por
+                        // interruptor (se agota aunque Mario siga encima) y activa solo los
+                        // `bhvHiddenObject` cuyo interruptor más cercano sea `idx`, con modelo
+                        // `0x81` (`MODEL_BREAKABLE_BOX`) o `0x39` (`MODEL_WDW_HIDDEN_PLATFORM`).
+                        let is_nearest_switch = |hpos: Vec3f, pool_ref: &[super::GameObject]| {
+                            let my_d = (hpos - obj_pos).length_squared();
+                            for (si, so) in pool_ref.iter().enumerate() {
+                                if si != idx
+                                    && so.active
+                                    && rm64_assets::behaviors::BEHAVIORS
+                                        .get(so.bhv as usize)
+                                        .is_some_and(|(nm, _)| *nm == "bhvFloorSwitchHiddenObjects")
+                                    && (hpos - so.pos).length_squared() < my_d
+                                {
+                                    return false;
+                                }
+                            }
+                            true
+                        };
+
+                        if sc.action == 0 && pisado {
+                            sc.action = 1;
+                            sc.timer = 1;
+                            pool.objects[idx].scale = [1.0, 0.2, 1.0];
+                            pool.objects[idx].state = ObjectState::Script(sc);
+                            out.sfx = Some(SoundEffect::DoorOpen);
+                            for hi in 0..MAX_OBJECTS {
+                                if !pool.objects[hi].active {
+                                    continue;
+                                }
+                                let is_ho = rm64_assets::behaviors::BEHAVIORS
+                                    .get(pool.objects[hi].bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvHiddenObject");
+                                if is_ho && is_nearest_switch(pool.objects[hi].pos, &pool.objects) {
+                                    let mut hsc = script_of(&pool.objects[hi]);
+                                    hsc.action = 1;
+                                    pool.objects[hi].state = ObjectState::Script(hsc);
+                                    pool.objects[hi].model = if pool.objects[hi].bparam2() == 0 {
+                                        0x81
+                                    } else {
+                                        0x39
+                                    };
+                                    pool.objects[hi].anim_state = 0;
+                                }
+                            }
+                        } else if sc.action == 1 && sc.timer >= 400 {
+                            sc.action = 2;
+                            pool.objects[idx].state = ObjectState::Script(sc);
+                            for hi in 0..MAX_OBJECTS {
+                                if !pool.objects[hi].active {
+                                    continue;
+                                }
+                                let is_ho = rm64_assets::behaviors::BEHAVIORS
+                                    .get(pool.objects[hi].bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvHiddenObject");
+                                if is_ho && is_nearest_switch(pool.objects[hi].pos, &pool.objects) {
+                                    pool.objects[hi].model = modelos::NONE;
+                                    pool.objects[hi].anim_state = 0xFF;
+                                    pool.objects[hi].state =
+                                        ObjectState::Script(ejecutores::EstadoScript::default());
+                                }
+                            }
+                        } else if sc.action == 2 && !pisado {
+                            pool.objects[idx].scale = [1.0, 1.0, 1.0];
+                            pool.objects[idx].state =
+                                ObjectState::Script(ejecutores::EstadoScript::default());
+                        }
+                    } else if pisado && sc.action == 0 {
+                        sc.action = 1;
+                        pool.objects[idx].scale = [1.0, 0.2, 1.0];
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                        out.sfx = Some(SoundEffect::DoorOpen);
+                        for gr in &mut pool.objects {
+                            if gr.active
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(gr.bhv as usize)
+                                    .is_some_and(|(nm, _)| {
+                                        matches!(*nm, "bhvOpenableCageDoor" | "bhvOpenableGrill")
+                                    })
+                            {
+                                gr.face_angle.y = gr.home_yaw_open();
+                                gr.anim_state = 0xFF;
+                            }
+                        }
+                    }
+                }
                 "bhvHiddenStarTrigger" => {
-                    if dist_xz_sq < 160.0 * 160.0 && dy_abs < 180.0 {
+                    if dist_xz_sq < 175.0 * 175.0 && dy_abs < 340.0 {
                         pool.objects[idx].active = false;
                         pool.active_count = pool.active_count.saturating_sub(1);
                         self.thi_secrets_mask = self.thi_secrets_mask.saturating_add(1);
@@ -812,28 +1396,79 @@ impl QuestTracker {
                         ));
                         out.sfx = Some(SoundEffect::RedCoin);
                         if self.thi_secrets_mask == 5 {
-                            spawn_star = Some((mario.pos + Vec3f::new(0.0, 220.0, 0.0), 3));
+                            let mut anchor = None;
+                            for hs in &pool.objects {
+                                if hs.active
+                                    && rm64_assets::behaviors::BEHAVIORS
+                                        .get(hs.bhv as usize)
+                                        .is_some_and(|(nm, _)| *nm == "bhvHiddenStar")
+                                {
+                                    let s = if hs.bhv_params != 0 {
+                                        hs.bparam1()
+                                    } else if level == LevelId::Wdw {
+                                        2
+                                    } else if level == LevelId::Ssl {
+                                        5
+                                    } else {
+                                        3
+                                    };
+                                    anchor = Some((hs.pos, s));
+                                    break;
+                                }
+                            }
+                            let (spos, slot) = anchor.unwrap_or_else(|| {
+                                if level == LevelId::Wdw {
+                                    (Vec3f::new(3_360.0, 1_580.0, 2_660.0), 2)
+                                } else {
+                                    (mario.pos + Vec3f::new(0.0, 220.0, 0.0), 3)
+                                }
+                            });
+                            spawn_star = Some((spos, slot));
                             out.sfx = Some(SoundEffect::Star);
                         }
                     }
                 }
-                "bhvThiTinyIslandTop" => {
-                    if dist_xz_sq < 180.0 * 180.0 && dy_abs < 200.0 && ground_pound {
-                        pool.objects[idx].active = false;
-                        pool.active_count = pool.active_count.saturating_sub(1);
-                        self.water_level_override = Some(-4_000.0);
-                        out.area_pipe_warp = Some((LevelId::Thi, 3, 0x0A));
-                        out.sfx = Some(SoundEffect::DoorOpen);
+                "bhvTHITinyIslandTop" | "bhvThiTinyIslandTop" => {
+                    // `bhv_thi_tiny_island_top_loop` (`thi_top.inc.c:29-56`, `AGU-04` / `PLB-02`).
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if level_state.thi_water_drained {
+                        level_state.set_water_box_height(2, 700);
+                        pool.objects[idx].model = modelos::NONE;
+                        pool.objects[idx].anim_state = 0xFF;
+                    } else if sc.action == 0 {
+                        if dist_xz_sq + d.y * d.y < 500.0 * 500.0
+                            && mario.action == act_cat::ACT_GROUND_POUND_LAND
+                        {
+                            sc.action = 1;
+                            sc.timer = 0;
+                            pool.objects[idx].model = modelos::NONE;
+                            pool.objects[idx].anim_state = 0xFF;
+                            pool.objects[idx].state = ObjectState::Script(sc);
+                            out.sfx = Some(SoundEffect::DoorOpen);
+                        }
+                    } else if sc.action == 1 {
+                        if sc.timer < 50 {
+                            if let Some(cur) = level_state.water_box_height(2) {
+                                level_state.set_water_box_height(2, cur - 1);
+                            }
+                            sc.timer += 1;
+                        } else {
+                            level_state.thi_water_drained = true;
+                            sc.action = 2;
+                            out.sfx = Some(SoundEffect::PowerUp);
+                        }
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                        mario.water_level = level_state.find_water_level(mario.pos.x, mario.pos.z);
                     }
                 }
-                "bhvWarpPipe" if level == LevelId::Thi => {
-                    if dist_xz_sq < 110.0 * 110.0
-                        && dy_abs < 180.0
-                        && (mario.input & crate::mario::stationary::input_flags::Z_DOWN) != 0
-                    {
-                        let next_area = if area == 1 { 2 } else { 1 };
-                        out.area_pipe_warp = Some((LevelId::Thi, next_area, 0x0A));
-                        out.sfx = Some(SoundEffect::PowerUp);
+                "bhvTHIHugeIslandTop" => {
+                    // `bhv_thi_huge_island_top_loop` (`thi_top.inc.c:18-27`): cuando la isla pequeña
+                    // vació el agua, quita la tapa y su colisión para dejar caer a Mario a la cueva
+                    // de Wiggler (`SURFACE_WARP 0x32` -> Área 3, nodo `0x0B`).
+                    if level_state.thi_water_drained {
+                        level_state.set_water_box_height(2, 3_000);
+                        pool.objects[idx].model = modelos::NONE;
+                        pool.objects[idx].anim_state = 0xFF;
                     }
                 }
 
@@ -855,7 +1490,7 @@ impl QuestTracker {
                         {
                             mario.num_lives = 100;
                             mario.special_triple_jump = true;
-                            out.opened_dialog = Some(169);
+                            out.opened_dialog = Some(161);
                             out.sfx = Some(SoundEffect::OneUp);
                         }
                     }
@@ -892,7 +1527,8 @@ impl QuestTracker {
                     rm64_assets::behaviors::BEHAVIORS.get(o.bhv as usize)
                 {
                     o.pos.x += 260.0;
-                    spawn_star = Some((o.home + Vec3f::new(0.0, 160.0, -180.0), 2));
+                    o.anim_state = 0xFF;
+                    // `OEB-02`: la estrella #3 (`(-2030, 1350, 1940)`) ya está colocada tras la librería.
                     out.sfx = Some(SoundEffect::Star);
                     break;
                 }
@@ -909,7 +1545,6 @@ impl QuestTracker {
                 {
                     o.active = false;
                     pool.active_count = pool.active_count.saturating_sub(1);
-                    out.area_pipe_warp = Some((LevelId::Ssl, 2, 0x0A));
                     out.sfx = Some(SoundEffect::CannonFire);
                     break;
                 }
@@ -924,7 +1559,10 @@ impl QuestTracker {
                 if let Some(("bhvTreasureChestBottom", _)) =
                     rm64_assets::behaviors::BEHAVIORS.get(o.bhv as usize)
                 {
-                    o.state = ObjectState::Script(ejecutores::EstadoScript::default());
+                    o.state = ObjectState::Script(ejecutores::EstadoScript {
+                        action: 2, // espera alejarse > 500 u antes de rearmar (`PAR-03`)
+                        ..ejecutores::EstadoScript::default()
+                    });
                 }
             }
         }
@@ -932,9 +1570,25 @@ impl QuestTracker {
         if let Some((pos, slot)) = spawn_star {
             let _ = pool.spawn_power_star(pos, slot);
         }
+        pool.drena_cola();
 
         let _ = Angle::ZERO;
         out
+    }
+}
+
+trait CageOpenYaw {
+    fn home_yaw_open(&self) -> i16;
+}
+
+impl CageOpenYaw for super::GameObject {
+    fn home_yaw_open(&self) -> i16 {
+        let dir = if (self.bparam2() & 1) == 0 {
+            -0x4000_i16
+        } else {
+            0x4000_i16
+        };
+        self.move_yaw.wrapping_add(dir)
     }
 }
 
@@ -955,19 +1609,39 @@ mod tests {
         let mut save = SaveFile::new();
         save.flags |= SAVE_FLAG_MOAT_DRAINED;
 
+        let mut lvl = crate::level::ActiveLevel::new(LevelId::CastleGrounds);
+        lvl.enter_area(LevelId::CastleGrounds, 1);
+        lvl.apply_save_environment(&save);
+        if lvl.water_box_count >= 2 {
+            assert_eq!(lvl.water_box_height(0), Some(-800));
+            assert_eq!(lvl.water_box_height(1), Some(-800));
+        }
+
         let mut qt = QuestTracker::const_new();
-        qt.reset_for_area(LevelId::CastleGrounds, 1, &save);
-        assert_eq!(qt.water_level_override, Some(-2_400.0));
-
+        lvl.enter_area(LevelId::Pss, 1);
         qt.reset_for_area(LevelId::Pss, 1, &save);
-        assert!(qt.race_active);
-        assert_eq!(qt.stopwatch_frames, Some(0));
+        assert!(
+            !qt.race_active && qt.stopwatch_frames.is_none(),
+            "el cronómetro de PSS no arranca antes de pisar 0x33"
+        );
 
-        let mut mario = MarioState::new(Vec3f::new(0.0, -4_350.0, -5_000.0));
+        let mut mario = MarioState::new(Vec3f::new(0.0, 6_000.0, 0.0));
         let mut pool = ObjectPool::new();
+        mario.pss_timer_event = 1; // pisa 0x33
         let _ = qt.step_quests(
-            LevelId::Pss,
+            &mut lvl,
             1,
+            &mut mario,
+            &ControllerState::NEUTRAL,
+            &save,
+            &mut pool,
+        );
+        assert!(qt.race_active);
+        assert_eq!(qt.stopwatch_frames, Some(1));
+
+        mario.pss_timer_event = 2; // pisa 0x34 en < 630 frames
+        let _ = qt.step_quests(
+            &mut lvl,
             100,
             &mut mario,
             &ControllerState::NEUTRAL,
@@ -990,11 +1664,12 @@ mod tests {
         for c in 0..15 {
             save.set_star_flags(c, 0x7F); // 15 * 7 = 105 estrellas de cursos principales
         }
-        for c in 15..23 {
-            save.collect_star(c, 0); // + 8 = 113
+        for c in 15..24 {
+            save.collect_star(c, 0); // 9 cursos secretos (Bowser 1..3, PSS #1, CotMC, TotWC, VCutM, WMotR, SA)
         }
-        for s in 0..7 {
-            save.collect_castle_secret_star(s); // + 7 = 120 estrellas!
+        save.collect_star(18, 1); // + 1 (PSS #2 < 21.0 s) = 10 estrellas de cursos secretos -> 115
+        for s in 0..5 {
+            save.collect_castle_secret_star(s); // + 5 del Castillo (3 Toad + 2 MIPS) = 120 exactas (`PRU-03`)
         }
         assert_eq!(save.total_stars(), 120);
 
@@ -1008,17 +1683,11 @@ mod tests {
         let mut mem = ControllerState::memoria();
         let press_b = mem.siguiente(0, 0, buttons::B);
         let mut qt = QuestTracker::const_new();
-        let out = qt.step_quests(
-            LevelId::CastleGrounds,
-            1,
-            1,
-            &mut mario,
-            &press_b,
-            &save,
-            &mut pool,
-        );
+        let mut lvl = crate::level::ActiveLevel::new(LevelId::CastleGrounds);
+        lvl.enter_area(LevelId::CastleGrounds, 1);
+        let out = qt.step_quests(&mut lvl, 1, &mut mario, &press_b, &save, &mut pool);
         assert_eq!(mario.num_lives, 100);
         assert!(mario.special_triple_jump);
-        assert_eq!(out.opened_dialog, Some(169));
+        assert_eq!(out.opened_dialog, Some(161));
     }
 }

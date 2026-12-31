@@ -77,7 +77,7 @@ pub const MAX_DYNAMIC_ENTRIES: usize = 2048;
 ///
 /// Se comprueba igual al transformar: una malla que se pasara escribiría fuera, y aquí eso es un
 /// `panic` y no memoria ajena — pero mejor que ninguna de las dos cosas es que no ocurra.
-pub const MAX_VERTS_POR_MALLA: usize = 512;
+pub const MAX_VERTS_POR_MALLA: usize = 160;
 
 /// Centinela de «no hay siguiente» en las listas.
 const FIN: u16 = u16::MAX;

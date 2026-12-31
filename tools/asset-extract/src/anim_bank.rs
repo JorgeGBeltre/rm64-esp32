@@ -10,7 +10,7 @@
 //!    manos cerradas/abiertas/victoria/gorra y alas batientes de `MARIO_WING_CAP`) y para todos los
 //!    actores/jefes con huesos `GEO_ANIMATED_PART`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rm64_assets::{skel_flags, AnimClipDef, SkeletonModel, SkeletonNode, MODEL_LEVEL_GLOBAL};
@@ -238,14 +238,19 @@ impl SkelTreeBuilder<'_> {
                     skip_depth -= 1;
                     continue;
                 }
-                if parent_stack.len() > 1 {
-                    parent_stack.pop();
-                }
+                let closed = if parent_stack.len() > 1 {
+                    parent_stack.pop()
+                } else {
+                    None
+                };
                 if switch_stack.len() > 1 {
                     switch_stack.pop();
                 }
                 open_switches.pop();
-                pending_parent = None;
+                // `src/engine/geo_layout.c:142-153`: al cerrar un bloque `GEO_CLOSE_NODE`, la pila
+                // conserva el nodo que abrió ese bloque para que un segundo `GEO_OPEN_NODE` seguido
+                // cuelgue del mismo padre (`GEO-21`).
+                pending_parent = closed;
                 continue;
             }
 
@@ -253,7 +258,15 @@ impl SkelTreeBuilder<'_> {
                 continue;
             }
 
+            if extract_args(l, "GEO_SHADOW").is_some()
+                || extract_args(l, "GEO_CULLING_RADIUS").is_some()
+            {
+                pending_parent = None;
+                continue;
+            }
+
             if extract_args(l, "GEO_RENDER_RANGE").is_some() {
+                pending_parent = None;
                 if lod_seen_at_level > 0 {
                     pending_lod_skip = true;
                 }
@@ -262,6 +275,7 @@ impl SkelTreeBuilder<'_> {
             }
 
             if let Some(args) = extract_args(l, "GEO_SWITCH_CASE") {
+                pending_parent = None;
                 if let Some((_, fn_name)) = args.split_once(',') {
                     let fn_trim = fn_name.trim();
                     pending_switch_fn = Some(match fn_trim {
@@ -281,6 +295,7 @@ impl SkelTreeBuilder<'_> {
             }
 
             if let Some(args) = extract_args(l, "GEO_ASM") {
+                pending_parent = None;
                 if let Some((param_s, fn_name)) = args.split_once(',') {
                     let fn_trim = fn_name.trim();
                     match fn_trim {
@@ -332,6 +347,33 @@ impl SkelTreeBuilder<'_> {
                     });
                     pending_parent = Some(idx);
                 }
+            } else if let Some(args) = extract_args(l, "GEO_TRANSLATE_ROTATE_WITH_DL") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 8 {
+                    let mesh = self.resolve_dl_mesh(p[7], sw_case == 0);
+                    let layer = crate::capa_a_numero(p[0]);
+                    let mut flags = rewind_flag;
+                    if layer == 6 {
+                        flags |= skel_flags::NODE_SHADOW_DECAL;
+                    }
+                    let idx = self.push_node(SkeletonNode {
+                        parent: cur_parent,
+                        mesh,
+                        scale_q8: 256,
+                        layer,
+                        kind: skel_flags::KIND_STATIC,
+                        switch_kind: sw_kind,
+                        switch_case: sw_case,
+                        flags,
+                        offset: [parse_i16(p[1]), parse_i16(p[2]), parse_i16(p[3])],
+                        fixed_rot: [
+                            deg_to_s16(parse_i16(p[4])),
+                            deg_to_s16(parse_i16(p[5])),
+                            deg_to_s16(parse_i16(p[6])),
+                        ],
+                    });
+                    pending_parent = Some(idx);
+                }
             } else if let Some(args) = extract_args(l, "GEO_TRANSLATE_ROTATE") {
                 let p: Vec<&str> = args.split(',').map(str::trim).collect();
                 if p.len() >= 7 {
@@ -349,6 +391,35 @@ impl SkelTreeBuilder<'_> {
                             deg_to_s16(parse_i16(p[4])),
                             deg_to_s16(parse_i16(p[5])),
                             deg_to_s16(parse_i16(p[6])),
+                        ],
+                    });
+                    pending_parent = Some(idx);
+                }
+            } else if let Some(args) = extract_args(l, "GEO_ROTATION_NODE_WITH_DL")
+                .or_else(|| extract_args(l, "GEO_ROTATE_WITH_DL"))
+            {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 5 {
+                    let mesh = self.resolve_dl_mesh(p[4], sw_case == 0);
+                    let layer = crate::capa_a_numero(p[0]);
+                    let mut flags = rewind_flag;
+                    if layer == 6 {
+                        flags |= skel_flags::NODE_SHADOW_DECAL;
+                    }
+                    let idx = self.push_node(SkeletonNode {
+                        parent: cur_parent,
+                        mesh,
+                        scale_q8: 256,
+                        layer,
+                        kind: skel_flags::KIND_STATIC,
+                        switch_kind: sw_kind,
+                        switch_case: sw_case,
+                        flags,
+                        offset: [0, 0, 0],
+                        fixed_rot: [
+                            deg_to_s16(parse_i16(p[1])),
+                            deg_to_s16(parse_i16(p[2])),
+                            deg_to_s16(parse_i16(p[3])),
                         ],
                     });
                     pending_parent = Some(idx);
@@ -384,6 +455,31 @@ impl SkelTreeBuilder<'_> {
                     });
                     pending_parent = Some(idx);
                 }
+            } else if let Some(args) = extract_args(l, "GEO_TRANSLATE_NODE_WITH_DL")
+                .or_else(|| extract_args(l, "GEO_TRANSLATE_WITH_DL"))
+            {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 5 {
+                    let mesh = self.resolve_dl_mesh(p[4], sw_case == 0);
+                    let layer = crate::capa_a_numero(p[0]);
+                    let mut flags = rewind_flag;
+                    if layer == 6 {
+                        flags |= skel_flags::NODE_SHADOW_DECAL;
+                    }
+                    let idx = self.push_node(SkeletonNode {
+                        parent: cur_parent,
+                        mesh,
+                        scale_q8: 256,
+                        layer,
+                        kind: skel_flags::KIND_STATIC,
+                        switch_kind: sw_kind,
+                        switch_case: sw_case,
+                        flags,
+                        offset: [parse_i16(p[1]), parse_i16(p[2]), parse_i16(p[3])],
+                        fixed_rot: [0, 0, 0],
+                    });
+                    pending_parent = Some(idx);
+                }
             } else if let Some(args) =
                 extract_args(l, "GEO_TRANSLATE_NODE").or_else(|| extract_args(l, "GEO_TRANSLATE"))
             {
@@ -399,6 +495,33 @@ impl SkelTreeBuilder<'_> {
                         switch_case: sw_case,
                         flags: rewind_flag,
                         offset: [parse_i16(p[1]), parse_i16(p[2]), parse_i16(p[3])],
+                        fixed_rot: [0, 0, 0],
+                    });
+                    pending_parent = Some(idx);
+                }
+            } else if let Some(args) = extract_args(l, "GEO_SCALE_WITH_DL") {
+                let p: Vec<&str> = args.split(',').map(str::trim).collect();
+                if p.len() >= 3 {
+                    let raw_q16 = parse_i32(p[1]);
+                    let scale_q8 = ((raw_q16 as f32 / 65536.0) * 256.0)
+                        .round()
+                        .clamp(1.0, 65535.0) as u16;
+                    let mesh = self.resolve_dl_mesh(p[2], sw_case == 0);
+                    let layer = crate::capa_a_numero(p[0]);
+                    let mut flags = rewind_flag;
+                    if layer == 6 {
+                        flags |= skel_flags::NODE_SHADOW_DECAL;
+                    }
+                    let idx = self.push_node(SkeletonNode {
+                        parent: cur_parent,
+                        mesh,
+                        scale_q8,
+                        layer,
+                        kind: skel_flags::KIND_STATIC,
+                        switch_kind: sw_kind,
+                        switch_case: sw_case,
+                        flags,
+                        offset: [0, 0, 0],
                         fixed_rot: [0, 0, 0],
                     });
                     pending_parent = Some(idx);
@@ -600,8 +723,9 @@ fn load_all_mario_animations(decomp: &Path) -> Vec<Option<RawAnimation>> {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return slots;
     };
-    for entry in entries.flatten() {
-        let p = entry.path();
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
         if p.extension().and_then(|e| e.to_str()) != Some("c") {
             continue;
         }
@@ -620,13 +744,14 @@ fn load_all_mario_animations(decomp: &Path) -> Vec<Option<RawAnimation>> {
     slots
 }
 
-fn load_all_actor_animation_tables(actors_dir: &Path) -> HashMap<String, Vec<RawAnimation>> {
-    let mut out = HashMap::new();
+fn load_all_actor_animation_tables(actors_dir: &Path) -> BTreeMap<String, Vec<RawAnimation>> {
+    let mut out = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(actors_dir) else {
         return out;
     };
-    for entry in entries.flatten() {
-        let actor_dir = entry.path();
+    let mut actor_dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    actor_dirs.sort();
+    for actor_dir in actor_dirs {
         if !actor_dir.is_dir() {
             continue;
         }
@@ -640,8 +765,9 @@ fn load_all_actor_animation_tables(actors_dir: &Path) -> HashMap<String, Vec<Raw
 
         let mut combined = String::new();
         if let Ok(files) = std::fs::read_dir(&anims_dir) {
-            for f in files.flatten() {
-                let p = f.path();
+            let mut file_paths: Vec<_> = files.flatten().map(|f| f.path()).collect();
+            file_paths.sort();
+            for p in file_paths {
                 if p.extension().and_then(|e| e.to_str()) == Some("c") {
                     if let Ok(txt) = std::fs::read_to_string(&p) {
                         combined.push_str(&txt);

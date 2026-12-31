@@ -1582,6 +1582,17 @@ impl SoftwareRenderer {
         translucido_alpha: bool,
         cache_luz: &mut [(u16, rm64_assets::LightDef, [i32; 3]); 4],
     ) -> (u16, u8, bool, Option<u16>) {
+        let lit_alpha = if matches!(
+            layer,
+            rm64_assets::Layer::Transparent
+                | rm64_assets::Layer::TransparentDecal
+                | rm64_assets::Layer::TransparentInter
+        ) && v.color[3] != 0
+        {
+            v.color[3]
+        } else {
+            255
+        };
         let (mut color, mut alpha) = if cromo_metal {
             (ilumina_cromo_con_dir(cromo_dir, v.color), 255)
         } else if v.light != Vertex::SIN_LUZ {
@@ -1592,15 +1603,15 @@ impl SoftwareRenderer {
                 es_identidad,
                 cache_luz,
             ) {
-                (ilumina_entero(&slot.1, slot.2, v.color), 255)
+                (ilumina_entero(&slot.1, slot.2, v.color), lit_alpha)
             } else {
-                (GRIS_SIN_LUCES, 255)
+                (GRIS_SIN_LUCES, lit_alpha)
             }
         } else if normales && lights_count == 0 {
             if let Some((def, dir_q8)) = luz_malla_q8 {
-                (ilumina_entero(&def, dir_q8, v.color), 255)
+                (ilumina_entero(&def, dir_q8, v.color), lit_alpha)
             } else {
-                (GRIS_SIN_LUCES, 255)
+                (GRIS_SIN_LUCES, lit_alpha)
             }
         } else {
             (rgb565(v.color), v.color[3])

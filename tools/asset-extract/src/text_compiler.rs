@@ -30,11 +30,12 @@ fn compile_dialogs(path: &Path, pool: &mut Vec<u8>) -> Vec<TextSpan> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
+    let filtered = crate::filtra_version_us(&raw);
 
     // Expandimos las macros condicionales US (`#else` de `VERSION_EU` en `text/us/dialogs.h`).
     let mut spans = vec![TextSpan::default(); NUM_DIALOGS];
     let mut found = 0_usize;
-    let mut rest = raw.as_str();
+    let mut rest = filtered.as_str();
 
     while let Some(pos) = rest.find("DEFINE_DIALOG(") {
         let after = &rest[pos + "DEFINE_DIALOG(".len()..];
@@ -287,6 +288,9 @@ fn decode_c_dialog_string(expr: &str) -> String {
                 "SCRAM" => out.push_str("scram--"),
                 "YOU_CANT_SWIM_IN_IT" => out.push_str("You can't swim in it."),
                 "GIVE_UP" => out.push_str("give"),
+                "KEEP_ON_PLAYING" => out.push_str(
+                    "\nWe want you to keep on\nplaying, so we have a\nlittle something for you.\nWe hope that you like it!\nEnjoy!!!",
+                ),
                 _ => {}
             }
         } else {

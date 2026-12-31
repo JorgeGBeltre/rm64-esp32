@@ -114,7 +114,10 @@ fn todos_los_objetos_llegan_a_su_comportamiento() {
         }
     });
 
-    assert!(total >= 873, "el mundo tenía 873 objetos, ahora {total}");
+    assert!(
+        total >= 2_780,
+        "el mundo extraído declara >= 2 780 objetos activos, ahora {total}"
+    );
     assert_eq!(
         resueltos,
         total,
@@ -220,8 +223,8 @@ fn la_deuda_de_comportamientos_no_crece() {
     });
 
     assert!(
-        sin_ejecutor <= 535,
-        "la deuda bajó de 652 a 535 objetos sin ejecutor y ahora es de {sin_ejecutor}"
+        sin_ejecutor <= 105,
+        "la deuda bajó a <= 105 objetos decorativos sin ejecutor y ahora es de {sin_ejecutor}"
     );
 }
 
@@ -540,5 +543,185 @@ fn audio_vadpcm_y_secuencias_m64_producen_pcm_estable() {
     assert!(
         energia > 10_000,
         "las muestras VADPCM + .m64 deben sonar con amplitud real: energia={energia}"
+    );
+
+    // `MUS-04` / `SIN-25`: Secret Aquarium usa la variación minimalista `0x85` de `SEQ_LEVEL_WATER`.
+    assert_eq!(
+        MusicTrack::for_area(LevelId::Sa, 1),
+        MusicTrack::WaterThemeVariation
+    );
+    assert_eq!(
+        MusicTrack::for_level(LevelId::Sa),
+        MusicTrack::WaterThemeVariation
+    );
+
+    // `SFX-03` & `SFX-05`: SFX de bancos del mundo con bucle (`Coin`, `MenuConfirm`, `CannonFire`)
+    // decodifican muestras reales y se extinguen a silencio exacto `(0, 0)` tras su compuerta + release.
+    for sfx in [
+        SoundEffect::Coin,
+        SoundEffect::MenuConfirm,
+        SoundEffect::CannonFire,
+    ] {
+        let mut sfx_engine = AudioEngine::with_sample_rate(32_000);
+        sfx_engine.set_assets(archive);
+        sfx_engine.play_sfx(sfx);
+        let mut pico: i16 = 0;
+        let mut ultimo = rm64_core::audio::AudioSample::default();
+        for _ in 0..70 {
+            for &s in sfx_engine.generate_samples() {
+                pico = pico
+                    .max(s.left.saturating_abs())
+                    .max(s.right.saturating_abs());
+                ultimo = s;
+            }
+        }
+        assert!(
+            pico > 500,
+            "{sfx:?} debe decodificar muestras VADPCM audibles: pico={pico}"
+        );
+        assert_eq!(
+            (ultimo.left, ultimo.right),
+            (0, 0),
+            "{sfx:?} con loop_count != 0 no debe quedar zumbando tras 1.6 s"
+        );
+    }
+
+    // `SIN-14` / `MUS-20`: fanfarrias finitas (`PeachMessage`, `0x1D`) liberan sus voces al llegar a `0xFF`.
+    let mut jingle = AudioEngine::with_sample_rate(32_000);
+    jingle.set_assets(archive);
+    jingle.play_music(MusicTrack::PeachMessage);
+    let mut energia_jingle: u64 = 0;
+    let mut cola_silencio = rm64_core::audio::AudioSample::default();
+    for _ in 0..560 {
+        for &s in jingle.generate_samples() {
+            energia_jingle += u64::from(s.left.unsigned_abs()) + u64::from(s.right.unsigned_abs());
+            cola_silencio = s;
+        }
+    }
+    assert!(energia_jingle > 10_000);
+    assert_eq!(
+        (cola_silencio.left, cola_silencio.right),
+        (0, 0),
+        "PeachMessage debe liberar todas las voces al terminar (0xFF)"
+    );
+
+    // `SIN-01` & `SIN-03`: 90 s de `HotTheme` (`0x06`, SSL/LLL) sin voces colgadas al parar.
+    let mut hot = AudioEngine::with_sample_rate(32_000);
+    hot.set_assets(archive);
+    hot.play_music(MusicTrack::HotTheme);
+    for _ in 0..3_900 {
+        let _ = hot.generate_samples();
+    }
+    hot.play_music(MusicTrack::None);
+    let mut cola_hot = rm64_core::audio::AudioSample::default();
+    for _ in 0..20 {
+        for &s in hot.generate_samples() {
+            cola_hot = s;
+        }
+    }
+    assert_eq!((cola_hot.left, cola_hot.right), (0, 0));
+}
+
+/// **En el Acto 2 de Jolly Roger Bay, Unagi asoma a `x ≈ 7480`, sale de la cueva y suelta la estrella #2.**
+#[test]
+fn unagi_sale_de_la_cueva_en_jrb_acto_2_y_entrega_estrella_de_la_cola() {
+    use rm64_core::{console_flow::ConsolaN64, objects::ObjectId, save::SaveSession};
+    use rm64_math::Vec3f;
+
+    if !hay_geometria() {
+        return;
+    }
+    let Some(mut r) = runner() else { return };
+
+    let mut consola = Box::new(ConsolaN64::const_new());
+    r.sim.level.curr_act = 2;
+    consola.jump_to_gameplay(
+        &mut r.sim,
+        &r.save,
+        LevelId::Jrb,
+        1,
+        0x0A,
+        r.assets.as_ref(),
+    );
+    r.sim.level.curr_act = 2;
+    if let Some(a) = r.assets.as_ref() {
+        r.sim.poblar_area(a, LevelId::Jrb as u8, 1);
+    }
+
+    let unagi_id = (0..512_u16)
+        .map(ObjectId)
+        .find(|&id| {
+            r.sim.objects.get(id).is_some_and(|o| {
+                o.active
+                    && o.bparam2() == 1
+                    && rm64_assets::behaviors::BEHAVIORS
+                        .get(o.bhv as usize)
+                        .is_some_and(|(n, _)| *n == "bhvUnagi")
+            })
+        })
+        .expect("debe existir bhvUnagi bparam2=1 en JRB Acto 2");
+
+    // Mario flota frente a la boca de la cueva `(6500, -3200, 2100)`.
+    r.sim.mario.pos = Vec3f::new(6_500.0, -3_200.0, 2_100.0);
+    r.sim
+        .mario
+        .set_action(rm64_core::mario::actions::ACT_WATER_IDLE);
+
+    let mut save = SaveSession::new();
+    let mut x_asomo = 0.0_f32;
+    let mut min_x = f32::MAX;
+    let mut estrella_cola = false;
+
+    for f in 1..=450 {
+        r.sim.mario.pos = Vec3f::new(6_500.0, -3_200.0, 2_100.0);
+        let u = r.sim.objects.get(unagi_id).expect("unagi activa");
+        if f == 120 {
+            x_asomo = u.pos.x;
+        }
+        min_x = min_x.min(u.pos.x);
+        // Cuando Unagi ya salió fuera de la cueva (`u.pos.x < 6 350`), Mario toca la cola (`-1200 u`).
+        if u.pos.x < 6_350.0 && u.anim_state != 0 {
+            let pitch = u.face_angle.x;
+            let yaw = u.face_angle.y;
+            let v_xz = rm64_math::coss(pitch / 2) * (-1_200.0);
+            r.sim.mario.pos = Vec3f::new(
+                u.pos.x + v_xz * rm64_math::sins(yaw),
+                u.pos.y - (-1_200.0) * rm64_math::sins(pitch) * 1.13,
+                u.pos.z + v_xz * rm64_math::coss(yaw),
+            );
+        }
+        let _ = consola.step_and_build(
+            &mut r.sim,
+            &mut save,
+            r.assets.as_ref(),
+            &rm64_core::ControllerState::default(),
+            &[],
+            None,
+            &mut r.draw_list,
+        );
+        if (0..512_u16).map(ObjectId).any(|id| {
+            r.sim.objects.get(id).is_some_and(|o| {
+                o.active
+                    && (o.pos.x - 6_833.0).abs() < 5.0
+                    && (o.pos.y - (-3_654.0)).abs() < 5.0
+                    && (o.pos.z - 2_230.0).abs() < 5.0
+            })
+        }) {
+            estrella_cola = true;
+            break;
+        }
+    }
+
+    assert!(
+        (x_asomo - 7_480.0).abs() < 15.0,
+        "Unagi debía asomar hasta x≈7480 en unagi_act_3: x_asomo={x_asomo}"
+    );
+    assert!(
+        min_x < 6_400.0,
+        "Unagi debía salir nadando fuera de la cueva (min_x={min_x})"
+    );
+    assert!(
+        estrella_cola,
+        "tocar la cola de Unagi debía soltar la estrella #2 en (6833, -3654, 2230)"
     );
 }

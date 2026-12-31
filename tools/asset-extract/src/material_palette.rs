@@ -622,7 +622,7 @@ fn escanea_texturas(dir: &Path, fuera: &mut HashMap<String, String>) {
         let Ok(src) = std::fs::read_to_string(&p) else {
             continue;
         };
-        if !src.contains("Texture ") {
+        if !src.contains("Texture ") && !src.contains(".inc.c\"") {
             continue;
         }
         let filtrado = crate::filtra_version_us(&src);
@@ -631,28 +631,39 @@ fn escanea_texturas(dir: &Path, fuera: &mut HashMap<String, String>) {
 }
 
 fn extrae_declaraciones_textura(src: &str, fuera: &mut HashMap<String, String>) {
-    for (pos, _) in src.match_indices("Texture ") {
-        let resto = &src[pos + "Texture ".len()..];
-        let Some(corchete) = resto.find('[') else {
-            continue;
-        };
-        let simbolo = resto[..corchete].trim();
-        if simbolo.is_empty() || simbolo.contains(char::is_whitespace) {
-            continue;
-        }
-        let Some(abre) = resto.find('{') else {
-            continue;
-        };
-        let Some(cierra) = resto[abre..].find('}') else {
-            continue;
-        };
-        let bloque = &resto[abre..abre + cierra];
-        if let Some(inc) = bloque.find("#include") {
-            let tras = &bloque[inc + "#include".len()..];
-            if let Some(q1) = tras.find('"') {
-                let dentro = &tras[q1 + 1..];
-                if let Some(q2) = dentro.find('"') {
-                    fuera.insert(simbolo.to_string(), dentro[..q2].to_ascii_lowercase());
+    for needle in ["Texture ", "const u8 "] {
+        for (pos, _) in src.match_indices(needle) {
+            let resto = &src[pos + needle.len()..];
+            let Some(corchete) = resto.find('[') else {
+                continue;
+            };
+            let simbolo = resto[..corchete].trim();
+            if simbolo.is_empty() || simbolo.contains(char::is_whitespace) {
+                continue;
+            }
+            let Some(abre) = resto.find('{') else {
+                continue;
+            };
+            let Some(cierra) = resto[abre..].find('}') else {
+                continue;
+            };
+            let bloque = &resto[abre..abre + cierra];
+            if let Some(inc) = bloque.find("#include") {
+                let tras = &bloque[inc + "#include".len()..];
+                if let Some(q1) = tras.find('"') {
+                    let dentro = &tras[q1 + 1..];
+                    if let Some(q2) = dentro.find('"') {
+                        let ruta = dentro[..q2].to_ascii_lowercase();
+                        if needle == "Texture "
+                            || ruta.contains(".rgba16.")
+                            || ruta.contains(".ia16.")
+                            || ruta.contains(".ia8.")
+                            || ruta.contains(".ia4.")
+                            || ruta.contains(".ia1.")
+                        {
+                            fuera.insert(simbolo.to_string(), ruta);
+                        }
+                    }
                 }
             }
         }
@@ -688,6 +699,7 @@ ALIGNED8 static const Texture tree_seg3_texture_0302DE28[] = {
             bits: "16b".to_string(),
             ancho: 32,
             alto: 32,
+            byte_offset: 0,
             flags: 0,
         };
         let c_boton = pal.albedo_triangulo(&boton, None, 1, [[0, 0, 0]; 3]);
@@ -702,6 +714,7 @@ ALIGNED8 static const Texture tree_seg3_texture_0302DE28[] = {
             bits: "16b".to_string(),
             ancho: 32,
             alto: 64,
+            byte_offset: 0,
             flags: 0,
         };
         let c_arbol = pal.albedo_triangulo(&arbol, None, 1, [[0, 0, 0]; 3]);

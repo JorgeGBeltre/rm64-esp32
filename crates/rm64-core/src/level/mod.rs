@@ -120,8 +120,11 @@ impl CourseId {
     }
 }
 
+/// Máximo de cajas de entorno (`gEnvironmentRegions`: agua y gas tóxico) por área activa.
+pub const MAX_AREA_WATER_BOXES: usize = 12;
+
 /// Estado y configuración del nivel activo en el motor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveLevel {
     /// Nivel activo.
     ///
@@ -153,6 +156,20 @@ pub struct ActiveLevel {
     pub curr_act: u8,
     /// Nodos de destino declarados por el área activa.
     pub warp_nodes: area::WarpNodeTable,
+    /// Copia viva y modificable de `gEnvironmentRegions` para el área activa (`AGU-01`).
+    pub water_boxes: [(u8, i16, i16, i16, i16, i16); MAX_AREA_WATER_BOXES],
+    /// Cuántas cajas activas ocupa [`Self::water_boxes`].
+    pub water_box_count: u8,
+    /// Altura inicial de la primera lámina de agua del área (para desplazar mallas de agua en vivo).
+    pub default_water_y: i16,
+    /// Alturas iniciales por caja `0..MAX_AREA_WATER_BOXES` para desplazar cada lámina de forma independiente (`AGU-20`).
+    pub default_water_ys: [i16; MAX_AREA_WATER_BOXES],
+    /// Bandera de visita a `Tiny-Huge Island` (`gTHIWaterDrained`, compartida entre áreas `1..=3`).
+    pub thi_water_drained: bool,
+    /// Altura `gPaintingMarioYEntry` a la que Mario entró en el último cuadro (`AGU-13`, `WDW`).
+    pub painting_entry_y: f32,
+    /// Si el último `serve_warp` consumió un `WarpOp::GameOver` (`MAE-08`).
+    pub game_over_triggered: bool,
 
     /// El aviso que Mario disparó y todavía no se ha servido.
     ///
@@ -165,12 +182,22 @@ pub struct ActiveLevel {
     pub pending_warp: Option<warp::DelayedWarp>,
 }
 
+impl Default for ActiveLevel {
+    fn default() -> Self {
+        Self::new(LevelId::CastleGrounds)
+    }
+}
+
 impl ActiveLevel {
     /// Crea una nueva instancia de nivel activo, sin cargar sus nodos.
     #[must_use]
     pub fn new(level: LevelId) -> Self {
-        let course_id = level.course().unwrap_or_default();
-        let stars_count = if course_id.is_main_course() { 7 } else { 1 };
+        let course_id = match level.course() {
+            Some(c) => c,
+            None => CourseId::Castle,
+        };
+        let v = course_id as u8;
+        let stars_count = if (1..=15).contains(&v) { 7 } else { 1 };
         Self {
             level,
             course_id,
@@ -180,6 +207,13 @@ impl ActiveLevel {
             current_room: 0,
             curr_act: 1,
             warp_nodes: area::WarpNodeTable::new(),
+            water_boxes: [(0, 0, 0, 0, 0, 0); MAX_AREA_WATER_BOXES],
+            water_box_count: 0,
+            default_water_y: -11_000,
+            default_water_ys: [-11_000; MAX_AREA_WATER_BOXES],
+            thi_water_drained: false,
+            painting_entry_y: 0.0,
+            game_over_triggered: false,
             pending_warp: None,
         }
     }
@@ -192,6 +226,9 @@ impl ActiveLevel {
     /// **Los nodos se cargan aquí y no al resolver un aviso** porque son propiedad del área
     /// de origen, no del aviso: cambiar de área los cambia todos de golpe.
     pub fn enter_area(&mut self, level: LevelId, area: u8) -> usize {
+        if self.level != level && level != LevelId::Thi {
+            self.thi_water_drained = false;
+        }
         self.level = level;
         self.course_id = level.course().unwrap_or_default();
         self.stars_count = if self.course_id.is_main_course() {
@@ -202,6 +239,28 @@ impl ActiveLevel {
         self.area_index = area;
         self.current_room = 0;
         self.warp_nodes = area::WarpNodeTable::new();
+
+        self.water_boxes = [(0, 0, 0, 0, 0, 0); MAX_AREA_WATER_BOXES];
+        self.water_box_count = if let Some(carpeta) = level.folder() {
+            rm64_assets::collision::area_water_boxes(carpeta, area, &mut self.water_boxes) as u8
+        } else {
+            0
+        };
+        self.default_water_y = if self.water_box_count > 0 {
+            self.water_boxes[0].5
+        } else {
+            -11_000
+        };
+        self.default_water_ys = [-11_000; MAX_AREA_WATER_BOXES];
+        for i in 0..usize::from(self.water_box_count) {
+            self.default_water_ys[i] = self.water_boxes[i].5;
+        }
+        if level == LevelId::Thi && self.thi_water_drained {
+            // `thi_top.inc.c:20, 52`: `gEnvironmentRegions[18]` (3.ª caja = índice 2) queda en
+            // `3000` en la isla grande (área 1) y `700` en la isla pequeña (área 2).
+            let target = if area == 1 { 3_000 } else { 700 };
+            self.set_water_box_height(2, target);
+        }
 
         self.terrain_type = rm64_assets::warps::AREA_TERRAIN
             .iter()
@@ -281,44 +340,142 @@ impl ActiveLevel {
         mario: &mut crate::mario::MarioState,
         surfaces: &mut crate::collision::LevelSurfaces,
     ) -> Option<area::WarpDest> {
-        let disparado = self.pending_warp.take()?;
+        let mut disparado = self.pending_warp.take()?;
+
+        if matches!(disparado.op, warp::WarpOp::WarpFloor)
+            && self.warp_nodes.get(area::nodes::WARP_FLOOR).is_none()
+        {
+            disparado.resolve_missing_floor_node(mario.num_lives);
+        }
+
+        // Un fin de partida no es una muerte con otro destino: la referencia lo desvía antes
+        // de resolver ningún nodo, a la pantalla de Game Over (`MAE-08`).
+        if matches!(disparado.op, warp::WarpOp::GameOver) {
+            self.game_over_triggered = true;
+            return None;
+        }
+
         let destino = self.resolve_warp(&disparado)?;
 
         let nivel_destino = LevelId::from_u8(destino.level)?;
         let carpeta = nivel_destino.folder()?;
 
-        // Un fin de partida no es una muerte con otro destino: la referencia lo desvía antes
-        // de resolver ningún nodo, a recargar la partida guardada. Aquí todavía no hay a
-        // dónde desviarlo, así que se dice y no se sirve —dejarlo pasar hacía que morir sin
-        // vidas fuera byte a byte igual que morir con tres, y el fin de partida no existiera.
-        if matches!(disparado.op, warp::WarpOp::GameOver) {
-            return None;
-        }
-
         if destino.kind.needs_area_load() {
             let cargadas = surfaces.load_area(carpeta, destino.area);
-            // Un área de destino sin geometría deja a Mario cayendo para siempre. Es
-            // preferible verlo aquí que descubrirlo jugando, pero no es motivo para no
-            // colocarlo: sin colocación tampoco habría a dónde volver.
             debug_assert!(cargadas > 0, "el área de destino no trajo geometría");
 
             self.enter_area(nivel_destino, destino.area);
         }
 
-        // El área nueva le cuenta a Mario lo que sabe: si resbala y si es el castillo.
         self.inform_mario(mario);
 
-        // El punto de aparición se busca **después** de cargar el área, igual que en la
-        // referencia: allí los nodos se enlazan con sus objetos durante la carga, así que
-        // buscarlos antes no encontraría nada.
         if let Some(punto) = Self::spawn_for(&destino) {
             let grid = surfaces.grid();
+            let this_ref = &*self;
             mario.place_at_spawn(&punto, destino.arg, &grid, |x, z| {
-                rm64_assets::collision::find_water_level(carpeta, destino.area, x, z)
+                this_ref.find_water_level(x, z)
             });
         }
 
         Some(destino)
+    }
+
+    /// Aplica sobre [`Self::water_boxes`] el estado inicial dependiente de `SaveFile` o de la
+    /// altura de entrada al cuadro (`moat_drainer.inc.c`, `water_pillar.inc.c`, `moving_texture.c:309`).
+    pub fn apply_save_environment(&mut self, save: &crate::save::SaveFile) {
+        let moat_drained = (save.flags & crate::save::SAVE_FLAG_MOAT_DRAINED) != 0;
+        if self.level == LevelId::CastleGrounds && self.area_index == 1 && moat_drained {
+            self.set_water_box_height(0, -800);
+            self.set_water_box_height(1, -800);
+        } else if self.level == LevelId::CastleInside && self.area_index == 3 && moat_drained {
+            self.set_water_box_height(0, -2_450);
+            self.set_water_box_height(2, -2_450);
+        } else if self.level == LevelId::Wdw && self.area_index == 1 && self.painting_entry_y > 0.0
+        {
+            let h = if self.painting_entry_y <= 1_382.4 {
+                31
+            } else if self.painting_entry_y >= 1_600.0 {
+                2_816
+            } else {
+                1_024
+            };
+            for i in 0..usize::from(self.water_box_count) {
+                if self.water_boxes[i].0 < rm64_assets::collision::WATER_TYPE_LIMIT {
+                    self.water_boxes[i].5 = h;
+                }
+            }
+        }
+    }
+
+    /// Altura viva del agua en `(x, z)` consultando [`Self::water_boxes`] (`AGU-01`).
+    #[must_use]
+    pub fn find_water_level(&self, x: f32, z: f32) -> f32 {
+        let n = usize::from(self.water_box_count);
+        for &(tipo, x1, z1, x2, z2, y) in &self.water_boxes[..n] {
+            if tipo >= rm64_assets::collision::WATER_TYPE_LIMIT {
+                continue;
+            }
+            if f32::from(x1) < x && x < f32::from(x2) && f32::from(z1) < z && z < f32::from(z2) {
+                return f32::from(y);
+            }
+        }
+        rm64_assets::collision::FLOOR_LOWER_LIMIT
+    }
+
+    /// Altura viva del gas tóxico (`tipo >= 50`, múltiplo de 10) en `(x, z)`.
+    #[must_use]
+    pub fn find_gas_level(&self, x: f32, z: f32) -> f32 {
+        let n = usize::from(self.water_box_count);
+        for &(tipo, x1, z1, x2, z2, y) in &self.water_boxes[..n] {
+            if tipo < rm64_assets::collision::WATER_TYPE_LIMIT || !tipo.is_multiple_of(10) {
+                continue;
+            }
+            if f32::from(x1) < x && x < f32::from(x2) && f32::from(z1) < z && z < f32::from(z2) {
+                return f32::from(y);
+            }
+        }
+        rm64_assets::collision::FLOOR_LOWER_LIMIT
+    }
+
+    /// Modifica la cota `Y` de la caja `idx` (`gEnvironmentRegions[idx * 6 + 6]`).
+    pub fn set_water_box_height(&mut self, idx: usize, y: i16) {
+        if idx < usize::from(self.water_box_count) {
+            self.water_boxes[idx].5 = y;
+        }
+    }
+
+    /// Lee la cota `Y` actual de la caja `idx`.
+    #[must_use]
+    pub fn water_box_height(&self, idx: usize) -> Option<i16> {
+        (idx < usize::from(self.water_box_count)).then(|| self.water_boxes[idx].5)
+    }
+
+    /// Desplazamiento vertical vivo de la lámina de agua principal respecto a su cota por defecto.
+    #[must_use]
+    pub fn water_plane_delta_y(&self) -> f32 {
+        if self.water_box_count > 0
+            && self.water_boxes[0].0 < rm64_assets::collision::WATER_TYPE_LIMIT
+        {
+            f32::from(self.water_boxes[0].5) - f32::from(self.default_water_y)
+        } else {
+            0.0
+        }
+    }
+
+    /// Desplazamientos verticales vivos por caja `0..MAX_AREA_WATER_BOXES` (`AGU-20`).
+    #[must_use]
+    pub fn water_box_deltas(&self) -> [f32; MAX_AREA_WATER_BOXES] {
+        let mut out = [0.0_f32; MAX_AREA_WATER_BOXES];
+        for (i, slot) in out
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.water_box_count))
+        {
+            if self.water_boxes[i].0 < rm64_assets::collision::WATER_TYPE_LIMIT {
+                *slot = f32::from(self.water_boxes[i].5) - f32::from(self.default_water_ys[i]);
+            }
+        }
+        out
     }
 
     /// Resuelve un tipo de superficie `SURFACE_PAINTING_WARP_D3..FC` o `SURFACE_WOBBLING_WARP`

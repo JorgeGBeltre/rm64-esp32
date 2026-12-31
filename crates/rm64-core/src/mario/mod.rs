@@ -72,8 +72,12 @@ pub mod actions {
     pub const ACT_FLAG_MOVING: u32 = 1 << 10;
     /// Flag: Acción aérea.
     pub const ACT_FLAG_AIR: u32 = 1 << 11;
+    /// Flag: Acción intangible (`0x0000_1000`, `include/sm64.h:152`: escenas de puerta, salida y muerte).
+    pub const ACT_FLAG_INTANGIBLE: u32 = 1 << 12;
     /// Flag: Acción de ataque.
     pub const ACT_FLAG_ATTACKING: u32 = 1 << 23;
+    /// Flag: Permite entrar en vista libre en primera persona con `C-Up` (`0x0400_0000`, `include/sm64.h:166`).
+    pub const ACT_FLAG_ALLOW_FIRST_PERSON: u32 = 1 << 26;
     /// Buceando: conserva el cabeceo al zambullirse.
     pub const ACT_FLAG_DIVING: u32 = 1 << 19;
 
@@ -541,6 +545,17 @@ pub struct MarioState {
     pub water_head_pitch: i16,
     /// Profundidad de hundimiento acumulada en arena movediza (`quicksandDepth` en `MarioState`).
     pub quicksand_depth: f32,
+    /// Última posición válida dibujada (`m->marioObj->header.gfx.pos`, usada por `update_mario_geometry_inputs`
+    /// para recuperar a Mario si un cuarto de paso lo saca un píxel fuera de los límites).
+    pub gfx_pos: Vec3f,
+    /// Nivel de agua vivo inyectado por `ActiveLevel::find_water_level` (`AGU-01`).
+    pub env_water_level: Option<f32>,
+    /// Nivel de gas tóxico vivo inyectado por `ActiveLevel::find_gas_level` (`ES2-19`).
+    pub env_gas_level: Option<f32>,
+    /// Evento de cronómetro disparado por suelo especial (`1 = 0x33 START`, `2 = 0x34 END`, `HUD-01`).
+    pub pss_timer_event: u8,
+    /// Altura base del mástil/árbol durante el pino (`ACT_TOP_OF_POLE*`, `GEO-01`).
+    pub pole_top_y: f32,
     /// Última acción de aterrizaje con ventana de doble/triple salto (`doubleJumpTimer`).
     pub last_land_action: u32,
     /// Si el techo inmediatamente sobre Mario es una rejilla `SurfaceType::HANGABLE`.
@@ -629,6 +644,11 @@ impl Default for MarioState {
             swim_bob_height: 0.0,
             water_head_pitch: 0,
             quicksand_depth: 0.0,
+            gfx_pos: Vec3f::ZERO,
+            env_water_level: None,
+            env_gas_level: None,
+            pss_timer_event: 0,
+            pole_top_y: 0.0,
             last_land_action: 0,
             ceil_is_hangable: false,
         }
@@ -641,8 +661,51 @@ impl MarioState {
     pub fn new(pos: Vec3f) -> Self {
         Self {
             pos,
+            gfx_pos: pos,
             ..Self::default()
         }
+    }
+
+    /// Calcula las banderas de animación y la traslación `[tx, ty, tz]` del hueso raíz girada por
+    /// `yaw` (`find_mario_anim_flags_and_translation`, `src/game/mario.c:182-205`).
+    #[must_use]
+    pub fn find_anim_flags_and_translation(&self, yaw: i16) -> (i16, [i16; 3]) {
+        let Some(anim_id) = self.anim.id else {
+            return (0, [0, 0, 0]);
+        };
+        let Some((flags, raw)) = rm64_assets::anim::anim_root_translation(anim_id, self.anim.frame)
+        else {
+            return (0, [0, 0, 0]);
+        };
+        let s = sins(yaw);
+        let c = coss(yaw);
+        let dx = f32::from(raw[0]) / 4.0;
+        let ty = (f32::from(raw[1]) / 4.0) as i16;
+        let dz = f32::from(raw[2]) / 4.0;
+        let tx = ((dx * c) + (dz * s)) as i16;
+        let tz = ((-dx * s) + (dz * c)) as i16;
+        (flags, [tx, ty, tz])
+    }
+
+    /// Suma a [`Self::pos`] la traslación horizontal/vertical del hueso raíz de la animación activa
+    /// (`update_mario_pos_for_anim`, `src/game/mario.c:210-224`, `GEO-01`).
+    pub fn update_mario_pos_for_anim(&mut self) {
+        const ANIM_FLAG_6: i16 = 1 << 6;
+        let (flags, tr) = self.find_anim_flags_and_translation(self.face_angle.0 .0);
+        if (flags & (animation::flags::HOR_TRANS | ANIM_FLAG_6)) != 0 {
+            self.pos.x += f32::from(tr[0]);
+            self.pos.z += f32::from(tr[2]);
+        }
+        if (flags & (animation::flags::VERT_TRANS | ANIM_FLAG_6)) != 0 {
+            self.pos.y += f32::from(tr[1]);
+        }
+    }
+
+    /// Traslación vertical del hueso raíz de la animación activa (`return_mario_anim_y_translation`,
+    /// `src/game/mario.c:229-234`).
+    #[must_use]
+    pub fn return_mario_anim_y_translation(&self) -> i16 {
+        self.find_anim_flags_and_translation(0).1[1]
     }
 
     /// Fija la animación de Mario y avanza su reloj. Devuelve el frame resultante.
@@ -826,7 +889,7 @@ impl MarioState {
         if self.is_holding() {
             self.held = None;
         }
-        self.set_action(destino);
+        self.set_action_with_arg(destino, u32::from(dano > 0));
 
         Some(dano)
     }
@@ -1017,6 +1080,14 @@ impl MarioState {
                     }
                     self.peak_height = self.pos.y;
                     self.gravity_var_jump = true;
+                }
+                actions::ACT_GROUP_SUBMERGED
+                    if base_act == water::metal::act::JUMP
+                        || action == full_actions::catalog::ACT_HOLD_METAL_WATER_JUMP =>
+                {
+                    // `set_mario_action_submerged` (`mario.c:880-885`, `#24` `MAW-05` / `ES1-18`):
+                    // saltar bajo el agua con Gorra Metálica arranca con `vel.y = 32.0`.
+                    self.vel.y = 32.0;
                 }
                 _ => {}
             }
@@ -1211,12 +1282,7 @@ impl MarioState {
         self.anim.begin_frame();
         self.visual_anim.begin_frame();
         self.step_sfx_pending = false;
-
-        // El temporizador de acción NO se incrementa aquí.
-        //
-        // La referencia no tiene un incremento global: lo pone a cero al cambiar de acción y
-        // cada acción lo sube cuando le hace falta. Subirlo aquí daba la misma cuenta pero
-        // dejaba el valor guardado desplazado un frame, y ese valor va al golden trace.
+        self.pss_timer_event = 0;
 
         // El suelo se resuelve antes de decidir el grupo: la normal escala el avance en
         // pendientes y el paso de tierra la necesita ya cargada.
@@ -1226,12 +1292,18 @@ impl MarioState {
         // `update_inputs`, pero esto necesitaba el suelo del párrafo anterior.
         self.update_geometry_flags();
 
-        // Sin suelo NO se ejecuta ninguna acción. La referencia sale aquí mismo cuando
-        // Mario está fuera de los límites, antes de despachar. Es lo que permite que el
-        // resto del código desreferencie el suelo sin comprobarlo, y por eso caerse del
-        // mapa no lo manda a caída libre: lo congela hasta que el código de fuera de
-        // límites se ocupa.
+        // `mario_handle_special_floors` (`src/game/mario.c:1705`, `interaction.c:1858-1892`,
+        // `NIV-28`): DEBE ejecutarse aquí, sobre el par coherente `(floor_height, floor_info)` de
+        // `refresh_floor`, ANTES del bucle de acciones (que modifica `floor_height` al pisar una
+        // plataforma o agarrar un borde sin recalcular `floor_info.surface_type`).
+        self.handle_special_floors();
+
+        // Sin suelo NO se ejecuta ninguna acción (`mario.c:1367`: `level_trigger_warp(m, WARP_OP_DEATH)`).
         if self.floor.is_none() {
+            let _ = self
+                .warp
+                .trigger(crate::level::warp::WarpOp::Death, self.num_lives);
+            self.requests.warp = self.warp.tick();
             return;
         }
 
@@ -1295,26 +1367,6 @@ impl MarioState {
             }
         }
 
-        // `mario_handle_special_floors` (`src/game/interaction.c:1884-1891`): contacto en tierra con
-        // lava (`SURFACE_BURNING`) lanza a Mario en `ACT_LAVA_BOOST` (`vel.y = 84.0`) y suma daño.
-        if (self.action
-            & (actions::ACT_FLAG_AIR
-                | water::action_flags::SWIMMING
-                | water::action_flags::METAL_WATER))
-            == 0
-            && !self.riding_shell
-            && self.floor_type == crate::collision::SurfaceType::BURNING
-            && self.pos.y < self.floor_height + 10.0
-        {
-            if !self.metal_cap {
-                self.hurt_counter =
-                    self.hurt_counter
-                        .saturating_add(if self.cap_on_head { 12 } else { 18 });
-            }
-            self.held = None;
-            self.set_action(full_actions::catalog::ACT_LAVA_BOOST);
-        }
-
         // `geo_mario_tilt_torso` (`src/game/mario_misc.c:385-388`): anula `torsoAngle` fuera de
         // caminata, deslizamiento sentado y surf sobre caparazón.
         let conserva_torso = matches!(
@@ -1336,31 +1388,96 @@ impl MarioState {
         // subía el contador y nadie lo bajaba nunca.
         self.update_health();
         self.requests.warp = self.warp.tick();
+        self.gfx_pos = self.pos;
 
         if self.invinc_timer > 0 {
             self.invinc_timer -= 1;
         }
     }
 
-    /// Resuelve el suelo bajo Mario y todo lo que se deriva de él.
-    ///
-    /// Va en un método propio porque hay **dos** sitios que lo necesitan: el principio de
-    /// cada frame y la colocación tras un aviso. Duplicarlo dejaría a Mario apareciendo con
-    /// la clase de suelo del sitio de donde venía, y resbalando en tierra firme.
+    /// Equivalente exacto a `mario_handle_special_floors` (`src/game/interaction.c:1858-1892`):
+    /// planos de muerte (`0x0A`), pozos de viento vertical (`0x38`), suelos de warp (`0x32`, p. ej.
+    /// barco hundido de JRB, volcán de LLL, pirámide de SSL, foso drenado de VCutM y cueva de THI),
+    /// bandas de cronómetro de `PSS` (`0x33`/`0x34`) y lava (`0x01`).
+    fn handle_special_floors(&mut self) {
+        use crate::collision::SurfaceType as S;
+
+        if (self.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_CUTSCENE {
+            return;
+        }
+        if self.floor.is_none() {
+            return;
+        }
+
+        match self.floor_type {
+            S::DEATH_PLANE | S::VERTICAL_WIND if self.pos.y < self.floor_height + 2_048.0 => {
+                let _ = self
+                    .warp
+                    .trigger(crate::level::warp::WarpOp::WarpFloor, self.num_lives);
+            }
+            S::WARP => {
+                let _ = self
+                    .warp
+                    .trigger(crate::level::warp::WarpOp::WarpFloor, self.num_lives);
+            }
+            S(0x33) => {
+                // `SURFACE_TIMER_START` (`interaction.c:1876`).
+                self.pss_timer_event = 1;
+            }
+            S(0x34) => {
+                // `SURFACE_TIMER_END` (`interaction.c:1880`).
+                self.pss_timer_event = 2;
+            }
+            _ => {}
+        }
+
+        if (self.action
+            & (actions::ACT_FLAG_AIR
+                | water::action_flags::SWIMMING
+                | water::action_flags::METAL_WATER))
+            == 0
+            && !self.riding_shell
+            && self.floor_type == S::BURNING
+            && self.pos.y < self.floor_height + 10.0
+        {
+            if !self.metal_cap {
+                self.hurt_counter =
+                    self.hurt_counter
+                        .saturating_add(if self.cap_on_head { 12 } else { 18 });
+            }
+            self.held = None;
+            self.set_action(full_actions::catalog::ACT_LAVA_BOOST);
+        }
+    }
+
+    /// Resuelve paredes, suelo, techo y agua bajo Mario (`update_mario_geometry_inputs`, `mario.c:1314-1368`).
     fn refresh_floor(&mut self, grid: &SpatialCollisionGrid) {
-        // **El nivel del agua se recalcula aquí, cada frame.**
-        //
-        // La referencia lo hace en `update_mario_geometry_inputs` (`game/mario.c:1334`), junto al
-        // suelo y al techo, y por eso esto va en el mismo sitio. Fijarlo solo al aparecer —que es
-        // lo que se hacía— deja a Mario con el nivel del agua del punto donde entró al área para
-        // el resto de la partida: en Jolly Roger Bay caminaba por el fondo del mar, seis mil
-        // unidades bajo la superficie, sin pasar nunca a las acciones de nado.
-        if let Some((carpeta, area)) = self.area_de_agua {
+        if !grid.surfaces().is_empty() {
+            let w1 = grid.find_wall_collisions(self.pos, 60.0, 50.0);
+            self.pos.x = w1.pos.x;
+            self.pos.z = w1.pos.z;
+            let w2 = grid.find_wall_collisions(self.pos, 30.0, 24.0);
+            self.pos.x = w2.pos.x;
+            self.pos.z = w2.pos.z;
+        }
+
+        let mut floor_hit = grid.find_floor(self.pos);
+        if floor_hit.is_none()
+            && !grid.surfaces().is_empty()
+            && (self.pos - self.gfx_pos).length_squared() <= 400.0 * 400.0
+        {
+            self.pos = self.gfx_pos;
+            floor_hit = grid.find_floor(self.pos);
+        }
+
+        if let Some(wl) = self.env_water_level {
+            self.water_level = wl;
+        } else if let Some((carpeta, area)) = self.area_de_agua {
             self.water_level =
                 rm64_assets::collision::find_water_level(carpeta, area, self.pos.x, self.pos.z);
         }
 
-        match grid.find_floor(self.pos) {
+        match floor_hit {
             Some(hit) => {
                 self.floor_height = hit.height;
                 self.floor = Some(hit.surface);
@@ -1469,8 +1586,12 @@ impl MarioState {
         self.angle_vel_yaw = 0;
 
         self.pos = Vec3f::new(f32::from(pos.0), f32::from(pos.1), f32::from(pos.2));
+        self.gfx_pos = self.pos;
         self.vel = Vec3f::ZERO;
         self.forward_vel = 0.0;
+        self.visible = true;
+        self.quicksand_depth = 0.0;
+        self.riding_shell = false;
 
         self.refresh_floor(grid);
         if self.pos.y < self.floor_height {
@@ -1886,6 +2007,7 @@ impl MarioState {
             self.pos.z = puerta.z;
         }
 
+        self.update_mario_pos_for_anim();
         self.stop_and_set_height_to_floor();
 
         if self.action_arg & objects::door_interact::arg::WARP != 0 {
@@ -2050,6 +2172,7 @@ impl MarioState {
         self.pos.x = self.star_door_anchor.0;
         self.pos.z = self.star_door_anchor.1;
 
+        self.update_mario_pos_for_anim();
         self.stop_and_set_height_to_floor();
 
         false
@@ -2087,23 +2210,31 @@ impl MarioState {
         // Ver la nota de la escena de estrella: el reloj avanza al fijar la animación.
         self.set_animation(animation::ids::UNLOCK_DOOR);
 
+        self.update_mario_pos_for_anim();
         self.stop_and_set_height_to_floor();
 
         if self.is_anim_at_end() {
-            // El número de la puerta decide qué se graba y **qué llave se gasta**: abrirla
-            // consume la llave, no solo marca la puerta.
-            self.requests
-                .set_save_flags(if self.used_door.is_some_and(|p| p.param == 1) {
-                    objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR
+            // `act_unlocking_key_door` (`mario_actions_cutscene.c:802-811`, `GUA-01`):
+            // `(usedObj->oBehParams2ndByte >> 6) & 3` vale `1` en la puerta de arriba y `2` en el sótano
+            // (con respaldo directo a `p.param == 1` para pruebas unitarias aisladas).
+            let es_puerta_arriba = self.used_door.is_some_and(|p| {
+                let tipo = if p.param <= 2 {
+                    p.param
                 } else {
-                    objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR
-                });
-            self.requests
-                .clear_save_flags(if self.used_door.is_some_and(|p| p.param == 1) {
-                    objects::door_interact::save_flags::HAVE_KEY_2
-                } else {
-                    objects::door_interact::save_flags::HAVE_KEY_1
-                });
+                    (p.param >> 6) & 0x03
+                };
+                tipo == 1
+            });
+            self.requests.set_save_flags(if es_puerta_arriba {
+                objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR
+            } else {
+                objects::door_interact::save_flags::UNLOCKED_BASEMENT_DOOR
+            });
+            self.requests.clear_save_flags(if es_puerta_arriba {
+                objects::door_interact::save_flags::HAVE_KEY_2
+            } else {
+                objects::door_interact::save_flags::HAVE_KEY_1
+            });
 
             self.set_action(actions::ACT_WALKING);
         }
@@ -2176,11 +2307,9 @@ impl MarioState {
     /// elegida. Como «pasada del final» es un `>=`, la animación se queda colgada en su último
     /// fotograma tantos frames como haga falta. No es un bloqueo: es la espera.
     fn step_exit_land_save_dialog(&mut self, grid: &SpatialCollisionGrid) -> bool {
-        // El paso de suelo va primero y su resultado se descarta. Es también lo que copia el
-        // rumbo al modelo, y por eso el epílogo tiene que ir después.
-        let mut st = self.to_step_state();
-        let _ = step::perform_ground_step(&mut st, grid);
-        self.apply_step_state(st);
+        // `stationary_ground_step` (`mario_actions_cutscene.c:1073`, `#19` `MAE-30` / `ES1-33`):
+        // frena en seco toda velocidad residual del salto fuera del cuadro mientras el diálogo espera.
+        let _ = self.stationary_ground_step(grid);
 
         match self.action_state {
             cutscene::exit_states::LANDING => {
@@ -2446,12 +2575,14 @@ impl MarioState {
         let terrain_is_snow = self
             .area_de_agua
             .is_some_and(|(lvl, _)| matches!(lvl, "ccm" | "sl"));
-        let gas_level = self
-            .area_de_agua
-            .map_or(step::FLOOR_LOWER_LIMIT, |(lvl, area)| {
-                rm64_assets::collision::find_gas_level(lvl, area, self.pos.x, self.pos.z)
-            });
-        let in_poison_gas = !self.metal_cap && self.pos.y < gas_level;
+        let gas_level = self.env_gas_level.unwrap_or_else(|| {
+            self.area_de_agua
+                .map_or(step::FLOOR_LOWER_LIMIT, |(lvl, area)| {
+                    rm64_assets::collision::find_gas_level(lvl, area, self.pos.x, self.pos.z)
+                })
+        });
+        // `mario.c:1363` (`ES2-19`): `if (m->pos[1] < (gasLevel - 100.0f)) m->input |= INPUT_IN_POISON_GAS;`
+        let in_poison_gas = !self.metal_cap && self.pos.y < gas_level - 100.0;
         let ctx = health::HealthContext {
             action: self.action,
             input: self.input,
@@ -2550,50 +2681,84 @@ impl MarioState {
             self.pos.z += sand_speed * coss(sand_yaw);
         }
 
-        // Hundimiento en arena movediza (`mario_update_quicksand`).
-        match self.floor_type {
-            S::INSTANT_QUICKSAND | S::INSTANT_MOVING_QUICKSAND
-                if self.pos.y <= self.floor_height + 12.0 =>
+        // Hundimiento en arena movediza (`mario_update_quicksand`, `mario_step.c:107-156`, `MAI-02`):
+        // `quicksand_depth` desplaza únicamente la posición gráfica (`gfx.pos[1]`), jamás `pos.y`,
+        // evitando perder `find_floor` a los `> 78 u`.
+        let grupo_act = self.action & actions::ACT_GROUP_MASK;
+        if grupo_act == actions::ACT_GROUP_CUTSCENE {
+            if matches!(
+                self.floor_type,
+                S::INSTANT_QUICKSAND | S::INSTANT_MOVING_QUICKSAND
+            ) && self.pos.y <= self.floor_height + 12.0
             {
                 self.held = None;
-                self.quicksand_depth = 0.0;
                 self.set_action(death::ids::QUICKSAND_DEATH);
             }
-            S::SHALLOW_QUICKSAND | S::SHALLOW_MOVING_QUICKSAND => {
-                let rate = if self.floor_type == S::SHALLOW_QUICKSAND {
-                    1.1
-                } else {
-                    0.7
-                };
-                self.quicksand_depth = (self.quicksand_depth + rate).min(25.0);
-                self.forward_vel *= 0.82;
+            return;
+        }
+        let sink_speed = if grupo_act == actions::ACT_GROUP_MOVING {
+            0.25
+        } else {
+            0.5
+        };
+        let _ = self.update_quicksand(sink_speed);
+    }
+
+    /// Equivalente fiel a `mario_update_quicksand` (`src/game/mario_step.c:107-156`, `MAI-02`).
+    pub(crate) fn update_quicksand(&mut self, sinking_speed: f32) -> bool {
+        use crate::collision::SurfaceType as S;
+
+        if self.riding_shell {
+            self.quicksand_depth = 0.0;
+            return false;
+        }
+        let es_arena = matches!(
+            self.floor_type,
+            S::SHALLOW_QUICKSAND
+                | S::SHALLOW_MOVING_QUICKSAND
+                | S::QUICKSAND
+                | S::MOVING_QUICKSAND
+                | S::DEEP_QUICKSAND
+                | S::DEEP_MOVING_QUICKSAND
+                | S::INSTANT_QUICKSAND
+                | S::INSTANT_MOVING_QUICKSAND
+        );
+        if !es_arena {
+            self.quicksand_depth = 0.0;
+            return false;
+        }
+        if self.quicksand_depth < 1.1 {
+            self.quicksand_depth = 1.1;
+        }
+
+        match self.floor_type {
+            S::SHALLOW_QUICKSAND => {
+                self.quicksand_depth = (self.quicksand_depth + sinking_speed).min(10.0);
+            }
+            S::SHALLOW_MOVING_QUICKSAND => {
+                self.quicksand_depth = (self.quicksand_depth + sinking_speed).min(25.0);
             }
             S::QUICKSAND | S::MOVING_QUICKSAND => {
-                self.quicksand_depth += 1.1;
-                self.forward_vel *= 0.65;
-                if self.quicksand_depth >= 160.0 {
-                    self.held = None;
-                    self.set_action(death::ids::QUICKSAND_DEATH);
-                } else if (self.action & actions::ACT_GROUP_MASK) == 0
-                    && self.action != full_actions::catalog::ACT_IN_QUICKSAND
-                {
-                    self.set_action(full_actions::catalog::ACT_IN_QUICKSAND);
-                }
+                self.quicksand_depth = (self.quicksand_depth + sinking_speed).min(60.0);
             }
             S::DEEP_QUICKSAND | S::DEEP_MOVING_QUICKSAND => {
-                self.quicksand_depth += 3.8;
-                self.forward_vel *= 0.45;
+                self.quicksand_depth += sinking_speed;
                 if self.quicksand_depth >= 160.0 {
                     self.held = None;
                     self.set_action(death::ids::QUICKSAND_DEATH);
-                } else if self.action != full_actions::catalog::ACT_IN_QUICKSAND {
-                    self.set_action(full_actions::catalog::ACT_IN_QUICKSAND);
+                    return true;
                 }
             }
+            S::INSTANT_QUICKSAND | S::INSTANT_MOVING_QUICKSAND => {
+                self.held = None;
+                self.set_action(death::ids::QUICKSAND_DEATH);
+                return true;
+            }
             _ => {
-                self.quicksand_depth = (self.quicksand_depth - 2.5).max(0.0);
+                self.quicksand_depth = 0.0;
             }
         }
+        false
     }
 
     /// Equivalente a `stationary_ground_step` (`mario_actions_stationary.c:45-53`): anula velocidades
@@ -2611,9 +2776,6 @@ impl MarioState {
         let mut st = self.to_step_state();
         let res = step::perform_ground_step(&mut st, grid);
         self.apply_step_state(st);
-        if self.quicksand_depth > 0.0 {
-            self.pos.y -= self.quicksand_depth;
-        }
         res
     }
 
@@ -3030,6 +3192,79 @@ impl MarioState {
                 return false;
             }
             _ => {}
+        }
+
+        // `check_common_hold_idle_cancels` (`mario_actions_stationary.c:62-103`, `#26` `MAS-29`):
+        // con un objeto en las manos (`ACT_HOLD_IDLE` / `ACT_HOLD_HEAVY_IDLE`), `B` lanza en vez
+        // de dar un puñetazo, y `Z` / pendientes sueltan el objeto antes de agacharse o deslizarse.
+        if matches!(
+            self.action,
+            full_actions::catalog::ACT_HOLD_IDLE | full_actions::catalog::ACT_HOLD_HEAVY_IDLE
+        ) {
+            let es_pesado = self.action == full_actions::catalog::ACT_HOLD_HEAVY_IDLE
+                || self.held.is_some_and(holding::Carry::is_heavy);
+            if self.floor_info.normal_y < stationary::STEEP_FLOOR_NORMAL_Y {
+                self.held = None;
+                self.set_action(actions::ACT_FREEFALL);
+                return true;
+            }
+            if has(stationary::input_flags::STOMPED) {
+                self.held = None;
+                self.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                return true;
+            }
+            if !es_pesado && has(stationary::input_flags::A_PRESSED) {
+                self.set_jumping_action(actions::ACT_JUMP, 0);
+                return true;
+            }
+            if has(stationary::input_flags::OFF_FLOOR) {
+                if es_pesado {
+                    self.held = None;
+                }
+                self.set_action(actions::ACT_FREEFALL);
+                return true;
+            }
+            if has(stationary::input_flags::ABOVE_SLIDE) {
+                self.held = None;
+                self.set_action(stationary::ids::BEGIN_SLIDING);
+                return true;
+            }
+            if has(stationary::input_flags::NONZERO_ANALOG) {
+                self.face_angle.0 = self.intended_yaw;
+                self.set_action(if es_pesado {
+                    full_actions::catalog::ACT_HOLD_HEAVY_WALKING
+                } else {
+                    actions::ACT_WALKING
+                });
+                return true;
+            }
+            if has(stationary::input_flags::B_PRESSED) {
+                self.set_action(if es_pesado {
+                    full_actions::catalog::ACT_HEAVY_THROW
+                } else {
+                    full_actions::catalog::ACT_THROWING
+                });
+                return true;
+            }
+            if has(stationary::input_flags::Z_DOWN) {
+                self.held = None;
+                self.set_action(actions::ACT_START_CROUCHING);
+                return true;
+            }
+            let result = self.stationary_ground_step(grid);
+            if result == step::GroundStep::LeftGround {
+                if es_pesado {
+                    self.held = None;
+                }
+                self.set_action(actions::ACT_FREEFALL);
+                return true;
+            }
+            self.set_visual_animation(if es_pesado {
+                animation::ids::IDLE_HEAVY_OBJ
+            } else {
+                animation::ids::IDLE_WITH_LIGHT_OBJ
+            });
+            return false;
         }
 
         // Aterrizar y estar parado no usan la misma cadena, y no son intercambiables.
@@ -3605,6 +3840,7 @@ impl MarioState {
             self.face_angle.0 .0,
             self.terrain_is_slide,
         ) {
+            self.held = None;
             self.set_action(stationary::ids::BEGIN_SLIDING);
             return true;
         }
@@ -3659,10 +3895,18 @@ impl MarioState {
         self.action_state = 0;
 
         let mut mv = self.to_move_state();
+        // `update_walking_speed` (`mario_actions_moving.c:446`, `#27` `MAS-30` / `ES2-27`):
+        // con `quicksandDepth > 10.0`, la velocidad objetivo (`intendedMag <= 32`) se multiplica
+        // por `6.25 / quicksandDepth`, frenando 1.0 u/cuadro en lugar de recortar en seco a `< 0.6`.
+        let eff_intended_mag = if self.quicksand_depth > 10.0 {
+            self.intended_mag.min(32.0) * (6.25 / self.quicksand_depth)
+        } else {
+            self.intended_mag
+        };
         moving::update_walking_speed(
             &mut mv,
             &self.floor_info,
-            self.intended_mag,
+            eff_intended_mag,
             self.intended_yaw.0,
         );
         self.apply_move_state(mv);
@@ -3704,9 +3948,6 @@ impl MarioState {
         }
 
         self.update_moving_animation(start_yaw);
-        if self.quicksand_depth > 0.0 {
-            self.pos.y -= self.quicksand_depth;
-        }
 
         false
     }
@@ -4110,7 +4351,10 @@ impl MarioState {
         if result == step::GroundStep::LeftGround {
             // El sentido lo decide el signo que la velocidad tenga AHORA, no el que tenía al
             // recibir el golpe: un rebote contra una pared puede haberlo invertido.
-            self.set_action(knockback::air_knockback_for(self.forward_vel));
+            self.set_action_with_arg(
+                knockback::air_knockback_for(self.forward_vel),
+                self.action_arg,
+            );
             return true;
         }
 
@@ -4120,9 +4364,9 @@ impl MarioState {
             return true;
         }
 
-        // Y al terminar la animación, Mario se levanta.
+        // Y al terminar la animación, Mario se levanta con 30 cuadros de invulnerabilidad si hubo daño (`#64` `MAI-48`).
         if self.is_anim_at_end() {
-            if self.hurt_counter > 0 {
+            if self.action_arg > 0 || self.hurt_counter > 0 {
                 self.invinc_timer = knockback::INVINCIBILITY_FRAMES;
             }
             self.set_action(actions::ACT_IDLE);
@@ -4211,7 +4455,7 @@ impl MarioState {
                     // El daño leve no cambia el destino: solo resta salud.
                     knockback::FallOutcome::Damaged | knockback::FallOutcome::None => kb.land,
                 };
-                self.set_action(destino);
+                self.set_action_with_arg(destino, self.action_arg);
                 self.vel.y = 0.0;
                 true
             }
@@ -5303,7 +5547,7 @@ impl MarioState {
                 }
             }
 
-            metal::act::JUMP => {
+            metal::act::JUMP | full_actions::catalog::ACT_HOLD_METAL_WATER_JUMP => {
                 let mut v = self.forward_vel;
                 let mut yaw = self.face_angle.0 .0;
                 let sale = metal::jump_speed(
@@ -5319,7 +5563,7 @@ impl MarioState {
                 self.face_angle.0 = Angle(yaw);
 
                 if sale {
-                    self.set_action(water::ids::WATER_JUMP);
+                    self.set_action_with_arg(water::ids::WATER_JUMP, 1);
                     return Some(true);
                 }
 
@@ -5329,11 +5573,28 @@ impl MarioState {
                 let mut st = self.to_step_state();
                 let paso = air::perform_air_step(&mut st, grid, 0);
                 self.apply_step_state(st);
-                self.set_visual_animation(animation::ids::SINGLE_JUMP);
+                let gctx = step::GravityContext {
+                    action: water::metal::act::JUMP,
+                    a_down: false,
+                    unknown_08: false,
+                    wing_cap: false,
+                    getting_blown_gravity: 0.0,
+                };
+                self.vel.y = step::apply_gravity(&gctx, self.vel.y);
+                self.set_visual_animation(if self.is_holding() {
+                    animation::ids::JUMP_WITH_LIGHT_OBJ
+                } else {
+                    animation::ids::SINGLE_JUMP
+                });
 
                 match paso {
                     step::AirStep::Landed => {
-                        self.set_action(metal::act::JUMP_LAND);
+                        let land = if self.is_holding() {
+                            full_actions::catalog::ACT_HOLD_METAL_WATER_JUMP_LAND
+                        } else {
+                            metal::act::JUMP_LAND
+                        };
+                        self.set_action(land);
                         Some(true)
                     }
                     step::AirStep::HitWall => {
@@ -5404,7 +5665,7 @@ impl MarioState {
     ///
     /// Equivalente a `stop_and_set_height_to_floor`, que las acciones metálicas de reposo
     /// usan en vez del paso de tierra.
-    fn stop_and_stick_to_floor(&mut self) {
+    pub(crate) fn stop_and_stick_to_floor(&mut self) {
         self.forward_vel = 0.0;
         self.vel = Vec3f::new(0.0, 0.0, 0.0);
         self.pos.y = self.floor_height;
@@ -8550,10 +8811,10 @@ mod tests {
         )
     }
 
-    /// **Cruzar una puerta clava a Mario en su centro.**
+    /// **Cruzar una puerta ancla a Mario a la puerta y le suma la traslación raíz de la animación.**
     ///
-    /// El rumbo y las coordenadas horizontales se reescriben desde el objeto cada frame: Mario
-    /// no camina, la animación lo lleva.
+    /// El rumbo y el origen horizontal se reescriben desde el objeto cada frame, y
+    /// `update_mario_pos_for_anim` (`GEO-01`) desplaza a Mario desde un lado del umbral hasta el otro.
     #[test]
     fn cruzar_clava_a_mario_en_el_centro_de_la_puerta() {
         let (mut mario, surfaces) = cruzando(objects::door_interact::arg::PULL);
@@ -8563,12 +8824,31 @@ mod tests {
         mario.face_angle.0 = Angle(0x3000);
 
         mario.step(&grid);
+        let (_, tr0) = mario.find_anim_flags_and_translation(0);
 
-        assert_eq!(mario.pos.x, 0.0, "lo lleva al centro");
-        assert_eq!(mario.pos.z, 0.0);
+        assert_eq!(
+            mario.pos.x,
+            f32::from(tr0[0]),
+            "anclado al origen + raíz anim"
+        );
+        assert_eq!(mario.pos.z, f32::from(tr0[2]));
         assert_eq!(
             mario.face_angle.0 .0, 0,
             "y le impone el rumbo de la puerta"
+        );
+
+        let x_inicial = mario.pos.x;
+        let z_inicial = mario.pos.z;
+        while mario.action == cutscene::door_ids::ACT_PULLING_DOOR {
+            mario.step(&grid);
+        }
+        let avance = libm::sqrtf(
+            (mario.pos.x - x_inicial) * (mario.pos.x - x_inicial)
+                + (mario.pos.z - z_inicial) * (mario.pos.z - z_inicial),
+        );
+        assert!(
+            avance > 150.0,
+            "al terminar la animación Mario debe haber cruzado al otro lado de la puerta ({avance})"
         );
     }
 
@@ -8904,7 +9184,7 @@ mod tests {
         assert_eq!(frames, UNLOCK_STAR_HOLD_FRAMES + 1, "setenta y uno");
     }
 
-    /// **La posición está anclada: la animación no desplaza a Mario.**
+    /// **La posición está anclada: la animación solo balancea a Mario alrededor del ancla.**
     #[test]
     fn abrir_una_puerta_de_estrella_no_desplaza_a_mario() {
         let (mut mario, surfaces) = escena_de_puerta(
@@ -8913,11 +9193,13 @@ mod tests {
         );
         let grid = SpatialCollisionGrid::new(&surfaces);
         mario.pos = Vec3f::new(123.0, 0.0, -456.0);
+        mario.gfx_pos = mario.pos;
 
         for _ in 0..100 {
             mario.step(&grid);
-            assert_eq!(mario.pos.x, 123.0, "no debería moverse");
-            assert_eq!(mario.pos.z, -456.0);
+            let (_, tr) = mario.find_anim_flags_and_translation(mario.face_angle.0 .0);
+            assert_eq!(mario.pos.x, 123.0 + f32::from(tr[0]));
+            assert_eq!(mario.pos.z, -456.0 + f32::from(tr[2]));
         }
     }
 
@@ -8982,10 +9264,7 @@ mod tests {
         );
     }
 
-    /// **La colocación de la puerta con llave usa coseno para X y seno para Z.**
-    ///
-    /// Al revés que el resto del código. Con la puerta mirando a +Z, Mario acaba en el eje X,
-    /// no en el Z — que es justo lo contrario de lo que daría la convención normal.
+    /// **La colocación de la puerta con llave usa coseno para X y seno para Z, más la raíz de `UNLOCK_DOOR`.**
     #[test]
     fn la_puerta_con_llave_coloca_al_reves() {
         let (mut mario, surfaces) = escena_de_puerta(
@@ -8995,13 +9274,18 @@ mod tests {
         let grid = SpatialCollisionGrid::new(&surfaces);
 
         mario.step(&grid);
+        let (_, tr) = mario.find_anim_flags_and_translation(mario.face_angle.0 .0);
 
         assert!(
-            (mario.pos.x - KEY_DOOR_STAND_DIST).abs() < 1.0,
-            "con rumbo cero, el coseno manda en X: debería estar en {KEY_DOOR_STAND_DIST}, está en {}",
+            (mario.pos.x - (KEY_DOOR_STAND_DIST + f32::from(tr[0]))).abs() < 1.0,
+            "con rumbo cero, el coseno manda en X: está en {}",
             mario.pos.x
         );
-        assert!(mario.pos.z.abs() < 1.0, "y el seno deja la Z a cero");
+        assert!(
+            (mario.pos.z - f32::from(tr[2])).abs() < 1.0,
+            "y el seno + raíz deja la Z en {}",
+            mario.pos.z
+        );
     }
 
     /// **Tras aterrizar de la aparición, Mario no se queda congelado en `GENERAL_LAND`: pasa por

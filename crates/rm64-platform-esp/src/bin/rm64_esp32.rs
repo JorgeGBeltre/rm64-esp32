@@ -187,6 +187,7 @@ static AUDIO_PAUSE_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 static AUDIO_PAUSED_ACK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static AUDIO_PUSHED_CHUNKS: AtomicU32 = AtomicU32::new(0);
+static AUDIO_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
 
 /// Ciclos de rasterizado de tiles robados por Core 0 durante el último frame.
 static CORE0_SOLO_RASTER: AtomicU32 = AtomicU32::new(0);
@@ -298,6 +299,9 @@ unsafe fn inicializa_el_juego(
     addr_of_mut!((*p).red_coins).write(0);
     addr_of_mut!((*p).hundred_coin_spawned).write(false);
     addr_of_mut!((*p).cannon_aim).write(None);
+    addr_of_mut!((*p).just_teleported).write(false);
+    addr_of_mut!((*p).endless_stairs_music_active).write(false);
+    addr_of_mut!((*p).active_special_music).write(None);
     addr_of_mut!((*p).dialog_box).write(rm64_core::dialog::DialogBox::const_new());
     addr_of_mut!((*p).act_select).write(rm64_core::menu::ActSelectMenu::const_new());
     addr_of_mut!((*p).quests).write(rm64_core::objects::quests_120::QuestTracker::const_new());
@@ -342,7 +346,7 @@ static mut AUDIO_DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
     rm64_platform_esp::audio_es8311::AUDIO_DESCRIPTORS] =
     [esp_hal::dma::DmaDescriptor::EMPTY; rm64_platform_esp::audio_es8311::AUDIO_DESCRIPTORS];
 
-/// Búfer circular PCM estéreo de `8 192 B` (`85,3 ms` a `24 kHz`) en `.dram2_uninit` (`0 B` de
+/// Búfer circular PCM estéreo de `4 096 B` (`42,7 ms` a `24 kHz`) en `.dram2_uninit` (`0 B` de
 /// `dram_seg` / pila de Core 0). `AudioEs8311::init` lo pone a cero antes de arrancar `I2S0`.
 #[unsafe(link_section = ".dram2_uninit")]
 static mut AUDIO_DMA_BUFFER: rm64_platform_esp::audio_es8311::AudioDmaBuffer =
@@ -612,27 +616,36 @@ fn dibuja_el_mundo_preparado(
     BINS_DESBORDADOS.store(r.stats().bins_desbordados, Ordering::Relaxed);
 }
 
-/// Cuántos bytes de la pila del núcleo 1 se han llegado a tocar.
+/// Marca de agua real (en bytes) de la pila del núcleo 1 (`REN-03`).
 ///
-/// Cuenta **todas** las palabras que siguen teñidas, no las seguidas desde la base: esp-hal
-/// escribe el cierre de entrada del segundo núcleo justo en la base, y contar desde ahí daba
-/// «99 %» con cualquier tamaño de pila. Ver [`PATRON_PILA`].
-///
-/// Se llama desde dos sitios —la telemetría periódica y el aviso de barrera agotada—, y por eso
-/// vive aquí en vez de estar escrito en línea.
+/// `esp-hal` aloja el cierre de arranque de `start_app_core` en los primeros ~60 B de la base de
+/// `APP_CORE_STACK` (`multi_core.rs:292`), mientras que la pila real de Core 1 crece desde el tope
+/// hacia abajo. Saltamos ese bloque inicial hasta hallar la región virgen continua (`>= 8` palabras
+/// seguidas con [`PATRON_PILA`]) y desde ahí buscamos la primera palabra pisada hacia arriba,
+/// obteniendo la profundidad máxima real alcanzada por `sp` sin descontar huecos no inicializados
+/// dentro de los marcos activos.
 fn pila_app_usada() -> u32 {
     // SAFETY: solo se lee memoria propia del programa, palabra a palabra y dentro del array.
-    let libre = unsafe {
+    unsafe {
         let base = core::ptr::addr_of!(APP_CORE_STACK).cast::<u32>();
-        let mut n = 0;
-        for i in 0..APP_CORE_STACK_SIZE / 4 {
-            if base.add(i).read_volatile() == PATRON_PILA {
-                n += 1;
-            }
+        let total_words = APP_CORE_STACK_SIZE / 4;
+        // `esp-hal` coloca el descriptor de `start_app_core` en las palabras `0..3` y el canario
+        // hardware `ASSIST_DEBUG` en la palabra `15` (`60 B`). Tomamos la última palabra tocada
+        // dentro de esa cabecera fija de arranque (`0..32`, `128 B`) y escaneamos desde ahí hacia
+        // arriba hasta la primera palabra alcanzada por `sp` de Core 1.
+        let header_limit = 32.min(total_words.saturating_sub(8));
+        let first_clean = (0..header_limit)
+            .rev()
+            .find(|&i| base.add(i).read_volatile() != PATRON_PILA)
+            .map_or(0, |i| i + 1);
+        if !(0..8).all(|k| base.add(first_clean + k).read_volatile() == PATRON_PILA) {
+            return APP_CORE_STACK_SIZE as u32;
         }
-        n * 4
-    };
-    (APP_CORE_STACK_SIZE - libre) as u32
+        let first_dirty = (first_clean..total_words)
+            .find(|&i| base.add(i).read_volatile() != PATRON_PILA)
+            .unwrap_or(total_words);
+        (APP_CORE_STACK_SIZE - first_dirty * 4) as u32
+    }
 }
 
 /// Selecciona la próxima mitad de tile (`(tile_idx, mitad)`) ya rasterizada y pendiente de envío
@@ -674,7 +687,7 @@ fn pump_audio_c1() {
         AUDIO_PAUSED_ACK.store(true, Ordering::Release);
         return;
     }
-    AUDIO_PAUSED_ACK.store(false, Ordering::Relaxed);
+    let was_paused = AUDIO_PAUSED_ACK.swap(false, Ordering::AcqRel);
 
     let eng_ptr = AUDIO_ENGINE_PTR.load(Ordering::Acquire);
     if eng_ptr.is_null() {
@@ -699,8 +712,12 @@ fn pump_audio_c1() {
             }
         }
         if let Some(hw) = (*core::ptr::addr_of_mut!(AUDIO_HW_C1)).as_mut() {
+            if was_paused {
+                hw.rearm_after_pause();
+            }
             hw.pump(eng);
             AUDIO_PUSHED_CHUNKS.store(hw.pushed_chunks(), Ordering::Relaxed);
+            AUDIO_UNDERRUNS.store(hw.underruns(), Ordering::Relaxed);
         }
     }
 }
@@ -842,10 +859,14 @@ fn app_core_main() {
                             (*core::ptr::addr_of_mut!(TILE_COLORS))[t_idx] = tile_app.color;
                         }
                         TILE_READY_MASK.fetch_or(1_u32 << t_idx, Ordering::Release);
+                        // Mantener el anillo circular `I2S0` (`42,7 ms`) abastecido cada ~2-4 ms
+                        // entre tiles pesados para impedir cualquier vaciado GDMA (`FIR-01`).
+                        pump_audio_c1();
                     }
 
                     let t_wait = profiler::ccount();
                     while TILE_READY_MASK.load(Ordering::Acquire) != ALL_TILES_MASK {
+                        pump_audio_c1();
                         if half_sent_mask != ALL_HALVES_MASK && lcd.puede_enviar_sin_esperar() {
                             let ready = TILE_READY_MASK.load(Ordering::Acquire);
                             if let Some((t_dma, mitad)) =
@@ -1585,14 +1606,19 @@ fn main() -> ! {
             / 1024;
         let _ = writeln!(
             uart0,
-            "Banco de esqueletos y animaciones espejado en PSRAM Octal: {} KiB",
-            anim_kib
+            "Banco de esqueletos y animaciones espejado en PSRAM Octal: {} KiB (anim_values: {})",
+            anim_kib,
+            if av_p.is_some() {
+                "PSRAM"
+            } else {
+                "Flash XIP directo"
+            }
         );
     }
 
-    if let Some(a) = audio_hw.as_mut() {
-        a.pump(audio_engine);
-    }
+    // Rearmar y pre-llenar `AUDIO_HW_C1` justo después de los espejos PSRAM (~55 ms) y antes de
+    // lanzar Core 1 para que el anillo circular `I2S0` entre al bucle de juego al 100 %.
+    pump_audio_c1();
 
     let _ = writeln!(
         uart0,
@@ -1924,13 +1950,17 @@ fn main() -> ! {
             let render_mut = unsafe { &mut *core::ptr::addr_of_mut!(RENDER) };
             render_mut.set_backface_culling(true);
             render_mut.set_early_z(true);
-            let (cielo_arriba, cielo_abajo) = j.level.level.sky_gradient();
-            render_mut.set_sky_gradient(cielo_arriba, cielo_abajo);
-            render_mut.set_skybox(
-                j.level.level.skybox_for_area(j.level.area_index),
-                j.camera.yaw.0,
-                j.camera.sky_pitch(),
-            );
+            if let Some(solid) = j.level.level.solid_backdrop_for_area(j.level.area_index) {
+                render_mut.set_clear_color(solid);
+            } else {
+                let (cielo_arriba, cielo_abajo) = j.level.level.sky_gradient();
+                render_mut.set_sky_gradient(cielo_arriba, cielo_abajo);
+                render_mut.set_skybox(
+                    j.level.level.skybox_for_area(j.level.area_index),
+                    j.camera.yaw.0,
+                    j.camera.sky_pitch(),
+                );
+            }
             let uv_scroll = ((j.frame.wrapping_mul(2)) & 0x7FF) as i16;
             render_mut.set_uv_scroll(uv_scroll, uv_scroll);
             let t_geom = profiler::ccount();
@@ -2008,12 +2038,14 @@ fn main() -> ! {
                 let cur_key = (j.level.level as u8, j.level.area_index);
                 if cur_key != area_stats_key {
                     // El fotograma de transición incluye `load_area` + `poblar_area` (carga única de nivel);
-                    // reiniciamos el acumulador aquí para medir exclusivamente fotogramas reales del área.
+                    // reiniciamos el acumulador aquí para medir exclusivamente fotogramas reales del área,
+                    // y refrescamos la marca de agua máxima de pila de Core 0 tras la carga.
                     area_stats_key = cur_key;
                     area_frames = 0;
                     area_act_sum = 0;
                     area_act_worst = 0;
                     area_act_hist = [0_u32; 128];
+                    refrescar_pilas = true;
                 } else {
                     area_frames = area_frames.saturating_add(1);
                     area_act_sum = area_act_sum.saturating_add(u64::from(el_act));
@@ -2210,18 +2242,22 @@ fn main() -> ! {
             //
             // El barrido `read_volatile` de 38,4 KiB de pilas de ambos núcleos costaba ~2,9 ms;
             // se mide una vez estabilizado el arranque (`frame_count <= 30`) o al reactivar `'v'`.
-            if frame_count <= 30 || refrescar_pilas {
+            if frame_count <= 30 || frame_count == 300 || refrescar_pilas {
                 refrescar_pilas = false;
                 PILA_APP_USADA.store(pila_app_usada(), Ordering::Relaxed);
                 cached_pila_c0 = unsafe {
                     let base = core::ptr::addr_of!(__stack_chk_guard).add(1);
                     let palabras = PALABRAS_TENIDAS_CORE0.load(Ordering::Relaxed) as usize;
-                    let tenidas = (0..palabras)
-                        .filter(|&i| base.add(i).read_volatile() == PATRON_PILA)
-                        .count();
+                    // Marca de agua real de Core 0 (`REN-03`): la pila crece desde `_stack_start_cpu0`
+                    // hacia abajo (`base`), y a diferencia de Core 1 `esp-hal` no aloja ningún cierre
+                    // en `base`, por lo que la primera palabra `!= PATRON_PILA` desde `base` hacia
+                    // arriba marca la dirección más baja alcanzada jamás por el puntero de pila.
+                    let primera_sucia = (0..palabras)
+                        .find(|&i| base.add(i).read_volatile() != PATRON_PILA)
+                        .unwrap_or(palabras);
                     let cima = core::ptr::addr_of!(_stack_start_cpu0) as usize;
                     let total = cima - base as usize;
-                    (total - tenidas * 4, total)
+                    (total.saturating_sub(primera_sucia * 4), total)
                 };
             }
 
@@ -2260,9 +2296,10 @@ fn main() -> ! {
                     (t.active_points(), t.touch_frames(), t.last_landscape())
                 });
                 let audio_chunks = AUDIO_PUSHED_CHUNKS.load(Ordering::Relaxed);
+                let audio_underruns = AUDIO_UNDERRUNS.load(Ordering::Relaxed);
                 let _ = writeln!(
                     uart0,
-                    "  Mando: {bytes_entrados} B serie ('{}') | tactil {} ded ({} fr, {},{}) | stick ({}, {}) | btn {:#06x} | audio {} blq | estrellas {} (saves {})",
+                    "  Mando: {bytes_entrados} B serie ('{}') | tactil {} ded ({} fr, {},{}) | stick ({}, {}) | btn {:#06x} | audio {} blq (ur {}) | estrellas {} (saves {})",
                     if ultimo_byte.is_ascii_graphic() {
                         ultimo_byte as char
                     } else {
@@ -2276,6 +2313,7 @@ fn main() -> ! {
                     input.stick_y,
                     input.buttons,
                     audio_chunks,
+                    audio_underruns,
                     save_session.file().total_stars(),
                     guardados_ok,
                 );

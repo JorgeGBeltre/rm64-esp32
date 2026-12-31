@@ -149,31 +149,63 @@ impl RomTextureBuilder {
     /// Asegura que la textura identificada por su ruta `#include` (`"levels/bob/0.rgba16.inc.c"`)
     /// esté decodificada en el atlas y devuelve su índice [`TextureDef`] con `flags`.
     pub fn resolve_texture(&mut self, include_path: &str, flags: u16) -> Option<u16> {
+        self.resolve_texture_subblock(include_path, 0, 0, 0, flags)
+    }
+
+    /// Igual que [`RomTextureBuilder::resolve_texture`], soportando además sub-bloques con
+    /// desplazamiento en bytes (`(u8*)sym + 0x1000`, p. ej. mitades `64×32` de `bowser_flame` o `impact_smoke`).
+    pub fn resolve_texture_subblock(
+        &mut self,
+        include_path: &str,
+        byte_offset: u32,
+        sub_w: u16,
+        sub_h: u16,
+        flags: u16,
+    ) -> Option<u16> {
         let png_key = include_to_png_key(include_path);
-        let cache_key = (png_key.clone(), flags);
+        let entry = self.assets.get(&png_key)?.clone();
+        if entry.width == 0 || entry.height == 0 {
+            return None;
+        }
+        let target_w =
+            if sub_w > 0 && sub_w <= entry.width && (byte_offset > 0 || sub_w < entry.width) {
+                sub_w
+            } else {
+                entry.width
+            };
+        let target_h =
+            if sub_h > 0 && sub_h <= entry.height && (byte_offset > 0 || sub_h < entry.height) {
+                sub_h
+            } else {
+                entry.height
+            };
+        let sub_key = if byte_offset == 0 && target_w == entry.width && target_h == entry.height {
+            png_key.clone()
+        } else {
+            format!("{png_key}@{byte_offset}:{target_w}x{target_h}")
+        };
+        let cache_key = (sub_key.clone(), flags);
         if let Some(&id) = self.defs_by_key.get(&cache_key) {
             return Some(id);
         }
 
-        let decoded = if let Some(d) = self.decoded_by_path.get(&png_key) {
+        let decoded = if let Some(d) = self.decoded_by_path.get(&sub_key) {
             d.clone()
         } else {
-            let entry = self.assets.get(&png_key)?.clone();
-            if entry.width == 0 || entry.height == 0 {
-                return None;
-            }
             let raw = self.extract_entry_bytes(&entry)?;
-            let texels = decode_n64_texture(&raw, entry.width, entry.height, &entry.format)?;
+            let off = byte_offset as usize;
+            let slice = raw.get(off..)?;
+            let texels = decode_n64_texture(slice, target_w, target_h, &entry.format)?;
             let offset_bytes = u32::try_from(self.atlas_bytes.len()).ok()?;
             for px in texels {
                 self.atlas_bytes.extend_from_slice(&px.to_le_bytes());
             }
             let dec = DecodedTexture {
-                width: entry.width,
-                height: entry.height,
+                width: target_w,
+                height: target_h,
                 offset_bytes,
             };
-            self.decoded_by_path.insert(png_key.clone(), dec.clone());
+            self.decoded_by_path.insert(sub_key, dec.clone());
             dec
         };
 
@@ -370,12 +402,15 @@ pub fn decode_n64_texture(raw: &[u8], width: u16, height: u16, format: &str) -> 
             if raw.len() < total * 2 {
                 return None;
             }
+            let w_usize = usize::from(width.max(1));
             for i in 0..total {
                 let intensity = raw[i * 2];
                 let alpha = raw[i * 2 + 1];
-                // Recortar esquinas transparentes (p. ej. sombras circulares y humo) y conservar
-                // el núcleo visible.
-                if alpha < 72 {
+                let x = i % w_usize;
+                let y = i / w_usize;
+                // Trama ordenada Bayer 4×4 sobre la máscara de alfa para preservar halos suaves en
+                // llamas, humo, sombras circulares y niebla sin anillos duros (`TEX-02`).
+                if !ia_alpha_passes_bayer(alpha, x, y) {
                     out.push(TRANSPARENT_TEXEL);
                 } else {
                     out.push(pack_opaque_rgb565(intensity, intensity, intensity));
@@ -386,10 +421,13 @@ pub fn decode_n64_texture(raw: &[u8], width: u16, height: u16, format: &str) -> 
             if raw.len() < total {
                 return None;
             }
-            for &b in &raw[..total] {
+            let w_usize = usize::from(width.max(1));
+            for (i, &b) in raw[..total].iter().enumerate() {
                 let intensity = ((b & 0xF0) >> 4) * 0x11;
                 let alpha = (b & 0x0F) * 0x11;
-                if alpha < 72 {
+                let x = i % w_usize;
+                let y = i / w_usize;
+                if !ia_alpha_passes_bayer(alpha, x, y) {
                     out.push(TRANSPARENT_TEXEL);
                 } else {
                     out.push(pack_opaque_rgb565(intensity, intensity, intensity));
@@ -431,6 +469,24 @@ pub fn decode_n64_texture(raw: &[u8], width: u16, height: u16, format: &str) -> 
     }
 
     Some(out)
+}
+
+#[inline]
+fn ia_alpha_passes_bayer(alpha: u8, x: usize, y: usize) -> bool {
+    const BAYER_4X4: [u8; 16] = [
+        0, 8, 2, 10, //
+        12, 4, 14, 6, //
+        3, 11, 1, 9, //
+        15, 7, 13, 5,
+    ];
+    if alpha < 16 {
+        return false;
+    }
+    if alpha >= 240 {
+        return true;
+    }
+    let threshold = (BAYER_4X4[((y & 3) << 2) | (x & 3)] + 1) * 15;
+    alpha >= threshold
 }
 
 /// Reconstruye un skybox de SM64 (`combine_skybox` en `tools/skyconv.c:363-416`: hasta 64 tiles

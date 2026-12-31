@@ -64,6 +64,8 @@ pub struct GoddardHeadState {
     joint_was_picked: [bool; MAX_GODDARD_JOINTS],
     /// Malla 3D ya deformada e iluminada para este fotograma.
     deformed: [Vertex; MAX_GODDARD_VERTS],
+    /// Acumulador temporal de desplazamientos por vértice (alojado en el struct/PSRAM en vez de `.stack` de Core 0).
+    delta: [Vec3f; MAX_GODDARD_VERTS],
     /// Número de vértices válidos en `deformed`.
     deformed_len: u16,
 }
@@ -98,6 +100,7 @@ impl GoddardHeadState {
             joint_vels: [Vec3f::ZERO; MAX_GODDARD_JOINTS],
             joint_was_picked: [false; MAX_GODDARD_JOINTS],
             deformed: [VTX_CERO; MAX_GODDARD_VERTS],
+            delta: [Vec3f::ZERO; MAX_GODDARD_VERTS],
             deformed_len: 0,
         }
     }
@@ -156,6 +159,7 @@ impl GoddardHeadState {
     ///
     /// `touch_240x160` recibe las coordenadas directas `(x, y)` en `0..240 × 0..160` cuando el dedo
     /// apoya sobre la zona central de la cabeza 3D en el panel táctil `ST7123`.
+    #[inline(never)]
     pub fn step(
         &mut self,
         archive: Option<&AssetArchive<'_>>,
@@ -334,7 +338,7 @@ impl GoddardHeadState {
 
         // 5. Deformación lineal de los 808 vértices + sombreado Gouraud de doble estrella Goddard.
         let v_count = base_verts.len().min(MAX_GODDARD_VERTS);
-        let mut delta = [Vec3f::ZERO; MAX_GODDARD_VERTS];
+        self.delta[..v_count].fill(Vec3f::ZERO);
 
         for (ji, jdef) in joints.iter().take(joint_count).enumerate() {
             let mut j_off = self.joint_offsets[ji];
@@ -354,9 +358,9 @@ impl GoddardHeadState {
                 let vi = w.vtx_idx as usize;
                 if vi < v_count {
                     let factor = f32::from(w.weight_q8) * (1.0 / 256.0);
-                    delta[vi].x += j_off.x * factor;
-                    delta[vi].y += j_off.y * factor;
-                    delta[vi].z += j_off.z * factor;
+                    self.delta[vi].x += j_off.x * factor;
+                    self.delta[vi].y += j_off.y * factor;
+                    self.delta[vi].z += j_off.z * factor;
                 }
             }
         }
@@ -367,9 +371,9 @@ impl GoddardHeadState {
         let rim_dir = inv_rot_dir(&head_mat, [-0.62, -0.25, 0.74]);
 
         for (vi, bv) in base_verts.iter().take(v_count).enumerate() {
-            let mut px = f32::from(bv.pos[0]) + delta[vi].x;
-            let mut py = f32::from(bv.pos[1]) + delta[vi].y;
-            let pz = f32::from(bv.pos[2]) + delta[vi].z;
+            let mut px = f32::from(bv.pos[0]) + self.delta[vi].x;
+            let mut py = f32::from(bv.pos[1]) + self.delta[vi].y;
+            let pz = f32::from(bv.pos[2]) + self.delta[vi].z;
 
             if bv.part == 1 {
                 px += eye_dx;

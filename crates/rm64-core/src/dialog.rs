@@ -123,6 +123,17 @@ impl DialogBox {
         archive: Option<&rm64_assets::AssetArchive<'_>>,
         list: &mut rm64_assets::Hud2DList,
     ) {
+        self.emit_2d_elements_with_var(archive, 0, list);
+    }
+
+    /// Igual que [`Self::emit_2d_elements`], interpolando `dialog_var` en el marcador `%`
+    /// (`HUD-08`, `ingame_menu.c`: puertas de estrella `"You need % more Stars"`).
+    pub fn emit_2d_elements_with_var(
+        &self,
+        archive: Option<&rm64_assets::AssetArchive<'_>>,
+        dialog_var: i16,
+        list: &mut rm64_assets::Hud2DList,
+    ) {
         use rm64_assets::DrawElement2D;
 
         if !self.active {
@@ -158,8 +169,28 @@ impl DialogBox {
         {
             let y = 102 + (row as i16) * 10;
             let mut x = 14_i16;
-            for &ch in line.iter().take(27) {
-                if ch != b' ' {
+            let mut col = 0_usize;
+            while col < line.len() && col < 29 {
+                let is_bracket_pct = line[col] == b'[' && line.get(col + 1..col + 3) == Some(b"%]");
+                if is_bracket_pct || line[col] == b'%' {
+                    let mut buf = [0_u8; 6];
+                    let digits = format_i16_decimal(dialog_var, &mut buf);
+                    for &d in digits {
+                        if x <= 222 {
+                            list.push(DrawElement2D::Text {
+                                x,
+                                y,
+                                char_code: d,
+                                scale: 0,
+                            });
+                        }
+                        x += 8;
+                    }
+                    col += if is_bracket_pct { 3 } else { 1 };
+                    continue;
+                }
+                let ch = line[col];
+                if ch != b' ' && x <= 222 {
                     list.push(DrawElement2D::Text {
                         x,
                         y,
@@ -168,6 +199,7 @@ impl DialogBox {
                     });
                 }
                 x += 8;
+                col += 1;
             }
         }
 
@@ -184,4 +216,24 @@ impl DialogBox {
             scale: 0,
         });
     }
+}
+
+fn format_i16_decimal(val: i16, out: &mut [u8; 6]) -> &[u8] {
+    if val == 0 {
+        out[0] = b'0';
+        return &out[..1];
+    }
+    let neg = val < 0;
+    let mut mag = i32::from(val).unsigned_abs();
+    let mut pos = out.len();
+    while mag > 0 && pos > 0 {
+        pos -= 1;
+        out[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    if neg && pos > 0 {
+        pos -= 1;
+        out[pos] = b'-';
+    }
+    &out[pos..]
 }

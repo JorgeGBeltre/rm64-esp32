@@ -160,6 +160,8 @@ pub struct TexturaActiva {
     pub ancho: u16,
     /// Altura en texeles.
     pub alto: u16,
+    /// Desplazamiento en bytes dentro de la textura fuente (`(u8*)sym + 0x1000`).
+    pub byte_offset: u32,
     /// Banderas `rm64_assets::tex_flags` (`CLAMP_S/T`, `MIRROR_S/T`, `DECAL`).
     pub flags: u16,
 }
@@ -181,6 +183,18 @@ struct Estado {
     luz_apagada_explicita: bool,
     /// Si `G_CULL_BACK` está activo (encendido por defecto en `init_rcp` de SM64).
     cull_back: bool,
+    /// Si `G_TEXTURE_GEN` está activo (generación esférica de UV desde normales para estrellas, gorra metálica, espejos).
+    tex_gen: bool,
+    /// Color `ENVIRONMENT` vigente (`gsDPSetEnvColor(r, g, b, a)`, `TEX-05`).
+    env_color: [u8; 4],
+    /// Si el combinador reemplaza RGB por `ENVIRONMENT` (`G_CC_FADEA`, `TEX-20`).
+    reemplaza_env_rgb: bool,
+    /// Si el combinador modula RGB por `ENVIRONMENT` (`G_CC_FADE`).
+    usa_env_rgb: bool,
+    /// Si el combinador reemplaza el alfa por `ENVIRONMENT` (`*FADE` / `*FADEA != G_CC_FADE`, `TEX-21`).
+    reemplaza_env_alpha: bool,
+    /// Si el combinador modula el alfa de vértice por `ENVIRONMENT` (`G_CC_FADE`).
+    usa_env_alpha: bool,
     /// Si el muestreo de textura del RSP está habilitado (`gsSPTexture(..., G_ON)`).
     textura_habilitada: bool,
     /// Escala S (`gsSPTexture`, `0xFFFF` ≈ 1.0).
@@ -206,6 +220,12 @@ impl Default for Estado {
             iluminando: false,
             luz_apagada_explicita: false,
             cull_back: true,
+            tex_gen: false,
+            env_color: [255, 255, 255, 255],
+            reemplaza_env_rgb: false,
+            usa_env_rgb: false,
+            reemplaza_env_alpha: false,
+            usa_env_alpha: false,
             textura_habilitada: false,
             scale_s: 0xFFFF,
             scale_t: 0xFFFF,
@@ -224,6 +244,7 @@ struct ClaveVertice {
     iluminado: bool,
     luz: Option<String>,
     textura: Option<String>,
+    tex_off: u32,
     tex_flags: u16,
 }
 
@@ -571,18 +592,85 @@ impl MeshCompiler {
     ///
     /// De los 2.229 vínculos del juego, 2.118 son RGBA de 16 bits, 110 IA de 16 y uno IA de 8.
     fn aplica_textura(l: &str, estado: &mut Estado) {
+        if let Some(args) = Self::llamada(l, "gsDPSetEnvColor") {
+            let p: Vec<&str> = args.split(',').map(str::trim).collect();
+            if p.len() >= 4 {
+                estado.env_color = [
+                    Self::entero_u16(p[0]).unwrap_or(255).min(255) as u8,
+                    Self::entero_u16(p[1]).unwrap_or(255).min(255) as u8,
+                    Self::entero_u16(p[2]).unwrap_or(255).min(255) as u8,
+                    Self::entero_u16(p[3]).unwrap_or(255).min(255) as u8,
+                ];
+            }
+            return;
+        }
+
         if let Some(args) = Self::llamada(l, "gsDPSetCombineMode") {
             if let Some(primero) = args.split(',').next() {
-                estado.combine_flags = if primero.contains("BLENDRGB") {
+                let p = primero.trim();
+                estado.combine_flags = if p.contains("BLENDRGB") {
                     rm64_assets::tex_flags::BLEND_SHADE
-                } else if primero.contains("DECAL") {
+                } else if p.contains("DECAL") {
                     rm64_assets::tex_flags::DECAL
                 } else {
                     0
                 };
+                estado.reemplaza_env_rgb = p == "G_CC_FADEA";
+                estado.usa_env_rgb = p == "G_CC_FADE";
+                estado.reemplaza_env_alpha =
+                    (p.ends_with("FADE") || p.ends_with("FADEA")) && p != "G_CC_FADE";
+                estado.usa_env_alpha = p == "G_CC_FADE";
             }
             if let Some(t) = estado.textura.as_mut() {
                 t.flags = estado.tile_flags | estado.combine_flags;
+            }
+            return;
+        }
+
+        if let Some(args) = Self::llamada(l, "gsDPLoadTextureBlock")
+            .or_else(|| Self::llamada(l, "gsDPLoadTextureBlock_4b"))
+        {
+            let es_4b = l.trim_start().starts_with("gsDPLoadTextureBlock_4b");
+            let p: Vec<&str> = args.split(',').map(str::trim).collect();
+            // `gsDPLoadTextureBlock(timg, fmt, siz, width, height, pal, cms, cmt, ...)`
+            // `gsDPLoadTextureBlock_4b(timg, fmt, width, height, pal, cms, cmt, ...)`
+            let min_args = if es_4b { 7 } else { 8 };
+            if p.len() >= min_args {
+                let (simbolo, byte_offset) = Self::simbolo_y_desplazamiento_tex(p[0]);
+                let formato = p[1].trim_start_matches("G_IM_FMT_").to_string();
+                let (bits, w_idx, h_idx, cms_idx, cmt_idx) = if es_4b {
+                    ("4b".to_string(), 2, 3, 5, 6)
+                } else {
+                    (p[2].trim_start_matches("G_IM_SIZ_").to_string(), 3, 4, 6, 7)
+                };
+                let ancho = Self::entero_u16(p[w_idx]).unwrap_or(0);
+                let alto = Self::entero_u16(p[h_idx]).unwrap_or(0);
+                let mut f = 0_u16;
+                if p[cms_idx].contains("G_TX_CLAMP") {
+                    f |= rm64_assets::tex_flags::CLAMP_S;
+                } else if p[cms_idx].contains("G_TX_MIRROR")
+                    && !p[cms_idx].contains("G_TX_NOMIRROR")
+                {
+                    f |= rm64_assets::tex_flags::MIRROR_S;
+                }
+                if p[cmt_idx].contains("G_TX_CLAMP") {
+                    f |= rm64_assets::tex_flags::CLAMP_T;
+                } else if p[cmt_idx].contains("G_TX_MIRROR")
+                    && !p[cmt_idx].contains("G_TX_NOMIRROR")
+                {
+                    f |= rm64_assets::tex_flags::MIRROR_T;
+                }
+                estado.tile_flags = f;
+                estado.textura_habilitada = true;
+                estado.textura = Some(TexturaActiva {
+                    simbolo,
+                    formato,
+                    bits,
+                    ancho,
+                    alto,
+                    byte_offset,
+                    flags: estado.tile_flags | estado.combine_flags,
+                });
             }
             return;
         }
@@ -628,13 +716,16 @@ impl MeshCompiler {
         if let Some(args) = Self::llamada(l, "gsDPSetTextureImage") {
             let p: Vec<&str> = args.split(',').map(str::trim).collect();
             if p.len() >= 4 {
+                let (simbolo, byte_offset) =
+                    Self::simbolo_y_desplazamiento_tex(p[3].trim_end_matches(')'));
                 estado.textura_habilitada = true;
                 estado.textura = Some(TexturaActiva {
-                    simbolo: p[3].trim_end_matches(')').trim().to_string(),
+                    simbolo,
                     formato: p[0].trim_start_matches("G_IM_FMT_").to_string(),
                     bits: p[1].trim_start_matches("G_IM_SIZ_").to_string(),
                     ancho: 0,
                     alto: 0,
+                    byte_offset,
                     flags: estado.tile_flags | estado.combine_flags,
                 });
             }
@@ -722,6 +813,12 @@ impl MeshCompiler {
                 if enciende.contains("G_CULL_BACK") {
                     estado.cull_back = true;
                 }
+                if apaga.contains("G_TEXTURE_GEN") {
+                    estado.tex_gen = false;
+                }
+                if enciende.contains("G_TEXTURE_GEN") {
+                    estado.tex_gen = true;
+                }
             }
         } else if let Some(args) = Self::llamada(l, "gsSPSetGeometryMode") {
             if args.contains("G_LIGHTING") {
@@ -731,6 +828,9 @@ impl MeshCompiler {
             if args.contains("G_CULL_BACK") {
                 estado.cull_back = true;
             }
+            if args.contains("G_TEXTURE_GEN") {
+                estado.tex_gen = true;
+            }
         } else if let Some(args) = Self::llamada(l, "gsSPClearGeometryMode") {
             if args.contains("G_LIGHTING") {
                 estado.iluminando = false;
@@ -738,6 +838,9 @@ impl MeshCompiler {
             }
             if args.contains("G_CULL_BACK") {
                 estado.cull_back = false;
+            }
+            if args.contains("G_TEXTURE_GEN") {
+                estado.tex_gen = false;
             }
         }
     }
@@ -803,20 +906,64 @@ impl MeshCompiler {
 
             let mut vert = *v;
             if tex_activa.is_some() {
-                if estado.scale_s != 0xFFFF && estado.scale_s != 0 {
-                    vert.uv[0] = ((i32::from(vert.uv[0]) * i32::from(estado.scale_s)) >> 16) as i16;
-                }
-                if estado.scale_t != 0xFFFF && estado.scale_t != 0 {
-                    vert.uv[1] = ((i32::from(vert.uv[1]) * i32::from(estado.scale_t)) >> 16) as i16;
+                if estado.tex_gen {
+                    // `G_TEXTURE_GEN` (`gbi.h`): el RSP proyecta la normal `(nx, ny)` en `[-128..127]`
+                    // a coordenadas esféricas S10.5 escaladas por `(scale_s, scale_t)` (`0x07C0` en
+                    // `MODEL_STAR` -> `0..992` = `0..31` téxeles del reflejo dorado `star_surface`).
+                    let nx = i32::from(vert.color[0] as i8);
+                    let ny = i32::from(vert.color[1] as i8);
+                    let ss = if estado.scale_s == 0 {
+                        0x07C0_i32
+                    } else {
+                        i32::from(estado.scale_s)
+                    };
+                    let st = if estado.scale_t == 0 {
+                        0x07C0_i32
+                    } else {
+                        i32::from(estado.scale_t)
+                    };
+                    let u_max = (ss >> 1).clamp(32, 4096);
+                    let v_max = (st >> 1).clamp(32, 4096);
+                    vert.uv[0] = (((nx + 128).clamp(0, 255) * u_max) >> 8) as i16;
+                    vert.uv[1] = (((128 - ny).clamp(0, 255) * v_max) >> 8) as i16;
+                } else {
+                    if estado.scale_s != 0xFFFF && estado.scale_s != 0 {
+                        vert.uv[0] =
+                            ((i32::from(vert.uv[0]) * i32::from(estado.scale_s)) >> 16) as i16;
+                    }
+                    if estado.scale_t != 0xFFFF && estado.scale_t != 0 {
+                        vert.uv[1] =
+                            ((i32::from(vert.uv[1]) * i32::from(estado.scale_t)) >> 16) as i16;
+                    }
                 }
             }
+            if estado.reemplaza_env_rgb {
+                vert.color[0] = estado.env_color[0];
+                vert.color[1] = estado.env_color[1];
+                vert.color[2] = estado.env_color[2];
+            } else if !iluminado && estado.usa_env_rgb {
+                vert.color[0] =
+                    ((u16::from(vert.color[0]) * u16::from(estado.env_color[0])) / 255) as u8;
+                vert.color[1] =
+                    ((u16::from(vert.color[1]) * u16::from(estado.env_color[1])) / 255) as u8;
+                vert.color[2] =
+                    ((u16::from(vert.color[2]) * u16::from(estado.env_color[2])) / 255) as u8;
+            }
+            if estado.reemplaza_env_alpha {
+                vert.color[3] = estado.env_color[3];
+            } else if estado.usa_env_alpha {
+                vert.color[3] =
+                    ((u16::from(vert.color[3]) * u16::from(estado.env_color[3])) / 255) as u8;
+            }
             let tex_flags = tex_activa.as_ref().map_or(0, |t| t.flags);
+            let tex_off = tex_activa.as_ref().map_or(0, |t| t.byte_offset);
 
             let clave = ClaveVertice {
                 bytes: Self::clave(&vert),
                 iluminado,
                 luz: luz_sim.clone(),
                 textura: tex_activa.as_ref().map(|t| t.simbolo.clone()),
+                tex_off,
                 tex_flags,
             };
             let n = vistos.len();
@@ -862,6 +1009,36 @@ impl MeshCompiler {
         } else {
             (s.to_string(), 0)
         }
+    }
+
+    /// Limpia casts C (`(u8*)`, `(const u8 *)`) y desplazamientos (`+ 0x1000`) de un símbolo de textura.
+    fn simbolo_y_desplazamiento_tex(raw: &str) -> (String, u32) {
+        let mut s = raw.trim();
+        if s.starts_with('(') {
+            if let Some(close) = s.find(')') {
+                let cast = &s[1..close];
+                if cast.contains('*') || cast.contains("u8") || cast.contains("Texture") {
+                    s = s[close + 1..].trim();
+                }
+            }
+        }
+        let (sym_part, off) = if let Some((lhs, rhs)) = s.split_once('+') {
+            let r = rhs.trim().trim_end_matches(')').trim();
+            let parsed = r
+                .strip_prefix("0x")
+                .or_else(|| r.strip_prefix("0X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| r.parse::<u32>().ok())
+                .unwrap_or(0);
+            (lhs.trim(), parsed)
+        } else {
+            (s, 0)
+        };
+        let sym = sym_part
+            .trim_matches(|c| c == '(' || c == ')' || c == '&')
+            .trim()
+            .to_string();
+        (sym, off)
     }
 
     /// Si la línea es una llamada a `macro`, devuelve sus argumentos.

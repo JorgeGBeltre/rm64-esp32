@@ -9,7 +9,7 @@
 //! altavoz; `Level::High` lo silencia). Por eso [`AudioEs8311::init`] ejecuta siempre:
 //!
 //! 1. Silenciar `SC8002B` poniendo `GPIO1` en ALTO para evitar chasquidos de encendido.
-//! 2. Poner a cero el búfer circular DMA (`8 192 B` = `85,3 ms` a `24 kHz` estéreo 16 bits) y
+//! 2. Poner a cero el búfer circular DMA (`4 096 B` = `42,7 ms` a `24 kHz` estéreo 16 bits) y
 //!    arrancar `I2S0` + `DMA_CH1` en modo Philips (`MCLK = 256 × Fs = 6,144 MHz` en `GPIO17`,
 //!    `BCLK = GPIO18`, `WS = GPIO21`, `DOUT = GPIO15`).
 //! 3. Configurar los divisores y el DAC del `ES8311` en `0x18` sobre `I2C0` (`6,144 MHz -> 24 kHz`).
@@ -38,8 +38,8 @@ pub const AUDIO_SAMPLE_RATE_HZ: u32 = 24_000;
 /// Tamaño del búfer circular de `I2S0` en `.dram2_uninit` (`1 024` muestras estéreo = `42,7 ms`).
 pub const AUDIO_DMA_BYTES: usize = 4096;
 
-/// Descriptores GDMA para el búfer circular (`ceil(8 192 / 4 092) = 3`, redondeado a `4`).
-pub const AUDIO_DESCRIPTORS: usize = 4;
+/// Descriptores GDMA exactos para el búfer circular (`ceil(4 096 / 4 092) + 1 = 3`, `SIN-27` / `REN-14`).
+pub const AUDIO_DESCRIPTORS: usize = 3;
 
 /// Muestras `i16` intercaladas (`128` pares L/R = `512 B` = `5,33 ms`) sintetizadas por lote.
 const CHUNK_I16_LEN: usize = 256;
@@ -97,11 +97,15 @@ const ES8311_INIT_24KHZ: &[(u8, u8)] = &[
 
 /// Subsistema hardware de salida de audio `I2S0` + `ES8311` + `SC8002B`.
 pub struct AudioEs8311 {
-    transfer: DmaTransferTxCircular<'static, I2sTx<'static, Blocking>>,
+    transfer: Option<DmaTransferTxCircular<'static, I2sTx<'static, Blocking>>>,
+    /// Puntero único al búfer circular `.dram2_uninit`, usado exclusivamente tras detener
+    /// `transfer` para rearmar automáticamente el anillo GDMA si ocurre `DmaError::Late`.
+    dma_buf: *mut AudioDmaBuffer,
     /// Mantiene `GPIO1` (`PA_SHUTDOWN`, activo en BAJO) en el estado deseado.
     _pa_shutdown: Output<'static>,
     codec_present: bool,
     pushed_chunks: u32,
+    underruns: u32,
 }
 
 impl AudioEs8311 {
@@ -136,6 +140,7 @@ impl AudioEs8311 {
 
         // 2. Limpiar el búfer NOLOAD en `.dram2_uninit` y arrancar I2S0 circular ANTES del I2C.
         dma_buf.0.fill(0);
+        let dma_buf_ptr: *mut AudioDmaBuffer = core::ptr::from_mut(dma_buf);
         let cfg = I2sConfig::new_tdm_philips()
             .with_sample_rate(Rate::from_hz(AUDIO_SAMPLE_RATE_HZ))
             .with_data_format(DataFormat::Data16Channel16)
@@ -186,10 +191,12 @@ impl AudioEs8311 {
         }
 
         Ok(Self {
-            transfer,
+            transfer: Some(transfer),
+            dma_buf: dma_buf_ptr,
             _pa_shutdown: pa_shutdown,
             codec_present,
             pushed_chunks: 0,
+            underruns: 0,
         })
     }
 
@@ -207,15 +214,65 @@ impl AudioEs8311 {
         self.pushed_chunks
     }
 
+    /// Número de veces que el anillo circular `I2S0` se vació (`DmaError::Late`) y fue rearmado.
+    #[inline]
+    #[must_use]
+    pub const fn underruns(&self) -> u32 {
+        self.underruns
+    }
+
+    fn restart_dma_internal(&mut self, count_underrun: bool) {
+        if let Some(old) = self.transfer.take() {
+            let _ = old.stop();
+        }
+        if count_underrun {
+            self.underruns = self.underruns.wrapping_add(1);
+        }
+        // SAFETY: `self.transfer` acaba de detenerse y soltar sus préstamos sobre `I2S_TX_OWNER`
+        // y `self.dma_buf`. Limpiamos el anillo y relanzamos la transferencia circular `I2S0`.
+        unsafe {
+            let buf = &mut *self.dma_buf;
+            buf.0.fill(0);
+            if let Some(tx_ref) = (*core::ptr::addr_of_mut!(I2S_TX_OWNER)).as_mut() {
+                self.transfer = tx_ref.write_dma_circular(&buf.0).ok();
+            }
+        }
+    }
+
+    fn restart_dma_after_underrun(&mut self) {
+        self.restart_dma_internal(true);
+    }
+
+    /// Rearma el anillo circular `I2S0` tras una pausa deliberada de Flash SPI NOR (`AUDIO_PAUSE_REQ`)
+    /// sin contabilizarla como un corte involuntario de síntesis (`SIN-27`).
+    pub fn rearm_after_pause(&mut self) {
+        self.restart_dma_internal(false);
+    }
+
     /// Rellena sin bloquear el espacio libre del anillo circular de `I2S0` sintetizando música
-    /// polifónica y efectos de sonido de *Super Mario 64*.
+    /// polifónica y efectos de sonido de *Super Mario 64*, recuperándose automáticamente si el
+    /// anillo sufrió un *underrun* (`DmaError::Late`).
     pub fn pump(&mut self, engine: &mut AudioEngine) {
+        if self.transfer.is_none() {
+            self.restart_dma_after_underrun();
+        }
         let mut samples = [0_i16; CHUNK_I16_LEN];
         let mut bytes = [0_u8; CHUNK_BYTES];
 
         for _ in 0..MAX_CHUNKS_PER_PUMP {
-            let Ok(avail) = self.transfer.available() else {
-                break;
+            let avail_res = match self.transfer.as_mut() {
+                Some(tr) => tr.available(),
+                None => break,
+            };
+            let avail = match avail_res {
+                Ok(n) => n,
+                Err(_) => {
+                    self.restart_dma_after_underrun();
+                    match self.transfer.as_mut().and_then(|tr| tr.available().ok()) {
+                        Some(n) => n,
+                        None => break,
+                    }
+                }
             };
             if avail < CHUNK_BYTES {
                 break;
@@ -228,7 +285,18 @@ impl AudioEs8311 {
                 bytes[i * 2 + 1] = le[1];
             }
 
-            if self.transfer.push(&bytes).is_err() {
+            let mut pushed = self
+                .transfer
+                .as_mut()
+                .is_some_and(|tr| tr.push(&bytes).is_ok());
+            if !pushed {
+                self.restart_dma_after_underrun();
+                pushed = self
+                    .transfer
+                    .as_mut()
+                    .is_some_and(|tr| tr.push(&bytes).is_ok());
+            }
+            if !pushed {
                 break;
             }
             self.pushed_chunks = self.pushed_chunks.wrapping_add(1);

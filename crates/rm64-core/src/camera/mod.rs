@@ -127,8 +127,14 @@ pub struct Camera {
     mario_stick_nonzero: bool,
     /// Elevación extra del modo `CAMERA_MODE_FREE_ROAM` (`+100 u` frente a `CAMERA_MODE_CLOSE`, `camera.c:2316`).
     free_roam_extra_y: f32,
-    /// Si el área arranca/opera con `CAM_MOVE_ZOOMED_OUT` (`+575 u` dist, `+392 u` altura en `CCM`, `LLL`, `8-Dir`).
-    zoomed_out: bool,
+    /// Si el área opera con `CAM_MOVE_ZOOMED_OUT` (`+400..575 u` dist, `+280..392 u` altura, `#30`).
+    pub zoomed_out: bool,
+    /// Desfase base de `BossFight` (`mario_yaw + 90°`, `cutscene_bowser_arena_end`, `CAM-01`).
+    boss_offset_yaw: i16,
+    /// Impulso angular restante de `C_LEFT` / `C_RIGHT` en `LakituRadial` (`sCSideButtonYaw`, `CAM-17`).
+    c_side_button_yaw: i16,
+    /// Si `BehindMario` proviene de vuelo/cañón (`850 u`, `#31`) en lugar de inmersión (`620 u`).
+    flying_behind: bool,
     /// Habitación interior activa en `Big Boo's Haunt` (`>= 2` = interior de la mansión).
     indoor_bbh_room: u8,
     /// Si el estado visual amortiguado ya fue alineado con el fotograma inicial del área.
@@ -164,6 +170,9 @@ impl Default for Camera {
             mario_stick_nonzero: false,
             free_roam_extra_y: 100.0,
             zoomed_out: false,
+            boss_offset_yaw: -0x4000,
+            c_side_button_yaw: 0,
+            flying_behind: false,
             indoor_bbh_room: 0,
             initialized: false,
         }
@@ -268,10 +277,13 @@ impl Camera {
                     | crate::level::LevelId::Bitfs
                     | crate::level::LevelId::Bits,
                 1
-            )
+            ) | (crate::level::LevelId::Lll, 2)
         );
-        self.zoom_mode = 0;
+        self.zoom_mode = if self.zoomed_out { 2 } else { 0 };
         self.distance = 800.0;
+        self.boss_offset_yaw = mario.face_angle.0 .0.wrapping_add(0x4000);
+        self.c_side_button_yaw = 0;
+        self.flying_behind = false;
         self.indoor_bbh_room = 0;
         self.wall_clamp_dist = self.distance;
         self.wall_hold_frames = 0;
@@ -306,7 +318,16 @@ impl Camera {
 
         let submerged = (mario.action & ACT_GROUP_MASK) == ACT_GROUP_SUBMERGED;
         let metal_water = (mario.action & crate::mario::water::action_flags::METAL_WATER) != 0;
-        if submerged && !metal_water {
+        let flying_or_cannon = mario.action == crate::mario::caps::ids::FLYING
+            || mario.action == crate::mario::full_actions::catalog::ACT_SHOT_FROM_CANNON;
+        if flying_or_cannon {
+            // `act_flying` / `act_shot_from_cannon` (`mario_actions_airborne.c:1666, 1743`, `#31` `CAM-20`).
+            self.flying_behind = true;
+            self.mode = CameraMode::BehindMario {
+                pitch: mario.face_angle.1 .0,
+            };
+        } else if submerged && !metal_water {
+            self.flying_behind = false;
             let depth = (mario.water_level - 80.0) - mario.pos.y;
             let swim_pitch = mario.face_angle.1 .0;
             if depth > 800.0
@@ -318,12 +339,11 @@ impl Camera {
                     water_y: mario.water_level,
                 };
             }
-        } else if mario.action != crate::mario::caps::ids::FLYING
-            && matches!(
-                self.mode,
-                CameraMode::BehindMario { .. } | CameraMode::WaterSurface { .. }
-            )
-        {
+        } else if matches!(
+            self.mode,
+            CameraMode::BehindMario { .. } | CameraMode::WaterSurface { .. }
+        ) {
+            self.flying_behind = false;
             self.mode = self.area_default_mode;
         }
     }
@@ -394,12 +414,23 @@ impl Camera {
     /// altera ningún campo, conservando intactos los 8 golden traces.
     pub fn apply_c_buttons(&mut self, input: &crate::ControllerState) {
         if matches!(self.mode, CameraMode::FirstPerson) {
-            self.manual_yaw = self.manual_yaw.wrapping_sub(i16::from(input.stick_x) * 6);
-            self.manual_pitch = (i32::from(self.manual_pitch) + i32::from(input.stick_y) * 5)
-                .clamp(-0x2E00, 0x2E00) as i16;
-            if input.just_pressed(crate::buttons::B | crate::buttons::A | crate::buttons::C_DOWN) {
+            // `move_mario_head_c_up` (`camera.c:2665-2688`): `sCUpCameraPitch += stickY * 10`
+            // (`[-0x2000, 0x38E3]`, negativo = mirar arriba al techo), `sModeOffsetYaw -= stickX * 10`
+            // (`[-0x5555, 0x5555]`).
+            self.manual_yaw = (i32::from(self.manual_yaw) - i32::from(input.stick_x) * 10)
+                .clamp(-0x5555, 0x5555) as i16;
+            self.manual_pitch = (i32::from(self.manual_pitch) + i32::from(input.stick_y) * 10)
+                .clamp(-0x2000, 0x38E3) as i16;
+            if input.just_pressed(
+                crate::buttons::B
+                    | crate::buttons::A
+                    | crate::buttons::C_DOWN
+                    | crate::buttons::C_LEFT
+                    | crate::buttons::C_RIGHT,
+            ) {
                 self.mode = self.area_default_mode;
                 self.manual_pitch = 0;
+                self.manual_yaw = 0;
             }
             return;
         }
@@ -424,43 +455,35 @@ impl Camera {
             if input.just_pressed(crate::buttons::C_RIGHT) {
                 self.manual_yaw = self.manual_yaw.wrapping_add(0x2000);
             }
+        } else if matches!(self.mode, CameraMode::LakituRadial) {
+            // `sCSideButtonYaw` (`camera.c:2140-2158, 4858`, `CAM-17`): 16 cuadros × `0x200` (`45°`)
+            // activos tanto andando como parado, sin acumular `manual_yaw` permanente.
+            if input.just_pressed(crate::buttons::C_LEFT) {
+                self.c_side_button_yaw = -0x1000;
+            }
+            if input.just_pressed(crate::buttons::C_RIGHT) {
+                self.c_side_button_yaw = 0x1000;
+            }
         } else {
-            if input.held(crate::buttons::C_LEFT) {
-                self.manual_yaw = self.manual_yaw.wrapping_sub(0x0380);
+            if input.just_pressed(crate::buttons::C_LEFT) {
+                self.manual_yaw = self.manual_yaw.wrapping_sub(0x2AAA);
             }
-            if input.held(crate::buttons::C_RIGHT) {
-                self.manual_yaw = self.manual_yaw.wrapping_add(0x0380);
-            }
-        }
-        if input.just_pressed(crate::buttons::C_UP) {
-            match self.zoom_mode {
-                2 => {
-                    self.zoom_mode = 0;
-                    self.distance = 800.0;
-                }
-                0 => {
-                    self.zoom_mode = 1;
-                    self.distance = 520.0;
-                }
-                _ => {
-                    // Desde zoom cercano, `C-Up` entra en vista libre en primera persona (`camera.c`).
-                    self.mode = CameraMode::FirstPerson;
-                    self.manual_yaw = 0;
-                    self.manual_pitch = 0x0600;
-                }
+            if input.just_pressed(crate::buttons::C_RIGHT) {
+                self.manual_yaw = self.manual_yaw.wrapping_add(0x2AAA);
             }
         }
-        if input.just_pressed(crate::buttons::C_DOWN) {
-            match self.zoom_mode {
-                1 => {
-                    self.zoom_mode = 0;
-                    self.distance = 800.0;
-                }
-                _ => {
-                    self.zoom_mode = 2;
-                    self.distance = 1120.0;
-                }
-            }
+        // Un solo estado cercano/alejado (`#30` `CAE-24` / `CAM-18`):
+        // - `C_DOWN` aleja `+400 u` si está cercano; si ya empezó o está alejado, no hace nada.
+        // - `C_UP` acerca a la distancia normal si está alejado (la entrada en `FirstPerson`
+        //   desde estado cercano la gestiona `simulacion.rs` solo cuando Mario lo permite).
+        if input.just_pressed(crate::buttons::C_UP) && self.zoomed_out {
+            self.zoomed_out = false;
+            self.zoom_mode = 0;
+            self.distance = 800.0;
+        }
+        if input.just_pressed(crate::buttons::C_DOWN) && !self.zoomed_out {
+            self.zoomed_out = true;
+            self.zoom_mode = 2;
         }
     }
 
@@ -505,20 +528,22 @@ impl Camera {
                 // fuerza el giro hacia `mario_face_yaw + 180°`, sino que pivota de forma natural
                 // por geometría; al detenerse, se alinea suavemente (`0xC0` en `FREE_ROAM`,
                 // `0x100` en `CLOSE`, `0x20` con stick inclinado).
-                let behind_yaw = mario_face_yaw
-                    .0
-                    .wrapping_add(self.manual_yaw)
-                    .wrapping_add(HALF_TURN);
+                let behind_yaw = mario_face_yaw.0.wrapping_add(HALF_TURN);
                 let en_sala_bbh = self.indoor_bbh_room >= 2;
+                let (zoom_d, zoom_y) = if self.zoomed_out && !en_sala_bbh {
+                    (400.0, 280.0)
+                } else {
+                    (0.0, 0.0)
+                };
                 let goal_dist = if en_sala_bbh {
                     self.distance.min(460.0)
                 } else {
-                    self.distance
+                    self.distance + zoom_d
                 };
                 let goal_y = if en_sala_bbh {
                     self.focus.y + 95.0
                 } else {
-                    self.focus.y + 5.0 + self.free_roam_extra_y
+                    self.focus.y + 5.0 + self.free_roam_extra_y + zoom_y
                 };
                 if !self.initialized {
                     let (_, dist, pos_y, _) =
@@ -555,7 +580,13 @@ impl Camera {
                 } else {
                     0
                 };
-                if yaw_vel != 0 {
+                if self.c_side_button_yaw > 0 {
+                    tether_yaw = tether_yaw.wrapping_add(0x0200);
+                    self.c_side_button_yaw = (self.c_side_button_yaw - 0x0100).max(0);
+                } else if self.c_side_button_yaw < 0 {
+                    tether_yaw = tether_yaw.wrapping_sub(0x0200);
+                    self.c_side_button_yaw = (self.c_side_button_yaw + 0x0100).min(0);
+                } else if yaw_vel != 0 {
                     let d = behind_yaw.wrapping_sub(tether_yaw);
                     let step = i32::from(d).clamp(-yaw_vel, yaw_vel) as i16;
                     tether_yaw = tether_yaw.wrapping_add(step);
@@ -602,12 +633,12 @@ impl Camera {
                 let goal_cam_yaw = base_yaw
                     .wrapping_add(self.mode_offset_yaw)
                     .wrapping_add(self.manual_yaw);
-                let (extra_dist, extra_y) = if self.zoomed_out && self.zoom_mode == 0 {
-                    (575.0, 392.0)
+                let (extra_dist, extra_y) = if self.zoomed_out {
+                    (400.0, 392.0)
                 } else {
                     (0.0, 0.0)
                 };
-                let goal_dist = 1_000.0 + (self.distance - 800.0) + extra_dist;
+                let goal_dist = 1_000.0 + extra_dist;
                 let goal_y = self.focus.y + 150.0 + extra_y;
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) =
@@ -628,12 +659,12 @@ impl Camera {
                 // rotada en escalones de 45° (`0x2000`) mediante `C_LEFT` / `C_RIGHT`.
                 self.focus = mario_pos + Vec3f::new(0.0, 125.0, 0.0);
                 let octante = ((i32::from(self.manual_yaw) + 0x1000) & !0x1FFF) as i16;
-                let (extra_dist, extra_y) = if self.zoomed_out && self.zoom_mode == 0 {
+                let (extra_dist, extra_y) = if self.zoomed_out {
                     (425.0, 392.0)
                 } else {
                     (0.0, 0.0)
                 };
-                let goal_dist = self.distance + 150.0 + extra_dist;
+                let goal_dist = 800.0 + 150.0 + extra_dist;
                 let goal_y = self.focus.y + 115.0 + extra_y;
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) = self.step_smooth(octante, 0x0400, 4, goal_dist, goal_y, 0);
@@ -654,11 +685,15 @@ impl Camera {
                     .0
                     .wrapping_add(self.manual_yaw)
                     .wrapping_add(HALF_TURN);
-                let goal_dist = 620.0;
+                let (goal_dist, max_step, div) = if self.flying_behind {
+                    (850.0, 0x0800_i16, 2_i32)
+                } else {
+                    (620.0, 0x0280_i16, 6_i32)
+                };
                 let (cam_yaw, dist, eff_pitch) = if self.smooth_follow {
                     let goal_y = self.focus.y - goal_dist * sins(pitch) + 70.0;
                     let (cy, d, _, ep) =
-                        self.step_smooth(goal_cam_yaw, 0x0280, 6, goal_dist, goal_y, pitch);
+                        self.step_smooth(goal_cam_yaw, max_step, div, goal_dist, goal_y, pitch);
                     (cy, d, ep)
                 } else {
                     (goal_cam_yaw, goal_dist, pitch)
@@ -690,8 +725,9 @@ impl Camera {
             CameraMode::FirstPerson => {
                 self.pos = mario_pos + Vec3f::new(0.0, 140.0, 0.0);
                 let look_yaw = mario_face_yaw.0.wrapping_add(self.manual_yaw);
-                let cp = coss(self.manual_pitch);
-                let sp = sins(self.manual_pitch);
+                let elev = self.manual_pitch.saturating_neg();
+                let cp = coss(elev);
+                let sp = sins(elev);
                 self.focus = self.pos
                     + Vec3f::new(
                         sins(look_yaw) * cp * 200.0,
@@ -744,9 +780,16 @@ impl Camera {
                 let dy = mario_pos.y - second.y;
                 let dz = mario_pos.z - second.z;
                 let raw_dist = libm::sqrtf(dx * dx + dy * dy + dz * dz);
-                let goal_dist = (raw_dist * 1.6).clamp(800.0, 5_000.0);
-                let base_yaw = 0x2000_i16.wrapping_add(self.manual_yaw);
-                let goal_y = second.y.min(mario_pos.y) + 300.0;
+                let mut goal_dist = (raw_dist * 1.6).clamp(800.0, 5_000.0);
+                if self.zoomed_out {
+                    goal_dist = (goal_dist * 1.75).min(5_000.0);
+                }
+                let base_yaw = self
+                    .boss_offset_yaw
+                    .wrapping_add(0x2000)
+                    .wrapping_add(self.manual_yaw);
+                let goal_y =
+                    second.y.min(mario_pos.y) + if self.zoomed_out { 520.0 } else { 300.0 };
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) =
                         self.step_smooth(base_yaw, 0x0400, 4, goal_dist, goal_y, 0);
@@ -787,8 +830,13 @@ impl Camera {
                 let cam_goal_yaw = atan2s(mario_pos.z - center_z, mario_pos.x - center_x)
                     .wrapping_add(self.manual_yaw)
                     .wrapping_add(HALF_TURN);
-                let goal_dist = 1_000.0;
-                let goal_y = self.focus.y + 175.0;
+                let (extra_dist, extra_y) = if self.zoomed_out {
+                    (400.0, 392.0)
+                } else {
+                    (0.0, 0.0)
+                };
+                let goal_dist = 1_000.0 + extra_dist;
+                let goal_y = self.focus.y + 175.0 + extra_y;
                 let (cam_yaw, dist, pos_y) = if self.smooth_follow {
                     let (cy, d, py, _) =
                         self.step_smooth(cam_goal_yaw, 0x0380, 6, goal_dist, goal_y, 0);
@@ -842,6 +890,18 @@ impl Camera {
 
         self.update(mario_pos, mario_face_yaw);
 
+        // `CAM-08` (`camera.c:925`, `surface_load.c:413`): los modos radiales y de 8 direcciones
+        // no acortan la distancia por paredes ni por vacío perimetral.
+        if matches!(
+            self.mode,
+            CameraMode::AreaRadial { .. }
+                | CameraMode::Radial8Dir
+                | CameraMode::OutwardRadial { .. }
+                | CameraMode::BossFight { .. }
+        ) {
+            return;
+        }
+
         // Si el mundo no tiene malla real cargada (o Mario está fuera de ella), no recortar nada.
         let Some(suelo_mario) =
             grid.find_floor(Vec3f::new(mario_pos.x, mario_pos.y + 120.0, mario_pos.z))
@@ -850,13 +910,8 @@ impl Camera {
         };
 
         let mut deseado = self.pos;
-        // En esquinas cerradas como el inicio de Bob-omb Battlefield, la referencia planta 55
-        // triángulos `SURFACE_CLOSE_CAMERA` (0x0B) para acercar a Lakitu antes del muro exterior.
         if suelo_mario.surface_type == SurfaceType::CLOSE_CAMERA
-            && matches!(
-                self.mode,
-                CameraMode::LakituRadial | CameraMode::AreaRadial { .. }
-            )
+            && matches!(self.mode, CameraMode::LakituRadial)
         {
             let delta = deseado - self.focus;
             deseado = Vec3f::new(
@@ -872,29 +927,29 @@ impl Camera {
                 let cand =
                     self.focus + Vec3f::new(ray_delta.x * t, ray_delta.y * t, ray_delta.z * t);
                 let consulta_suelo = Vec3f::new(cand.x, cand.y.max(self.focus.y) + 250.0, cand.z);
-                let suelo = grid.find_camera_floor(consulta_suelo)?;
-                if suelo.surface_type == SurfaceType::DEATH_PLANE
-                    || suelo.surface_type == SurfaceType::CAMERA_BOUNDARY
-                    || suelo.height > self.focus.y + 140.0
-                {
-                    return None;
-                }
-                if t >= 0.42
-                    && suelo.surface_type == SurfaceType::CLOSE_CAMERA
-                    && matches!(
-                        self.mode,
-                        CameraMode::LakituRadial
-                            | CameraMode::AreaRadial { .. }
-                            | CameraMode::OutwardRadial { .. }
-                    )
-                {
-                    return None;
-                }
-                if let Some(techo) =
-                    grid.find_camera_ceil(Vec3f::new(cand.x, suelo.height + 10.0, cand.z))
-                {
-                    if techo.height < cand.y + 120.0 {
+                // `CAM-08`: la ausencia de suelo o un `DEATH_PLANE` bajo el abismo es aire libre,
+                // jamás un muro sólido.
+                if let Some(suelo) = grid.find_camera_floor(consulta_suelo) {
+                    if suelo.surface_type == SurfaceType::CAMERA_BOUNDARY {
                         return None;
+                    }
+                    if suelo.surface_type != SurfaceType::DEATH_PLANE {
+                        if suelo.height > self.focus.y + 140.0 {
+                            return None;
+                        }
+                        if t >= 0.42
+                            && suelo.surface_type == SurfaceType::CLOSE_CAMERA
+                            && matches!(self.mode, CameraMode::LakituRadial)
+                        {
+                            return None;
+                        }
+                        if let Some(techo) =
+                            grid.find_camera_ceil(Vec3f::new(cand.x, suelo.height + 10.0, cand.z))
+                        {
+                            if techo.height < cand.y + 120.0 {
+                                return None;
+                            }
+                        }
                     }
                 }
                 let sonda_baja = Vec3f::new(cand.x, self.focus.y + 30.0, cand.z);

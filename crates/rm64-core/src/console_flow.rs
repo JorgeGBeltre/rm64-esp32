@@ -162,6 +162,7 @@ impl ConsolaN64 {
     pub fn sync_boot_slots(&mut self, files: [SaveFile; 4], active_slot: u8) {
         self.slot_files = files;
         self.active_slot = active_slot & 3;
+        self.file_select.sound_mode = self.slot_files[self.active_slot as usize].sound_mode();
         self.file_select.sync_files(&self.slot_files);
     }
 
@@ -180,11 +181,13 @@ impl ConsolaN64 {
         self.pause_menu.paused = false;
         self.course_complete = None;
         self.dialog_timer = 0;
+        let requested_act = sim.level.curr_act.clamp(1, 6);
         sim.mario = MarioState::new(Vec3f::ZERO);
         sim.mario.num_stars = i16::from(save_session.file().total_stars());
         sim.cap_state = CapState::default();
-        sim.entrar_en_area(level, area, archive);
-        sim.quests.reset_for_area(level, area, save_session.file());
+        sim.level.level = level;
+        sim.level.curr_act = requested_act;
+        sim.entrar_en_area_con_partida(level, area, save_session.file(), archive);
         sim.colocar_a_mario(level, area, node);
         sim.camera.snap_for_area(level, area, &sim.mario);
     }
@@ -356,20 +359,37 @@ impl ConsolaN64 {
             ConsoleMode::FileSelect3D => {
                 let tap_240 =
                     tap_480x320.map(|(xl, yl)| ((xl / 2).min(239) as u8, (yl / 2).min(159) as u8));
-                if let Some(act) = self.file_select.step_3d(&self.slot_files, input, tap_240) {
+                // `FIR-24`: cuando llega un toque directo sobre un botón 3D (p. ej. esquina inferior
+                // derecha de `MARIO D`, que cae dentro de la zona virtual de `B`), ignorar los botones
+                // virtuales de ese cuadro para no retroceder de subpágina antes de procesar el toque.
+                let eff_input = if tap_240.is_some() {
+                    ControllerState::NEUTRAL
+                } else {
+                    *input
+                };
+                if let Some(act) = self
+                    .file_select
+                    .step_3d(&self.slot_files, &eff_input, tap_240)
+                {
                     match act {
                         FileSelectAction::PlaySfx(s) => out.sfx = Some(s),
                         FileSelectAction::SetSoundMode(m) => {
                             out.sound_mode = Some(m);
                             out.sfx = Some(SoundEffect::MenuConfirm);
                             save_session.set_sound_mode(m);
-                            self.slot_files[self.active_slot as usize] = *save_session.file();
+                            for f in &mut self.slot_files {
+                                f.set_sound_mode(m);
+                            }
                             out.save_op = ConsoleSaveOp::FlushActiveSlot;
                         }
                         FileSelectAction::CopySlot { src, dst } => {
                             let s_idx = src.index();
                             let d_idx = dst.index();
                             self.slot_files[d_idx as usize] = self.slot_files[s_idx as usize];
+                            if d_idx == self.active_slot {
+                                *save_session =
+                                    SaveSession::from_loaded(self.slot_files[d_idx as usize]);
+                            }
                             self.file_select.sync_files(&self.slot_files);
                             out.sfx = Some(SoundEffect::Star);
                             out.save_op = ConsoleSaveOp::CopySlot {
@@ -390,8 +410,11 @@ impl ConsolaN64 {
                         FileSelectAction::StartGame(slot) => {
                             let idx = slot.index();
                             self.active_slot = idx;
-                            *save_session = SaveSession::from_loaded(self.slot_files[idx as usize]);
-                            out.sound_mode = Some(save_session.file().sound_mode());
+                            let mut loaded = self.slot_files[idx as usize];
+                            loaded.set_sound_mode(self.file_select.sound_mode);
+                            self.slot_files[idx as usize] = loaded;
+                            *save_session = SaveSession::from_loaded(loaded);
+                            out.sound_mode = Some(self.file_select.sound_mode);
                             out.save_op = ConsoleSaveOp::SelectAndLoadSlot(idx);
 
                             self.pause_menu.paused = false;
@@ -403,6 +426,7 @@ impl ConsolaN64 {
                             sim.dialog_box.close();
                             sim.act_select.active = false;
                             sim.entrar_en_area(LevelId::CastleGrounds, 1, archive);
+                            sim.level.apply_save_environment(save_session.file());
                             sim.quests.reset_for_area(
                                 LevelId::CastleGrounds,
                                 1,
@@ -427,7 +451,7 @@ impl ConsolaN64 {
                             }
 
                             self.mode = ConsoleMode::Gameplay;
-                            out.music = Some(MusicTrack::for_level(LevelId::CastleGrounds));
+                            out.music = Some(MusicTrack::for_area(LevelId::CastleGrounds, 1));
                             out.sfx = Some(SoundEffect::MarioLetsAGo);
                             self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
                             return out;
@@ -456,7 +480,7 @@ impl ConsolaN64 {
                     sim.camera
                         .snap_for_area(LevelId::CastleGrounds, 1, &sim.mario);
                     self.mode = ConsoleMode::Gameplay;
-                    out.music = Some(MusicTrack::for_level(LevelId::CastleGrounds));
+                    out.music = Some(MusicTrack::for_area(LevelId::CastleGrounds, 1));
                     self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
                 } else {
                     Self::build_intro_cutscene_scene(
@@ -470,21 +494,29 @@ impl ConsolaN64 {
             }
 
             ConsoleMode::Gameplay => {
+                let mut gameplay_input = *input;
                 let was_act_select = sim.act_select.active;
                 if was_act_select {
                     if let Some((xl, yl)) = tap_480x320 {
                         let tx = (xl / 2).min(239) as u8;
                         let ty = (yl / 2).min(159) as u8;
+                        // Un toque sobre la sala `Star Select` no debe propagar flancos de botones
+                        // virtuales (`A/B/START`) al selector ni al primer frame de Mario (`FIR-02`).
+                        gameplay_input.buttons = 0;
+                        gameplay_input.buttons_pressed = 0;
                         if let Some(act) = sim.act_select.tap_240x160(tx, ty) {
-                            sim.level.curr_act = act;
+                            sim.confirmar_acto_seleccionado(act, save_session.file(), archive);
+                            sim.active_special_music = sim.active_cap_or_shell_music();
                             out.sfx = Some(SoundEffect::MarioLetsAGo);
-                            out.music = Some(MusicTrack::for_level(sim.level.level));
+                            out.music = Some(sim.effective_area_music());
+                            self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
+                            return out;
                         }
                     }
                 }
 
                 let ev = sim.paso_interactivo(
-                    input,
+                    &gameplay_input,
                     save_session,
                     &mut self.pause_menu,
                     &mut self.course_complete,
@@ -500,7 +532,7 @@ impl ConsolaN64 {
                     out.music = Some(if sim.act_select.active {
                         MusicTrack::StarSelect
                     } else {
-                        MusicTrack::for_level(sim.level.level)
+                        sim.effective_area_music()
                     });
                 }
                 if let Some(m) = ev.music_override {
@@ -508,6 +540,20 @@ impl ConsolaN64 {
                 }
                 if let Some(s) = ev.sfx {
                     out.sfx = Some(s);
+                }
+
+                if ev.volver_a_titulo {
+                    self.course_complete = None;
+                    self.pause_menu.paused = false;
+                    self.intro.enter_title_head(&mut self.goddard);
+                    self.mode = ConsoleMode::FrontScreen;
+                    out.music = Some(MusicTrack::TitleTheme);
+                    let (v, p) = self
+                        .intro
+                        .build_front_draw_list(archive, &self.goddard, list);
+                    out.view = v;
+                    out.proj = p;
+                    return out;
                 }
 
                 if ev.game_over {
@@ -641,7 +687,12 @@ impl ConsolaN64 {
     ) {
         let view = sim.camera.view_matrix();
         let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 20_000.0, 1.0);
-        FrameDrawListBuilder::build_full_with_view_and_overrides(
+        let ddd_moved_back = (save_session.file().flags & (1 << 8)) != 0
+            || save_session
+                .file()
+                .has_star(crate::level::CourseId::Ddd as usize - 1, 0);
+        let water_deltas = sim.level.water_box_deltas();
+        FrameDrawListBuilder::build_full_with_view_and_water_boxes(
             archive,
             self.anim_overrides,
             sim.level.level as u8,
@@ -652,9 +703,10 @@ impl ConsolaN64 {
             Some(&sim.cap_state),
             &sim.objects,
             Some(&view),
+            &water_deltas,
+            ddd_moved_back,
             list,
         );
-        sim.painting_ripple.apply_to_draw_list(list);
 
         out.view = view;
         out.proj = proj;
@@ -685,7 +737,8 @@ impl ConsolaN64 {
             &mut list.hud_2d,
         );
 
-        sim.dialog_box.emit_2d_elements(archive, &mut list.hud_2d);
+        sim.dialog_box
+            .emit_2d_elements_with_var(archive, sim.mario.dialog_var, &mut list.hud_2d);
         if let Some(ref cc) = self.course_complete {
             cc.emit_2d_elements(&mut list.hud_2d);
         }

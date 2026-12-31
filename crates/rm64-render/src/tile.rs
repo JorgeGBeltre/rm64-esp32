@@ -328,7 +328,7 @@ impl TileBuffer {
 
             for fx in 0..TILE_WIDTH {
                 let kind = cells_12[cell_row * 4 + usize::from(col_cell[fx])];
-                let idx = (row_base + usize::from(col_lx[fx])) & (TITLE_BG_TILE_PIXELS - 1);
+                let idx = (row_base + usize::from(col_lx[fx])) % TITLE_BG_TILE_PIXELS;
                 dst[fx] = if kind == 0 { t0[idx] } else { t1[idx] };
             }
         }

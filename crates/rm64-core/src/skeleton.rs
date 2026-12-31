@@ -20,8 +20,8 @@ use rm64_math::{coss, sins, Mat4, Vec3f, Vec3s};
 use crate::mario::{actions, animation::ids as anim_ids, caps::CapState, MarioState};
 use crate::objects::{GameObject, ObjectState};
 
-/// Tope estático de nodos por esqueleto (`mario_geo_body` usa ~78; media de actores ~34).
-const MAX_SKEL_NODES: usize = 96;
+/// Tope estático de nodos por esqueleto (`bowser_geo` usa `109`; `mario_geo_body` usa `~88`; media de actores `~34`).
+pub const MAX_SKEL_NODES: usize = 112;
 
 /// Espejo opcional en PSRAM Octal de las tablas del banco de animaciones (`BlobHeader v4`) para
 /// eliminar lecturas dispersas de 16 bits sobre Flash QSPI DROM durante la evaluación ósea.
@@ -96,7 +96,7 @@ impl MarioVisualParams {
         );
         let metal_cap = mario.metal_cap || caps.is_some_and(CapState::is_metal_active);
         let vanish_cap = caps.is_some_and(CapState::is_vanish_active);
-        let damage_blink = mario.invinc_timer > 0 && (mario.invinc_timer & 2) != 0;
+        let damage_blink = mario.invinc_timer >= 3 && (mario.invinc_timer & 1) != 0;
         let submerged = (mario.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_SUBMERGED
             && (mario.action & crate::mario::water::action_flags::METAL_WATER) == 0;
         Self {
@@ -214,7 +214,8 @@ pub fn try_push_mario_realtime_ov(
         extra_flags |= draw_flags::TRANSLUCENT_ALPHA;
     }
 
-    let (gfx_pos, visual_pitch) = mario_visual_root_pos_and_pitch(mario);
+    let (mut gfx_pos, visual_pitch) = mario_visual_root_pos_and_pitch(mario);
+    gfx_pos.y -= mario.quicksand_depth;
     let visual_yaw = if mario.action == actions::ACT_FINISH_TURNING_AROUND {
         mario.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16)
     } else {
@@ -349,22 +350,44 @@ pub fn try_push_actor_realtime_ov(
     let indices = ov.anim_indices.or_else(|| archive.anim_indices())?;
     let values = ov.anim_values.or_else(|| archive.anim_values())?;
 
-    let loop_span = (i32::from(clip.loop_end) - i32::from(clip.loop_start)).max(1) as u32;
-    let phase = (frame_counter / speed_div).wrapping_add((obj_ord as u32).wrapping_mul(3));
-    let anim_frame = clip
-        .loop_start
-        .saturating_add((phase % loop_span) as i16)
-        .max(0);
-
-    let obj_scale = obj.escala_visual();
-    let mut world_root = Mat4::rotate_zxy_and_translate(obj.pos, obj.face_angle);
-    if (obj_scale - 1.0).abs() > 1e-4 {
-        world_root = world_root.scale_vec3f(Vec3f::new(obj_scale, obj_scale, obj_scale));
-    }
-    // Fantasmas Boo cuando se encogen/ocultan se renderizan translúcidos.
-    let mut extra_flags = 0_u8;
-    if matches!(obj.model, 0x56) && matches!(obj.state, ObjectState::Script(ref s) if s.action == 2)
+    let anim_frame = if let ObjectState::Door {
+        kind: crate::objects::door::DoorKind::Normal | crate::objects::door::DoorKind::Warp,
+        state,
+    } = obj.state
     {
+        (crate::objects::door::anim_start(state.action).saturating_add(state.timer as i16))
+            .clamp(0, clip.loop_end.saturating_sub(1).max(0))
+    } else {
+        let loop_span = (i32::from(clip.loop_end) - i32::from(clip.loop_start)).max(1) as u32;
+        let phase = (frame_counter / speed_div).wrapping_add((obj_ord as u32).wrapping_mul(3));
+        clip.loop_start
+            .saturating_add((phase % loop_span) as i16)
+            .max(0)
+    };
+
+    let [sx, sy, sz] = obj.escala_visual_3d();
+    let obj_scale = sx;
+    let mut world_root = Mat4::rotate_zxy_and_translate(obj.pos, obj.face_angle);
+    if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 || (sz - 1.0).abs() > 1e-4 {
+        world_root = world_root.scale_vec3f(Vec3f::new(sx, sy, sz));
+    }
+    // Fantasmas Boo cuando se encogen/ocultan se renderizan translúcidos (`MODEL_BOO` comparte
+    // ranura `0x56` con Klepto/Unagi/Lakitu/Bully en otros grupos, por lo que se filtra por comportamiento).
+    let mut extra_flags = 0_u8;
+    let es_boo = matches!(
+        obj.nombre_comportamiento(),
+        Some(
+            "bhvBoo"
+                | "bhvCourtyardBooTriplet"
+                | "bhvGhostHuntBoo"
+                | "bhvMerryGoRoundBoo"
+                | "bhvBalconyBigBoo"
+                | "bhvGhostHuntBigBoo"
+                | "bhvMerryGoRoundBigBoo"
+                | "bhvBooWithCage"
+        )
+    );
+    if es_boo && matches!(obj.state, ObjectState::Script(ref s) if s.action == 2) {
         extra_flags |= draw_flags::TRANSLUCENT_ALPHA;
     }
 
@@ -375,7 +398,7 @@ pub fn try_push_actor_realtime_ov(
         eye_case: 0,
         left_hand_case: 0,
         right_hand_case: 0,
-        actor_case: 0,
+        actor_case: obj.anim_state,
         torso_rot: Vec3s::ZERO,
         head_rot: Vec3s::ZERO,
         wing_rot_x: 0,
@@ -928,6 +951,30 @@ fn compute_mario_torso_tilt(mario: &MarioState) -> (i16, i16) {
 fn select_actor_clip_and_speed(obj: &GameObject, anim_count: u16) -> (u16, u32) {
     let moving =
         obj.forward_vel.abs() > 1.5 || (obj.vel.x * obj.vel.x + obj.vel.z * obj.vel.z) > 4.0;
+    if let ObjectState::Door {
+        kind: crate::objects::door::DoorKind::Normal | crate::objects::door::DoorKind::Warp,
+        state,
+    } = obj.state
+    {
+        return (u16::from(state.action) % anim_count.max(1), 1);
+    }
+    // `bowser_seg6_anims_06057690` (`27` clips): `12 = IDLE`, `13 = SLOW_GAIT`, `19 = RUN`,
+    // `6 = BREATH`, `3 = GRABBED`, `16 = FLIP_DOWN`.
+    if obj.nombre_comportamiento() == Some("bhvBowser") && anim_count >= 20 {
+        let act = match &obj.state {
+            ObjectState::Script(s) => s.action,
+            _ => 0,
+        };
+        let clip = match act {
+            1 | 2 => 3, // `BOWSER_ANIM_GRABBED` (agarrado / girando por la cola)
+            3 => 16,    // `BOWSER_ANIM_FLIP_DOWN` (lanzado volando / impacto)
+            _ if obj.forward_vel.abs() > 16.0 => 19, // `BOWSER_ANIM_RUN`
+            _ if moving => 13, // `BOWSER_ANIM_SLOW_GAIT`
+            _ => 12,    // `BOWSER_ANIM_IDLE`
+        };
+        let speed_div = if obj.forward_vel.abs() > 12.0 { 1 } else { 2 };
+        return (clip % anim_count, speed_div);
+    }
     // `bobomb_seg8_anims_0802396C`: el clip `0` es el ciclo de marcha/balanceo en el suelo tanto
     // para Bob-ombs negros (`0xBC`) como para Bob-omb Buddies rosas (`0xC3`); el clip `1`
     // (`anim_08023954`, `Y=+177`) es exclusivamente la pose invertida cuando Mario los lleva en brazos.

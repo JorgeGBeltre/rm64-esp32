@@ -8,8 +8,8 @@ Dos ficheros, y la diferencia entre ellos es la única cosa importante de este d
 commit, fecha, escena, ciclos_px_mediana, ciclos_px_p99, frame_ms_mediana, frame_ms_p99, sram_pico
 ```
 
-**Solo se llena con mediciones tomadas en la placa.** Hoy tiene la cabecera y ninguna fila,
-porque nadie ha medido todavía en un ESP32-S3.
+**Solo se llena con mediciones tomadas en la placa.** Registra la serie histórica de `bench_placa`
+medida directamente sobre silicio ESP32-S3 (`11` filas medidas en hardware real).
 
 No se rellena desde el PC, y no es un descuido: §6 dice que ni siquiera los ciclos por píxel se
 transfieren entre microarquitecturas tan distintas como un x86-64 y un Xtensa LX7. Una fila

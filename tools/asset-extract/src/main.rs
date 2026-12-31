@@ -75,7 +75,11 @@ fn main() {
     // válidos como las que no llama nadie, y sin ellas 17 piezas se quedaban sin malla.
     let mut raices_geo = std::collections::HashSet::new();
     intro_menu_extract::register_special_dl_roots(&mut raices_geo);
-    for dir in [&levels_dir, &decomp_path.join("actors")] {
+    for dir in [
+        &levels_dir,
+        &decomp_path.join("actors"),
+        &decomp_path.join("bin"),
+    ] {
         recoge_raices_geo(dir, &mut raices_geo);
     }
 
@@ -87,6 +91,10 @@ fn main() {
     let actors_dir = decomp_path.join("actors");
     if actors_dir.exists() {
         recoge_mallas(&actors_dir, None, 1, false, &raices_geo, &mut geo);
+    }
+    let bin_dir = decomp_path.join("bin");
+    if bin_dir.exists() {
+        recoge_mallas(&bin_dir, None, 1, false, &raices_geo, &mut geo);
     }
 
     {
@@ -530,9 +538,10 @@ fn recoge_mallas(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             let nombre_sub = path.file_name().and_then(|n| n.to_str());
             let sub_nivel = if en_niveles && carpeta_nivel.is_none() {
@@ -595,9 +604,10 @@ fn recoge_raices_geo(dir: &Path, fuera: &mut std::collections::HashSet<String>) 
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             recoge_raices_geo(&path, fuera);
             continue;
@@ -609,7 +619,7 @@ fn recoge_raices_geo(dir: &Path, fuera: &mut std::collections::HashSet<String>) 
             continue;
         };
 
-        if contenido.contains("LOAD_MODEL_FROM_DL(") {
+        if contenido.contains("LOAD_MODEL_FROM_DL") {
             for (_, dl, _) in GeoCompiler::parse_direct_dl_loads(&contenido) {
                 if !dl.is_empty() && dl != "NULL" && dl != "0" {
                     fuera.insert(dl);
@@ -708,6 +718,12 @@ fn recoge_modelos(
         &mut actor_de_layout,
     );
     recoge_layouts_actores(&decomp.join("actors"), &mut layouts, &mut actor_de_layout);
+    recoge_layouts(
+        &decomp.join("bin"),
+        None,
+        &mut layouts,
+        &mut actor_de_layout,
+    );
 
     let anims_actores = anim_compiler::load_actor_default_animations(&decomp.join("actors"));
     let anim_mario_idle = anim_compiler::load_mario_animation(decomp, 0xC3);
@@ -880,6 +896,28 @@ fn recoge_modelos(
         nivel: MODEL_LEVEL_GLOBAL,
     });
 
+    // Alfombra voladora de Rainbow Ride (`MODEL_RR_FLYING_CARPET = 0x37` en `LevelId::Rr`, `GEO-09`).
+    if let Some(carpet_dl) = painting_movtex::inject_rr_flying_carpet_model(decomp, geo) {
+        if let Some(&carpet_id) = ids.get("MODEL_RR_FLYING_CARPET") {
+            fuera.push(Modelo {
+                id: carpet_id,
+                nombre: "MODEL_RR_FLYING_CARPET".to_string(),
+                geo: carpet_dl.clone(),
+                piezas: vec![geo_compiler::Pieza {
+                    display_list: carpet_dl,
+                    capa: "LAYER_OPAQUE".to_string(),
+                    offset: [0, 0, 0],
+                    escala: 1.0,
+                    rot_q14: ModelPart::IDENTIDAD_ROT_Q14,
+                    billboard: false,
+                    luz_heredada: None,
+                    rama: None,
+                }],
+                nivel: rm64_core::level::LevelId::Rr as u8,
+            });
+        }
+    }
+
     // Banco completo de animación esquelética jerárquica en tiempo real (`526` clips C).
     let anim_bank = anim_bank::compile_full_anim_bank(
         decomp,
@@ -1033,9 +1071,10 @@ fn recoge_layouts(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             recoge_layouts(&path, actor, fuera, actor_de_layout);
             continue;
@@ -1117,9 +1156,10 @@ fn recoge_cargas(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             let hijo = if nivel == MODEL_LEVEL_GLOBAL {
                 let Some(id_nivel) = path
@@ -1165,14 +1205,14 @@ fn recoge_cargas(
                 }
             }
         }
-        if contenido.contains("LOAD_MODEL_FROM_GEO(") {
+        if contenido.contains("LOAD_MODEL_FROM_GEO") {
             fuera.extend(
                 GeoCompiler::parse_model_loads(&contenido)
                     .into_iter()
                     .map(|(m, g)| (m, g, nivel)),
             );
         }
-        if contenido.contains("LOAD_MODEL_FROM_DL(") {
+        if contenido.contains("LOAD_MODEL_FROM_DL") {
             fuera_dl.extend(
                 GeoCompiler::parse_direct_dl_loads(&contenido)
                     .into_iter()
@@ -1396,7 +1436,13 @@ impl Geometria {
             };
             if let Some(rb) = rom.as_deref_mut() {
                 if let Some(ruta_inc) = paleta.ruta_include(&tex.simbolo) {
-                    if let Some(tex_id) = rb.resolve_texture(ruta_inc, tex.flags) {
+                    if let Some(tex_id) = rb.resolve_texture_subblock(
+                        ruta_inc,
+                        tex.byte_offset,
+                        tex.ancho,
+                        tex.alto,
+                        tex.flags,
+                    ) {
                         vertex_tex[vi] = tex_id;
                         // El téxel RGB565 ya contiene el albedo real; la luz/vértice aporta solo
                         // el sombreado (`SHADE`), como en el combinador del RDP de N64.
@@ -1461,12 +1507,11 @@ impl Geometria {
                 let es_sombra_ia = meta
                     .textura
                     .as_ref()
-                    .is_some_and(|t| t.formato == "IA" && v.color[3] < 0xF8);
+                    .is_some_and(|t| t.simbolo.contains("shadow"));
                 if es_sombra_ia {
-                    // Las sombras proyectadas (`LAYER_TRANSPARENT_DECAL` con textura `G_IM_FMT_IA`
-                    // y alfa < 255) llevan color de vértice blanco `{0xff, 0xff, 0xff, 0xb4}`:
-                    // teñirlo de gris oscuro permite tanto que la textura circular `IA16` recorte
-                    // sus esquinas como que el modo sin ROM siga viéndose oscuro.
+                    // Solo las sombras proyectadas reales (`dl_shadow_circle` / `dl_shadow_square`)
+                    // se oscurecen (`TEX-02`); el resto de texturas `IA` (ventanas BBH, rayos de
+                    // luz, humo blanco, salpicaduras, halos HMC) conservan su RGB de vértice/`ENV`.
                     v.color = [0x14, 0x1A, 0x14, (v.color[3] / 2).max(88)];
                 } else {
                     let rgb = modula_rgb([v.color[0], v.color[1], v.color[2]], albedo);
@@ -1492,6 +1537,8 @@ fn pieza_a_blob(p: &geo_compiler::Pieza, mesh: u16) -> ModelPart {
             part_flags |= ModelPart::PART_ROOM_SWITCH;
         } else if sel == "__render_range" && n > 0 {
             part_flags |= ModelPart::PART_LOD_FAR;
+        } else if sel == "__water_box" {
+            part_flags |= ModelPart::PART_WATER_BOX;
         }
     }
     if p.display_list
@@ -1549,9 +1596,10 @@ fn recoge_declaraciones_de_area(dir: &Path, nivel: u8, fuera: &mut Vec<(u8, u8, 
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             let hijo = if nivel == MODEL_LEVEL_GLOBAL {
                 path.file_name()
@@ -1905,7 +1953,7 @@ fn comportamiento_a_numero(nombre: &str) -> u8 {
         | "bhvSingleCoinGetsSpawned" => 1,
         "bhvStar" | "bhvStarSpawnCoordinates" | "bhvHiddenRedCoinStar" => 2,
         "bhvGoomba" | "bhvGoombaTripletSpawner" => 3,
-        "bhvBobomb" | "bhvBobombBuddy" => 4,
+        "bhvBobomb" => 4,
         "bhvDoor" | "bhvStarDoor" | "bhvDoorWarp" => 6,
         _ => 0,
     }
@@ -1914,13 +1962,15 @@ fn comportamiento_a_numero(nombre: &str) -> u8 {
 /// Recorre los scripts, colisiones (`SPECIAL_OBJECT*`) y macros (`MACRO_OBJECT*`) de cada nivel.
 fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) -> Vec<Spawn> {
     let mut fuera = Vec::new();
+    let catalog = spawn_compiler::SpawnCatalog::from_decomp(decomp);
     let levels_root = decomp.join("levels");
     let Ok(entries) = std::fs::read_dir(&levels_root) else {
         return fuera;
     };
+    let mut dirs_nivel: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    dirs_nivel.sort();
 
-    for entry in entries.flatten() {
-        let dir_nivel = entry.path();
+    for dir_nivel in dirs_nivel {
         if !dir_nivel.is_dir() {
             continue;
         }
@@ -1945,6 +1995,7 @@ fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) ->
 
         escanea_ficheros_nivel(
             &dir_nivel,
+            &catalog,
             &mut scripts_area,
             &mut links_area,
             &mut specials_por_simbolo,
@@ -1965,9 +2016,9 @@ fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) ->
             }
         }
 
-        // Respetar siempre `MAX_OBJECTS` (dejando margen para botín dinámico en partida) y exigir
-        // comportamiento resuelto en `BEHAVIORS`.
-        const TOPE_POR_AREA: usize = 224;
+        // La tabla `Spawn` del blob vive en Flash XIP (no en `ObjectPool`, que filtra por `acts`
+        // al cargar el área), así que permitimos hasta 512 entradas por área para no truncar actos.
+        const TOPE_POR_AREA: usize = 512;
         for (area, objetos) in scripts_area {
             let mut emitidos = 0_usize;
             for o in objetos {
@@ -1985,9 +2036,12 @@ fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) ->
                     behavior: comportamiento_a_numero(&o.comportamiento),
                     pos: o.pos,
                     yaw: o.yaw_s16,
+                    pitch: o.pitch_s16,
+                    roll: o.roll_s16,
                     param: o.param,
                     acts: o.actos,
                     bhv,
+                    bhv_params: o.bhv_params,
                 });
                 emitidos += 1;
             }
@@ -2003,6 +2057,7 @@ fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) ->
 /// Recorre recursivamente una carpeta de nivel recolectando scripts, `SPECIAL_OBJECT` y `MACRO_OBJECT`.
 fn escanea_ficheros_nivel(
     dir: &Path,
+    catalog: &spawn_compiler::SpawnCatalog,
     scripts_area: &mut std::collections::BTreeMap<u8, Vec<spawn_compiler::Spawn>>,
     links_area: &mut Vec<spawn_compiler::AreaLinks>,
     specials_por_simbolo: &mut std::collections::HashMap<String, Vec<spawn_compiler::Spawn>>,
@@ -2011,12 +2066,14 @@ fn escanea_ficheros_nivel(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             escanea_ficheros_nivel(
                 &path,
+                catalog,
                 scripts_area,
                 links_area,
                 specials_por_simbolo,
@@ -2028,22 +2085,31 @@ fn escanea_ficheros_nivel(
         let Ok(contenido) = std::fs::read_to_string(&path) else {
             continue;
         };
+        let contenido = filtra_version_us(&contenido);
 
         if contenido.contains("AREA(") {
-            for (area, objetos) in spawn_compiler::SpawnCompiler::parse_content(&contenido) {
+            for (area, objetos) in
+                spawn_compiler::SpawnCompiler::parse_content_with_catalog(&contenido, Some(catalog))
+            {
                 scripts_area.entry(area).or_default().extend(objetos);
             }
             links_area.extend(spawn_compiler::SpawnCompiler::parse_area_links(&contenido));
         }
         if contenido.contains("SPECIAL_OBJECT") {
-            specials_por_simbolo.extend(spawn_compiler::SpawnCompiler::parse_special_arrays(
-                &contenido,
-            ));
+            specials_por_simbolo.extend(
+                spawn_compiler::SpawnCompiler::parse_special_arrays_with_catalog(
+                    &contenido,
+                    Some(catalog),
+                ),
+            );
         }
         if contenido.contains("MACRO_OBJECT") {
-            macros_por_simbolo.extend(spawn_compiler::SpawnCompiler::parse_macro_arrays(
-                &contenido,
-            ));
+            macros_por_simbolo.extend(
+                spawn_compiler::SpawnCompiler::parse_macro_arrays_with_catalog(
+                    &contenido,
+                    Some(catalog),
+                ),
+            );
         }
     }
 }

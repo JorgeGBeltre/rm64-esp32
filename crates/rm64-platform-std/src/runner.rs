@@ -5,7 +5,7 @@
 use rm64_assets::DrawList;
 use rm64_core::collision::{Surface, SurfaceType};
 use rm64_core::draw::FrameDrawListBuilder;
-use rm64_core::level::{ActiveLevel, LevelId};
+use rm64_core::level::LevelId;
 use rm64_core::save::{SaveReport, SaveSession};
 use rm64_core::simulacion::Simulacion;
 use rm64_core::{ControllerState, InputSource, TraceFrame};
@@ -194,22 +194,15 @@ impl HostRunner {
     /// Son tres llamadas en el orden correcto, y por eso están en un sitio: para no volver a
     /// escribirlas mal por separado en el siguiente binario.
     pub fn entrar_en_area(&mut self, nivel: LevelId, area: u8) -> (usize, usize) {
-        self.sim.level = ActiveLevel::new(nivel);
-        // Los nodos de aviso del área, y de paso el tipo de terreno.
-        self.sim.level.enter_area(nivel, area);
-
-        // La geometría de colisión. Sin carpeta no hay área en la referencia: los niveles de
-        // prueba no tienen.
-        let superficies = match nivel.folder() {
-            Some(carpeta) => self.sim.level_surfaces.load_area(carpeta, area),
-            None => 0,
-        };
-
-        // Y lo que el área sabe y Mario no: si resbala y si es el castillo.
-        self.sim.level.inform_mario(&mut self.sim.mario);
         self.usar_cielo_nivel = true;
-
-        (superficies, self.poblar_area())
+        let res = self.sim.entrar_en_area_con_partida(
+            nivel,
+            area,
+            self.save.file(),
+            self.assets.as_ref(),
+        );
+        self.sim.level.apply_save_environment(self.save.file());
+        res
     }
 
     /// Entra en un área y coloca a Mario en uno de sus puntos de aparición.
@@ -258,10 +251,12 @@ impl HostRunner {
 
         let nivel = self.sim.level.level as u8;
         let area = self.sim.level.area_index;
-        self.sim.poblar_area(&archive, nivel, area)
+        self.sim
+            .poblar_area_con_partida(&archive, nivel, area, self.save.file())
     }
 
-    /// Cuántos objetos **declara** el nivel para el área activa, hayan entrado o no.
+    /// Cuántos objetos **declara** el nivel para el área activa (incluyendo hijos deterministas
+    /// expandidos al poblar el área), hayan entrado o no.
     ///
     /// Comparado con lo que devuelve [`HostRunner::poblar_area`], la diferencia es lo que el
     /// pool no pudo aceptar. Sin este número, un área que se pasa de `MAX_OBJECTS` se ve igual
@@ -269,12 +264,44 @@ impl HostRunner {
     #[must_use]
     pub fn spawns_declarados(&self) -> usize {
         let act_bit = 1_u8 << self.sim.level.curr_act.clamp(1, 6).saturating_sub(1);
+        let save_file = self.save.file();
+        let beat_bowser2 = (save_file.flags
+            & (rm64_core::objects::door_interact::save_flags::HAVE_KEY_2
+                | rm64_core::objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR))
+            != 0;
+        let total_stars = save_file.total_stars();
         self.assets.as_ref().map_or(0, |a| {
             a.spawns_de(self.sim.level.level as u8, self.sim.level.area_index)
                 .filter(|s| {
                     s.acts == 0 || s.acts == 0x1F || s.acts == 0x3F || (s.acts & act_bit) != 0
                 })
-                .count()
+                .filter_map(|s| {
+                    let bhv_name = rm64_assets::behaviors::BEHAVIORS
+                        .get(s.bhv as usize)
+                        .map(|(nm, _)| *nm)
+                        .unwrap_or("");
+                    if (bhv_name == "bhvBowsersSub" && beat_bowser2)
+                        || (bhv_name == "bhvDDDPole" && !beat_bowser2)
+                        || (bhv_name == "bhvYoshi" && total_stars < 120)
+                        || (bhv_name == "bhvHiddenAt120Stars" && total_stars >= 120)
+                    {
+                        return None;
+                    }
+                    Some(
+                        1 + match bhv_name {
+                            "bhvCheckerboardElevatorGroup"
+                            | "bhvScuttlebugSpawn"
+                            | "bhvBitFSSinkingCagePlatform" => 1,
+                            "bhvEyerokBoss" => 2,
+                            "bhvHauntedBookshelfManager"
+                            | "bhvGoombaTripletSpawner"
+                            | "bhvBigBullyWithMinions" => 3,
+                            "bhvPyramidTop" => 4,
+                            _ => 0,
+                        },
+                    )
+                })
+                .sum()
         })
     }
 
@@ -489,14 +516,20 @@ impl HostRunner {
         {
             self.sim.level.current_room = r;
         }
-        FrameDrawListBuilder::build_ext(
+        let water_deltas = self.sim.level.water_box_deltas();
+        FrameDrawListBuilder::build_full_with_view_and_water_boxes(
             self.assets.as_ref(),
+            rm64_core::skeleton::AnimOverrides::const_none(),
             self.sim.level.level as u8,
             self.sim.level.area_index,
             self.sim.level.current_room,
             self.sim.frame,
             &self.sim.mario,
+            Some(&self.sim.cap_state),
             &self.sim.objects,
+            None,
+            &water_deltas,
+            false,
             &mut self.draw_list,
         );
 
@@ -516,16 +549,25 @@ impl HostRunner {
         self.renderer
             .set_view_and_projection(self.sim.camera.view_matrix(), proyeccion);
         if self.usar_cielo_nivel {
-            let (cielo_sup, cielo_inf) = self.sim.level.level.sky_gradient();
-            self.renderer.set_sky_gradient(cielo_sup, cielo_inf);
-            self.renderer.set_skybox(
-                self.sim
-                    .level
-                    .level
-                    .skybox_for_area(self.sim.level.area_index),
-                self.sim.camera.yaw.0,
-                self.sim.camera.sky_pitch(),
-            );
+            if let Some(solid) = self
+                .sim
+                .level
+                .level
+                .solid_backdrop_for_area(self.sim.level.area_index)
+            {
+                self.renderer.set_clear_color(solid);
+            } else {
+                let (cielo_sup, cielo_inf) = self.sim.level.level.sky_gradient();
+                self.renderer.set_sky_gradient(cielo_sup, cielo_inf);
+                self.renderer.set_skybox(
+                    self.sim
+                        .level
+                        .level
+                        .skybox_for_area(self.sim.level.area_index),
+                    self.sim.camera.yaw.0,
+                    self.sim.camera.sky_pitch(),
+                );
+            }
         }
 
         let scroll_u = ((self.sim.frame.wrapping_mul(12)) & 0x3FF) as i16;

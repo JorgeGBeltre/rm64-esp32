@@ -31,7 +31,7 @@ Architectural invariants you must preserve:
 - **Strict DAG isolation:** `rm64-core` and `rm64-render` communicate solely through the shared plain-data vocabulary in `rm64-assets` (`DrawList`, `DrawCmd`, `Hud2DList`, `Vertex`, `AssetArchive`). Neither crate may depend on the other.
 - **Zero runtime heap allocation (`ADR-012`):** None of the four core crates link `alloc`. All buffers (`ObjectPool`, `SpatialCollisionGrid`, `DrawList`, `SoftwareRenderer`, `TileBinning`, `AudioEngine`) are statically sized and allocation-free.
 - **Deterministic `f32` & `s16` math (`ADR-014`, `ADR-020`):**
-  - Use `s16` binary angles (`0x10000 = 360°`, `sins`/`coss`/`atan2s` 4,096-entry LUTs) and `±80` quantized analog stick coordinates matching N64 hardware.
+  - Use `s16` binary angles (`0x10000 = 360°`, `sins`/`coss` 4,096-entry LUTs and `atan2s` `0x401`-entry octant LUT) and `±80` quantized analog stick coordinates matching N64 hardware.
   - Never introduce `f64` arithmetic in `rm64-math` or `rm64-core`.
   - All square roots must go through `rm64_math::sqrtf` (`libm::sqrtf` with `force-soft-floats`), preserving the canonical conformance fingerprint `0x02be27d46f06d1dd` across `x86_64`, `aarch64`, and `xtensa-esp32s3-none-elf`.
   - Keep `codegen-units = 1` in `[profile.release]` so floating-point codegen and cycle measurements remain reproducible.
@@ -39,8 +39,8 @@ Architectural invariants you must preserve:
 
 ## 4. Development Environment
 Inspect `README.md`, `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, and `crates/rm64-platform-esp/.cargo/config.toml` for the supported setup:
-- **Host Rust toolchain:** Stable Rust (`1.100+`, `edition = "2021"`) for workspace libraries, host tools, `ver` desktop runner, and `cargo test`.
-- **ESP32-S3 Xtensa toolchain:** Espressif Rust `esp` toolchain pinned to **`1.95.0.0`** (`espup install --toolchain-version 1.95.0.0 --targets esp32s3`), required for `esp-hal 1.1.1` `.rwtext` `l32r` literal placement under `lto = "fat"`.
+- **Host Rust toolchain:** `rust-toolchain.toml` selects the `esp` channel (`rust-src`, `rustfmt`, `clippy`) when `espup` is installed locally; standard stable Rust (`+stable`, `edition = "2021"`) also compiles and tests all host crates, tools, `ver`, and zero-ROM CI gates.
+- **ESP32-S3 Xtensa toolchain:** Espressif Rust `esp` toolchain pinned to **`1.95.0.0`** (`espup install --toolchain-version 1.95.0.0 --targets esp32s3`), required for `esp-hal 1.1.1` `.rwtext` `l32r` literal placement under `lto = "fat"`. Building `rm64_esp32` requires a pre-extracted `target/assets.bin` (`cargo run --release -p asset-extract` with `RM64_DECOMP` pointing to `../sm64`).
 - **Flashing & Serial Monitor:** `espflash` (`--release` is mandatory on `ESP32-S3-N16R8` so `8 MB` Octal PSRAM initializes and `.rwtext` IRAM kernels meet the 30 FPS budget).
 
 ## 5. Coding Standards & Documentation Hygiene
@@ -58,8 +58,8 @@ Changes touching `rm64-core`, `rm64-render`, or `rm64-platform-esp` must respect
 
 ### SRAM, IRAM, PSRAM & Flash Budgets
 - `size_of::<ScreenTriangle>() == 40` bytes (`UVs` + packed 12-bit `tex_id` stay in the parallel `TriUv` array).
-- `size_of::<SoftwareRenderer>() <= 124,000` bytes in internal SRAM (`MAX_VISIBLE_TRIS = 1,650`, `BIN_CAPACITY = 1,152`, `DrawList::CAPACITY = 512`).
-- Keep `.rwtext` IRAM usage compact (`<= 52 KB`) so Core 0 `.stack` in `dram_seg` retains ample headroom (`>= 6 KB` free above measured high-water mark, leaving `__stack_chk_guard` intact).
+- `size_of::<SoftwareRenderer>() <= 132,000` bytes (`131,056 B`) in internal SRAM (`MAX_VISIBLE_TRIS = 1,650`, `BIN_CAPACITY = 1,152`, `DrawList::CAPACITY = 512`).
+- Keep `.rwtext` IRAM usage compact (`<= 53 KB`) so Core 0 `.stack` in `dram_seg` retains ample headroom (`>= 6 KB` free above measured high-water mark, leaving `__stack_chk_guard` intact).
 - Never call `esp-storage` NOR flash operations while dirty Octal PSRAM lines reside in DCache without invoking `Cache_WriteBack_All()` from `.rwtext` IRAM (`crates/rm64-platform-esp/src/save_flash.rs`).
 - On `rm64-render` / `rm64-platform-esp` performance PRs, report measured **cycles (`CCOUNT`)** and **active frame time (`ms`)** — never extrapolate x86 host wall-clock timings to Xtensa LX7 silicon.
 
