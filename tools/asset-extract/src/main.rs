@@ -538,9 +538,10 @@ fn recoge_mallas(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             let nombre_sub = path.file_name().and_then(|n| n.to_str());
             let sub_nivel = if en_niveles && carpeta_nivel.is_none() {
@@ -603,9 +604,10 @@ fn recoge_raices_geo(dir: &Path, fuera: &mut std::collections::HashSet<String>) 
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             recoge_raices_geo(&path, fuera);
             continue;
@@ -1069,9 +1071,10 @@ fn recoge_layouts(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             recoge_layouts(&path, actor, fuera, actor_de_layout);
             continue;
@@ -1153,9 +1156,10 @@ fn recoge_cargas(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             let hijo = if nivel == MODEL_LEVEL_GLOBAL {
                 let Some(id_nivel) = path
@@ -1533,6 +1537,8 @@ fn pieza_a_blob(p: &geo_compiler::Pieza, mesh: u16) -> ModelPart {
             part_flags |= ModelPart::PART_ROOM_SWITCH;
         } else if sel == "__render_range" && n > 0 {
             part_flags |= ModelPart::PART_LOD_FAR;
+        } else if sel == "__water_box" {
+            part_flags |= ModelPart::PART_WATER_BOX;
         }
     }
     if p.display_list
@@ -1590,9 +1596,10 @@ fn recoge_declaraciones_de_area(dir: &Path, nivel: u8, fuera: &mut Vec<(u8, u8, 
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             let hijo = if nivel == MODEL_LEVEL_GLOBAL {
                 path.file_name()
@@ -1946,7 +1953,7 @@ fn comportamiento_a_numero(nombre: &str) -> u8 {
         | "bhvSingleCoinGetsSpawned" => 1,
         "bhvStar" | "bhvStarSpawnCoordinates" | "bhvHiddenRedCoinStar" => 2,
         "bhvGoomba" | "bhvGoombaTripletSpawner" => 3,
-        "bhvBobomb" | "bhvBobombBuddy" => 4,
+        "bhvBobomb" => 4,
         "bhvDoor" | "bhvStarDoor" | "bhvDoorWarp" => 6,
         _ => 0,
     }
@@ -1960,9 +1967,10 @@ fn recoge_spawns(decomp: &Path, ids: &std::collections::HashMap<String, u16>) ->
     let Ok(entries) = std::fs::read_dir(&levels_root) else {
         return fuera;
     };
+    let mut dirs_nivel: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    dirs_nivel.sort();
 
-    for entry in entries.flatten() {
-        let dir_nivel = entry.path();
+    for dir_nivel in dirs_nivel {
         if !dir_nivel.is_dir() {
             continue;
         }
@@ -2058,9 +2066,10 @@ fn escanea_ficheros_nivel(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.is_dir() {
             escanea_ficheros_nivel(
                 &path,

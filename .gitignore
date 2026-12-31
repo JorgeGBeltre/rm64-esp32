@@ -36,8 +36,6 @@ Cargo.lock.bak
 .vscode/
 docs/info
 
-# NOTA: `docs/` NO se ignora. Contiene OPEN-QUESTIONS.md y CAMERA-PARTITION.md,
-# que son el registro de decisiones del proyecto. En un proyecto cuya disciplina es
-# "mide, no asumas", excluir ese registro del control de versiones es lo contrario
-# de lo que se quiere: la mitad del valor esta en poder reconstruir POR QUE se
-# decidio cada cosa. Solo se ignora la salida DERIVADA (ver arriba).
+# NOTA: `docs/images/` NO se ignora (contiene la foto de la placa ES3C35P y las
+# capturas reales del rasterizador). Solo se ignora `docs/info` (notas locales de
+# trabajo) y la salida DERIVADA de la ROM listada arriba.

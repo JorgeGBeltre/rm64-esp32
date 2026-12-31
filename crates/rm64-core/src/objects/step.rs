@@ -276,6 +276,18 @@ pub fn step_transpiled_behavior(
     grid: &SpatialCollisionGrid,
     mario_pos: Vec3f,
 ) {
+    step_transpiled_behavior_ext(obj, grid, mario_pos, false, -11_000.0);
+}
+
+/// Variante extendida de [`step_transpiled_behavior`] que comunica si Mario está apoyado sobre la
+/// plataforma actual (`gMarioObject->platform == o`) y la cota viva de agua bajo el objeto.
+pub fn step_transpiled_behavior_ext(
+    obj: &mut super::GameObject,
+    grid: &SpatialCollisionGrid,
+    mario_pos: Vec3f,
+    mario_en_plataforma: bool,
+    agua_bajo_obj: f32,
+) {
     if !obj.active {
         return;
     }
@@ -287,42 +299,54 @@ pub fn step_transpiled_behavior(
     let nombre_bhv = rm64_assets::behaviors::BEHAVIORS
         .get(obj.bhv as usize)
         .map_or("", |(n, _)| *n);
-    let usa_gravedad_libre = !matches!(
-        nombre_bhv,
-        "bhvPlatformOnTrack"
-            | "bhvUkikiCage"
-            | "bhvWoodenPost"
-            | "bhvChainChompChainPart"
-            | "bhvBooCage"
-            | "bhvHorizontalGrindel"
-            | "bhvAnimatedTexture"
-            | "bhvWaterBomb"
-            | "bhvFlyguyFlame"
-            | "bhvUnusedParticleSpawn"
-            | "bhvTweester"
-    );
+    let bowser_en_agarre_o_vuelo = nombre_bhv == "bhvBowser"
+        && matches!(obj.state, super::ObjectState::Script(sc) if sc.action >= 2);
+    let usa_gravedad_libre = !bowser_en_agarre_o_vuelo
+        && !matches!(
+            nombre_bhv,
+            "bhvPlatformOnTrack"
+                | "bhvUkikiCage"
+                | "bhvWoodenPost"
+                | "bhvChainChompChainPart"
+                | "bhvBooCage"
+                | "bhvHorizontalGrindel"
+                | "bhvAnimatedTexture"
+                | "bhvWaterBomb"
+                | "bhvFlyguyFlame"
+                | "bhvUnusedParticleSpawn"
+                | "bhvTweester"
+                | "bhvEyerokBoss"
+                | "bhvEyerokHand"
+                | "bhvDDDMovingPole"
+                | "bhvUnagi"
+                | "bhvHiddenStaircaseStep"
+        );
     let gravedad_efectiva = if usa_gravedad_libre {
         -obj.gravity
     } else {
         0.0
     };
 
+    // En `SET_OBJ_PHYSICS`, `friction > 1.0` (`1000 -> 10.0` en Bowser y otros actores de
+    // `cur_obj_move_standard`) indica arrastre lineal, nunca ganancia exponencial `×10/frame` (`JEF-06`).
     let mut st = ObjectStepState {
         pos: obj.pos,
         vel: obj.vel,
         forward_vel: obj.forward_vel,
         move_yaw: obj.move_yaw,
         gravity: gravedad_efectiva,
-        friction: obj.friction,
+        friction: obj.friction.clamp(0.0, 1.0),
     };
 
-    if gravedad_efectiva != 0.0 || obj.forward_vel != 0.0 {
+    if !bowser_en_agarre_o_vuelo && (gravedad_efectiva != 0.0 || obj.forward_vel != 0.0) {
         // Consultar desde `pos.y + 120` para cubrir aleros inclinados (ej. tejado de Tuxie en CCM)
         // y no desplomar actores estacionarios miles de unidades a una ladera inferior si su soporte
-        // dinámico está fuera de `oCollisionDistance` de Mario.
+        // dinámico está fuera de `oCollisionDistance` de Mario (excepto `bhvKoopaShell`, que nace
+        // en el aire al romper su caja `!` en `SSL`/`LLL` y debe caer al suelo, `CAJ-10`).
         let probe = Vec3f::new(st.pos.x, st.pos.y + 120.0, st.pos.z);
         if let Some(floor) = grid.find_floor(probe).or_else(|| grid.find_floor(st.pos)) {
-            let vacio_bajo_soporte = obj.forward_vel == 0.0
+            let vacio_bajo_soporte = nombre_bhv != "bhvKoopaShell"
+                && obj.forward_vel == 0.0
                 && floor.height < obj.home.y - 320.0
                 && st.pos.y >= obj.home.y - 16.0;
             if !vacio_bajo_soporte {
@@ -335,7 +359,7 @@ pub fn step_transpiled_behavior(
         }
     }
 
-    super::ejecutores::ejecutar_bucle(obj, grid, mario_pos);
+    super::ejecutores::ejecutar_bucle_ext(obj, grid, mario_pos, mario_en_plataforma, agua_bajo_obj);
 
     // Orientar hacia la cámara si el script del objeto lo declara billboard. Se pregunta al
     // objeto y no a su `BehaviorType`: la bandera está compilada para los 233 comportamientos

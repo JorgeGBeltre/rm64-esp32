@@ -6,7 +6,7 @@
 //!   (Charles Martinet) y efectos de sonido deduplicando las tramas VADPCM de 9 bytes en un único
 //!   bloque compacto `audio_tbl` zero-copy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rm64_assets::{SeqEntry, VadpcmInstrument};
@@ -383,8 +383,8 @@ fn read_be_i32(data: &[u8], off: usize) -> Option<i32> {
 }
 
 /// Extrae de `assets.json` las entradas `[size, {"us": [offset]}]` de `@sound` y `.m64`.
-fn parse_audio_spans_from_assets_json(json: &str) -> HashMap<String, RawSpan> {
-    let mut out = HashMap::new();
+fn parse_audio_spans_from_assets_json(json: &str) -> BTreeMap<String, RawSpan> {
+    let mut out = BTreeMap::new();
     for line in json.lines() {
         let t = line.trim();
         if !(t.starts_with("\"@sound ") || t.starts_with("\"sound/sequences/us/")) {

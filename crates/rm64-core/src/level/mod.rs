@@ -162,6 +162,8 @@ pub struct ActiveLevel {
     pub water_box_count: u8,
     /// Altura inicial de la primera lámina de agua del área (para desplazar mallas de agua en vivo).
     pub default_water_y: i16,
+    /// Alturas iniciales por caja `0..MAX_AREA_WATER_BOXES` para desplazar cada lámina de forma independiente (`AGU-20`).
+    pub default_water_ys: [i16; MAX_AREA_WATER_BOXES],
     /// Bandera de visita a `Tiny-Huge Island` (`gTHIWaterDrained`, compartida entre áreas `1..=3`).
     pub thi_water_drained: bool,
     /// Altura `gPaintingMarioYEntry` a la que Mario entró en el último cuadro (`AGU-13`, `WDW`).
@@ -208,6 +210,7 @@ impl ActiveLevel {
             water_boxes: [(0, 0, 0, 0, 0, 0); MAX_AREA_WATER_BOXES],
             water_box_count: 0,
             default_water_y: -11_000,
+            default_water_ys: [-11_000; MAX_AREA_WATER_BOXES],
             thi_water_drained: false,
             painting_entry_y: 0.0,
             game_over_triggered: false,
@@ -248,6 +251,10 @@ impl ActiveLevel {
         } else {
             -11_000
         };
+        self.default_water_ys = [-11_000; MAX_AREA_WATER_BOXES];
+        for i in 0..usize::from(self.water_box_count) {
+            self.default_water_ys[i] = self.water_boxes[i].5;
+        }
         if level == LevelId::Thi && self.thi_water_drained {
             // `thi_top.inc.c:20, 52`: `gEnvironmentRegions[18]` (3.ª caja = índice 2) queda en
             // `3000` en la isla grande (área 1) y `700` en la isla pequeña (área 2).
@@ -453,6 +460,22 @@ impl ActiveLevel {
         } else {
             0.0
         }
+    }
+
+    /// Desplazamientos verticales vivos por caja `0..MAX_AREA_WATER_BOXES` (`AGU-20`).
+    #[must_use]
+    pub fn water_box_deltas(&self) -> [f32; MAX_AREA_WATER_BOXES] {
+        let mut out = [0.0_f32; MAX_AREA_WATER_BOXES];
+        for (i, slot) in out
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.water_box_count))
+        {
+            if self.water_boxes[i].0 < rm64_assets::collision::WATER_TYPE_LIMIT {
+                *slot = f32::from(self.water_boxes[i].5) - f32::from(self.default_water_ys[i]);
+            }
+        }
+        out
     }
 
     /// Resuelve un tipo de superficie `SURFACE_PAINTING_WARP_D3..FC` o `SURFACE_WOBBLING_WARP`

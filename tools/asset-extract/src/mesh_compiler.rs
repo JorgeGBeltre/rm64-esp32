@@ -187,9 +187,13 @@ struct Estado {
     tex_gen: bool,
     /// Color `ENVIRONMENT` vigente (`gsDPSetEnvColor(r, g, b, a)`, `TEX-05`).
     env_color: [u8; 4],
-    /// Si el combinador usa `ENVIRONMENT` para RGB (`G_CC_FADE`, `G_CC_FADEA`).
+    /// Si el combinador reemplaza RGB por `ENVIRONMENT` (`G_CC_FADEA`, `TEX-20`).
+    reemplaza_env_rgb: bool,
+    /// Si el combinador modula RGB por `ENVIRONMENT` (`G_CC_FADE`).
     usa_env_rgb: bool,
-    /// Si el combinador usa `ENVIRONMENT` para alfa (`*FADEA`).
+    /// Si el combinador reemplaza el alfa por `ENVIRONMENT` (`*FADE` / `*FADEA != G_CC_FADE`, `TEX-21`).
+    reemplaza_env_alpha: bool,
+    /// Si el combinador modula el alfa de vértice por `ENVIRONMENT` (`G_CC_FADE`).
     usa_env_alpha: bool,
     /// Si el muestreo de textura del RSP está habilitado (`gsSPTexture(..., G_ON)`).
     textura_habilitada: bool,
@@ -218,7 +222,9 @@ impl Default for Estado {
             cull_back: true,
             tex_gen: false,
             env_color: [255, 255, 255, 255],
+            reemplaza_env_rgb: false,
             usa_env_rgb: false,
+            reemplaza_env_alpha: false,
             usa_env_alpha: false,
             textura_habilitada: false,
             scale_s: 0xFFFF,
@@ -609,8 +615,11 @@ impl MeshCompiler {
                 } else {
                     0
                 };
-                estado.usa_env_rgb = p == "G_CC_FADE" || p == "G_CC_FADEA";
-                estado.usa_env_alpha = p.ends_with("FADEA");
+                estado.reemplaza_env_rgb = p == "G_CC_FADEA";
+                estado.usa_env_rgb = p == "G_CC_FADE";
+                estado.reemplaza_env_alpha =
+                    (p.ends_with("FADE") || p.ends_with("FADEA")) && p != "G_CC_FADE";
+                estado.usa_env_alpha = p == "G_CC_FADE";
             }
             if let Some(t) = estado.textura.as_mut() {
                 t.flags = estado.tile_flags | estado.combine_flags;
@@ -928,7 +937,11 @@ impl MeshCompiler {
                     }
                 }
             }
-            if !iluminado && estado.usa_env_rgb {
+            if estado.reemplaza_env_rgb {
+                vert.color[0] = estado.env_color[0];
+                vert.color[1] = estado.env_color[1];
+                vert.color[2] = estado.env_color[2];
+            } else if !iluminado && estado.usa_env_rgb {
                 vert.color[0] =
                     ((u16::from(vert.color[0]) * u16::from(estado.env_color[0])) / 255) as u8;
                 vert.color[1] =
@@ -936,7 +949,9 @@ impl MeshCompiler {
                 vert.color[2] =
                     ((u16::from(vert.color[2]) * u16::from(estado.env_color[2])) / 255) as u8;
             }
-            if estado.usa_env_alpha {
+            if estado.reemplaza_env_alpha {
+                vert.color[3] = estado.env_color[3];
+            } else if estado.usa_env_alpha {
                 vert.color[3] =
                     ((u16::from(vert.color[3]) * u16::from(estado.env_color[3])) / 255) as u8;
             }

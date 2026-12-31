@@ -47,14 +47,14 @@ Los números de abajo están **medidos sobre los traces grabados**, no supuestos
 
 | Secuencia | Frames | Escena | Recorre | Ejercita |
 |---|---|---|---|---|
-| `idle` | 600 | `bob` | 0 u | 582 frames quieto sobre el suelo de Bob |
-| `walk` | 600 | `bob` | 10 004 u | dos alturas de suelo, 553 frames moviéndose |
-| `jumps` | 690 | `bob` | 6 678 u | 153 frames en el aire, 8 acciones distintas |
-| `edge` | 700 | `bob` | 5 720 u | baja de `y=1200` a `y=0` cayéndose por el borde |
-| `slide` | 750 | `tobogan` | 16 140 u | **deslizamiento sentado `ACT_BUTT_SLIDE` (`INPUT_ABOVE_SLIDE`), v_máx=100,2** |
-| `wallkick` | 696 | `castillo` | 734 u | 696 frames contra pared: casi no avanza, y eso *es* la prueba |
-| `water` | 728 | `agua` | 5 990 u | **728 frames nadando**: 621 de braza, y 725 piden partículas |
-| `enemies` | 722 | `enemigos` | 3 996 u | lo mismo que `walk` con tres enemigos, 10 acciones |
+| `idle` | 600 | `bob` | 432 u | aterrizaje de aparición + reposo sobre el suelo de Bob (4 acciones) |
+| `walk` | 600 | `bob` | 9 718 u | dos alturas de suelo, marcha continua a `v_máx=34,5` (6 acciones) |
+| `jumps` | 690 | `bob` | 7 774 u | saltos variables, aterrizajes con inercia y 14 acciones distintas |
+| `edge` | 700 | `bob` | 6 924 u | baja de `y=1200` a `y=0` cayéndose por el borde (10 acciones) |
+| `slide` | 750 | `tobogan` | 45 360 u | **deslizamiento completo por *Princess's Secret Slide* sin falso plano de muerte (`v_máx=100,2`, 7 acciones)** |
+| `wallkick` | 696 | `castillo` | 1 877 u | impacto, retroceso y patadas contra pared en el castillo (9 acciones) |
+| `water` | 728 | `agua` | 1 681 u | **728 frames sumergidos con brazadas encadenadas N64 de 13 frames (`v_máx=14,5`) y partículas** |
+| `enemies` | 722 | `enemigos` | 5 844 u | pisoteo, daño con 30 frames de invulnerabilidad N64 y botín (12 acciones) |
 
 ### `water` sí ejercita el agua, desde que existe la transición
 

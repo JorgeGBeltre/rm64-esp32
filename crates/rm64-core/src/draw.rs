@@ -196,6 +196,42 @@ impl FrameDrawListBuilder {
         ddd_moved_back: bool,
         target_list: &mut DrawList,
     ) {
+        let uniform = [water_delta_y; crate::level::MAX_AREA_WATER_BOXES];
+        Self::build_full_with_view_and_water_boxes(
+            archive,
+            anim_ov,
+            nivel,
+            area,
+            current_room,
+            frame,
+            mario,
+            caps,
+            objects,
+            view,
+            &uniform,
+            ddd_moved_back,
+            target_list,
+        );
+    }
+
+    /// Igual que [`Self::build_full_with_view_and_env`], desplazando cada lámina de agua por su
+    /// propio índice de caja `0..MAX_AREA_WATER_BOXES` (`AGU-20`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_full_with_view_and_water_boxes(
+        archive: Option<&AssetArchive<'_>>,
+        anim_ov: crate::skeleton::AnimOverrides<'_>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        frame: u32,
+        mario: &MarioState,
+        caps: Option<&crate::mario::caps::CapState>,
+        objects: &ObjectPool,
+        view: Option<&Mat4>,
+        water_box_deltas: &[f32; crate::level::MAX_AREA_WATER_BOXES],
+        ddd_moved_back: bool,
+        target_list: &mut DrawList,
+    ) {
         target_list.clear();
 
         let Some(archive) = archive else {
@@ -203,12 +239,12 @@ impl FrameDrawListBuilder {
         };
 
         // El terreno primero, descartando LOD duplicados y filtrando por habitación activa.
-        Self::push_area_room_with_env(
+        Self::push_area_room_with_water_boxes(
             archive,
             nivel,
             area,
             current_room,
-            water_delta_y,
+            water_box_deltas,
             ddd_moved_back,
             target_list,
         );
@@ -541,6 +577,29 @@ impl FrameDrawListBuilder {
         ddd_moved_back: bool,
         lista: &mut DrawList,
     ) -> usize {
+        let uniform = [water_delta_y; crate::level::MAX_AREA_WATER_BOXES];
+        Self::push_area_room_with_water_boxes(
+            archive,
+            nivel,
+            area,
+            current_room,
+            &uniform,
+            ddd_moved_back,
+            lista,
+        )
+    }
+
+    /// Igual que [`Self::push_area_room_with_env`], desplazando únicamente las piezas marcadas con
+    /// [`ModelPart::PART_WATER_BOX`] según el delta de su caja `branch` (`AGU-20`).
+    pub fn push_area_room_with_water_boxes(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        water_box_deltas: &[f32; crate::level::MAX_AREA_WATER_BOXES],
+        ddd_moved_back: bool,
+        lista: &mut DrawList,
+    ) -> usize {
         let Some(piezas) = archive.area(nivel, area) else {
             return 0;
         };
@@ -571,8 +630,14 @@ impl FrameDrawListBuilder {
             }
 
             let mut tr = Self::transformada(pieza, &Mat4::IDENTITY, &Mat4::IDENTITY).0;
-            if (pieza.part_flags & ModelPart::PART_UV_SCROLL) != 0 && water_delta_y.abs() > 0.5 {
-                tr[3][1] += water_delta_y;
+            if (pieza.part_flags & ModelPart::PART_WATER_BOX) != 0 {
+                let dy = water_box_deltas
+                    .get(usize::from(pieza.branch))
+                    .copied()
+                    .unwrap_or(0.0);
+                if dy.abs() > 0.5 {
+                    tr[3][1] += dy;
+                }
             }
             if ddd_moved_back
                 && nivel == crate::level::LevelId::CastleInside as u8

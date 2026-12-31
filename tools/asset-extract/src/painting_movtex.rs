@@ -2,7 +2,7 @@
 //! agua, lava, cascadas y neblina (`WATER_BOXES` + `movtext.inc.c`) a mallas `MeshHeader`
 //! nativas para `assets.bin` (ADR-009).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rm64_assets::{mesh_flags, tex_flags, MeshHeader, ModelPart, Vertex};
@@ -22,7 +22,7 @@ pub fn inject_paintings_and_water(
     geo: &mut Geometria,
     areas: &mut Vec<(u8, u8, Vec<Pieza>)>,
 ) {
-    let mut por_area: HashMap<(u8, u8), Vec<Pieza>> = HashMap::new();
+    let mut por_area: BTreeMap<(u8, u8), Vec<Pieza>> = BTreeMap::new();
 
     // 1. Cuadros 3D de cursos (`CastleInside` áreas 1/2/3, `Hmc` área 1, `Ttm` área 1).
     compile_painting_file(
@@ -63,7 +63,7 @@ pub fn inject_paintings_and_water(
 fn compile_painting_file(
     path: &Path,
     level_id: u8,
-    por_area: &mut HashMap<(u8, u8), Vec<Pieza>>,
+    por_area: &mut BTreeMap<(u8, u8), Vec<Pieza>>,
     geo: &mut Geometria,
 ) {
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -166,13 +166,13 @@ fn compile_painting_file(
             "LAYER_OPAQUE"
         };
 
-        let dl_name = if pitch_deg.abs() > 45.0 {
-            format!("{PREFIJO_MOVTEX_DL}painting_{level_id}_{name}")
-        } else {
-            format!("__painting_{level_id}_{name}")
-        };
+        let dl_name = format!("__painting_{level_id}_{name}");
+        let ox = pos_x.round().clamp(-32760.0, 32760.0) as i16;
+        let oy = pos_y.round().clamp(-32760.0, 32760.0) as i16;
+        let oz = pos_z.round().clamp(-32760.0, 32760.0) as i16;
 
-        // Transformación local (x ∈ [0, size], y ∈ [0, size], z = 0) -> mundo con pitch X y yaw Y.
+        // Transformación local (x ∈ [0, size], y ∈ [0, size], z = 0) -> espacio relativo a
+        // `(ox, oy, oz)` con pitch X y yaw Y (conservando `offset` en `Pieza` para `AGU-08`).
         let rad_p = pitch_deg.to_radians();
         let rad_y = yaw_deg.to_radians();
         let (sp, cp) = (rad_p.sin(), rad_p.cos());
@@ -188,9 +188,15 @@ fn compile_painting_file(
             let ny = -sp * 4.0;
             let nz = cy * cp * 4.0;
             [
-                (pos_x + x2 + nx).round().clamp(-32760.0, 32760.0) as i16,
-                (pos_y + y1 + ny).round().clamp(-32760.0, 32760.0) as i16,
-                (pos_z + z2 + nz).round().clamp(-32760.0, 32760.0) as i16,
+                ((pos_x - f32::from(ox)) + x2 + nx)
+                    .round()
+                    .clamp(-32760.0, 32760.0) as i16,
+                ((pos_y - f32::from(oy)) + y1 + ny)
+                    .round()
+                    .clamp(-32760.0, 32760.0) as i16,
+                ((pos_z - f32::from(oz)) + z2 + nz)
+                    .round()
+                    .clamp(-32760.0, 32760.0) as i16,
             ]
         };
 
@@ -247,7 +253,7 @@ fn compile_painting_file(
             por_area.entry((level_id, area)).or_default().push(Pieza {
                 display_list: dl_name,
                 capa: capa.to_string(),
-                offset: [0, 0, 0],
+                offset: [ox, oy, oz],
                 escala: 1.0,
                 rot_q14: ModelPart::IDENTIDAD_ROT_Q14,
                 billboard: false,
@@ -261,7 +267,7 @@ fn compile_painting_file(
 /// Genera la cascada animada `castle_grounds_movtex_tris_waterfall` (15 vértices, 17 triángulos).
 fn compile_castle_grounds_waterfall(
     decomp: &Path,
-    por_area: &mut HashMap<(u8, u8), Vec<Pieza>>,
+    por_area: &mut BTreeMap<(u8, u8), Vec<Pieza>>,
     geo: &mut Geometria,
 ) {
     let path = decomp.join("levels/castle_grounds/areas/1/movtext.inc.c");
@@ -351,7 +357,7 @@ fn compile_castle_grounds_waterfall(
 }
 
 /// Genera láminas translúcidas animadas (`PART_UV_SCROLL`) para todas las `WATER_BOXES` de SM64.
-fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &mut Geometria) {
+fn compile_all_water_boxes(por_area: &mut BTreeMap<(u8, u8), Vec<Pieza>>, geo: &mut Geometria) {
     for raw_lvl in 1..=36_u8 {
         let Some(lvl) = LevelId::from_u8(raw_lvl) else {
             continue;
@@ -384,11 +390,9 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
                 _ => ("texture_waterbox_water", [0x74, 0xBC, 0xFF, 0x96]),
             };
 
-            let mut verts = Vec::with_capacity(boxes.len() * 4);
-            let mut metas = Vec::with_capacity(boxes.len() * 4);
-            let mut idxs = Vec::with_capacity(boxes.len() * 6);
-
-            for &&(_, _, box_type, raw_x1, raw_z1, raw_x2, raw_z2, wb_y) in &boxes {
+            for (box_idx, &&(_, _, box_type, raw_x1, raw_z1, raw_x2, raw_z2, wb_y)) in
+                boxes.iter().enumerate()
+            {
                 let x1 = raw_x1.min(raw_x2);
                 let x2 = raw_x1.max(raw_x2);
                 let z1 = raw_z1.min(raw_z2);
@@ -409,7 +413,8 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
                     (tex_sym, color, "RGBA")
                 };
 
-                let base = verts.len() as u16;
+                let mut verts = Vec::with_capacity(4);
+                let mut metas = Vec::with_capacity(4);
                 let tile_u = (((i32::from(x2) - i32::from(x1)) / 512).clamp(1, 16) * 1024) as i16;
                 let tile_v = (((i32::from(z2) - i32::from(z1)) / 512).clamp(1, 16) * 1024) as i16;
                 let pts = [
@@ -440,11 +445,8 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
                         }),
                     });
                 }
-                idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-            }
-
-            if !verts.is_empty() {
-                let dl_name = format!("{PREFIJO_MOVTEX_DL}water_{raw_lvl}_{area}");
+                let idxs = vec![0, 1, 2, 0, 2, 3];
+                let dl_name = format!("{PREFIJO_MOVTEX_DL}water_{raw_lvl}_{area}_{box_idx}");
                 push_synthetic_mesh(
                     geo,
                     &dl_name,
@@ -461,7 +463,7 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
                     rot_q14: ModelPart::IDENTIDAD_ROT_Q14,
                     billboard: false,
                     luz_heredada: None,
-                    rama: None,
+                    rama: Some(("__water_box".to_string(), box_idx as u16)),
                 });
             }
         }

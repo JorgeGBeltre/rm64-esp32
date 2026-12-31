@@ -138,17 +138,26 @@ fn main() -> ExitCode {
             &mut runner.draw_list,
         );
 
-        let (cielo_arriba, cielo_abajo) = runner.sim.level.level.sky_gradient();
-        runner.renderer.set_sky_gradient(cielo_arriba, cielo_abajo);
-        runner.renderer.set_skybox(
-            runner
-                .sim
-                .level
-                .level
-                .skybox_for_area(runner.sim.level.area_index),
-            runner.sim.camera.yaw.0,
-            runner.sim.camera.sky_pitch(),
-        );
+        if let Some(solid) = runner
+            .sim
+            .level
+            .level
+            .solid_backdrop_for_area(runner.sim.level.area_index)
+        {
+            runner.renderer.set_clear_color(solid);
+        } else {
+            let (cielo_arriba, cielo_abajo) = runner.sim.level.level.sky_gradient();
+            runner.renderer.set_sky_gradient(cielo_arriba, cielo_abajo);
+            runner.renderer.set_skybox(
+                runner
+                    .sim
+                    .level
+                    .level
+                    .skybox_for_area(runner.sim.level.area_index),
+                runner.sim.camera.yaw.0,
+                runner.sim.camera.sky_pitch(),
+            );
+        }
         let uv_scroll = ((runner.sim.frame.wrapping_mul(2)) & 0x7FF) as i16;
         runner.renderer.set_uv_scroll(uv_scroll, uv_scroll);
         runner

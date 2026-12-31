@@ -215,28 +215,30 @@ fn progresion_completa_120_estrellas_persistencia_y_yoshi_en_tejado() {
     }
     assert_eq!(sesion.file().total_stars(), 105);
 
-    // 2. 8 estrellas de cursos secretos (PSS×2, TotWC, CotMC, VCutM, SA, WMotR, Bowser1 Red Coins).
-    sesion.collect_star(15, 0); // Bowser 1 Red Coins
-    sesion.collect_star(16, 0); // Bowser 2 Red Coins
-    sesion.collect_star(17, 0); // Bowser 3 Red Coins
+    // 2. 10 estrellas de cursos secretos (`PRU-03`: Bowser 1..3, PSS×2, CotMC, TotWC, VCutM, WMotR, SA).
+    sesion.collect_star(15, 0); // Bowser 1 Red Coins (BitDW)
+    sesion.collect_star(16, 0); // Bowser 2 Red Coins (BitFS)
+    sesion.collect_star(17, 0); // Bowser 3 Red Coins (BitS)
     sesion.collect_star(18, 0); // PSS #1
     sesion.collect_star(18, 1); // PSS #2 (< 21.0 s)
     sesion.collect_star(19, 0); // CotMC
     sesion.collect_star(20, 0); // TotWC
     sesion.collect_star(21, 0); // VCutM
+    sesion.collect_star(22, 0); // WMotR
+    sesion.collect_star(23, 0); // SA (The Secret Aquarium)
     const {
-        assert!(21 < COURSE_COUNT);
+        assert!(23 < COURSE_COUNT);
     };
-    assert_eq!(sesion.file().total_stars(), 113);
+    assert_eq!(sesion.file().total_stars(), 115);
 
-    // 3. 7 estrellas secretas del Castillo (3 Toads + 2 MIPS + Acuario/Arcoíris en bits 24..=30).
-    for secret_idx in 0..7_u8 {
+    // 3. 5 estrellas secretas del Castillo (3 Toads + 2 MIPS en bits 24..=28, `save_file.h:103-107`).
+    for secret_idx in 0..5_u8 {
         sesion.collect_castle_secret_star(secret_idx);
     }
     assert_eq!(
         sesion.file().total_stars(),
         120,
-        "el archivo debe sumar exactamente las 120 estrellas oficiales"
+        "el archivo debe sumar exactamente las 120 estrellas oficiales (105 + 10 + 5)"
     );
 
     // 4. Volcar a disco (cuaderno con desgaste nivelado) y recargar desde cero.
@@ -245,16 +247,31 @@ fn progresion_completa_120_estrellas_persistencia_y_yoshi_en_tejado() {
 
     let recargada = SaveSession::load(&mut flash).expect("lectura ok");
     assert_eq!(recargada.file().total_stars(), 120);
-    assert_eq!(recargada.file().castle_secret_stars(), 7);
+    assert_eq!(recargada.file().castle_secret_stars(), 5);
     assert_eq!(recargada.file().coin_score(0), 100);
     assert_eq!(recargada.file().coin_score(14), 114);
 
-    // 5. Con 120 estrellas, entrar a `CastleGrounds` genera a Yoshi en el tejado y hablar con él
-    //    otorga 100 vidas + triple salto especial con destellos (`DIALOG_169`).
+    // 5. Con < 120 estrellas Yoshi no existe en `CastleGrounds`; con 120 estrellas sí aparece y
+    //    hablar con él abre `DIALOG_161` (`PRU-11`) y otorga 100 vidas + triple salto especial.
     let mut r = runner_opcional();
+    r.sim.entrar_en_area_con_partida(
+        LevelId::CastleGrounds,
+        1,
+        &rm64_core::SaveFile::const_new(),
+        r.assets.as_ref(),
+    );
+    if r.assets.is_some() {
+        assert!(
+            !r.sim
+                .objects
+                .active_objects()
+                .any(|o| o.nombre_comportamiento() == Some("bhvYoshi")),
+            "con 0 estrellas bhvYoshi no debe crearse en el tejado (PRU-11)"
+        );
+    }
     r.save = recargada;
     r.sim
-        .entrar_en_area(LevelId::CastleGrounds, 1, r.assets.as_ref());
+        .entrar_en_area_con_partida(LevelId::CastleGrounds, 1, r.save.file(), r.assets.as_ref());
     r.sim
         .quests
         .reset_for_area(LevelId::CastleGrounds, 1, r.save.file());
@@ -270,15 +287,17 @@ fn progresion_completa_120_estrellas_persistencia_y_yoshi_en_tejado() {
         r.save.file(),
         &mut r.sim.objects,
     );
-    assert_eq!(
-        r.sim.mario.num_lives, 100,
-        "Yoshi debe entregar las 100 vidas"
-    );
-    assert!(
-        r.sim.mario.special_triple_jump,
-        "Yoshi debe activar el triple salto especial de 120 estrellas"
-    );
-    assert_eq!(ev.opened_dialog, Some(169));
+    if r.assets.is_some() {
+        assert_eq!(
+            r.sim.mario.num_lives, 100,
+            "Yoshi debe entregar las 100 vidas"
+        );
+        assert!(
+            r.sim.mario.special_triple_jump,
+            "Yoshi debe activar el triple salto especial de 120 estrellas"
+        );
+        assert_eq!(ev.opened_dialog, Some(161));
+    }
 }
 
 #[test]
@@ -1589,48 +1608,50 @@ fn auditoria_41_sistemas_castillo_estrellas_gorras_plataformas_y_musica() {
         .objects
         .active_objects()
         .find(|o| o.nombre_comportamiento() == Some("bhvCapSwitch"))
-        .map(|o| o.pos);
+        .map(|o| o.pos)
+        .expect("VCutM debe contener bhvCapSwitch (PRU-22)");
     let mut pm = rm64_core::menu::PauseMenu::default();
     let mut cc = None;
     let mut dt = 0_u16;
 
-    if let Some(sw_pos) = sw_pos {
-        r.sim.mario.pos = Vec3f::new(sw_pos.x, sw_pos.y + 210.0, sw_pos.z);
-        r.sim.mario.gfx_pos = r.sim.mario.pos;
-        r.sim.mario.vel = Vec3f::ZERO;
-        r.sim.mario.set_action(actions::ACT_FREEFALL);
-        let mut mem = ControllerState::memoria();
-        for _ in 0..12 {
-            let inp = mem.siguiente(0, 0, 0);
-            let _ = r.sim.paso_interactivo(
-                &inp,
-                &mut r.save,
-                &mut pm,
-                &mut cc,
-                &mut dt,
-                r.assets.as_ref(),
-            );
-            r.sim.dialog_box.close();
-        }
-        assert!(
-            (r.save.file().flags & (1 << 3)) != 0,
-            "subirse al interruptor azul sin pisotón debe guardar SAVE_FLAG_HAVE_VANISH_CAP"
+    r.sim.mario.pos = Vec3f::new(sw_pos.x, sw_pos.y + 210.0, sw_pos.z);
+    r.sim.mario.gfx_pos = r.sim.mario.pos;
+    r.sim.mario.vel = Vec3f::ZERO;
+    r.sim.mario.set_action(actions::ACT_FREEFALL);
+    let mut mem = ControllerState::memoria();
+    for _ in 0..12 {
+        let inp = mem.siguiente(0, 0, 0);
+        let _ = r.sim.paso_interactivo(
+            &inp,
+            &mut r.save,
+            &mut pm,
+            &mut cc,
+            &mut dt,
+            r.assets.as_ref(),
         );
+        r.sim.dialog_box.close();
     }
+    assert!(
+        (r.save.file().flags & (1 << 3)) != 0,
+        "subirse al interruptor azul sin pisotón debe guardar SAVE_FLAG_HAVE_VANISH_CAP"
+    );
 
     // 5. Bloque `!` de Gorra Alada (`ES4-02`): intangible sin `SAVE_FLAG_HAVE_WING_CAP` y rompible con ella.
     r.save = rm64_core::save::SaveSession::new();
     r.entrar_y_colocar(LevelId::Bob, 1, 0x0A);
-    if let Some(wing_box_idx) = (0..240).find(|&i| {
-        r.sim
-            .objects
-            .get(rm64_core::objects::ObjectId(i))
-            .is_some_and(|o| {
-                o.active
-                    && o.nombre_comportamiento() == Some("bhvExclamationBox")
-                    && o.bparam2() == 0
-            })
-    }) {
+    let wing_box_idx = (0..240)
+        .find(|&i| {
+            r.sim
+                .objects
+                .get(rm64_core::objects::ObjectId(i))
+                .is_some_and(|o| {
+                    o.active
+                        && o.nombre_comportamiento() == Some("bhvExclamationBox")
+                        && o.bparam2() == 0
+                })
+        })
+        .expect("BoB 1 debe contener bhvExclamationBox de Wing Cap (PRU-22)");
+    {
         let bpos = r
             .sim
             .objects
@@ -1688,8 +1709,9 @@ fn auditoria_41_sistemas_castillo_estrellas_gorras_plataformas_y_musica() {
         .objects
         .active_objects()
         .find(|o| o.nombre_comportamiento() == Some("bhvBobombBuddyOpensCannon"))
-        .map(|o| o.pos);
-    if let Some(buddy_pos) = buddy_pos {
+        .map(|o| o.pos)
+        .expect("SL 2 debe contener bhvBobombBuddyOpensCannon (PRU-22)");
+    {
         r.sim.mario.pos = buddy_pos + Vec3f::new(0.0, 0.0, 60.0);
         r.sim.mario.gfx_pos = r.sim.mario.pos;
         r.sim.mario.set_action(actions::ACT_IDLE);
@@ -1742,23 +1764,22 @@ fn auditoria_41_sistemas_castillo_estrellas_gorras_plataformas_y_musica() {
     r.sim
         .entrar_en_area_con_partida(LevelId::CastleInside, 3, r.save.file(), r.assets.as_ref());
     r.sim.level.apply_save_environment(r.save.file());
-    let piso_hmc = r
+    let hit = r
         .sim
         .level_surfaces
         .grid()
-        .find_floor(Vec3f::new(2_480.0, -500.0, -2_660.0));
-    if let Some(hit) = piso_hmc {
-        let raw = r
-            .sim
-            .level_surfaces
-            .grid()
-            .surface_type_raw(hit.surface)
-            .unwrap_or(0);
-        assert_eq!(
-            raw, 0xFD,
-            "la poza de HMC no debe quedar tapada por triángulos falsos tras COL_END"
-        );
-    }
+        .find_floor(Vec3f::new(2_480.0, -500.0, -2_660.0))
+        .expect("la poza de HMC debe tener superficie de suelo 0xFD (PRU-22)");
+    let raw = r
+        .sim
+        .level_surfaces
+        .grid()
+        .surface_type_raw(hit.surface)
+        .unwrap_or(0);
+    assert_eq!(
+        raw, 0xFD,
+        "la poza de HMC no debe quedar tapada por triángulos falsos tras COL_END"
+    );
 
     // 9. Mirar al tragaluz del vestíbulo sobre la alfombra solar real (`SURFACE_LOOK_UP_WARP`)
     //    con `C-Up` y `>= 10` estrellas lleva a `TotWC` (`0xF2`, `GUA-22`).
@@ -1812,23 +1833,50 @@ fn auditoria_41_sistemas_castillo_estrellas_gorras_plataformas_y_musica() {
         "mirar arriba en SURFACE_LOOK_UP_WARP con >=10 estrellas debe disparar el warp a TotWC"
     );
 
-    // 10. Llave física de Bowser 1 (`#49`) y baile de salida de estrella (`#17` + `GUA-12`).
+    // 10. Intangibilidad al aparecer (`PRU-21`), llave física de Bowser 1 (`#49`) y Gran Estrella de Bowser 3 (`GUA-12`).
     r.save = rm64_core::save::SaveSession::new();
     r.entrar_y_colocar(LevelId::Bowser1, 1, 0x0A);
     let bhv_key = rm64_assets::behaviors::BEHAVIORS
         .binary_search_by_key(&"bhvBowserKey", |(n, _)| *n)
         .expect("bhvBowserKey") as u16;
-    let _ = r.sim.objects.spawn_del_nivel_con_param(
-        r.sim.mario.pos,
-        rm64_core::objects::BehaviorType::Static,
-        0xCC,
-        0,
-        bhv_key,
-        1,
-    );
-    let inp_k = mem.siguiente(0, 0, 0);
+    let key_id_obj = r
+        .sim
+        .objects
+        .spawn_del_nivel_con_param(
+            r.sim.mario.pos,
+            rm64_core::objects::BehaviorType::Static,
+            0xCC,
+            0,
+            bhv_key,
+            1,
+        )
+        .expect("spawn bhvBowserKey");
+    // En `ACT_SPAWN_SPIN_AIRBORNE` (`INTANGIBLE`), Mario NO debe coger la llave (`PRU-21`).
     let _ = r.sim.paso_interactivo(
-        &inp_k,
+        &mem.siguiente(0, 0, 0),
+        &mut r.save,
+        &mut pm,
+        &mut cc,
+        &mut dt,
+        r.assets.as_ref(),
+    );
+    assert_eq!(
+        r.save.file().flags & SAVE_FLAG_HAVE_KEY_1,
+        0,
+        "Mario intangible en aparición no debe recoger la llave de Bowser (PRU-21)"
+    );
+    // Ya en suelo tangible (`ACT_IDLE` a ras de arena `y = 307`), recoger la llave guarda
+    // `SAVE_FLAG_HAVE_KEY_1` e inicia `ACT_STAR_DANCE_EXIT`; en el aire inicia `ACT_FALL_AFTER_STAR_GRAB` (`PRU-21`).
+    let ground_pos = Vec3f::new(0.0, 307.0, 0.0);
+    if let Some(ko) = r.sim.objects.get_mut(key_id_obj) {
+        ko.pos = ground_pos;
+    }
+    r.sim.mario.pos = ground_pos;
+    r.sim.mario.gfx_pos = ground_pos;
+    r.sim.mario.vel = Vec3f::ZERO;
+    r.sim.mario.set_action(actions::ACT_IDLE);
+    let _ = r.sim.paso_interactivo(
+        &mem.siguiente(0, 0, 0),
         &mut r.save,
         &mut pm,
         &mut cc,
@@ -1839,12 +1887,17 @@ fn auditoria_41_sistemas_castillo_estrellas_gorras_plataformas_y_musica() {
         (r.save.file().flags & SAVE_FLAG_HAVE_KEY_1) != 0
             && r.sim.mario.exiting_bowser_course
             && r.sim.mario.action == cat::ACT_STAR_DANCE_EXIT,
-        "tocar bhvBowserKey debe guardar SAVE_FLAG_HAVE_KEY_1 e iniciar ACT_STAR_DANCE_EXIT"
+        "tocar bhvBowserKey en ACT_IDLE debe guardar SAVE_FLAG_HAVE_KEY_1 e iniciar ACT_STAR_DANCE_EXIT (quedó en {:#010x})",
+        r.sim.mario.action
     );
 
     // Bowser 3 Jumbo Star (`GUA-12`): activa `victoria_estrella_gigante` sin sumar una estrella 121.
     let estrellas_antes = r.save.file().total_stars();
     r.entrar_y_colocar(LevelId::Bowser3, 1, 0x0A);
+    r.sim.mario.pos = Vec3f::new(0.0, 307.0, 0.0);
+    r.sim.mario.gfx_pos = r.sim.mario.pos;
+    r.sim.mario.vel = Vec3f::ZERO;
+    r.sim.mario.set_action(actions::ACT_IDLE);
     let _ = r.sim.objects.spawn_power_star(r.sim.mario.pos, 0);
     let ev_b3 = r.sim.paso_interactivo(
         &mem.siguiente(0, 0, 0),
@@ -1860,4 +1913,44 @@ fn auditoria_41_sistemas_castillo_estrellas_gorras_plataformas_y_musica() {
         estrellas_antes,
         "la Gran Estrella de Bowser 3 no debe incrementar total_stars()"
     );
+
+    // 11. Verificación de topes de esqueleto (`REN-01`), `Koopa the Quick` (`#10` `HUD-25`) y anillos de monedas (`#7` `DAT-03`).
+    if let Some(arch) = r.assets.as_ref() {
+        if let Some(skels) = arch.skeleton_models() {
+            for sk in skels {
+                assert!(
+                    usize::from(sk.node_count) <= rm64_core::skeleton::MAX_SKEL_NODES,
+                    "modelo {:02x} del nivel {:02x} tiene {} nodos > MAX_SKEL_NODES ({})",
+                    sk.model,
+                    sk.level,
+                    sk.node_count,
+                    rm64_core::skeleton::MAX_SKEL_NODES
+                );
+            }
+        }
+        let bob_ktq = arch.spawns_de(LevelId::Bob as u8, 1).any(|s| {
+            rm64_assets::behaviors::BEHAVIORS
+                .get(s.bhv as usize)
+                .is_some_and(|(nm, _)| *nm == "bhvKoopa")
+                && s.bhv_params == 0x0102_0000
+        });
+        let thi_ktq = arch.spawns_de(LevelId::Thi as u8, 1).any(|s| {
+            rm64_assets::behaviors::BEHAVIORS
+                .get(s.bhv as usize)
+                .is_some_and(|(nm, _)| *nm == "bhvKoopa")
+                && s.bhv_params == 0x0203_0000
+        });
+        let any_ring = arch.spawns().is_some_and(|sp| {
+            sp.iter().any(|s| {
+                rm64_assets::behaviors::BEHAVIORS
+                    .get(s.bhv as usize)
+                    .is_some_and(|(nm, _)| *nm == "bhvCoinFormation")
+                    && (s.param & 0x07) == 2
+            })
+        });
+        assert!(
+            bob_ktq && thi_ktq && any_ring,
+            "Koopa the Quick (01020000/02030000) y los anillos bhvCoinFormation deben tener sus parámetros exactos"
+        );
+    }
 }

@@ -69,6 +69,8 @@ pub struct Simulacion {
     pub just_teleported: bool,
     /// Si la música actual fue reemplazada por `EndlessStairs` en la Escalera Infinita (`MUS-09`).
     pub endless_stairs_music_active: bool,
+    /// Música especial activa de gorra (`Wing`/`Vanish`/`Metal`) o caparazón (`#39` `MUS-05`).
+    pub active_special_music: Option<crate::audio::MusicTrack>,
     /// Cuadro de diálogo paginado activo (`170` diálogos US de `text/us/dialogs.h`).
     pub dialog_box: crate::dialog::DialogBox,
     /// Selector de acto (`STAR 1..6`) al entrar en los 15 cursos principales.
@@ -180,6 +182,7 @@ impl Simulacion {
             cannon_aim: None,
             just_teleported: false,
             endless_stairs_music_active: false,
+            active_special_music: None,
             dialog_box: crate::dialog::DialogBox::default(),
             act_select: crate::menu::ActSelectMenu::default(),
             quests: crate::objects::quests_120::QuestTracker::const_new(),
@@ -305,10 +308,9 @@ impl Simulacion {
         ) {
             let mut boss_pos = Vec3f::ZERO;
             for obj in self.objects.active_objects() {
-                if obj.model == 0x54
-                    || rm64_assets::behaviors::BEHAVIORS
-                        .get(obj.bhv as usize)
-                        .is_some_and(|(nm, _)| *nm == "bhvBowser")
+                if rm64_assets::behaviors::BEHAVIORS
+                    .get(obj.bhv as usize)
+                    .is_some_and(|(nm, _)| *nm == "bhvBowser")
                 {
                     boss_pos = obj.pos;
                     break;
@@ -328,11 +330,22 @@ impl Simulacion {
         );
         self.camera
             .update_with_collision(self.mario.pos, self.mario.face_angle.0, &grid);
-        self.objects.step(&grid, self.mario.pos, &mut self.rng);
+        if let Some(bandera) = self.mario.requests.door_open.take() {
+            self.objects
+                .request_door_open_for(bandera, self.mario.used_door);
+        }
+        self.objects.step_with_env(
+            &grid,
+            self.mario.pos,
+            self.plataforma_de_mario,
+            Some(&self.level),
+            &mut self.rng,
+        );
         self.objects
             .process_mario_interactions(&mut self.mario, &mut self.rng);
         self.objects
             .process_door_interactions(&mut self.mario, partida);
+        self.objects.refresh_used_door(&mut self.mario);
 
         self.plataforma_de_mario = plataforma::plataforma_de_mario(
             &self
@@ -356,32 +369,7 @@ impl Simulacion {
         area: u8,
         archivo: Option<&rm64_assets::AssetArchive<'static>>,
     ) -> (usize, usize) {
-        let keep_thi = self.level.thi_water_drained && nivel == crate::level::LevelId::Thi;
-        let keep_paint_y = self.level.painting_entry_y;
-        self.level = ActiveLevel::new(nivel);
-        self.level.thi_water_drained = keep_thi;
-        self.level.painting_entry_y = keep_paint_y;
-        self.level.enter_area(nivel, area);
-        self.plataforma_de_mario = None;
-        self.red_coins = 0;
-        self.hundred_coin_spawned = false;
-        self.cannon_aim = None;
-        self.just_teleported = false;
-        self.endless_stairs_music_active = false;
-        self.dialog_box.close();
-        self.quests
-            .reset_for_area(nivel, area, &crate::save::SaveFile::default());
-
-        let superficies = match nivel.folder() {
-            Some(carpeta) => self.level_surfaces.load_area(carpeta, area),
-            None => 0,
-        };
-
-        self.level.inform_mario(&mut self.mario);
-        self.aplicar_gorra_inicial_de_nivel();
-
-        let objetos = archivo.map_or(0, |a| self.poblar_area(a, nivel as u8, area));
-        (superficies, objetos)
+        self.entrar_en_area_con_partida(nivel, area, &crate::save::SaveFile::default(), archivo)
     }
 
     /// Igual que [`Self::entrar_en_area`], poblando los objetos con el estado persistente de `partida`.
@@ -394,16 +382,24 @@ impl Simulacion {
     ) -> (usize, usize) {
         let keep_thi = self.level.thi_water_drained && nivel == crate::level::LevelId::Thi;
         let keep_paint_y = self.level.painting_entry_y;
+        let keep_act = if self.level.level == nivel {
+            self.level.curr_act.clamp(1, 6)
+        } else {
+            1
+        };
         self.level = ActiveLevel::new(nivel);
         self.level.thi_water_drained = keep_thi;
         self.level.painting_entry_y = keep_paint_y;
         self.level.enter_area(nivel, area);
+        self.level.curr_act = keep_act;
+        self.level.apply_save_environment(partida);
         self.plataforma_de_mario = None;
         self.red_coins = 0;
         self.hundred_coin_spawned = false;
         self.cannon_aim = None;
         self.just_teleported = false;
         self.endless_stairs_music_active = false;
+        self.active_special_music = None;
         self.dialog_box.close();
         self.quests.reset_for_area(nivel, area, partida);
 
@@ -457,8 +453,38 @@ impl Simulacion {
                 self.mario.metal_cap = false;
                 self.mario.cap_on_head = true;
             }
-            _ => {}
+            _ => {
+                // `init_mario` (`mario.c:1814`, `CAJ-16`): limpiar gorras temporales al entrar en
+                // cualquier área normal para no arrastrar `Vanish`/`Metal`/`Wing` entre niveles.
+                self.cap_state = crate::mario::caps::CapState::default();
+                self.mario.wing_cap = false;
+                self.mario.metal_cap = false;
+            }
         }
+    }
+
+    /// Música prioritaria de Gorra Metálica (`0x0F`), Gorra Alada/Invisible o Caparazón (`0x0E`)
+    /// cuando está activa (`play_cap_music` / `play_shell_music`, `#39` `MUS-05`).
+    #[must_use]
+    pub fn active_cap_or_shell_music(&self) -> Option<crate::audio::MusicTrack> {
+        if self.cap_state.is_metal_active() {
+            Some(crate::audio::MusicTrack::MetalCapTheme)
+        } else if self.cap_state.is_wing_active()
+            || self.cap_state.is_vanish_active()
+            || self.mario.riding_shell
+        {
+            Some(crate::audio::MusicTrack::PowerCapTheme)
+        } else {
+            None
+        }
+    }
+
+    /// Pista musical efectiva del área actual, priorizando gorras/caparazón sobre `for_area`.
+    #[must_use]
+    pub fn effective_area_music(&self) -> crate::audio::MusicTrack {
+        self.active_cap_or_shell_music().unwrap_or_else(|| {
+            crate::audio::MusicTrack::for_area(self.level.level, self.level.area_index)
+        })
     }
 
     /// Aplica el acto confirmado en la sala `Star Select` tanto por mando como por toque táctil
@@ -523,7 +549,7 @@ impl Simulacion {
                 .ok()
                 .map(|i| i as u16)
         };
-        let mut n = 0;
+        let mut n: usize = 0;
         for s in archivo.spawns_de(nivel, area) {
             // `OBJECT_WITH_ACTS` (`level_script.c:level_cmd_init_object`): `acts == 0` (o `ALL_ACTS`)
             // instancia en cualquier estrella; de lo contrario exige que el bit del acto activo esté presente.
@@ -536,14 +562,31 @@ impl Simulacion {
                 f32::from(s.pos[2]),
             );
             let behavior = crate::objects::BehaviorType::from_u8(s.behavior);
-            let bhv_name = rm64_assets::behaviors::BEHAVIORS
+            let (bhv_name, bhv_meta) = rm64_assets::behaviors::BEHAVIORS
                 .get(s.bhv as usize)
-                .map(|(nm, _)| *nm)
-                .unwrap_or("");
-            if bhv_name == "bhvDorrie" {
-                // `ADD_FLOAT(oPosX, 2000)` (`data/behavior_data.c:5678`, `ES2-06`).
-                pos.x += 2_000.0;
-            } else if bhv_name == "bhvCapSwitch" {
+                .map_or(("", None), |(nm, b)| (*nm, Some(b)));
+            let beat_bowser2 = (save_file.flags
+                & (crate::objects::door_interact::save_flags::HAVE_KEY_2
+                    | crate::objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR))
+                != 0;
+            // `ddd_sub.inc.c:3-7`, `ddd_pole.inc.c:3-10` & `yoshi.inc.c:60` (`ES3-12` / `PRU-11`):
+            // el submarino de Bowser desaparece al obtener la segunda llave (dejando los postes), y
+            // Yoshi solo existe en el tejado con las 120 estrellas (la reja desaparece a la vez).
+            if (bhv_name == "bhvBowsersSub" && beat_bowser2)
+                || (bhv_name == "bhvDDDPole" && !beat_bowser2)
+                || (bhv_name == "bhvYoshi" && save_file.total_stars() < 120)
+                || (bhv_name == "bhvHiddenAt120Stars" && save_file.total_stars() >= 120)
+            {
+                continue;
+            }
+            let mut yaw_spawn = s.yaw;
+            if let Some(bm) = bhv_meta {
+                pos.x += bm.init_pos_offset[0];
+                pos.y += bm.init_pos_offset[1];
+                pos.z += bm.init_pos_offset[2];
+                yaw_spawn = yaw_spawn.wrapping_add(bm.init_yaw_offset);
+            }
+            if bhv_name == "bhvCapSwitch" {
                 // `cap_switch_act_0` (`capswitch.inc.c:24`, `ES4-02`): `oPosY += 71.0f` y escala `0.5`.
                 pos.y += 71.0;
             }
@@ -573,7 +616,7 @@ impl Simulacion {
             };
             if let Some(id) = self
                 .objects
-                .spawn_del_nivel_con_param(pos, behavior, model, s.yaw, s.bhv, s.param)
+                .spawn_del_nivel_con_param(pos, behavior, model, yaw_spawn, s.bhv, s.param)
             {
                 let mut b1_val = 0_u8;
                 let mut b2_val = s.param;
@@ -586,6 +629,11 @@ impl Simulacion {
                     };
                     obj.face_angle.z = s.roll;
                     obj.bhv_params = s.bhv_params;
+                    if let Some(bp2_init) = bhv_meta.and_then(|bm| bm.init_bparam2) {
+                        obj.behavior_param = bp2_init;
+                        obj.bhv_params =
+                            (obj.bhv_params & 0xFF00_FFFF) | (u32::from(bp2_init) << 16);
+                    }
                     obj.scale = obj.escala_colision();
                     b1_val = obj.bparam1();
                     b2_val = obj.bparam2();
@@ -604,8 +652,31 @@ impl Simulacion {
                                 );
                             }
                         }
-                        "bhvHiddenObject" => {
+                        "bhvHiddenObject" | "bhvHidden1Up" => {
+                            obj.model = crate::objects::modelos::NONE;
                             obj.anim_state = 0xFF;
+                        }
+                        "bhvUnagi" => {
+                            if b2_val == 1 {
+                                obj.anim_state = 1; // Anguila con estrella en la cola (`unagi.inc.c:25`, `#17`)
+                                obj.state = crate::objects::ObjectState::Script(
+                                    crate::objects::ejecutores::EstadoScript {
+                                        action: 3,
+                                        prev_action: 3,
+                                        ..crate::objects::ejecutores::EstadoScript::default()
+                                    },
+                                );
+                            } else if b2_val == 0 {
+                                obj.face_angle.x = -7_600;
+                            } else {
+                                obj.state = crate::objects::ObjectState::Script(
+                                    crate::objects::ejecutores::EstadoScript {
+                                        action: 1,
+                                        prev_action: 1,
+                                        ..crate::objects::ejecutores::EstadoScript::default()
+                                    },
+                                );
+                            }
                         }
                         "bhvBalconyBigBoo" | "bhvGhostHuntBigBoo" | "bhvMerryGoRoundBigBoo" => {
                             obj.scale = [3.0, 3.0, 3.0];
@@ -625,6 +696,9 @@ impl Simulacion {
                 // Expandir gestores compuestos en sus hijos físicos (`#31`, `#37`, `#41`, `#42`, `#47`).
                 match bhv_name {
                     "bhvCheckerboardElevatorGroup" => {
+                        // `checkerboard_platform.inc.c:48` (`PLA-01`): el grupo padre se borra tras crear sus 2 plataformas.
+                        self.objects.despawn(id);
+                        n = n.saturating_sub(1);
                         if let Some(sub_bhv) = bhv_idx_of("bhvCheckerboardPlatformSub") {
                             let travel = if b2_val == 0 { 65_u8 } else { b2_val };
                             let (z_off, scale_v) = if b1_val == 0 {
@@ -713,44 +787,113 @@ impl Simulacion {
                         }
                     }
                     "bhvBigBullyWithMinions" => {
+                        // `bully.inc.c:285-290` (`#35`, `#43`, `JEF-14`): 3 secuaces exactos marcados con `param = 1`.
                         if let Some(m_bhv) = bhv_idx_of("bhvSmallBully") {
-                            const OFF: [(f32, f32); 3] =
-                                [(-240.0, 0.0), (240.0, -140.0), (240.0, 140.0)];
-                            for &(ox, oz) in &OFF {
-                                let mpos = Vec3f::new(pos.x + ox, 307.0, pos.z + oz);
+                            const MINIONS: [(f32, f32, f32); 3] = [
+                                (4_454.0, 307.0, -5_426.0),
+                                (3_840.0, 307.0, -6_041.0),
+                                (3_226.0, 307.0, -5_426.0),
+                            ];
+                            for &(mx, my, mz) in &MINIONS {
                                 if let Some(mid) = self.objects.spawn_del_nivel_con_param(
-                                    mpos,
+                                    Vec3f::new(mx, my, mz),
                                     crate::objects::BehaviorType::Static,
                                     0x56,
                                     0,
                                     m_bhv,
-                                    0,
+                                    1,
                                 ) {
                                     if let Some(mo) = self.objects.get_mut(mid) {
                                         mo.room = room;
+                                        mo.bhv_params = 1_u32 << 16;
                                     }
                                     n += 1;
                                 }
                             }
                         }
                     }
+                    "bhvEyerokBoss" => {
+                        // `eyerok.inc.c:24-36` (`#18` `JEF-12`): 2 manos sólidas a `(-500*side, 0, 300)` escala `1.5`.
+                        if let Some(h_bhv) = bhv_idx_of("bhvEyerokHand") {
+                            for &(side, h_model) in &[(-1_i16, 0x58_u8), (1_i16, 0x59_u8)] {
+                                let hpos = Vec3f::new(
+                                    pos.x - 500.0 * f32::from(side),
+                                    pos.y,
+                                    pos.z + 300.0,
+                                );
+                                let hyaw = yaw_spawn.wrapping_sub(side.wrapping_mul(0x4000));
+                                if let Some(hid) = self.objects.spawn_del_nivel_con_param(
+                                    hpos,
+                                    crate::objects::BehaviorType::MovingPlatform,
+                                    h_model,
+                                    hyaw,
+                                    h_bhv,
+                                    side as u8,
+                                ) {
+                                    if let Some(ho) = self.objects.get_mut(hid) {
+                                        ho.room = room;
+                                        ho.scale = [1.5, 1.5, 1.5];
+                                    }
+                                    n += 1;
+                                }
+                            }
+                        }
+                    }
+                    "bhvScuttlebugSpawn" => {
+                        // `scuttlebug.inc.c:110` (`#14` `MON-15`): emisor de Scuttlebug (`3` monedas en `BBH`/`HMC`).
+                        if let Some(sb_bhv) = bhv_idx_of("bhvScuttlebug") {
+                            if let Some(sid) = self.objects.spawn_del_nivel(
+                                pos,
+                                crate::objects::BehaviorType::Static,
+                                0x65,
+                                yaw_spawn,
+                                sb_bhv,
+                            ) {
+                                if let Some(so) = self.objects.get_mut(sid) {
+                                    so.room = room;
+                                }
+                                n += 1;
+                            }
+                        }
+                    }
+                    "bhvBitFSSinkingCagePlatform" => {
+                        // `data/behavior_data.c:1394` (`#2` `PLA-02`): `SPAWN_CHILD(MODEL_BITFS_BLUE_POLE, bhvDDDMovingPole)`.
+                        if let Some(pole_bhv) = bhv_idx_of("bhvDDDMovingPole") {
+                            if let Some(pid) = self.objects.spawn_del_nivel_con_param(
+                                pos,
+                                crate::objects::BehaviorType::Static,
+                                0x39,
+                                yaw_spawn,
+                                pole_bhv,
+                                0,
+                            ) {
+                                if let Some(po) = self.objects.get_mut(pid) {
+                                    po.room = room;
+                                    po.bhv_params = u32::from(id.0);
+                                }
+                                n += 1;
+                            }
+                        }
+                    }
                     "bhvPyramidTop" => {
+                        // `pyramid_top.inc.c:17` (`#9` `NIV-31`): coordenadas exactas de los 4 pilares de `SSL`.
                         if let Some(p_bhv) = bhv_idx_of("bhvPyramidPillarTouchDetector") {
                             const PILLARS: [(f32, f32, f32); 4] = [
-                                (-1_789.0, 1_024.0, -2_507.0),
-                                (-2_815.0, 896.0, -613.0),
-                                (-589.0, 896.0, -613.0),
-                                (-1_789.0, 1_024.0, 717.0),
+                                (1_789.0, 1_024.0, 764.0),
+                                (1_789.0, 896.0, -2_579.0),
+                                (-5_883.0, 1_024.0, -2_579.0),
+                                (-5_883.0, 1_024.0, 764.0),
                             ];
-                            for &(px, py, pz) in &PILLARS {
+                            for (p_idx, &(px, py, pz)) in PILLARS.iter().enumerate() {
                                 if self
                                     .objects
-                                    .spawn_del_nivel(
+                                    .spawn_del_nivel_con_param(
                                         Vec3f::new(px, py, pz),
                                         crate::objects::BehaviorType::Static,
                                         crate::objects::modelos::NONE,
                                         0,
                                         p_bhv,
+                                        p_idx as u8,
                                     )
                                     .is_some()
                                 {
@@ -836,13 +979,14 @@ impl Simulacion {
         }
 
         // 1d. Apuntado en primera persona dentro de un cañón (`act_in_cannon`,
-        //     `mario_actions_automatic.c:674-760`, `CAJ-02`).
+        //     `mario_actions_automatic.c:674-760`, `#6` `MAW-22` / `CAJ-02`).
         if let Some((cpos, base_yaw, mut in_yaw, mut cpitch)) = self.cannon_aim {
-            in_yaw =
-                (i32::from(in_yaw) - i32::from(input.stick_x) * 10).clamp(-0x4000, 0x4000) as i16;
-            cpitch = (i32::from(cpitch) - i32::from(input.stick_y) * 10).clamp(0, 0x38E3) as i16;
+            let sx = i32::from(input.stick_x).clamp(-64, 64);
+            let sy = i32::from(input.stick_y).clamp(-64, 64);
+            in_yaw = (i32::from(in_yaw) - sx * 10).clamp(-0x4000, 0x4000) as i16;
+            cpitch = (i32::from(cpitch) - sy * 10).clamp(0, 0x38E3) as i16;
             let cyaw = base_yaw.wrapping_add(in_yaw);
-            self.mario.pos = cpos + Vec3f::new(0.0, 350.0, 0.0);
+            self.mario.pos = cpos + Vec3f::new(0.0, 10.0, 0.0);
             self.mario.vel = Vec3f::ZERO;
             self.mario.forward_vel = 0.0;
             self.mario.visible = false;
@@ -887,9 +1031,10 @@ impl Simulacion {
         self.cap_state.update();
         self.mario.metal_cap = self.cap_state.is_metal_active();
         self.mario.wing_cap = self.cap_state.is_wing_active();
-        // Desde acciones estacionarias que permiten `FirstPerson` (`ACT_IDLE`, etc.), `C-Up`
-        // entra directamente en vista libre en primera persona (`camera.c`, `GUA-22`).
+        // Desde acciones estacionarias que permiten `FirstPerson` (`ACT_IDLE`, etc.) y únicamente
+        // cuando la cámara NO está alejada (`#30` `CAE-24` / `CAM-18`), `C-Up` entra en `FirstPerson`.
         if !matches!(self.camera.mode, crate::camera::CameraMode::FirstPerson)
+            && !self.camera.zoomed_out
             && input.just_pressed(crate::buttons::C_UP)
             && (self.mario.action & crate::mario::actions::ACT_FLAG_ALLOW_FIRST_PERSON) != 0
         {
@@ -982,6 +1127,24 @@ impl Simulacion {
             }
             if self.mario.action == crate::level::spawn::ids::ACT_WARP_DOOR_SPAWN {
                 self.objects.bind_nearest_door_for_spawn(&mut self.mario);
+                let abrir_flag = if self.mario.action_arg & 1 != 0 {
+                    crate::objects::door::flags::WARP_PULL
+                } else {
+                    crate::objects::door::flags::WARP_PUSH
+                };
+                self.objects
+                    .request_door_open_for(abrir_flag, self.mario.used_door);
+                self.objects.step_with_env(
+                    &self
+                        .level_surfaces
+                        .grid()
+                        .con_dinamica(&self.colision_dinamica),
+                    self.mario.pos,
+                    None,
+                    Some(&self.level),
+                    &mut self.rng,
+                );
+                self.objects.refresh_used_door(&mut self.mario);
             }
             self.camera
                 .snap_for_area(self.level.level, self.level.area_index, &self.mario);
@@ -1000,14 +1163,21 @@ impl Simulacion {
 
         // 3b. Interacciones de mundo de las 120 estrellas (monedas, bloques `!`, gorras, cañones,
         //     carteles/Toads/MIPS y jefes).
-        let world_ev = self.objects.process_world_gameplay(
-            &mut self.mario,
-            input,
-            save.file(),
-            self.level.level,
-            self.red_coins,
-            self.cap_state.is_metal_active(),
-        );
+        let world_ev = {
+            let grid_world = self
+                .level_surfaces
+                .grid()
+                .con_dinamica(&self.colision_dinamica);
+            self.objects.process_world_gameplay_with_grid(
+                &mut self.mario,
+                input,
+                save.file(),
+                self.level.level,
+                self.red_coins,
+                self.cap_state.is_metal_active(),
+                Some(&grid_world),
+            )
+        };
         self.red_coins = self.red_coins.saturating_add(world_ev.red_coins_added);
         if let Some((cap_kind, frames)) = world_ev.granted_cap {
             match cap_kind {
@@ -1031,13 +1201,11 @@ impl Simulacion {
         if let Some(dlg_id) = world_ev.opened_dialog {
             self.dialog_box.open_from_archive(dlg_id, archivo);
         }
-        if let Some((c_idx, cyaw)) = world_ev.entered_cannon {
+        if let Some((c_idx, _cyaw)) = world_ev.entered_cannon {
             if let Some(cobj) = self.objects.get(ObjectId(c_idx)) {
-                let barrel_yaw = if cobj.bparam2() != 0 {
-                    (i32::from(cobj.bparam2()) << 8) as i16
-                } else {
-                    cyaw
-                };
+                // `cannon.inc.c:67` (`#6` `MAW-22` / `ES1-38` / `ES3-04`): rumbo base siempre
+                // `(bparam2 << 8) + 16305`, también cuando `bparam2 == 0`.
+                let barrel_yaw = ((i32::from(cobj.bparam2()) << 8) + 16_305) as i16;
                 self.cannon_aim = Some((cobj.pos, barrel_yaw, 0, 0x2000));
                 ev.sfx = Some(crate::audio::SoundEffect::DoorOpen);
             }
@@ -1105,6 +1273,25 @@ impl Simulacion {
             } else if !en_escalera && self.endless_stairs_music_active {
                 self.endless_stairs_music_active = false;
                 ev.music_override = Some(crate::audio::MusicTrack::CastleTheme);
+            }
+        }
+
+        // `play_cap_music` / `stop_cap_music` / `play_shell_music` (`sound_init.c:273-316`, `#39` `MUS-05`):
+        // conmuta a `MetalCapTheme` (`0x0F`) o `PowerCapTheme` (`0x0E`) al equipar gorras, entrar en
+        // `TotWC`/`CotMC`/`VCutM` o montar un caparazón, y restaura la pista del área al expirar.
+        let next_special_music = self.active_cap_or_shell_music();
+        if ev.cambio_de_area {
+            self.active_special_music = if self.act_select.active {
+                None
+            } else {
+                next_special_music
+            };
+        } else if next_special_music != self.active_special_music {
+            self.active_special_music = next_special_music;
+            if ev.music_override.is_none() && !self.act_select.active {
+                ev.music_override = Some(next_special_music.unwrap_or_else(|| {
+                    crate::audio::MusicTrack::for_area(self.level.level, self.level.area_index)
+                }));
             }
         }
 
@@ -1340,9 +1527,28 @@ impl Simulacion {
             ev.guardar_partida = true;
             ev.sfx = Some(crate::audio::SoundEffect::Star);
         } else if ev.sfx.is_none() {
-            if self.mario.num_coins > prev_coins {
+            let es_salida_muerte_o_spawn = ev.cambio_de_area
+                || matches!(
+                    self.mario.action,
+                    crate::level::spawn::ids::ACT_DEATH_EXIT
+                        | crate::level::spawn::ids::ACT_UNUSED_DEATH_EXIT
+                        | crate::level::spawn::ids::ACT_FALLING_DEATH_EXIT
+                        | crate::level::spawn::ids::ACT_SPECIAL_DEATH_EXIT
+                        | crate::mario::cutscene::exits::ACT_DEATH_EXIT_LAND
+                        | crate::level::spawn::ids::ACT_SPAWN_SPIN_AIRBORNE
+                        | crate::level::spawn::ids::ACT_SPAWN_NO_SPIN_AIRBORNE
+                );
+            if matches!(
+                self.mario.action,
+                crate::mario::full_actions::catalog::ACT_STAR_DANCE_EXIT
+                    | crate::mario::full_actions::catalog::ACT_STAR_DANCE_NO_EXIT
+                    | crate::mario::cutscene::exits::ACT_STAR_DANCE_WATER
+            ) && self.mario.action_timer == 42
+            {
+                ev.sfx = Some(crate::audio::SoundEffect::MarioHereWeGo);
+            } else if self.mario.num_coins > prev_coins {
                 ev.sfx = Some(crate::audio::SoundEffect::Coin);
-            } else if self.mario.health + 0x80 < prev_health {
+            } else if !es_salida_muerte_o_spawn && self.mario.health + 0x80 < prev_health {
                 ev.sfx = Some(crate::audio::SoundEffect::MarioDamage);
             } else if self.mario.action != prev_action
                 && (self.mario.action & crate::mario::actions::ACT_GROUP_MASK)
@@ -1356,6 +1562,15 @@ impl Simulacion {
                 } else {
                     Some(crate::audio::SoundEffect::MarioJump)
                 };
+            } else if self.mario.action != prev_action
+                && matches!(
+                    self.mario.action,
+                    crate::mario::cutscene::door_ids::ACT_PULLING_DOOR
+                        | crate::mario::cutscene::door_ids::ACT_PUSHING_DOOR
+                        | crate::mario::cutscene::door_ids::ACT_ENTERING_STAR_DOOR
+                )
+            {
+                ev.sfx = Some(crate::audio::SoundEffect::DoorOpen);
             } else if self.mario.take_step_sfx() {
                 ev.sfx = Some(crate::audio::SoundEffect::MarioStep);
             }
@@ -1492,7 +1707,7 @@ impl Simulacion {
             }
             self.level.inform_mario(&mut self.mario);
             if let Some(a) = archivo {
-                self.poblar_area(a, nivel as u8, iw.dest_area);
+                self.poblar_area_con_partida(a, nivel as u8, iw.dest_area, save);
             } else {
                 self.objects = ObjectPool::VACIO;
             }

@@ -31,6 +31,8 @@ pub struct TouchGamepad {
     stick_anchor: Option<(i32, i32)>,
     /// Última coordenada `(xl, yl)` del dedo capturado por el stick para no soltarlo ni pulsar botones al arrastrar.
     stick_last: Option<(i32, i32)>,
+    /// Última coordenada `(xl, yl)` del dedo que pulsaba un botón para que levantar el stick jamás lo robe (`#32` `FIR-23`).
+    btn_last: Option<(i32, i32)>,
     /// Memoria de botones para derivar `buttons_pressed` por flanco.
     memoria: Memoria,
 }
@@ -42,6 +44,7 @@ impl TouchGamepad {
         Self {
             stick_anchor: None,
             stick_last: None,
+            btn_last: None,
             memoria: ControllerState::memoria(),
         }
     }
@@ -65,7 +68,8 @@ impl TouchGamepad {
         let mut btns: u16 = 0;
 
         // 1. Si ya hay un pulgar capturado por el stick, seguir al contacto más cercano aunque
-        //    arrastre más allá de `x = 220` o `y = 52` sin convertirlo en botón (`FIR-03`).
+        //    arrastre más allá de `x = 220` o `y = 52`, rechazando cualquier dedo que esté más
+        //    cerca del último botón activo `btn_last` que de `stick_last` (`#32` `FIR-23`).
         if let Some((lx, ly)) = self.stick_last {
             let mut best_d2 = STICK_CAPTURE_DIST_SQ;
             for (idx, &(raw_x, raw_y)) in points.iter().enumerate() {
@@ -74,6 +78,13 @@ impl TouchGamepad {
                 let dx = x - lx;
                 let dy = y - ly;
                 let d2 = dx * dx + dy * dy;
+                if let Some((bx, by)) = self.btn_last {
+                    let bdx = x - bx;
+                    let bdy = y - by;
+                    if bdx * bdx + bdy * bdy < d2 {
+                        continue;
+                    }
+                }
                 if d2 <= best_d2 {
                     best_d2 = d2;
                     stick_idx = Some(idx);
@@ -84,6 +95,7 @@ impl TouchGamepad {
 
         // 2. Si no había captura activa, un nuevo contacto en la mitad izquierda (`x < 220, y >= 52`)
         //    inicia el ancla del stick; todos los demás contactos evalúan botones (`FIR-07`).
+        let mut next_btn_last: Option<(i32, i32)> = None;
         for (idx, &(raw_x, raw_y)) in points.iter().enumerate() {
             if stick_idx == Some(idx) {
                 continue;
@@ -97,6 +109,7 @@ impl TouchGamepad {
                 } else {
                     btns |= buttons::START;
                 }
+                next_btn_last = Some((x, y));
             } else if x < 220 {
                 if stick_touch.is_none() {
                     stick_idx = Some(idx);
@@ -110,18 +123,23 @@ impl TouchGamepad {
                 } else {
                     btns |= buttons::Z;
                 }
+                next_btn_last = Some((x, y));
             } else if x >= 405 {
                 btns |= buttons::C_RIGHT;
+                next_btn_last = Some((x, y));
             } else if x >= 330 {
                 if y < 124 {
                     btns |= buttons::C_UP;
                 } else {
                     btns |= buttons::C_DOWN;
                 }
+                next_btn_last = Some((x, y));
             } else if x >= 250 {
                 btns |= buttons::C_LEFT;
+                next_btn_last = Some((x, y));
             }
         }
+        self.btn_last = next_btn_last;
 
         let (sx, sy) = match stick_touch {
             Some((tx, ty)) => {

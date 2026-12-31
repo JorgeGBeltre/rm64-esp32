@@ -78,7 +78,7 @@ impl SpawnCatalog {
                 pending.push((name.to_string(), expr));
             }
         }
-        for _ in 0..4 {
+        for _ in 0..8 {
             let mut progress = false;
             for (name, expr) in &pending {
                 if !self.consts.contains_key(name) {
@@ -94,23 +94,7 @@ impl SpawnCatalog {
         }
     }
 
-    pub(crate) fn eval_const_expr(&self, expr: &str) -> Option<i32> {
-        let t = expr.trim();
-        if t.is_empty() {
-            return None;
-        }
-        // Soporte para `|` (OR de banderas, p. ej. `COIN_FORMATION_BP_LINE_VERTICAL | COIN_FORMATION_BP_FLAG_FLYING`).
-        if t.contains('|') {
-            let mut acc = 0_i32;
-            for part in t.split('|') {
-                acc |= self.eval_const_atom(part.trim())?;
-            }
-            return Some(acc);
-        }
-        self.eval_const_atom(t)
-    }
-
-    fn eval_const_atom(&self, raw: &str) -> Option<i32> {
+    pub(crate) fn strip_outer_parens(raw: &str) -> &str {
         let mut t = raw.trim();
         while t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
             let inner = &t[1..t.len() - 1];
@@ -133,6 +117,56 @@ impl SpawnCatalog {
                 break;
             }
         }
+        t
+    }
+
+    pub(crate) fn split_top_level(s: &str, delim: char) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut depth = 0_i32;
+        let mut start = 0_usize;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = (depth - 1).max(0),
+                c if c == delim && depth == 0 => {
+                    out.push(s[start..idx].trim());
+                    start = idx + ch.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        out.push(s[start..].trim());
+        out
+    }
+
+    pub(crate) fn eval_const_expr(&self, expr: &str) -> Option<i32> {
+        let t = Self::strip_outer_parens(expr);
+        if t.is_empty() {
+            return None;
+        }
+        // Soporte para `|` a profundidad 0 tras pelar paréntesis exteriores (`DAT-03`).
+        let or_parts = Self::split_top_level(t, '|');
+        if or_parts.len() >= 2 {
+            let mut acc = 0_i32;
+            for part in or_parts {
+                acc |= self.eval_const_expr(part)?;
+            }
+            return Some(acc);
+        }
+        // Soporte para `+` a profundidad 0 (p. ej. `KOOPA_THE_QUICK_BASE_INDEX + 0`, `DAT-03`).
+        let add_parts = Self::split_top_level(t, '+');
+        if add_parts.len() >= 2 && add_parts.iter().all(|p| !p.is_empty()) {
+            let mut acc = 0_i32;
+            for part in add_parts {
+                acc = acc.wrapping_add(self.eval_const_expr(part)?);
+            }
+            return Some(acc);
+        }
+        self.eval_const_atom(t)
+    }
+
+    fn eval_const_atom(&self, raw: &str) -> Option<i32> {
+        let t = Self::strip_outer_parens(raw);
         // Macros funcionales frecuentes en `macro_presets.inc.c`: `GOOMBA_TRIPLET_SPAWNER_BP_EXTRA_GOOMBAS(n)`.
         if let Some(arg) = t
             .strip_prefix("GOOMBA_TRIPLET_SPAWNER_BP_EXTRA_GOOMBAS(")
@@ -142,8 +176,8 @@ impl SpawnCatalog {
             return Some((n << 2) & 0xFC);
         }
         if let Some((lhs, rhs)) = t.split_once("<<") {
-            let a = self.eval_const_atom(lhs)?;
-            let b = self.eval_const_atom(rhs)?;
+            let a = self.eval_const_expr(lhs)?;
+            let b = self.eval_const_expr(rhs)?;
             return Some(a.wrapping_shl(b as u32));
         }
         if let Some(&v) = self.consts.get(t) {
@@ -181,7 +215,12 @@ impl SpawnCatalog {
             }
             let bhv = fields[0].to_string();
             let model = fields[1].to_string();
-            let param = self.eval_const_expr(fields[2]).unwrap_or(0) as u16;
+            let param = self.eval_const_expr(fields[2]).unwrap_or_else(|| {
+                panic!(
+                    "macro_presets.inc.c: constante de parámetro sin resolver en `{preset_name}`: `{}`",
+                    fields[2]
+                )
+            }) as u16;
             self.macros
                 .insert(preset_name.to_string(), (model, bhv, param));
         }
@@ -204,7 +243,12 @@ impl SpawnCatalog {
             if fields.len() < 5 || !fields[0].starts_with("special_") || fields[4] == "NULL" {
                 continue;
             }
-            let def_param = self.eval_const_expr(fields[2]).unwrap_or(0) as u8;
+            let def_param = self.eval_const_expr(fields[2]).unwrap_or_else(|| {
+                panic!(
+                    "special_presets.inc.c: constante de parámetro sin resolver en `{}`: `{}`",
+                    fields[0], fields[2]
+                )
+            }) as u8;
             self.specials.insert(
                 fields[0].to_string(),
                 (fields[3].to_string(), fields[4].to_string(), def_param),
@@ -835,11 +879,21 @@ impl SpawnCompiler {
             | (u32::from(combined_bparam12 & 0xFF00) << 16);
         let param = (combined_bparam12 & 0x00FF) as u8;
 
+        let ry_7bit = ((((i32::from(yaw_deg) * 0x10) / 45) & 0x7F) << 1) as u16;
+        let rot_raw = ry_7bit << 8;
+        let yaw_s16 = match rot_raw {
+            0x3F00 => 0x4000,
+            0x7F00 => 0x8000_u16 as i16,
+            0xBF00 => 0xC000_u16 as i16,
+            0xFF00 => 0,
+            other => other as i16,
+        };
+
         Some(Spawn {
             modelo,
             pos: [num(p[2]), num(p[3]), num(p[4])],
             yaw: yaw_deg,
-            yaw_s16: Self::grados_a_s16(i32::from(yaw_deg)),
+            yaw_s16,
             pitch_s16: 0,
             roll_s16: 0,
             comportamiento: bhv,
@@ -850,13 +904,26 @@ impl SpawnCompiler {
     }
 
     fn parse_macro_extra_param(expr: &str, cat: Option<&SpawnCatalog>) -> u8 {
-        let t = expr.trim();
+        let t = SpawnCatalog::strip_outer_parens(expr);
+        if t.is_empty() {
+            return 0;
+        }
         if let Some(inner) =
             Self::entre_parentesis(t, "BPARAM2").or_else(|| Self::entre_parentesis(t, "BPARAM1"))
         {
-            return Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u8;
+            return Self::valor_simbolo_o_num(inner, cat).unwrap_or_else(|| {
+                if cat.is_some() {
+                    panic!("parámetro extra de macro sin resolver: `{expr}`");
+                }
+                0
+            }) as u8;
         }
-        Self::valor_simbolo_o_num(t, cat).unwrap_or(0) as u8
+        Self::valor_simbolo_o_num(t, cat).unwrap_or_else(|| {
+            if cat.is_some() {
+                panic!("parámetro extra de macro sin resolver: `{expr}`");
+            }
+            0
+        }) as u8
     }
 
     /// Tabla verificada de `sSpecialObjectPresets` (`include/special_presets.inc.c`) cuyos scripts
@@ -1045,23 +1112,35 @@ impl SpawnCompiler {
     pub fn parse_bhv_params_u32(expr: &str, cat: Option<&SpawnCatalog>) -> u32 {
         let mut word = 0_u32;
         let mut matched_macro = false;
-        for parte in expr.split('|') {
-            let t = parte.trim();
+        let clean = SpawnCatalog::strip_outer_parens(expr);
+        if clean.is_empty() {
+            return 0;
+        }
+        let resolve_bparam = |inner: &str| -> u32 {
+            let val = Self::valor_simbolo_o_num(inner, cat).unwrap_or_else(|| {
+                if cat.is_some() {
+                    panic!("BPARAM sin resolver en script de nivel: `{inner}` (expr `{expr}`)");
+                }
+                0
+            });
+            (val as u32) & 0xFF
+        };
+        for parte in SpawnCatalog::split_top_level(clean, '|') {
+            let t = SpawnCatalog::strip_outer_parens(parte);
+            if t.is_empty() {
+                continue;
+            }
             if let Some(inner) = Self::entre_parentesis(t, "BPARAM1") {
-                let b = (Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u32) & 0xFF;
-                word |= b << 24;
+                word |= resolve_bparam(inner) << 24;
                 matched_macro = true;
             } else if let Some(inner) = Self::entre_parentesis(t, "BPARAM2") {
-                let b = (Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u32) & 0xFF;
-                word |= b << 16;
+                word |= resolve_bparam(inner) << 16;
                 matched_macro = true;
             } else if let Some(inner) = Self::entre_parentesis(t, "BPARAM3") {
-                let b = (Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u32) & 0xFF;
-                word |= b << 8;
+                word |= resolve_bparam(inner) << 8;
                 matched_macro = true;
             } else if let Some(inner) = Self::entre_parentesis(t, "BPARAM4") {
-                let b = (Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u32) & 0xFF;
-                word |= b;
+                word |= resolve_bparam(inner);
                 matched_macro = true;
             } else if let Some(v) = Self::valor_simbolo_o_num(t, cat) {
                 let vu = v as u32;
@@ -1072,6 +1151,8 @@ impl SpawnCompiler {
                     // Un literal pequeño sin `BPARAM*` en `OBJECT(..., 0x000A0000, ...)` vs `0`:
                     word |= (vu & 0xFFFF) << 16;
                 }
+            } else if cat.is_some() {
+                panic!("oBehParams sin resolver en script de nivel: `{t}` (expr `{expr}`)");
             }
         }
         word

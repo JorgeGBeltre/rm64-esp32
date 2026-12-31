@@ -167,16 +167,18 @@ impl RomTextureBuilder {
         if entry.width == 0 || entry.height == 0 {
             return None;
         }
-        let target_w = if byte_offset > 0 && sub_w > 0 {
-            sub_w
-        } else {
-            entry.width
-        };
-        let target_h = if byte_offset > 0 && sub_h > 0 {
-            sub_h
-        } else {
-            entry.height
-        };
+        let target_w =
+            if sub_w > 0 && sub_w <= entry.width && (byte_offset > 0 || sub_w < entry.width) {
+                sub_w
+            } else {
+                entry.width
+            };
+        let target_h =
+            if sub_h > 0 && sub_h <= entry.height && (byte_offset > 0 || sub_h < entry.height) {
+                sub_h
+            } else {
+                entry.height
+            };
         let sub_key = if byte_offset == 0 && target_w == entry.width && target_h == entry.height {
             png_key.clone()
         } else {
@@ -400,12 +402,15 @@ pub fn decode_n64_texture(raw: &[u8], width: u16, height: u16, format: &str) -> 
             if raw.len() < total * 2 {
                 return None;
             }
+            let w_usize = usize::from(width.max(1));
             for i in 0..total {
                 let intensity = raw[i * 2];
                 let alpha = raw[i * 2 + 1];
-                // Recortar esquinas transparentes (p. ej. sombras circulares y humo) y conservar
-                // el núcleo visible.
-                if alpha < 72 {
+                let x = i % w_usize;
+                let y = i / w_usize;
+                // Trama ordenada Bayer 4×4 sobre la máscara de alfa para preservar halos suaves en
+                // llamas, humo, sombras circulares y niebla sin anillos duros (`TEX-02`).
+                if !ia_alpha_passes_bayer(alpha, x, y) {
                     out.push(TRANSPARENT_TEXEL);
                 } else {
                     out.push(pack_opaque_rgb565(intensity, intensity, intensity));
@@ -416,10 +421,13 @@ pub fn decode_n64_texture(raw: &[u8], width: u16, height: u16, format: &str) -> 
             if raw.len() < total {
                 return None;
             }
-            for &b in &raw[..total] {
+            let w_usize = usize::from(width.max(1));
+            for (i, &b) in raw[..total].iter().enumerate() {
                 let intensity = ((b & 0xF0) >> 4) * 0x11;
                 let alpha = (b & 0x0F) * 0x11;
-                if alpha < 72 {
+                let x = i % w_usize;
+                let y = i / w_usize;
+                if !ia_alpha_passes_bayer(alpha, x, y) {
                     out.push(TRANSPARENT_TEXEL);
                 } else {
                     out.push(pack_opaque_rgb565(intensity, intensity, intensity));
@@ -461,6 +469,24 @@ pub fn decode_n64_texture(raw: &[u8], width: u16, height: u16, format: &str) -> 
     }
 
     Some(out)
+}
+
+#[inline]
+fn ia_alpha_passes_bayer(alpha: u8, x: usize, y: usize) -> bool {
+    const BAYER_4X4: [u8; 16] = [
+        0, 8, 2, 10, //
+        12, 4, 14, 6, //
+        3, 11, 1, 9, //
+        15, 7, 13, 5,
+    ];
+    if alpha < 16 {
+        return false;
+    }
+    if alpha >= 240 {
+        return true;
+    }
+    let threshold = (BAYER_4X4[((y & 3) << 2) | (x & 3)] + 1) * 15;
+    alpha >= threshold
 }
 
 /// Reconstruye un skybox de SM64 (`combine_skybox` en `tools/skyconv.c:363-416`: hasta 64 tiles

@@ -889,7 +889,7 @@ impl MarioState {
         if self.is_holding() {
             self.held = None;
         }
-        self.set_action(destino);
+        self.set_action_with_arg(destino, u32::from(dano > 0));
 
         Some(dano)
     }
@@ -1081,8 +1081,11 @@ impl MarioState {
                     self.peak_height = self.pos.y;
                     self.gravity_var_jump = true;
                 }
-                actions::ACT_GROUP_SUBMERGED if base_act == water::metal::act::JUMP => {
-                    // `set_mario_action_submerged` (`mario.c:880-885`, `MAI-12` / `ES1-18`):
+                actions::ACT_GROUP_SUBMERGED
+                    if base_act == water::metal::act::JUMP
+                        || action == full_actions::catalog::ACT_HOLD_METAL_WATER_JUMP =>
+                {
+                    // `set_mario_action_submerged` (`mario.c:880-885`, `#24` `MAW-05` / `ES1-18`):
                     // saltar bajo el agua con Gorra Metálica arranca con `vel.y = 32.0`.
                     self.vel.y = 32.0;
                 }
@@ -1289,6 +1292,12 @@ impl MarioState {
         // `update_inputs`, pero esto necesitaba el suelo del párrafo anterior.
         self.update_geometry_flags();
 
+        // `mario_handle_special_floors` (`src/game/mario.c:1705`, `interaction.c:1858-1892`,
+        // `NIV-28`): DEBE ejecutarse aquí, sobre el par coherente `(floor_height, floor_info)` de
+        // `refresh_floor`, ANTES del bucle de acciones (que modifica `floor_height` al pisar una
+        // plataforma o agarrar un borde sin recalcular `floor_info.surface_type`).
+        self.handle_special_floors();
+
         // Sin suelo NO se ejecuta ninguna acción (`mario.c:1367`: `level_trigger_warp(m, WARP_OP_DEATH)`).
         if self.floor.is_none() {
             let _ = self
@@ -1357,9 +1366,6 @@ impl MarioState {
                 break;
             }
         }
-
-        // `mario_handle_special_floors` (`src/game/interaction.c:1858-1892`, `MAI-01`, `HUD-01`).
-        self.handle_special_floors();
 
         // `geo_mario_tilt_torso` (`src/game/mario_misc.c:385-388`): anula `torsoAngle` fuera de
         // caminata, deslizamiento sentado y surf sobre caparazón.
@@ -2301,11 +2307,9 @@ impl MarioState {
     /// elegida. Como «pasada del final» es un `>=`, la animación se queda colgada en su último
     /// fotograma tantos frames como haga falta. No es un bloqueo: es la espera.
     fn step_exit_land_save_dialog(&mut self, grid: &SpatialCollisionGrid) -> bool {
-        // El paso de suelo va primero y su resultado se descarta. Es también lo que copia el
-        // rumbo al modelo, y por eso el epílogo tiene que ir después.
-        let mut st = self.to_step_state();
-        let _ = step::perform_ground_step(&mut st, grid);
-        self.apply_step_state(st);
+        // `stationary_ground_step` (`mario_actions_cutscene.c:1073`, `#19` `MAE-30` / `ES1-33`):
+        // frena en seco toda velocidad residual del salto fuera del cuadro mientras el diálogo espera.
+        let _ = self.stationary_ground_step(grid);
 
         match self.action_state {
             cutscene::exit_states::LANDING => {
@@ -3190,6 +3194,79 @@ impl MarioState {
             _ => {}
         }
 
+        // `check_common_hold_idle_cancels` (`mario_actions_stationary.c:62-103`, `#26` `MAS-29`):
+        // con un objeto en las manos (`ACT_HOLD_IDLE` / `ACT_HOLD_HEAVY_IDLE`), `B` lanza en vez
+        // de dar un puñetazo, y `Z` / pendientes sueltan el objeto antes de agacharse o deslizarse.
+        if matches!(
+            self.action,
+            full_actions::catalog::ACT_HOLD_IDLE | full_actions::catalog::ACT_HOLD_HEAVY_IDLE
+        ) {
+            let es_pesado = self.action == full_actions::catalog::ACT_HOLD_HEAVY_IDLE
+                || self.held.is_some_and(holding::Carry::is_heavy);
+            if self.floor_info.normal_y < stationary::STEEP_FLOOR_NORMAL_Y {
+                self.held = None;
+                self.set_action(actions::ACT_FREEFALL);
+                return true;
+            }
+            if has(stationary::input_flags::STOMPED) {
+                self.held = None;
+                self.set_action(stationary::ids::SHOCKWAVE_BOUNCE);
+                return true;
+            }
+            if !es_pesado && has(stationary::input_flags::A_PRESSED) {
+                self.set_jumping_action(actions::ACT_JUMP, 0);
+                return true;
+            }
+            if has(stationary::input_flags::OFF_FLOOR) {
+                if es_pesado {
+                    self.held = None;
+                }
+                self.set_action(actions::ACT_FREEFALL);
+                return true;
+            }
+            if has(stationary::input_flags::ABOVE_SLIDE) {
+                self.held = None;
+                self.set_action(stationary::ids::BEGIN_SLIDING);
+                return true;
+            }
+            if has(stationary::input_flags::NONZERO_ANALOG) {
+                self.face_angle.0 = self.intended_yaw;
+                self.set_action(if es_pesado {
+                    full_actions::catalog::ACT_HOLD_HEAVY_WALKING
+                } else {
+                    actions::ACT_WALKING
+                });
+                return true;
+            }
+            if has(stationary::input_flags::B_PRESSED) {
+                self.set_action(if es_pesado {
+                    full_actions::catalog::ACT_HEAVY_THROW
+                } else {
+                    full_actions::catalog::ACT_THROWING
+                });
+                return true;
+            }
+            if has(stationary::input_flags::Z_DOWN) {
+                self.held = None;
+                self.set_action(actions::ACT_START_CROUCHING);
+                return true;
+            }
+            let result = self.stationary_ground_step(grid);
+            if result == step::GroundStep::LeftGround {
+                if es_pesado {
+                    self.held = None;
+                }
+                self.set_action(actions::ACT_FREEFALL);
+                return true;
+            }
+            self.set_visual_animation(if es_pesado {
+                animation::ids::IDLE_HEAVY_OBJ
+            } else {
+                animation::ids::IDLE_WITH_LIGHT_OBJ
+            });
+            return false;
+        }
+
         // Aterrizar y estar parado no usan la misma cadena, y no son intercambiables.
         // **Las velocidades NO se anulan antes de esta comprobación**: `ACT_JUMP_LAND_STOP`
         // cancela en `ACT_WALKING` conservando los `27.5 u/frame` del aterrizaje (`mario_actions_stationary.c:45, 790`).
@@ -3763,6 +3840,7 @@ impl MarioState {
             self.face_angle.0 .0,
             self.terrain_is_slide,
         ) {
+            self.held = None;
             self.set_action(stationary::ids::BEGIN_SLIDING);
             return true;
         }
@@ -3817,20 +3895,20 @@ impl MarioState {
         self.action_state = 0;
 
         let mut mv = self.to_move_state();
+        // `update_walking_speed` (`mario_actions_moving.c:446`, `#27` `MAS-30` / `ES2-27`):
+        // con `quicksandDepth > 10.0`, la velocidad objetivo (`intendedMag <= 32`) se multiplica
+        // por `6.25 / quicksandDepth`, frenando 1.0 u/cuadro en lugar de recortar en seco a `< 0.6`.
+        let eff_intended_mag = if self.quicksand_depth > 10.0 {
+            self.intended_mag.min(32.0) * (6.25 / self.quicksand_depth)
+        } else {
+            self.intended_mag
+        };
         moving::update_walking_speed(
             &mut mv,
             &self.floor_info,
-            self.intended_mag,
+            eff_intended_mag,
             self.intended_yaw.0,
         );
-        // `update_walking_speed` (`mario_actions_moving.c:553-555`, `MAI-02`): con `quicksandDepth > 10.0`,
-        // el tope de velocidad es `6.25 / quicksandDepth`.
-        if self.quicksand_depth > 10.0 {
-            let qs_cap = 6.25 / self.quicksand_depth;
-            if mv.forward_vel > qs_cap {
-                moving::set_forward_vel(&mut mv, qs_cap);
-            }
-        }
         self.apply_move_state(mv);
 
         let mut st = self.to_step_state();
@@ -4273,7 +4351,10 @@ impl MarioState {
         if result == step::GroundStep::LeftGround {
             // El sentido lo decide el signo que la velocidad tenga AHORA, no el que tenía al
             // recibir el golpe: un rebote contra una pared puede haberlo invertido.
-            self.set_action(knockback::air_knockback_for(self.forward_vel));
+            self.set_action_with_arg(
+                knockback::air_knockback_for(self.forward_vel),
+                self.action_arg,
+            );
             return true;
         }
 
@@ -4283,9 +4364,9 @@ impl MarioState {
             return true;
         }
 
-        // Y al terminar la animación, Mario se levanta.
+        // Y al terminar la animación, Mario se levanta con 30 cuadros de invulnerabilidad si hubo daño (`#64` `MAI-48`).
         if self.is_anim_at_end() {
-            if self.hurt_counter > 0 {
+            if self.action_arg > 0 || self.hurt_counter > 0 {
                 self.invinc_timer = knockback::INVINCIBILITY_FRAMES;
             }
             self.set_action(actions::ACT_IDLE);
@@ -4374,7 +4455,7 @@ impl MarioState {
                     // El daño leve no cambia el destino: solo resta salud.
                     knockback::FallOutcome::Damaged | knockback::FallOutcome::None => kb.land,
                 };
-                self.set_action(destino);
+                self.set_action_with_arg(destino, self.action_arg);
                 self.vel.y = 0.0;
                 true
             }
@@ -5466,7 +5547,7 @@ impl MarioState {
                 }
             }
 
-            metal::act::JUMP => {
+            metal::act::JUMP | full_actions::catalog::ACT_HOLD_METAL_WATER_JUMP => {
                 let mut v = self.forward_vel;
                 let mut yaw = self.face_angle.0 .0;
                 let sale = metal::jump_speed(
@@ -5482,7 +5563,7 @@ impl MarioState {
                 self.face_angle.0 = Angle(yaw);
 
                 if sale {
-                    self.set_action(water::ids::WATER_JUMP);
+                    self.set_action_with_arg(water::ids::WATER_JUMP, 1);
                     return Some(true);
                 }
 
@@ -5492,11 +5573,28 @@ impl MarioState {
                 let mut st = self.to_step_state();
                 let paso = air::perform_air_step(&mut st, grid, 0);
                 self.apply_step_state(st);
-                self.set_visual_animation(animation::ids::SINGLE_JUMP);
+                let gctx = step::GravityContext {
+                    action: water::metal::act::JUMP,
+                    a_down: false,
+                    unknown_08: false,
+                    wing_cap: false,
+                    getting_blown_gravity: 0.0,
+                };
+                self.vel.y = step::apply_gravity(&gctx, self.vel.y);
+                self.set_visual_animation(if self.is_holding() {
+                    animation::ids::JUMP_WITH_LIGHT_OBJ
+                } else {
+                    animation::ids::SINGLE_JUMP
+                });
 
                 match paso {
                     step::AirStep::Landed => {
-                        self.set_action(metal::act::JUMP_LAND);
+                        let land = if self.is_holding() {
+                            full_actions::catalog::ACT_HOLD_METAL_WATER_JUMP_LAND
+                        } else {
+                            metal::act::JUMP_LAND
+                        };
+                        self.set_action(land);
                         Some(true)
                     }
                     step::AirStep::HitWall => {

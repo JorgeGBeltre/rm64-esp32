@@ -1076,6 +1076,8 @@ impl ModelPart {
     pub const PART_LOD_FAR: u16 = 1 << 3;
     /// La pieza es una sombra `IA8`/`IA16` en `LAYER_TRANSPARENT_DECAL` que oscurece translúcida.
     pub const PART_SHADOW_DECAL: u16 = 1 << 4;
+    /// La pieza es una lámina de `WATER_BOXES` cuyo `branch` indica el índice de caja `0..11`.
+    pub const PART_WATER_BOX: u16 = 1 << 5;
     /// Unidad en punto fijo Q2.14 para [`ModelPart::rot_q14`].
     pub const ROT_Q14_ONE: i16 = 16_384;
     /// Matriz identidad 3×3 en punto fijo Q2.14.
@@ -2618,6 +2620,16 @@ pub mod behaviors {
         /// declarada en el script. 19 comportamientos la resuelven en ejecución desde tablas de
         /// C indexadas por su parámetro, y esos siguen sin cubrir.
         pub collision: Option<usize>,
+        /// Sobreescritura `SET_INT(oBhvParams2ndByte, N)` en la cabecera del script (p. ej. `bhvMeshElevator = 4`).
+        pub init_bparam2: Option<u8>,
+        /// Desplazamiento inicial `ADD_FLOAT(oPosX/oPosY/oPosZ, ...)` antes del bucle.
+        pub init_pos_offset: [f32; 3],
+        /// Giro inicial `ADD_INT(oMoveAngleYaw/oFaceAngleYaw, ...)` antes del bucle.
+        pub init_yaw_offset: i16,
+        /// Velocidad angular `[pitch, yaw, roll]` declarada con `ADD_INT` dentro de `BEGIN_LOOP`.
+        pub loop_angle_vel: [i16; 3],
+        /// Estados de `ANIMATE_TEXTURE(oAnimState, N)` (`>= 2`) o `ADD_INT(oAnimState, 1)` (`1`) en el bucle.
+        pub anim_tex_states: u8,
         /// Por qué no se compiló, si es el caso.
         pub skip: Option<&'static str>,
     }

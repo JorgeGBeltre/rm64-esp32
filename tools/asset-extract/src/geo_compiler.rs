@@ -345,21 +345,28 @@ impl GeoCompiler {
                     cursores_switch.push(None);
                 }
             } else if l.starts_with("GEO_CLOSE_NODE") {
-                if pila.len() > 1 {
-                    pila.pop();
-                }
+                let cerrado = if pila.len() > 1 { pila.pop() } else { None };
                 if cuenta_ramas.pop() != Some(u16::MAX) {
                     ramas.pop();
                 }
                 if let Some(Some((_, Some(tras_cero)))) = cursores_switch.pop() {
                     ctx.cursor = Some(tras_cero);
                 }
+                // `src/engine/geo_layout.c:142-153`: conserva el marco cerrado para un posible
+                // segundo `GEO_OPEN_NODE` consecutivo (`GEO-21`).
+                pendiente = cerrado;
+            } else if Self::args(l, "GEO_SHADOW").is_some()
+                || Self::args(l, "GEO_ASM").is_some()
+                || Self::args(l, "GEO_CULLING_RADIUS").is_some()
+            {
                 pendiente = None;
             } else if let Some(args) = Self::args(l, "GEO_SWITCH_CASE") {
+                pendiente = None;
                 if let Some((_, funcion)) = args.split_once(',') {
                     selector = Some(funcion.trim().to_string());
                 }
             } else if Self::args(l, "GEO_RENDER_RANGE").is_some() {
+                pendiente = None;
                 if rangos_vistos == 0 {
                     cursor_antes_de_rangos = Some(ctx.cursor);
                 }

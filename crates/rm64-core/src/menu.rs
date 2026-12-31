@@ -1493,18 +1493,24 @@ impl ActSelectMenu {
         }
     }
 
-    /// Selección táctil directa en coordenadas `240×160` sobre las estrellas 3D o el cartel inferior.
+    /// Selección táctil directa en coordenadas `240×160` sobre las estrellas 3D o el cartel inferior (`FIR-02`).
     pub fn tap_240x160(&mut self, tx: u8, ty: u8) -> Option<u8> {
         if !self.active {
             return None;
         }
         let vis = self.visible_stars.clamp(1, 6);
         if (26..=92).contains(&ty) {
-            let span_w = i16::from(vis) * 34;
-            let x_left = 120 - span_w / 2;
-            let rel = i16::from(tx) - x_left;
-            if rel >= 0 && rel < span_w {
-                let idx = ((rel / 34) as u8).min(vis - 1);
+            let vis_i = i32::from(vis);
+            let mut best: Option<(u8, i32)> = None;
+            for i in 0..vis {
+                let x_world = (vis_i - 1) * -75 + i32::from(i) * 152;
+                let sx = 120 + (x_world * 120) / 718;
+                let dx = (i32::from(tx) - sx).abs();
+                if dx <= 13 && best.is_none_or(|(_, bd)| dx < bd) {
+                    best = Some((i, dx));
+                }
+            }
+            if let Some((idx, _)) = best {
                 if !self.is_star_selectable(idx) {
                     return None;
                 }

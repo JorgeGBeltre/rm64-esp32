@@ -143,7 +143,13 @@ fn main() {
         // devuelva `None`, y quien la consulte lo notará por ahí y no por un valor
         // inventado.
         emitir(&BTreeMap::new(), &BTreeMap::new());
-        emitir_comportamientos(&BTreeMap::new(), 0, &[]);
+        emitir_comportamientos(
+            &BTreeMap::new(),
+            0,
+            &[],
+            &core::array::from_fn(|_| Vec::new()),
+            &core::array::from_fn(|_| Vec::new()),
+        );
         emitir_colisiones(&[]);
         emitir_avisos(&[], &[], &[], &[], &ExtrasScript::default());
         return;
@@ -184,7 +190,8 @@ fn main() {
         );
     }
 
-    emitir_comportamientos(&scripts, saltados, &col_objeto);
+    let (track_paths, unagi_paths) = extraer_trayectorias(Path::new(&decomp));
+    emitir_comportamientos(&scripts, saltados, &col_objeto, &track_paths, &unagi_paths);
 
     let dir_niveles = PathBuf::from(&decomp).join("levels");
     println!("cargo:rerun-if-changed={}", dir_niveles.display());
@@ -536,6 +543,11 @@ struct Script {
     /// 109 scripts lo declaran, sobre 99 símbolos distintos: varios comportamientos comparten
     /// malla, que es por lo que se guarda el nombre y no una copia de la geometría.
     collision: Option<String>,
+    init_bparam2: Option<u8>,
+    init_pos_offset: [f32; 3],
+    init_yaw_offset: i16,
+    loop_angle_vel: [i16; 3],
+    anim_tex_states: u8,
 }
 
 /// Compila los scripts `bhv_*` de la referencia a descriptores estáticos.
@@ -573,7 +585,10 @@ fn compilar_comportamientos(decomp: &Path) -> (BTreeMap<String, Script>, usize) 
         let cuerpo = &cuerpo_todo[..cierre];
 
         let mut parsed = parsear_script(cuerpo, &flags);
-        if nombre == "bhvLLLHexagonalMesh" {
+        if matches!(
+            nombre.as_str(),
+            "bhvLLLHexagonalMesh" | "bhvLLLRotatingHexagonalRing"
+        ) {
             parsed.collision_distance = 4_000.0;
         }
         salida.insert(nombre, parsed);
@@ -658,6 +673,52 @@ fn parsear_script(cuerpo: &str, flags: &BTreeMap<String, u32>) -> Script {
             // nativo, que no sale de aquí.
             "OR_INT" | "SET_INT" if args.first() == Some(&"oFlags") => {
                 s.flags |= resolver_flags(args.get(1).copied().unwrap_or(""), flags);
+            }
+            "SET_INT" if !en_bucle && args.first() == Some(&"oBhvParams2ndByte") => {
+                let raw = args.get(1).copied().unwrap_or("");
+                let val = flags
+                    .get(raw)
+                    .copied()
+                    .unwrap_or_else(|| parse_num(raw) as u32);
+                s.init_bparam2 = Some((val & 0xFF) as u8);
+            }
+            "ADD_FLOAT" if !en_bucle => {
+                let delta = parse_num(args.get(1).copied().unwrap_or("0"));
+                match args.first().copied() {
+                    Some("oPosX") => s.init_pos_offset[0] += delta,
+                    Some("oPosY") => s.init_pos_offset[1] += delta,
+                    Some("oPosZ") => s.init_pos_offset[2] += delta,
+                    _ => {}
+                }
+            }
+            "ADD_INT" => {
+                let raw = args.get(1).copied().unwrap_or("0");
+                let delta = parse_entero_con_signo(raw) as i16;
+                match args.first().copied() {
+                    Some("oMoveAngleYaw" | "oFaceAngleYaw") => {
+                        if en_bucle {
+                            s.loop_angle_vel[1] = s.loop_angle_vel[1].wrapping_add(delta);
+                        } else {
+                            s.init_yaw_offset = s.init_yaw_offset.wrapping_add(delta);
+                        }
+                    }
+                    Some("oMoveAnglePitch" | "oFaceAnglePitch") if en_bucle => {
+                        s.loop_angle_vel[0] = s.loop_angle_vel[0].wrapping_add(delta);
+                    }
+                    Some("oMoveAngleRoll" | "oFaceAngleRoll") if en_bucle => {
+                        s.loop_angle_vel[2] = s.loop_angle_vel[2].wrapping_add(delta);
+                    }
+                    Some("oAnimState") if en_bucle && delta == 1 && s.anim_tex_states == 0 => {
+                        s.anim_tex_states = 1;
+                    }
+                    _ => {}
+                }
+            }
+            "ANIMATE_TEXTURE" if en_bucle && args.first() == Some(&"oAnimState") => {
+                let n = parse_entero_con_signo(args.get(1).copied().unwrap_or("0"));
+                if n > 0 {
+                    s.anim_tex_states = (n as u8).max(2);
+                }
             }
             "SET_FLOAT" | "SET_INT" if args.first() == Some(&"oCollisionDistance") => {
                 let d = parse_num(args.get(1).copied().unwrap_or("1000"));
@@ -771,27 +832,153 @@ fn leer_flags_objeto(decomp: &Path) -> BTreeMap<String, u32> {
 
     let mut out = BTreeMap::new();
     for linea in texto.lines() {
-        let t = linea.trim();
-        let Some(resto) = t.strip_prefix("#define OBJ_FLAG_") else {
+        let sin_com = linea.split("//").next().unwrap_or("");
+        let t = sin_com.trim();
+        let Some(resto) = t.strip_prefix("#define ") else {
             continue;
         };
-        let Some(sp) = resto.find(char::is_whitespace) else {
+        let mut it = resto.split_whitespace();
+        let Some(nombre) = it.next() else {
             continue;
         };
-        let nombre = format!("OBJ_FLAG_{}", &resto[..sp]);
-
-        // La forma es `(1 << N)`; se lee el desplazamiento.
-        if let Some(i) = resto.find("<<") {
-            let tras = &resto[i + 2..];
-            let num: String = tras
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(char::is_ascii_digit)
-                .collect();
-            if let Ok(n) = num.parse::<u32>() {
-                if n < 32 {
-                    out.insert(nombre, 1u32 << n);
+        if nombre.contains('(') {
+            continue;
+        }
+        let expr: String = it.collect::<Vec<_>>().join(" ");
+        let expr_clean = expr.trim().trim_matches(|c| c == '(' || c == ')').trim();
+        if nombre.starts_with("OBJ_FLAG_") {
+            // La forma es `(1 << N)`; se lee el desplazamiento.
+            if let Some(i) = resto.find("<<") {
+                let tras = &resto[i + 2..];
+                let num: String = tras
+                    .chars()
+                    .skip_while(|c| c.is_whitespace())
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if let Ok(n) = num.parse::<u32>() {
+                    if n < 32 {
+                        out.insert(nombre.to_string(), 1u32 << n);
+                    }
                 }
+            }
+        } else if let Some(hex) = expr_clean
+            .strip_prefix("0x")
+            .or_else(|| expr_clean.strip_prefix("0X"))
+        {
+            if let Ok(v) = u32::from_str_radix(hex, 16) {
+                out.insert(nombre.to_string(), v);
+            }
+        } else if let Ok(v) = expr_clean.parse::<u32>() {
+            out.insert(nombre.to_string(), v);
+        }
+    }
+    out
+}
+
+fn parse_entero_con_signo(t: &str) -> i32 {
+    let t = t.trim();
+    if let Some(h) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+        -(i32::from_str_radix(h, 16).unwrap_or(0))
+    } else if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i32::from_str_radix(h, 16).unwrap_or(0)
+    } else {
+        t.parse::<i32>().unwrap_or(0)
+    }
+}
+
+type WaypointList = Vec<(i16, i16, i16, i16)>;
+
+fn extraer_trayectorias(decomp: &Path) -> ([WaypointList; 9], [WaypointList; 2]) {
+    const TRACK_SYMS: [(&str, &str); 9] = [
+        (
+            "levels/rr/areas/1/trajectory.inc.c",
+            "rr_seg7_trajectory_0702EC3C",
+        ),
+        (
+            "levels/rr/areas/1/trajectory.inc.c",
+            "rr_seg7_trajectory_0702ECC0",
+        ),
+        (
+            "levels/ccm/areas/1/trajectory.inc.c",
+            "ccm_seg7_trajectory_0701669C",
+        ),
+        (
+            "levels/bitfs/areas/1/trajectory.inc.c",
+            "bitfs_seg7_trajectory_070159AC",
+        ),
+        (
+            "levels/hmc/areas/1/trajectory.inc.c",
+            "hmc_seg7_trajectory_0702B86C",
+        ),
+        (
+            "levels/lll/areas/2/trajectory.inc.c",
+            "lll_seg7_trajectory_0702856C",
+        ),
+        (
+            "levels/lll/areas/2/trajectory.inc.c",
+            "lll_seg7_trajectory_07028660",
+        ),
+        (
+            "levels/rr/areas/1/trajectory.inc.c",
+            "rr_seg7_trajectory_0702ED9C",
+        ),
+        (
+            "levels/rr/areas/1/trajectory.inc.c",
+            "rr_seg7_trajectory_0702EEE0",
+        ),
+    ];
+    const UNAGI_SYMS: [(&str, &str); 2] = [
+        (
+            "levels/jrb/areas/1/trajectory.inc.c",
+            "jrb_seg7_trajectory_unagi_1",
+        ),
+        (
+            "levels/jrb/areas/1/trajectory.inc.c",
+            "jrb_seg7_trajectory_unagi_2",
+        ),
+    ];
+
+    let track = core::array::from_fn(|i| {
+        let (rel, sym) = TRACK_SYMS[i];
+        parsear_trayectoria(&decomp.join(rel), sym)
+    });
+    let unagi = core::array::from_fn(|i| {
+        let (rel, sym) = UNAGI_SYMS[i];
+        parsear_trayectoria(&decomp.join(rel), sym)
+    });
+    (track, unagi)
+}
+
+fn parsear_trayectoria(path: &Path, sym: &str) -> WaypointList {
+    let Ok(texto) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let aguja = format!("const Trajectory {sym}[]");
+    let Some(pos) = texto.find(&aguja) else {
+        return Vec::new();
+    };
+    let tras = &texto[pos + aguja.len()..];
+    let Some(abre) = tras.find('{') else {
+        return Vec::new();
+    };
+    let cuerpo = &tras[abre + 1..];
+    let Some(cierra) = cuerpo.find("};") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for linea in cuerpo[..cierra].lines() {
+        let t = linea.trim();
+        if t.starts_with("TRAJECTORY_END(") {
+            break;
+        }
+        if let Some(resto) = t.strip_prefix("TRAJECTORY_POS(") {
+            let campos: Vec<&str> = resto.trim_end_matches([')', ',']).split(',').collect();
+            if campos.len() >= 4 {
+                let id = parse_entero_con_signo(limpiar_campo(campos[0])) as i16;
+                let x = parse_entero_con_signo(limpiar_campo(campos[1])) as i16;
+                let y = parse_entero_con_signo(limpiar_campo(campos[2])) as i16;
+                let z = parse_entero_con_signo(limpiar_campo(campos[3])) as i16;
+                out.push((id, x, y, z));
             }
         }
     }
@@ -820,6 +1007,8 @@ fn emitir_comportamientos(
     scripts: &BTreeMap<String, Script>,
     saltados: usize,
     colisiones: &[ObjetoCollision],
+    track_paths: &[WaypointList; 9],
+    unagi_paths: &[WaypointList; 2],
 ) {
     // El índice de cada malla por nombre. Los comportamientos guardan la POSICIÓN, no el
     // nombre: buscar por cadena en el motor costaría una comparación por objeto y por frame,
@@ -897,11 +1086,16 @@ fn emitir_comportamientos(
             .as_deref()
             .and_then(|n| indice.get(n))
             .map_or_else(|| "None".to_string(), |i| format!("Some({i})"));
+        let init_bp2 = s2
+            .init_bparam2
+            .map_or_else(|| "None".to_string(), |v| format!("Some({v})"));
+        let [ox, oy, oz] = s2.init_pos_offset;
+        let [lp, ly, lr] = s2.loop_angle_vel;
 
         let _ = writeln!(
             src,
-            "    (\"{nombre}\", CompiledBehavior {{ list: {}, flags: {}, hitbox: {hitbox}, physics: {physics}, interact_type: {}, scale: {:?}, collision_distance: {:?}, billboard: {}, drop_to_floor: {}, init: {init}, loop_fn: {bucle}, collision: {colision}, skip: {skip} }}),",
-            s2.list, s2.flags, s2.interact_type, s2.scale, s2.collision_distance, s2.billboard, s2.drop_to_floor
+            "    (\"{nombre}\", CompiledBehavior {{ list: {}, flags: {}, hitbox: {hitbox}, physics: {physics}, interact_type: {}, scale: {:?}, collision_distance: {:?}, billboard: {}, drop_to_floor: {}, init: {init}, loop_fn: {bucle}, collision: {colision}, init_bparam2: {init_bp2}, init_pos_offset: [{ox:?}, {oy:?}, {oz:?}], init_yaw_offset: {}, loop_angle_vel: [{lp}, {ly}, {lr}], anim_tex_states: {}, skip: {skip} }}),",
+            s2.list, s2.flags, s2.interact_type, s2.scale, s2.collision_distance, s2.billboard, s2.drop_to_floor, s2.init_yaw_offset, s2.anim_tex_states
         );
     }
     src.push_str(
@@ -910,9 +1104,52 @@ fn emitir_comportamientos(
     );
 
     emitir_tabla_de_colisiones(&mut src, colisiones);
+    emitir_tablas_de_trayectorias(&mut src, track_paths, unagi_paths);
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("behaviors.rs");
     fs::write(&out, src).expect("no se pudo escribir la tabla de comportamientos");
+}
+
+fn emitir_tablas_de_trayectorias(
+    src: &mut String,
+    track_paths: &[WaypointList; 9],
+    unagi_paths: &[WaypointList; 2],
+) {
+    let _ = writeln!(
+        src,
+        "\n/// Punto de ruta `(flags, x, y, z)` extraído de `levels/*/areas/*/trajectory.inc.c`."
+    );
+    let _ = writeln!(src, "pub type WaypointRow = (i16, i16, i16, i16);");
+    let _ = writeln!(
+        src,
+        "/// Las 9 trayectorias `sPlatformOnTrackPaths` (`platform_on_track.inc.c:18-28`)."
+    );
+    let _ = writeln!(
+        src,
+        "pub static PLATFORM_ON_TRACK_PATHS: [&[WaypointRow]; 9] = ["
+    );
+    for wp in track_paths {
+        let items: Vec<String> = wp
+            .iter()
+            .map(|&(id, x, y, z)| format!("({id},{x},{y},{z})"))
+            .collect();
+        let _ = writeln!(src, "    &[{}],", items.join(","));
+    }
+    src.push_str("];\n");
+
+    let _ = writeln!(
+        src,
+        "/// Las 2 trayectorias `jrb_seg7_trajectory_unagi_1/2` (`unagi.inc.c:17,24`)."
+    );
+    let _ = writeln!(src, "pub static UNAGI_PATHS: [&[WaypointRow]; 2] = [");
+    for wp in unagi_paths {
+        let items: Vec<String> = wp
+            .iter()
+            .map(|&(id, x, y, z)| format!("({id},{x},{y},{z})"))
+            .collect();
+        let _ = writeln!(src, "    &[{}],", items.join(","));
+    }
+    src.push_str("];\n");
 }
 
 /// Emite la tabla de mallas de colisión de objeto.

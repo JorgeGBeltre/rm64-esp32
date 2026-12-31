@@ -1065,6 +1065,7 @@ fn bobombs_opacos_360_grados_y_canones_completos_por_acto() {
         "en ACT_2 las 6 fosas de cañón de Mario empiezan cerradas con tapa 0xC9"
     );
     r.sim.mario.pos = Vec3f::new(-5_723.0, 140.0, 6_060.0);
+    r.sim.mario.set_action(rm64_core::mario::actions::ACT_IDLE);
     let mut mem = rm64_core::ControllerState::memoria();
     let _ = mem.siguiente(0, 0, 0);
     let hablar = mem.siguiente(0, 0, rm64_core::buttons::B);

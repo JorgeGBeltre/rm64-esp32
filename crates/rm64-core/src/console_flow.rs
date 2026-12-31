@@ -181,11 +181,13 @@ impl ConsolaN64 {
         self.pause_menu.paused = false;
         self.course_complete = None;
         self.dialog_timer = 0;
+        let requested_act = sim.level.curr_act.clamp(1, 6);
         sim.mario = MarioState::new(Vec3f::ZERO);
         sim.mario.num_stars = i16::from(save_session.file().total_stars());
         sim.cap_state = CapState::default();
-        sim.entrar_en_area(level, area, archive);
-        sim.quests.reset_for_area(level, area, save_session.file());
+        sim.level.level = level;
+        sim.level.curr_act = requested_act;
+        sim.entrar_en_area_con_partida(level, area, save_session.file(), archive);
         sim.colocar_a_mario(level, area, node);
         sim.camera.snap_for_area(level, area, &sim.mario);
     }
@@ -357,7 +359,18 @@ impl ConsolaN64 {
             ConsoleMode::FileSelect3D => {
                 let tap_240 =
                     tap_480x320.map(|(xl, yl)| ((xl / 2).min(239) as u8, (yl / 2).min(159) as u8));
-                if let Some(act) = self.file_select.step_3d(&self.slot_files, input, tap_240) {
+                // `FIR-24`: cuando llega un toque directo sobre un botón 3D (p. ej. esquina inferior
+                // derecha de `MARIO D`, que cae dentro de la zona virtual de `B`), ignorar los botones
+                // virtuales de ese cuadro para no retroceder de subpágina antes de procesar el toque.
+                let eff_input = if tap_240.is_some() {
+                    ControllerState::NEUTRAL
+                } else {
+                    *input
+                };
+                if let Some(act) = self
+                    .file_select
+                    .step_3d(&self.slot_files, &eff_input, tap_240)
+                {
                     match act {
                         FileSelectAction::PlaySfx(s) => out.sfx = Some(s),
                         FileSelectAction::SetSoundMode(m) => {
@@ -413,6 +426,7 @@ impl ConsolaN64 {
                             sim.dialog_box.close();
                             sim.act_select.active = false;
                             sim.entrar_en_area(LevelId::CastleGrounds, 1, archive);
+                            sim.level.apply_save_environment(save_session.file());
                             sim.quests.reset_for_area(
                                 LevelId::CastleGrounds,
                                 1,
@@ -492,9 +506,9 @@ impl ConsolaN64 {
                         gameplay_input.buttons_pressed = 0;
                         if let Some(act) = sim.act_select.tap_240x160(tx, ty) {
                             sim.confirmar_acto_seleccionado(act, save_session.file(), archive);
+                            sim.active_special_music = sim.active_cap_or_shell_music();
                             out.sfx = Some(SoundEffect::MarioLetsAGo);
-                            out.music =
-                                Some(MusicTrack::for_area(sim.level.level, sim.level.area_index));
+                            out.music = Some(sim.effective_area_music());
                             self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
                             return out;
                         }
@@ -518,7 +532,7 @@ impl ConsolaN64 {
                     out.music = Some(if sim.act_select.active {
                         MusicTrack::StarSelect
                     } else {
-                        MusicTrack::for_area(sim.level.level, sim.level.area_index)
+                        sim.effective_area_music()
                     });
                 }
                 if let Some(m) = ev.music_override {
@@ -677,7 +691,8 @@ impl ConsolaN64 {
             || save_session
                 .file()
                 .has_star(crate::level::CourseId::Ddd as usize - 1, 0);
-        FrameDrawListBuilder::build_full_with_view_and_env(
+        let water_deltas = sim.level.water_box_deltas();
+        FrameDrawListBuilder::build_full_with_view_and_water_boxes(
             archive,
             self.anim_overrides,
             sim.level.level as u8,
@@ -688,11 +703,10 @@ impl ConsolaN64 {
             Some(&sim.cap_state),
             &sim.objects,
             Some(&view),
-            sim.level.water_plane_delta_y(),
+            &water_deltas,
             ddd_moved_back,
             list,
         );
-        sim.painting_ripple.apply_to_draw_list(list);
 
         out.view = view;
         out.proj = proj;

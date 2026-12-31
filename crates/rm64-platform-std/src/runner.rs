@@ -264,24 +264,42 @@ impl HostRunner {
     #[must_use]
     pub fn spawns_declarados(&self) -> usize {
         let act_bit = 1_u8 << self.sim.level.curr_act.clamp(1, 6).saturating_sub(1);
+        let save_file = self.save.file();
+        let beat_bowser2 = (save_file.flags
+            & (rm64_core::objects::door_interact::save_flags::HAVE_KEY_2
+                | rm64_core::objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR))
+            != 0;
+        let total_stars = save_file.total_stars();
         self.assets.as_ref().map_or(0, |a| {
             a.spawns_de(self.sim.level.level as u8, self.sim.level.area_index)
                 .filter(|s| {
                     s.acts == 0 || s.acts == 0x1F || s.acts == 0x3F || (s.acts & act_bit) != 0
                 })
-                .map(|s| {
+                .filter_map(|s| {
                     let bhv_name = rm64_assets::behaviors::BEHAVIORS
                         .get(s.bhv as usize)
                         .map(|(nm, _)| *nm)
                         .unwrap_or("");
-                    1 + match bhv_name {
-                        "bhvCheckerboardElevatorGroup" => 2,
-                        "bhvHauntedBookshelfManager"
-                        | "bhvGoombaTripletSpawner"
-                        | "bhvBigBullyWithMinions" => 3,
-                        "bhvPyramidTop" => 4,
-                        _ => 0,
+                    if (bhv_name == "bhvBowsersSub" && beat_bowser2)
+                        || (bhv_name == "bhvDDDPole" && !beat_bowser2)
+                        || (bhv_name == "bhvYoshi" && total_stars < 120)
+                        || (bhv_name == "bhvHiddenAt120Stars" && total_stars >= 120)
+                    {
+                        return None;
                     }
+                    Some(
+                        1 + match bhv_name {
+                            "bhvCheckerboardElevatorGroup"
+                            | "bhvScuttlebugSpawn"
+                            | "bhvBitFSSinkingCagePlatform" => 1,
+                            "bhvEyerokBoss" => 2,
+                            "bhvHauntedBookshelfManager"
+                            | "bhvGoombaTripletSpawner"
+                            | "bhvBigBullyWithMinions" => 3,
+                            "bhvPyramidTop" => 4,
+                            _ => 0,
+                        },
+                    )
                 })
                 .sum()
         })
@@ -498,14 +516,20 @@ impl HostRunner {
         {
             self.sim.level.current_room = r;
         }
-        FrameDrawListBuilder::build_ext(
+        let water_deltas = self.sim.level.water_box_deltas();
+        FrameDrawListBuilder::build_full_with_view_and_water_boxes(
             self.assets.as_ref(),
+            rm64_core::skeleton::AnimOverrides::const_none(),
             self.sim.level.level as u8,
             self.sim.level.area_index,
             self.sim.level.current_room,
             self.sim.frame,
             &self.sim.mario,
+            Some(&self.sim.cap_state),
             &self.sim.objects,
+            None,
+            &water_deltas,
+            false,
             &mut self.draw_list,
         );
 
@@ -525,16 +549,25 @@ impl HostRunner {
         self.renderer
             .set_view_and_projection(self.sim.camera.view_matrix(), proyeccion);
         if self.usar_cielo_nivel {
-            let (cielo_sup, cielo_inf) = self.sim.level.level.sky_gradient();
-            self.renderer.set_sky_gradient(cielo_sup, cielo_inf);
-            self.renderer.set_skybox(
-                self.sim
-                    .level
-                    .level
-                    .skybox_for_area(self.sim.level.area_index),
-                self.sim.camera.yaw.0,
-                self.sim.camera.sky_pitch(),
-            );
+            if let Some(solid) = self
+                .sim
+                .level
+                .level
+                .solid_backdrop_for_area(self.sim.level.area_index)
+            {
+                self.renderer.set_clear_color(solid);
+            } else {
+                let (cielo_sup, cielo_inf) = self.sim.level.level.sky_gradient();
+                self.renderer.set_sky_gradient(cielo_sup, cielo_inf);
+                self.renderer.set_skybox(
+                    self.sim
+                        .level
+                        .level
+                        .skybox_for_area(self.sim.level.area_index),
+                    self.sim.camera.yaw.0,
+                    self.sim.camera.sky_pitch(),
+                );
+            }
         }
 
         let scroll_u = ((self.sim.frame.wrapping_mul(12)) & 0x3FF) as i16;

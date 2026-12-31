@@ -9,7 +9,7 @@
 //! altavoz; `Level::High` lo silencia). Por eso [`AudioEs8311::init`] ejecuta siempre:
 //!
 //! 1. Silenciar `SC8002B` poniendo `GPIO1` en ALTO para evitar chasquidos de encendido.
-//! 2. Poner a cero el búfer circular DMA (`8 192 B` = `85,3 ms` a `24 kHz` estéreo 16 bits) y
+//! 2. Poner a cero el búfer circular DMA (`4 096 B` = `42,7 ms` a `24 kHz` estéreo 16 bits) y
 //!    arrancar `I2S0` + `DMA_CH1` en modo Philips (`MCLK = 256 × Fs = 6,144 MHz` en `GPIO17`,
 //!    `BCLK = GPIO18`, `WS = GPIO21`, `DOUT = GPIO15`).
 //! 3. Configurar los divisores y el DAC del `ES8311` en `0x18` sobre `I2C0` (`6,144 MHz -> 24 kHz`).
@@ -38,8 +38,8 @@ pub const AUDIO_SAMPLE_RATE_HZ: u32 = 24_000;
 /// Tamaño del búfer circular de `I2S0` en `.dram2_uninit` (`1 024` muestras estéreo = `42,7 ms`).
 pub const AUDIO_DMA_BYTES: usize = 4096;
 
-/// Descriptores GDMA para el búfer circular (`ceil(8 192 / 4 092) = 3`, redondeado a `4`).
-pub const AUDIO_DESCRIPTORS: usize = 4;
+/// Descriptores GDMA exactos para el búfer circular (`ceil(4 096 / 4 092) + 1 = 3`, `SIN-27` / `REN-14`).
+pub const AUDIO_DESCRIPTORS: usize = 3;
 
 /// Muestras `i16` intercaladas (`128` pares L/R = `512 B` = `5,33 ms`) sintetizadas por lote.
 const CHUNK_I16_LEN: usize = 256;
@@ -221,11 +221,13 @@ impl AudioEs8311 {
         self.underruns
     }
 
-    fn restart_dma_after_underrun(&mut self) {
+    fn restart_dma_internal(&mut self, count_underrun: bool) {
         if let Some(old) = self.transfer.take() {
             let _ = old.stop();
         }
-        self.underruns = self.underruns.wrapping_add(1);
+        if count_underrun {
+            self.underruns = self.underruns.wrapping_add(1);
+        }
         // SAFETY: `self.transfer` acaba de detenerse y soltar sus préstamos sobre `I2S_TX_OWNER`
         // y `self.dma_buf`. Limpiamos el anillo y relanzamos la transferencia circular `I2S0`.
         unsafe {
@@ -235,6 +237,16 @@ impl AudioEs8311 {
                 self.transfer = tx_ref.write_dma_circular(&buf.0).ok();
             }
         }
+    }
+
+    fn restart_dma_after_underrun(&mut self) {
+        self.restart_dma_internal(true);
+    }
+
+    /// Rearma el anillo circular `I2S0` tras una pausa deliberada de Flash SPI NOR (`AUDIO_PAUSE_REQ`)
+    /// sin contabilizarla como un corte involuntario de síntesis (`SIN-27`).
+    pub fn rearm_after_pause(&mut self) {
+        self.restart_dma_internal(false);
     }
 
     /// Rellena sin bloquear el espacio libre del anillo circular de `I2S0` sintetizando música
