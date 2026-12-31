@@ -539,7 +539,7 @@ pub fn inject_rr_flying_carpet_model(decomp: &Path, geo: &mut Geometria) -> Opti
 
     let mut verts = Vec::with_capacity(21);
     let mut metas = Vec::with_capacity(21);
-    for row in nums.chunks_exact(4).take(21) {
+    for row in nums.as_chunks::<4>().0.iter().take(21) {
         verts.push(Vertex {
             pos: [row[0], 0, row[1]],
             uv: [row[2], row[3]],
