@@ -485,17 +485,26 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
                               consola: &ConsolaN64,
                               step_out: rm64_core::console_flow::ConsoleStepOutput,
                               pant: &mut Pantalla| {
-            let (top, bot) = runner.sim.level.level.sky_gradient();
-            runner.renderer.set_sky_gradient(top, bot);
-            runner.renderer.set_skybox(
-                runner
-                    .sim
-                    .level
-                    .level
-                    .skybox_for_area(runner.sim.level.area_index),
-                runner.sim.camera.yaw.0,
-                runner.sim.camera.sky_pitch(),
-            );
+            if let Some(solid) = runner
+                .sim
+                .level
+                .level
+                .solid_backdrop_for_area(runner.sim.level.area_index)
+            {
+                runner.renderer.set_clear_color(solid);
+            } else {
+                let (top, bot) = runner.sim.level.level.sky_gradient();
+                runner.renderer.set_sky_gradient(top, bot);
+                runner.renderer.set_skybox(
+                    runner
+                        .sim
+                        .level
+                        .level
+                        .skybox_for_area(runner.sim.level.area_index),
+                    runner.sim.camera.yaw.0,
+                    runner.sim.camera.sky_pitch(),
+                );
+            }
             let uvs = ((runner.sim.frame.wrapping_mul(2)) & 0x7FF) as i16;
             runner.renderer.set_uv_scroll(uvs, uvs);
             runner
@@ -561,7 +570,7 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
 
         // 2. Sala 3D de File Select (`MARIO A..D`, `SCORE`, `COPY`, `ERASE`, `SOUND`, guante 3D).
         let press_start = mem.siguiente(0, 0, rm64_core::buttons::START);
-        last_out = consola.step_and_build(
+        let _ = consola.step_and_build(
             &mut r.sim,
             &mut r.save,
             r.assets.as_ref(),
@@ -571,7 +580,7 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
             &mut r.draw_list,
         );
         for _ in 0..24 {
-            last_out = consola.step_and_build(
+            let _ = consola.step_and_build(
                 &mut r.sim,
                 &mut r.save,
                 r.assets.as_ref(),
@@ -581,6 +590,17 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
                 &mut r.draw_list,
             );
         }
+        consola.file_select.cursor_x = 118.0;
+        consola.file_select.cursor_y = 88.0;
+        last_out = consola.step_and_build(
+            &mut r.sim,
+            &mut r.save,
+            r.assets.as_ref(),
+            &mem.siguiente(0, 0, 0),
+            &[],
+            None,
+            &mut r.draw_list,
+        );
         render_consola(&mut r, &consola, last_out, &mut pantalla);
         escribe_png_argb(
             &base.join("file_select_3d.png"),
@@ -633,8 +653,10 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
             pantalla.pixeles(),
         );
 
-        // 4. Bob-omb Battlefield (`Course 1`) con skybox, montaña, puente, actores y Mario en carrera.
+        // 4. Bob-omb Battlefield (`Course 1`) con cañón abierto, Bob-omb Buddies, isla flotante, puente y montaña.
         r.sim.objects = rm64_core::ObjectPool::VACIO;
+        r.save.unlock_cannon(0);
+        r.sim.level.curr_act = 2;
         r.entrar_y_colocar(LevelId::Bob, 1, 0x0A);
         consola.jump_to_gameplay(
             &mut r.sim,
@@ -644,7 +666,11 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
             0x0A,
             r.assets.as_ref(),
         );
-        for _ in 0..45 {
+        r.sim.level.curr_act = 2;
+        if let Some(a) = r.assets.as_ref() {
+            r.sim.poblar_area(a, LevelId::Bob as u8, 1);
+        }
+        for _ in 0..42 {
             let inp = mem.siguiente(0, 0, 0);
             last_out = consola.step_and_build(
                 &mut r.sim,
@@ -656,15 +682,8 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
                 &mut r.draw_list,
             );
         }
-        for f in 0..40 {
-            let btn = if f == 2 {
-                rm64_core::buttons::C_LEFT
-            } else if f == 34 {
-                rm64_core::buttons::A
-            } else {
-                0
-            };
-            let inp = mem.siguiente(26, 80, btn);
+        for _ in 0..24 {
+            let inp = mem.siguiente(-8, 80, 0);
             last_out = consola.step_and_build(
                 &mut r.sim,
                 &mut r.save,
@@ -683,7 +702,7 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
             pantalla.pixeles(),
         );
 
-        // 5. Vestíbulo principal del Castillo de Peach (`CastleInside`) con alfombra del Sol y puertas de estrella.
+        // 5. Vestíbulo principal del Castillo de Peach (`CastleInside`) desde el interior sobre la alfombra del Sol.
         r.sim.objects = rm64_core::ObjectPool::VACIO;
         r.entrar_y_colocar(LevelId::CastleInside, 1, 0x00);
         consola.jump_to_gameplay(
@@ -694,12 +713,14 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
             0x00,
             r.assets.as_ref(),
         );
+        r.sim.mario.pos = rm64_math::Vec3f::new(-1_023.0, 0.0, 1_850.0);
         r.sim.mario.face_angle.0 = rm64_math::Angle(-0x8000_i32 as i16);
+        r.sim.mario.set_action(rm64_core::mario::actions::ACT_IDLE);
         r.sim
             .camera
             .snap_for_area(LevelId::CastleInside, 1, &r.sim.mario);
-        for _ in 0..24 {
-            let inp = mem.siguiente(0, 0, 0);
+        for _ in 0..22 {
+            let inp = mem.siguiente(0, 80, 0);
             last_out = consola.step_and_build(
                 &mut r.sim,
                 &mut r.save,
@@ -814,6 +835,81 @@ fn bob_omb_battlefield_renderiza_mario_erguido_terreno_y_cielo_sin_perdidas() {
         render_consola(&mut r, &consola, last_out, &mut pantalla);
         escribe_png_argb(
             &base.join("jolly_roger_bay_underwater.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // 8. The Princess's Secret Slide (`PSS`) — Deslizamiento sentado (`ACT_BUTT_SLIDE`) con cronómetro `TIME`.
+        r.sim.objects = rm64_core::ObjectPool::VACIO;
+        r.entrar_y_colocar(LevelId::Pss, 1, 0x0A);
+        consola.jump_to_gameplay(
+            &mut r.sim,
+            &r.save,
+            LevelId::Pss,
+            1,
+            0x0A,
+            r.assets.as_ref(),
+        );
+        for _ in 0..155 {
+            let inp = mem.siguiente(0, 80, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
+        escribe_png_argb(
+            &base.join("princess_secret_slide.png"),
+            Pantalla::ancho(),
+            Pantalla::alto(),
+            pantalla.pixeles(),
+        );
+
+        // 9. Bowser in the Dark World — Arena de Bowser 1 (`Bowser1`) con Bowser 3D de 109 huesos,
+        //    bombas perimetrales y cámara `BossFight`.
+        r.sim.objects = rm64_core::ObjectPool::VACIO;
+        r.entrar_y_colocar(LevelId::Bowser1, 1, 0x0A);
+        consola.jump_to_gameplay(
+            &mut r.sim,
+            &r.save,
+            LevelId::Bowser1,
+            1,
+            0x0A,
+            r.assets.as_ref(),
+        );
+        for _ in 0..42 {
+            let inp = mem.siguiente(0, 0, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        for _ in 0..38 {
+            let inp = mem.siguiente(-24, 80, 0);
+            last_out = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &inp,
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        render_consola(&mut r, &consola, last_out, &mut pantalla);
+        escribe_png_argb(
+            &base.join("bowser_1_arena.png"),
             Pantalla::ancho(),
             Pantalla::alto(),
             pantalla.pixeles(),

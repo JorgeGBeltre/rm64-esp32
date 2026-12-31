@@ -15,22 +15,28 @@
 The entire math library (`rm64-math`) and game simulation core (`rm64-core`) enforce **`#![forbid(unsafe_code)]`** and compile identically across **`xtensa-esp32s3-none-elf`**, **`x86_64`**, and **`aarch64`**. On physical **LCDwiki `ES3C35P`** hardware (`3.5"` `320×480` IPS panel over `40 MHz` Quad-SPI GDMA + `ST7123` capacitive multi-touch + `ES8311` `24 kHz` stereo I2S audio), an overlapped dual-core sort-middle software rasterizer executing from `.rwtext` IRAM sustains **30.0–30.3 FPS (`33.33 ms` exact N64 30.00 Hz timestep phase-locked to the panel's 60 Hz `TE` VBLANK pulse; `25.9–28.5 FPS` during full-screen translucent water swimming in *Jolly Roger Bay*)** across the 3D Splash screen, interactive 3D elastic Goddard Mario Head, 3D File Select room, Peach's Castle, and all 15 main courses + secret stages, while locking physics against engine regressions via **8 deterministic golden traces**.
 
 <p align="center">
-  <img src="docs/images/hardware_es3c35p.jpg" alt="RM64 running live at 30.7 FPS on physical LCDwiki ES3C35P (ESP32-S3-N16R8) hardware with speaker attached" width="760">
+  <img src="docs/images/hardware_es3c35p.jpg" alt="RM64 running Peach's Castle Grounds live at 30.2 FPS on physical LCDwiki ES3C35P (ESP32-S3-N16R8) hardware with speaker attached" width="760">
   <br>
-  <em>Physical <b>LCDwiki ES3C35P (ESP32-S3-N16R8)</b> board running RM64 bare-metal over 40 MHz Quad-SPI GDMA with live capacitive touch and 24 kHz stereo ES8311 I2S audio.</em>
+  <em>Physical <b>LCDwiki ES3C35P (ESP32-S3-N16R8)</b> board running RM64 bare-metal over 40 MHz Quad-SPI GDMA with live capacitive multi-touch and 24 kHz stereo ES8311 I2S audio.</em>
 </p>
+
+| Live Hardware — 3D Elastic Goddard Mario Head (`30.2 FPS`) | Live Hardware — Bob-omb Battlefield, Course 1 (`28.5–30.2 FPS`) |
+| :---: | :---: |
+| <img src="docs/images/hardware_es3c35p_goddard.jpg" alt="Physical LCDwiki ES3C35P board displaying the interactive 808-vertex 3D Elastic Goddard Mario Head, SUPER MARIO 64 tiled backdrop, PRESS START text, and 3D Glove Cursor" width="420"> | <img src="docs/images/hardware_es3c35p_bob.jpg" alt="Physical LCDwiki ES3C35P board running Bob-omb Battlefield with Mario, stone mound, cannon, opaque pink Bob-omb Buddies, single-row RGBA16 HUD, and Lakitu badge" width="420"> |
 
 ### Direct Engine Framebuffer Captures (`240×160` Sort-Middle Software Rasterizer -> `480×320` 2× Output)
 
-| 3D Splash Logo (`20.1–26.9 ms` active) | 3D Elastic Goddard Head (`23.3–24.2 ms` active) |
+| 3D Splash Logo (`19.8–27.0 ms` active) | 3D Elastic Goddard Head (`23.8–25.1 ms` active) |
 | :---: | :---: |
-| <img src="docs/images/splash_logo_3d.png" alt="3D Super Mario 64 Splash Logo rendered by rm64-render" width="420"> | <img src="docs/images/title_goddard_3d.png" alt="808-vertex 19-joint elastic Goddard 3D Mario Head with 3D glove cursor" width="420"> |
-| **3D File Select Room (`22.1–24.4 ms` active)** | **Peach's Castle Grounds (`28.3 ms` avg active)** |
-| <img src="docs/images/file_select_3d.png" alt="3D File Select Room with MARIO A-D stone buttons and 3D wooden action buttons" width="420"> | <img src="docs/images/castle_grounds.png" alt="Mario running in Peach's Castle Grounds with stained-glass window, 3D drop shadow, single-row RGBA16 HUD, and Lakitu cameraman badge" width="420"> |
-| **Peach's Castle Main Lobby (`22.0–31.6 ms` active)** | **Bob-omb Battlefield — Course 1 (`27.4–32.6 ms` active)** |
-| <img src="docs/images/castle_inside_lobby.png" alt="Peach's Castle Main Lobby with double entrance doors, Toad, red carpet, Star Doors, and RGBA16 SM64 HUD" width="420"> | <img src="docs/images/bob_omb_battlefield.png" alt="Mario mid-stride in Bob-omb Battlefield alongside Bob-omb Buddy, cannon, mountain, single-row RGBA16 HUD, and Lakitu badge" width="420"> |
+| <img src="docs/images/splash_logo_3d.png" alt="3D Super Mario 64 Splash Logo rendered by rm64-render" width="420"> | <img src="docs/images/title_goddard_3d.png" alt="808-vertex 19-joint elastic Goddard 3D Mario Head with SUPER MARIO 64 dark-navy tiled backdrop and 3D glove cursor" width="420"> |
+| **3D File Select Room (`23.8 ms` active)** | **Peach's Castle Grounds (`28.8 ms` avg active)** |
+| <img src="docs/images/file_select_3d.png" alt="3D File Select Room with MARIO A-D stone buttons, 3D wooden action buttons, and 3D glove cursor" width="420"> | <img src="docs/images/castle_grounds.png" alt="Mario running in Peach's Castle Grounds with 3D drop shadow, single-row RGBA16 HUD, and Lakitu cameraman badge" width="420"> |
+| **Peach's Castle Main Lobby (Sun Carpet & Star Doors)** | **Bob-omb Battlefield — Course 1 (`32.2 ms` avg active)** |
+| <img src="docs/images/castle_inside_lobby.png" alt="Peach's Castle Main Lobby with Sun carpet, red staircase, Big Star Door, side Star Doors, and RGBA16 SM64 HUD" width="420"> | <img src="docs/images/bob_omb_battlefield.png" alt="Mario mid-stride on the stone mound in Bob-omb Battlefield with pink Bob-omb Buddy, floating island, mountain, single-row RGBA16 HUD, and Lakitu badge" width="420"> |
 | **Jolly Roger Bay — Surface Swim & `POWER` Meter** | **Jolly Roger Bay — 3D Underwater Chests & `POWER` Dial** |
 | <img src="docs/images/jolly_roger_bay_shore.png" alt="Mario swimming across translucent Jolly Roger Bay water with animated POWER medallion, 3D specular bubbles, and seafloor shadow" width="420"> | <img src="docs/images/jolly_roger_bay_underwater.png" alt="Mario swimming underwater in front of the 4 articulated 3D wooden treasure chests with 8-wedge POWER dial, specular bubbles, and Lakitu badge" width="420"> |
+| **The Princess's Secret Slide (`ACT_BUTT_SLIDE` & `TIME` HUD)** | **Bowser in the Dark World — 109-Bone 3D Bowser Arena** |
+| <img src="docs/images/princess_secret_slide.png" alt="Mario sliding seated down The Princess's Secret Slide checkered ramp with live TIME stopwatch HUD and Lakitu badge" width="420"> | <img src="docs/images/bowser_1_arena.png" alt="Mario facing the 109-bone 3D Bowser on the octagonal Bowser 1 stone arena with perimeter mine, BossFight camera, and RGBA16 HUD" width="420"> |
 
 ---
 
