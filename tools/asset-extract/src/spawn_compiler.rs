@@ -19,6 +19,199 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::path::Path;
+
+/// Catálogo completo de constantes `#define` (`include/object_constants.h`) y de los 366 presets
+/// `sMacroObjectPresets` (`include/macro_presets.inc.c`) + `sSpecialObjectPresets`
+/// (`include/special_presets.inc.c`) cargados directamente desde el árbol C de referencia (`MOT-02`, `HUD-05`).
+#[derive(Clone, Debug, Default)]
+pub struct SpawnCatalog {
+    pub consts: HashMap<String, i32>,
+    /// `macro_name -> (model_name, bhv_name, default_bparam2_u16)`
+    pub macros: HashMap<String, (String, String, u16)>,
+    /// `special_name -> (model_name, bhv_name, default_bparam2_u8)`
+    pub specials: HashMap<String, (String, String, u8)>,
+}
+
+impl SpawnCatalog {
+    /// Carga `object_constants.h`, `macro_presets.inc.c` y `special_presets.inc.c` de `decomp`.
+    #[must_use]
+    pub fn from_decomp(decomp: &Path) -> Self {
+        let mut cat = Self::default();
+        if let Ok(raw) = std::fs::read_to_string(decomp.join("include/object_constants.h")) {
+            cat.parse_defines(&raw);
+        }
+        if let Ok(raw) = std::fs::read_to_string(decomp.join("include/special_presets.h")) {
+            cat.parse_defines(&raw);
+        }
+        if let Ok(raw) = std::fs::read_to_string(decomp.join("include/macro_presets.inc.c")) {
+            cat.parse_macro_presets(&raw);
+        }
+        if let Ok(raw) = std::fs::read_to_string(decomp.join("include/special_presets.inc.c")) {
+            cat.parse_special_presets(&raw);
+        }
+        cat
+    }
+
+    fn parse_defines(&mut self, src: &str) {
+        let mut pending: Vec<(String, String)> = Vec::new();
+        for linea in src.lines() {
+            let limpia = crate::sin_comentarios(linea);
+            let t = limpia.trim();
+            let Some(rest) = t.strip_prefix("#define ") else {
+                continue;
+            };
+            let mut ws = rest.split_whitespace();
+            let Some(name) = ws.next() else {
+                continue;
+            };
+            if name.contains('(') {
+                continue;
+            }
+            let expr: String = ws.collect::<Vec<_>>().join(" ");
+            if expr.is_empty() {
+                continue;
+            }
+            if let Some(v) = self.eval_const_expr(&expr) {
+                self.consts.insert(name.to_string(), v);
+            } else {
+                pending.push((name.to_string(), expr));
+            }
+        }
+        for _ in 0..4 {
+            let mut progress = false;
+            for (name, expr) in &pending {
+                if !self.consts.contains_key(name) {
+                    if let Some(v) = self.eval_const_expr(expr) {
+                        self.consts.insert(name.clone(), v);
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn eval_const_expr(&self, expr: &str) -> Option<i32> {
+        let t = expr.trim();
+        if t.is_empty() {
+            return None;
+        }
+        // Soporte para `|` (OR de banderas, p. ej. `COIN_FORMATION_BP_LINE_VERTICAL | COIN_FORMATION_BP_FLAG_FLYING`).
+        if t.contains('|') {
+            let mut acc = 0_i32;
+            for part in t.split('|') {
+                acc |= self.eval_const_atom(part.trim())?;
+            }
+            return Some(acc);
+        }
+        self.eval_const_atom(t)
+    }
+
+    fn eval_const_atom(&self, raw: &str) -> Option<i32> {
+        let mut t = raw.trim();
+        while t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+            let inner = &t[1..t.len() - 1];
+            let mut depth = 0_i32;
+            let mut balanced = true;
+            for ch in inner.chars() {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+            }
+            if balanced && depth == 0 {
+                t = inner.trim();
+            } else {
+                break;
+            }
+        }
+        // Macros funcionales frecuentes en `macro_presets.inc.c`: `GOOMBA_TRIPLET_SPAWNER_BP_EXTRA_GOOMBAS(n)`.
+        if let Some(arg) = t
+            .strip_prefix("GOOMBA_TRIPLET_SPAWNER_BP_EXTRA_GOOMBAS(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let n = self.eval_const_expr(arg)?;
+            return Some((n << 2) & 0xFC);
+        }
+        if let Some((lhs, rhs)) = t.split_once("<<") {
+            let a = self.eval_const_atom(lhs)?;
+            let b = self.eval_const_atom(rhs)?;
+            return Some(a.wrapping_shl(b as u32));
+        }
+        if let Some(&v) = self.consts.get(t) {
+            return Some(v);
+        }
+        SpawnCompiler::valor_simbolo_o_num_base(t)
+    }
+
+    fn parse_macro_presets(&mut self, src: &str) {
+        // Formato de `include/macro_presets.inc.c`:
+        // `/* macro_sign_on_wall */ { bhvSignOnWall, MODEL_NONE, 0 },`
+        for linea in src.lines() {
+            let Some(c_ini) = linea.find("/*") else {
+                continue;
+            };
+            let after_c = &linea[c_ini + 2..];
+            let Some(c_fin) = after_c.find("*/") else {
+                continue;
+            };
+            let preset_name = after_c[..c_fin].trim();
+            if !preset_name.starts_with("macro_") {
+                continue;
+            }
+            let rest = crate::sin_comentarios(&after_c[c_fin + 2..]);
+            let Some(b_ini) = rest.find('{') else {
+                continue;
+            };
+            let after_b = &rest[b_ini + 1..];
+            let Some(b_fin) = after_b.find('}') else {
+                continue;
+            };
+            let fields: Vec<&str> = after_b[..b_fin].split(',').map(str::trim).collect();
+            if fields.len() < 3 {
+                continue;
+            }
+            let bhv = fields[0].to_string();
+            let model = fields[1].to_string();
+            let param = self.eval_const_expr(fields[2]).unwrap_or(0) as u16;
+            self.macros
+                .insert(preset_name.to_string(), (model, bhv, param));
+        }
+    }
+
+    fn parse_special_presets(&mut self, src: &str) {
+        // Formato de `include/special_presets.inc.c`:
+        // `{ special_castle_door_warp, SPTYPE_YAW_AND_PARAM, 0x00, MODEL_CASTLE_CASTLE_DOOR, bhvDoorWarp },`
+        let clean = crate::sin_comentarios(src);
+        for linea in clean.lines() {
+            let t = linea.trim();
+            let Some(b_ini) = t.find('{') else {
+                continue;
+            };
+            let after_b = &t[b_ini + 1..];
+            let Some(b_fin) = after_b.find('}') else {
+                continue;
+            };
+            let fields: Vec<&str> = after_b[..b_fin].split(',').map(str::trim).collect();
+            if fields.len() < 5 || !fields[0].starts_with("special_") || fields[4] == "NULL" {
+                continue;
+            }
+            let def_param = self.eval_const_expr(fields[2]).unwrap_or(0) as u8;
+            self.specials.insert(
+                fields[0].to_string(),
+                (fields[3].to_string(), fields[4].to_string(), def_param),
+            );
+        }
+    }
+}
 
 /// Un objeto declarado en el script de un nivel, en su colisión (`SPECIAL_OBJECT*`) o en sus
 /// macros (`MACRO_OBJECT*`).
@@ -29,16 +222,19 @@ pub struct Spawn {
     /// Dónde aparece.
     pub pos: [i16; 3],
     /// Su giro alrededor del eje vertical en grados (`OBJECT` / `MACRO_OBJECT`).
-    ///
-    /// Del `/*angle*/ rx, ry, rz` de la referencia se conserva **solo `ry`**: los otros dos son
-    /// cero en la práctica totalidad de los objetos, y el motor no tiene dónde ponerlos.
     pub yaw: i16,
     /// Su giro vertical convertido al ángulo binario `s16` de N64 (`0x4000` = 90°, `-32768` = 180°).
     pub yaw_s16: i16,
+    /// Su cabeceo inicial convertido a `s16` (`rx` en `OBJECT(...)`, `MOT-06`).
+    pub pitch_s16: i16,
+    /// Su alabeo inicial convertido a `s16` (`rz` en `OBJECT(...)`, `MOT-06`).
+    pub roll_s16: i16,
     /// El nombre de su comportamiento, tal como lo escribe la referencia.
     pub comportamiento: String,
-    /// Parámetro compacto de comportamiento (`BPARAM1`/`BPARAM2`, nodo de warp o estrellas).
+    /// Parámetro compacto de comportamiento (`BPARAM2` o empaquetado legado).
     pub param: u8,
+    /// Palabra completa `oBehParams` de 32 bits (`BPARAM1 << 24 | BPARAM2 << 16 | BPARAM3 << 8 | BPARAM4`).
+    pub bhv_params: u32,
     /// En qué actos aparece. Cero significa «en todos».
     pub actos: u8,
 }
@@ -58,6 +254,15 @@ impl SpawnCompiler {
     /// Los objetos de un script de nivel, agrupados por área.
     #[must_use]
     pub fn parse_content(src: &str) -> Vec<(u8, Vec<Spawn>)> {
+        Self::parse_content_with_catalog(src, None)
+    }
+
+    /// Igual que [`SpawnCompiler::parse_content`], resolviendo constantes de [`SpawnCatalog`].
+    #[must_use]
+    pub fn parse_content_with_catalog(
+        src: &str,
+        cat: Option<&SpawnCatalog>,
+    ) -> Vec<(u8, Vec<Spawn>)> {
         let funciones = Self::bloques_de_script(src);
         let mut fuera = Vec::new();
 
@@ -68,7 +273,7 @@ impl SpawnCompiler {
                 let l = linea.trim();
 
                 // Un objeto declarado dentro del propio bloque de área.
-                if let Some(s) = Self::objeto(l) {
+                if let Some(s) = Self::objeto_con_cat(l, cat) {
                     Self::emite_o_expande_spawn(s, &mut objetos);
                     continue;
                 }
@@ -76,7 +281,10 @@ impl SpawnCompiler {
                 // O una llamada a una función que los trae.
                 if let Some(destino) = Self::entre_parentesis(l, "JUMP_LINK") {
                     if let Some(cuerpo) = funciones.get(destino.trim()) {
-                        for s in cuerpo.lines().filter_map(|l| Self::objeto(l.trim())) {
+                        for s in cuerpo
+                            .lines()
+                            .filter_map(|l| Self::objeto_con_cat(l.trim(), cat))
+                        {
                             Self::emite_o_expande_spawn(s, &mut objetos);
                         }
                     }
@@ -126,8 +334,11 @@ impl SpawnCompiler {
                     pos,
                     yaw: yaw_deg,
                     yaw_s16,
+                    pitch_s16: 0,
+                    roll_s16: 0,
                     comportamiento: "bhvTreasureChestBottom".to_string(),
                     param: orden,
+                    bhv_params: u32::from(orden) << 16,
                     actos: s.actos,
                 });
             }
@@ -180,8 +391,11 @@ impl SpawnCompiler {
                     ],
                     yaw: s.yaw,
                     yaw_s16: s.yaw_s16,
+                    pitch_s16: s.pitch_s16,
+                    roll_s16: s.roll_s16,
                     comportamiento: "bhvTumblingBridgePlatform".to_string(),
                     param: bid,
+                    bhv_params: u32::from(bid) << 16,
                     actos: s.actos,
                 });
             }
@@ -211,8 +425,11 @@ impl SpawnCompiler {
                     pos: [wx.round() as i16, wy.round() as i16, wz.round() as i16],
                     yaw: base.yaw,
                     yaw_s16: base.yaw_s16,
+                    pitch_s16: base.pitch_s16,
+                    roll_s16: base.roll_s16,
                     comportamiento: "bhvFerrisWheelPlatform".to_string(),
                     param: tipo | ((i as u8) << 2),
+                    bhv_params: u32::from(tipo | ((i as u8) << 2)) << 16,
                     actos: base.actos,
                 });
             }
@@ -238,8 +455,11 @@ impl SpawnCompiler {
                     pos: [wx.round() as i16, s.pos[1], wz.round() as i16],
                     yaw: (s.yaw + extra_yaw).rem_euclid(360),
                     yaw_s16: s.yaw_s16.wrapping_add(extra_s16),
+                    pitch_s16: s.pitch_s16,
+                    roll_s16: s.roll_s16,
                     comportamiento: "bhvOpenableCageDoor".to_string(),
                     param: idx,
+                    bhv_params: u32::from(idx) << 16,
                     actos: s.actos,
                 });
             }
@@ -309,6 +529,10 @@ impl SpawnCompiler {
     /// así que se limpian antes de partir por comas. Sin eso, el primer argumento sería el
     /// comentario y no el modelo.
     fn objeto(linea: &str) -> Option<Spawn> {
+        Self::objeto_con_cat(linea, None)
+    }
+
+    fn objeto_con_cat(linea: &str, cat: Option<&SpawnCatalog>) -> Option<Spawn> {
         let args = Self::entre_parentesis(linea, "OBJECT_WITH_ACTS")
             .map(|a| (a, true))
             .or_else(|| Self::entre_parentesis(linea, "OBJECT").map(|a| (a, false)))?;
@@ -323,17 +547,23 @@ impl SpawnCompiler {
         }
 
         let num = |s: &str| s.parse::<i32>().unwrap_or(0) as i16;
+        let pitch_deg = num(p[4]);
         let yaw_deg = num(p[5]);
+        let roll_deg = num(p[6]);
         let bhv = p[8].to_string();
-        let param = Self::parse_bhv_param(p[7], &bhv);
+        let bhv_params = Self::parse_bhv_params_u32(p[7], cat);
+        let param = Self::compact_param_from_u32(bhv_params, &bhv);
 
         Some(Spawn {
             modelo: p[0].to_string(),
             pos: [num(p[1]), num(p[2]), num(p[3])],
             yaw: yaw_deg,
             yaw_s16: Self::grados_a_s16(i32::from(yaw_deg)),
+            pitch_s16: Self::grados_a_s16(i32::from(pitch_deg)),
+            roll_s16: Self::grados_a_s16(i32::from(roll_deg)),
             comportamiento: bhv,
             param,
+            bhv_params,
             actos: if con_actos {
                 p.get(9).map_or(0, |s| Self::parse_actos(s))
             } else {
@@ -416,6 +646,15 @@ impl SpawnCompiler {
     /// Extrae los `SPECIAL_OBJECT*` de los arrays `const Collision <simbolo>[]` de un fichero.
     #[must_use]
     pub fn parse_special_arrays(src: &str) -> HashMap<String, Vec<Spawn>> {
+        Self::parse_special_arrays_with_catalog(src, None)
+    }
+
+    /// Igual que [`SpawnCompiler::parse_special_arrays`], usando [`SpawnCatalog`].
+    #[must_use]
+    pub fn parse_special_arrays_with_catalog(
+        src: &str,
+        cat: Option<&SpawnCatalog>,
+    ) -> HashMap<String, Vec<Spawn>> {
         let mut fuera = HashMap::new();
         for (inicio, _) in src.match_indices("Collision ") {
             let resto = &src[inicio..];
@@ -428,7 +667,7 @@ impl SpawnCompiler {
             let mut lista = Vec::new();
             for linea in cuerpo.lines() {
                 let limpia = crate::sin_comentarios(linea);
-                if let Some(sp) = Self::special_object(limpia.trim()) {
+                if let Some(sp) = Self::special_object(limpia.trim(), cat) {
                     lista.push(sp);
                 }
             }
@@ -442,6 +681,15 @@ impl SpawnCompiler {
     /// Extrae los `MACRO_OBJECT*` soportados de los arrays `const MacroObject <simbolo>[]`.
     #[must_use]
     pub fn parse_macro_arrays(src: &str) -> HashMap<String, Vec<Spawn>> {
+        Self::parse_macro_arrays_with_catalog(src, None)
+    }
+
+    /// Igual que [`SpawnCompiler::parse_macro_arrays`], usando los 366 presets de [`SpawnCatalog`].
+    #[must_use]
+    pub fn parse_macro_arrays_with_catalog(
+        src: &str,
+        cat: Option<&SpawnCatalog>,
+    ) -> HashMap<String, Vec<Spawn>> {
         let mut fuera = HashMap::new();
         for (inicio, _) in src.match_indices("MacroObject ") {
             let resto = &src[inicio..];
@@ -454,7 +702,7 @@ impl SpawnCompiler {
             let mut lista = Vec::new();
             for linea in cuerpo.lines() {
                 let limpia = crate::sin_comentarios(linea);
-                if let Some(sp) = Self::macro_object(limpia.trim()) {
+                if let Some(sp) = Self::macro_object(limpia.trim(), cat) {
                     lista.push(sp);
                 }
             }
@@ -466,7 +714,7 @@ impl SpawnCompiler {
     }
 
     /// Parsea una línea `SPECIAL_OBJECT*` resolviendo su preset de `special_presets.inc.c`.
-    fn special_object(l: &str) -> Option<Spawn> {
+    fn special_object(l: &str, cat: Option<&SpawnCatalog>) -> Option<Spawn> {
         let (args, tiene_yaw, tiene_param) =
             if let Some(a) = Self::entre_parentesis(l, "SPECIAL_OBJECT_WITH_YAW_AND_PARAM") {
                 (a, true, true)
@@ -481,7 +729,14 @@ impl SpawnCompiler {
         if p.len() < 4 {
             return None;
         }
-        let (modelo, bhv, def_param) = Self::preset_especial(p[0])?;
+        let (modelo, bhv, def_param): (String, String, u8) =
+            if let Some((m, b, dp)) = Self::preset_especial(p[0]) {
+                (m.to_string(), b.to_string(), dp)
+            } else if let Some((m, b, dp)) = cat.and_then(|c| c.specials.get(p[0])) {
+                (m.clone(), b.clone(), *dp)
+            } else {
+                return None;
+            };
         let num = |s: &str| Self::entero_literal(s).unwrap_or(0) as i16;
         let yaw_u8 = if tiene_yaw {
             p.get(4)
@@ -491,30 +746,50 @@ impl SpawnCompiler {
         } else {
             0
         };
-        let param = if tiene_param {
-            let p2 = p.get(5).and_then(|s| Self::entero_literal(s)).unwrap_or(0) as u8;
-            if bhv == "bhvDoorWarp" {
-                p2 & 0x3F
-            } else {
-                p2
-            }
+        let raw_p2 = if tiene_param {
+            p.get(5)
+                .and_then(|s| Self::valor_simbolo_o_num(s, cat))
+                .unwrap_or(0) as u8
         } else {
             def_param
         };
+        let bhv_params = if bhv == "bhvStarDoor" || (bhv == "bhvDoor" && def_param > 0) {
+            u32::from(raw_p2) << 24
+        } else {
+            u32::from(raw_p2) << 16
+        };
+        let param = if bhv == "bhvDoorWarp" {
+            raw_p2 & 0x3F
+        } else {
+            raw_p2
+        };
+
+        // Ajuste exacto de cuartos de vuelta `convert_rotation` (`macro_special_objects.c:35-52`).
+        let rot_raw = u16::from(yaw_u8) << 8;
+        let yaw_s16 = match rot_raw {
+            0x3F00 => 0x4000,
+            0x7F00 => 0x8000_u16 as i16,
+            0xBF00 => 0xC000_u16 as i16,
+            0xFF00 => 0,
+            other => other as i16,
+        };
 
         Some(Spawn {
-            modelo: modelo.to_string(),
+            modelo,
             pos: [num(p[1]), num(p[2]), num(p[3])],
             yaw: ((i32::from(yaw_u8) * 360) / 256) as i16,
-            yaw_s16: (u16::from(yaw_u8) << 8) as i16,
-            comportamiento: bhv.to_string(),
+            yaw_s16,
+            pitch_s16: 0,
+            roll_s16: 0,
+            comportamiento: bhv,
             param,
+            bhv_params,
             actos: 0,
         })
     }
 
-    /// Parsea una línea `MACRO_OBJECT*` para los presets cuyo bucle tiene cobertura 100 % en el motor.
-    fn macro_object(l: &str) -> Option<Spawn> {
+    /// Parsea una línea `MACRO_OBJECT*` contra `sMacroObjectPresets` (`macro_special_objects.c:236-267`).
+    fn macro_object(l: &str, cat: Option<&SpawnCatalog>) -> Option<Spawn> {
         let (args, tiene_param) =
             if let Some(a) = Self::entre_parentesis(l, "MACRO_OBJECT_WITH_BHV_PARAM") {
                 (a, true)
@@ -527,26 +802,61 @@ impl SpawnCompiler {
         if p.len() < 5 {
             return None;
         }
-        let (modelo, bhv, def_param) = Self::preset_macro(p[0])?;
+        let (modelo, bhv, preset_param): (String, String, u16) =
+            if let Some((m, b, dp)) = cat.and_then(|c| c.macros.get(p[0])) {
+                (m.clone(), b.clone(), *dp)
+            } else if let Some((m, b, dp)) = Self::preset_macro(p[0]) {
+                (m.to_string(), b.to_string(), u16::from(dp))
+            } else {
+                return None;
+            };
         let num = |s: &str| Self::entero_literal(s).unwrap_or(0) as i16;
         let yaw_deg = num(p[1]);
-        let param = if def_param != 0 {
-            def_param
-        } else if tiene_param {
-            p.get(5).map(|s| Self::parse_bhv_param(s, bhv)).unwrap_or(0)
+        // `spawn_macro_abs_yrot_param1` (`macro_special_objects.c:180-198`):
+        // si el macro trae parámetro extra != 0 va en `(extra << 16) + (preset_param & 0xFF00)` (o `preset_param << 16` cuando `extra == 0`).
+        let extra_raw = if tiene_param {
+            p.get(5)
+                .map(|s| Self::parse_macro_extra_param(s, cat))
+                .unwrap_or(0)
         } else {
             0
         };
+        let combined_bparam12: u16 = if tiene_param && extra_raw != 0 {
+            (preset_param & 0xFF00) | (u16::from(extra_raw) & 0x00FF)
+        } else if (preset_param & 0xFF00) != 0 {
+            preset_param
+        } else {
+            preset_param & 0x00FF
+        };
+        // En `spawn_macro_abs_yrot_2params`: `oBehParams = ((params & 0x00FF) << 16) + (params & 0xFF00)`
+        // salvo cuando el macro codifica `BPARAM1` explícito (p. ej. `DIALOG_*`). En `SM64`, `DIALOG_ID`
+        // de `macro_wooden_signpost` y `macro_sign_on_wall` se lee de `oBehParams2ndByte` (`BPARAM2`)!
+        let bhv_params = (u32::from(combined_bparam12 & 0x00FF) << 16)
+            | (u32::from(combined_bparam12 & 0xFF00) << 16);
+        let param = (combined_bparam12 & 0x00FF) as u8;
 
         Some(Spawn {
-            modelo: modelo.to_string(),
+            modelo,
             pos: [num(p[2]), num(p[3]), num(p[4])],
             yaw: yaw_deg,
             yaw_s16: Self::grados_a_s16(i32::from(yaw_deg)),
-            comportamiento: bhv.to_string(),
+            pitch_s16: 0,
+            roll_s16: 0,
+            comportamiento: bhv,
             param,
+            bhv_params,
             actos: 0,
         })
+    }
+
+    fn parse_macro_extra_param(expr: &str, cat: Option<&SpawnCatalog>) -> u8 {
+        let t = expr.trim();
+        if let Some(inner) =
+            Self::entre_parentesis(t, "BPARAM2").or_else(|| Self::entre_parentesis(t, "BPARAM1"))
+        {
+            return Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u8;
+        }
+        Self::valor_simbolo_o_num(t, cat).unwrap_or(0) as u8
     }
 
     /// Tabla verificada de `sSpecialObjectPresets` (`include/special_presets.inc.c`) cuyos scripts
@@ -730,47 +1040,55 @@ impl SpawnCompiler {
         })
     }
 
-    /// Reduce expresiones `BPARAM1(a) | BPARAM2(b)` o literales `0x000A0000` al byte `param` que
-    /// consume el motor. En `bhvDoorWarp` empaqueta `(key & 0x03) << 6 | (warp_node & 0x3F)`.
+    /// Evalúa la palabra completa de 32 bits `oBehParams` (`BPARAM1 << 24 | BPARAM2 << 16 | BPARAM3 << 8 | BPARAM4`).
     #[must_use]
-    pub fn parse_bhv_param(expr: &str, bhv: &str) -> u8 {
-        let mut bp1: Option<u8> = None;
-        let mut bp2: Option<u8> = None;
-
+    pub fn parse_bhv_params_u32(expr: &str, cat: Option<&SpawnCatalog>) -> u32 {
+        let mut word = 0_u32;
+        let mut matched_macro = false;
         for parte in expr.split('|') {
             let t = parte.trim();
             if let Some(inner) = Self::entre_parentesis(t, "BPARAM1") {
-                bp1 = Self::valor_simbolo_o_num(inner).map(|v| v as u8);
+                let b = (Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u32) & 0xFF;
+                word |= b << 24;
+                matched_macro = true;
             } else if let Some(inner) = Self::entre_parentesis(t, "BPARAM2") {
-                bp2 = Self::valor_simbolo_o_num(inner).map(|v| v as u8);
-            }
-        }
-
-        if bp1.is_none() && bp2.is_none() {
-            if let Some(raw) = Self::valor_simbolo_o_num(expr.trim()) {
-                let raw_u = raw as u32;
-                if raw_u > 0xFF {
-                    let b1 = ((raw_u >> 24) & 0xFF) as u8;
-                    let b2 = ((raw_u >> 16) & 0xFF) as u8;
-                    bp1 = (b1 != 0).then_some(b1);
-                    bp2 = (b2 != 0).then_some(b2);
-                } else {
-                    bp2 = Some(raw_u as u8);
+                let b = (Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u32) & 0xFF;
+                word |= b << 16;
+                matched_macro = true;
+            } else if let Some(inner) = Self::entre_parentesis(t, "BPARAM3") {
+                let b = (Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u32) & 0xFF;
+                word |= b << 8;
+                matched_macro = true;
+            } else if let Some(inner) = Self::entre_parentesis(t, "BPARAM4") {
+                let b = (Self::valor_simbolo_o_num(inner, cat).unwrap_or(0) as u32) & 0xFF;
+                word |= b;
+                matched_macro = true;
+            } else if let Some(v) = Self::valor_simbolo_o_num(t, cat) {
+                let vu = v as u32;
+                if vu > 0xFFFF {
+                    word |= vu;
+                    matched_macro = true;
+                } else if !matched_macro {
+                    // Un literal pequeño sin `BPARAM*` en `OBJECT(..., 0x000A0000, ...)` vs `0`:
+                    word |= (vu & 0xFFFF) << 16;
                 }
             }
         }
+        word
+    }
 
+    fn compact_param_from_u32(bhv_params: u32, bhv: &str) -> u8 {
+        let bp1 = ((bhv_params >> 24) & 0xFF) as u8;
+        let bp2 = ((bhv_params >> 16) & 0xFF) as u8;
         if bhv == "bhvDoorWarp" {
-            let k = bp1.unwrap_or(0) & 0x03;
-            let n = bp2.unwrap_or(0) & 0x3F;
-            return (k << 6) | n;
+            return ((bp1 & 0x03) << 6) | (bp2 & 0x3F);
         }
         if bhv == "bhvSlidingPlatform2" {
-            let u16_param = (u16::from(bp1.unwrap_or(0)) << 8) | u16::from(bp2.unwrap_or(0));
+            let u16_param = (u16::from(bp1) << 8) | u16::from(bp2);
             return (((u16_param & 0x0380) >> 7) as u8) | ((u16_param & 0x0040) as u8);
         }
         if bhv == "bhvActivatedBackAndForthPlatform" {
-            return bp1.unwrap_or(0) & 0x03;
+            return bp1 & 0x03;
         }
         if matches!(
             bhv,
@@ -779,19 +1097,46 @@ impl SpawnCompiler {
                 | "bhvStar"
                 | "bhvStarSpawnCoordinates"
                 | "bhvHiddenRedCoinStar"
+                | "bhvHiddenStar"
+                | "bhvBowserCourseRedCoinStar"
         ) {
-            return bp1.or(bp2).unwrap_or(0);
+            return if bp1 != 0 { bp1 } else { bp2 };
         }
-        bp2.or(bp1).unwrap_or(0)
+        if bp2 != 0 {
+            bp2
+        } else {
+            bp1
+        }
     }
 
-    fn valor_simbolo_o_num(s: &str) -> Option<i32> {
+    /// Reduce expresiones `BPARAM1(a) | BPARAM2(b)` o literales `0x000A0000` al byte `param` que
+    /// consume el motor. En `bhvDoorWarp` empaqueta `(key & 0x03) << 6 | (warp_node & 0x3F)`.
+    #[must_use]
+    pub fn parse_bhv_param(expr: &str, bhv: &str) -> u8 {
+        let word = Self::parse_bhv_params_u32(expr, None);
+        Self::compact_param_from_u32(word, bhv)
+    }
+
+    fn valor_simbolo_o_num(s: &str, cat: Option<&SpawnCatalog>) -> Option<i32> {
+        let t = s.trim();
+        if let Some(c) = cat {
+            if let Some(v) = c.eval_const_expr(t) {
+                return Some(v);
+            }
+        }
+        Self::valor_simbolo_o_num_base(t)
+    }
+
+    pub(crate) fn valor_simbolo_o_num_base(s: &str) -> Option<i32> {
         let t = s.trim();
         if let Some(hex) = t.strip_prefix("WARP_NODE_") {
-            if hex == "DEATH" {
-                return Some(0xF1);
-            }
-            return i32::from_str_radix(hex, 16).ok();
+            return match hex {
+                "SUCCESS" => Some(0xF0),
+                "DEATH" => Some(0xF1),
+                "TOTWC" => Some(0xF2),
+                "WARP_FLOOR" => Some(0xF3),
+                _ => i32::from_str_radix(hex, 16).ok(),
+            };
         }
         if let Some(dec) = t.strip_prefix("DIALOG_") {
             return dec.parse::<i32>().ok();

@@ -205,6 +205,54 @@ impl MusicTrack {
         }
     }
 
+    /// Selecciona la pista musical exacta por `(nivel, área)` leyendo `SET_BACKGROUND_MUSIC`
+    /// (`rm64_assets::warps::area_music`, `MUS-04`: `CCM 2` y `TTM 2..4` tocan `Slider`, etc.).
+    #[must_use]
+    pub fn for_area(level: LevelId, area: u8) -> Self {
+        if let Some((_preset, seq)) = rm64_assets::warps::area_music(level as u8, area) {
+            return Self::from_seq_id(seq).unwrap_or_else(|| Self::for_level(level));
+        }
+        Self::for_level(level)
+    }
+
+    /// Convierte un `SEQ_*` de `include/seq_ids.h` en [`MusicTrack`].
+    #[must_use]
+    pub const fn from_seq_id(seq: u8) -> Option<Self> {
+        if seq == 0x82 {
+            return Some(Self::GameOver);
+        }
+        Some(match seq & 0x7F {
+            0x00 => Self::None,
+            0x02 => Self::TitleTheme,
+            0x03 => Self::MainTheme,
+            0x04 => Self::CastleTheme,
+            0x05 => Self::WaterTheme,
+            0x06 => Self::HotTheme,
+            0x07 => Self::KoopaBossTheme,
+            0x08 => Self::SnowTheme,
+            0x09 => Self::StarTheme,
+            0x0A => Self::SpookyTheme,
+            0x0B => Self::PiranhaLullaby,
+            0x0C => Self::CaveTheme,
+            0x0D => Self::StarSelect,
+            0x0E => Self::PowerCapTheme,
+            0x0F => Self::MetalCapTheme,
+            0x11 => Self::BowserTheme,
+            0x13 => Self::MerryGoRound,
+            0x14 => Self::RaceTheme,
+            0x16 => Self::BossTheme,
+            0x18 => Self::EndlessStairs,
+            0x19 => Self::FinalBowserTheme,
+            0x1A => Self::CreditsTheme,
+            0x1D => Self::PeachMessage,
+            0x1E => Self::IntroCutscene,
+            0x1F => Self::VictoryFanfare,
+            0x20 => Self::EndingCutscene,
+            0x21 => Self::FileSelect,
+            _ => return None,
+        })
+    }
+
     /// Identificador de secuencia `.m64` (`include/seq_ids.h`) asociado a la pista.
     #[must_use]
     pub const fn seq_id(self) -> Option<u8> {
@@ -262,12 +310,12 @@ const VOICE_SLOT_SFX: usize = 11;
 const MAX_SEQ_CHANNELS: usize = 16;
 const LAYERS_PER_CHANNEL: usize = 2;
 
-/// Tablas por defecto de velocidad y duración de notas cortas (`src/audio/data.c:142-151`).
+/// Tablas por defecto de velocidad y duración de notas cortas (`src/audio/data.c:164-170`, `MUS-02`).
 const DEFAULT_VEL_TABLE: [u8; 16] = [
     12, 25, 38, 51, 57, 64, 71, 76, 83, 89, 96, 102, 109, 115, 121, 127,
 ];
 const DEFAULT_DUR_TABLE: [u8; 16] = [
-    0, 26, 51, 77, 102, 128, 153, 179, 204, 230, 255, 255, 255, 255, 255, 255,
+    229, 203, 177, 151, 139, 126, 113, 100, 87, 74, 61, 48, 36, 23, 10, 0,
 ];
 
 /// Tabla exacta `gNoteFrequencies[128]` de `src/audio/data.c:127-139` (`note = 39` -> `1.0`).
@@ -574,7 +622,7 @@ impl M64Layer {
         gate_rem: 0,
         play_percentage: 24,
         short_default_play_pct: 24,
-        note_duration: 200,
+        note_duration: 0x80,
         vel_q7: 110,
         pan: 64,
         transposition: 0,
@@ -585,6 +633,7 @@ impl M64Layer {
 
 #[derive(Clone, Copy)]
 struct M64Channel {
+    initialized: bool,
     enabled: bool,
     finished: bool,
     large_notes: bool,
@@ -604,6 +653,7 @@ struct M64Channel {
 
 impl M64Channel {
     const INACTIVO: Self = Self {
+        initialized: false,
         enabled: false,
         finished: true,
         large_notes: false,
@@ -679,6 +729,44 @@ impl M64Sequencer {
         self.primary_bank = primary_bank;
         self.secondary_bank = secondary_bank;
         self.delay = 1;
+        for ch in &mut self.channels {
+            ch.bank_id = primary_bank;
+        }
+    }
+
+    fn enable_channel_at(
+        &mut self,
+        lo: usize,
+        default_bank: u8,
+        off: u16,
+        mut voices: Option<&mut [VadpcmVoice; MAX_VADPCM_VOICES]>,
+    ) {
+        if lo >= MAX_SEQ_CHANNELS {
+            return;
+        }
+        let ch = &mut self.channels[lo];
+        if let Some(vs) = voices.as_mut() {
+            for ly in &ch.layers {
+                let slot = ly.voice_slot as usize;
+                if slot < MUSIC_VOICE_COUNT {
+                    vs[slot].releasing = true;
+                }
+            }
+        }
+        if !ch.initialized {
+            ch.initialized = true;
+            ch.bank_id = default_bank;
+        }
+        // `seq_channel_enable` (`seqplayer.c`, `MUS-01`): reactivar un canal preserva su
+        // instrumento, volumen, panorama, transposición, `large_notes` y registros `io[0..8]`.
+        ch.enabled = true;
+        ch.finished = false;
+        ch.state = ScriptState {
+            pc: off,
+            ..ScriptState::INACTIVO
+        };
+        ch.delay = 1;
+        ch.layers = [M64Layer::INACTIVA; LAYERS_PER_CHANNEL];
     }
 
     fn stop(&mut self, voices: &mut [VadpcmVoice; MAX_VADPCM_VOICES]) {
@@ -871,13 +959,8 @@ impl M64Sequencer {
                         }
                         0x90 => {
                             if let Some(off) = self.state.read_u16(seq) {
-                                let mut ch = M64Channel::INACTIVO;
-                                ch.enabled = true;
-                                ch.finished = false;
-                                ch.bank_id = self.primary_bank;
-                                ch.state.pc = off;
-                                ch.delay = 1;
-                                self.channels[lo] = ch;
+                                let bank = self.primary_bank;
+                                self.enable_channel_at(lo, bank, off, None);
                             }
                         }
                         _ => {}
@@ -1100,13 +1183,8 @@ impl M64Sequencer {
                             }
                             0x10 => {
                                 if let Some(off) = self.channels[ch_idx].state.read_u16(seq) {
-                                    let mut ch = M64Channel::INACTIVO;
-                                    ch.enabled = true;
-                                    ch.finished = false;
-                                    ch.bank_id = self.channels[ch_idx].bank_id;
-                                    ch.state.pc = off;
-                                    ch.delay = 1;
-                                    self.channels[lo] = ch;
+                                    let bank = self.channels[ch_idx].bank_id;
+                                    self.enable_channel_at(lo, bank, off, Some(voices));
                                 }
                             }
                             0x20 => {
@@ -1450,7 +1528,8 @@ impl M64Sequencer {
                         .unwrap_or(110)
                         .min(127);
                     self.channels[ch_idx].layers[ly_idx].vel_q7 = vel;
-                    self.channels[ch_idx].layers[ly_idx].note_duration = 255;
+                    // `layer_note1` (`seqplayer.c:722`, `MUS-02`): `noteDuration = 0` (100 % sostenida).
+                    self.channels[ch_idx].layers[ly_idx].note_duration = 0;
                     self.channels[ch_idx].layers[ly_idx].play_percentage = p;
                     p
                 }
@@ -1486,12 +1565,12 @@ impl M64Sequencer {
         };
 
         let delay = play_pct.max(1);
-        let dur_u32 = u32::from(self.channels[ch_idx].layers[ly_idx].note_duration);
-        let gate = if dur_u32 == 0 {
-            delay
-        } else {
-            ((dur_u32 * u32::from(delay)) >> 8).max(1) as u16
-        };
+        // `seqplayer.c:501, 762` (`MUS-02`): `noteDuration` codifica la fracción de silencio al
+        // final de la nota (`0` = 100 % ligada, `229` = staccato corto).
+        let off_ticks = ((u32::from(self.channels[ch_idx].layers[ly_idx].note_duration)
+            * u32::from(delay))
+            >> 8) as u16;
+        let gate = delay.saturating_sub(off_ticks).max(1);
         self.channels[ch_idx].layers[ly_idx].delay = delay;
         self.channels[ch_idx].layers[ly_idx].gate_rem = gate;
 
@@ -1538,8 +1617,9 @@ impl M64Sequencer {
             * i32::from(self.channels[ch_idx].vol_scale_q7))
             >> 7;
         let master = i32::from(self.vol_q7);
-        // Ganancia musical equilibrada para dejar margen limpio a voces de Mario y percusión.
-        let vol_q15 = (((vel * ch_vol) >> 7) * master * 17) >> 7;
+        // `seqplayer.c:736` (`MUS-02`): curva cuadrática de velocidad `velocitySquare`.
+        let vel_sq = (vel * vel) / 127;
+        let vol_q15 = (((vel_sq * ch_vol) >> 7) * master * 17) >> 7;
         let pan = if is_drum {
             inst.pan
         } else {

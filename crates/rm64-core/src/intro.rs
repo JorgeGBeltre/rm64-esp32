@@ -225,7 +225,9 @@ impl IntroController {
                 let f = *frame;
                 *frame = frame.wrapping_add(1);
 
-                let track = if is_game_over && *flipped_count < 12 {
+                // `levels/intro/script.c:87` (`MUS-16`): la pantalla de Game Over conserva su
+                // pista (`SEQ_MENU_GAME_OVER`) hasta que el jugador sale pulsando `START`.
+                let track = if is_game_over {
                     MusicTrack::GameOver
                 } else {
                     MusicTrack::TitleTheme
@@ -315,12 +317,14 @@ impl IntroController {
                                             elapsed_frames: 0,
                                             btn_mem: ControllerState::memoria(),
                                         };
+                                        // `level_update.c:1201-1203` (`MUS-16`): con `gCurrDemoInput`
+                                        // activo no se llama a `set_background_music`; continúa la del título.
                                         return (
                                             IntroOutcome::StartDemo {
                                                 level,
                                                 demo_idx: idx as u8,
                                             },
-                                            Some(MusicTrack::for_level(level)),
+                                            None,
                                             None,
                                         );
                                     }

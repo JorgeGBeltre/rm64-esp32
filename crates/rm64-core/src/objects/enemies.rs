@@ -72,7 +72,33 @@ pub const BOTIN_VEL_Y: f32 = 20.0;
 pub const fn goomba_loot_coins(size: GoombaSize) -> u8 {
     match size {
         GoombaSize::Tiny => 0,
-        GoombaSize::Regular | GoombaSize::Huge => 5,
+        GoombaSize::Regular => 1,
+        GoombaSize::Huge => 5,
+    }
+}
+
+/// Resuelve `sGoombaAttackHandlers[size & 1]` (`src/game/behaviors/goomba.inc.c:45-64`, `MOT-03`):
+/// devuelve `Some(monedas_de_botin)` si el ataque de Mario mata al Goomba, o `None` si un Goomba
+/// gigante absorbe un golpe flojo y contesta con [`GoombaAct::AttackedMario`].
+#[must_use]
+pub const fn goomba_attack_loot(
+    size: GoombaSize,
+    attack: crate::mario::interaction::AttackType,
+    metal_cap: bool,
+) -> Option<u8> {
+    use crate::mario::interaction::AttackType as A;
+    match size {
+        GoombaSize::Tiny => Some(0),
+        GoombaSize::Regular => Some(1),
+        GoombaSize::Huge => {
+            if matches!(attack, A::GroundPoundOrTwirl) {
+                Some(5)
+            } else if metal_cap || matches!(attack, A::FromAbove) {
+                Some(1)
+            } else {
+                None
+            }
+        }
     }
 }
 

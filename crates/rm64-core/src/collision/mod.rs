@@ -544,6 +544,9 @@ pub struct SpatialCollisionGrid<'a> {
     /// las reglas de combinación **no son la unión de las dos listas**: ver
     /// [`SpatialCollisionGrid::find_floor`].
     dinamica: Option<&'a DynamicSurfaces>,
+    /// Si Mario lleva activa la Gorra Invisible (`MARIO_VANISH_CAP`) o el actor atraviesa rejillas
+    /// (`SURFACE_VANISH_CAP_WALLS = 0x7B`, `surface_collision.c:123-135`).
+    atraviesa_rejillas: bool,
 }
 
 /// Los índices que una consulta tiene que visitar, en el orden en que hay que visitarlos.
@@ -613,6 +616,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             floor_order: None,
             ceil_order: None,
             dinamica: None,
+            atraviesa_rejillas: false,
         }
     }
 
@@ -629,6 +633,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             floor_order: Some(floor_order),
             ceil_order: Some(ceil_order),
             dinamica: None,
+            atraviesa_rejillas: false,
         }
     }
 
@@ -646,6 +651,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             floor_order: None,
             ceil_order: None,
             dinamica: None,
+            atraviesa_rejillas: false,
         }
     }
 
@@ -663,6 +669,14 @@ impl<'a> SpatialCollisionGrid<'a> {
     #[must_use]
     pub const fn con_dinamica(mut self, dinamica: &'a DynamicSurfaces) -> Self {
         self.dinamica = Some(dinamica);
+        self
+    }
+
+    /// Permite a las consultas de pared del jugador/actor atravesar muros `SURFACE_VANISH_CAP_WALLS`
+    /// (`0x7B`) sin afectar a las consultas de cámara (`CAJ-01`, `COL-05`).
+    #[must_use]
+    pub const fn con_gorra_invisible(mut self, activa: bool) -> Self {
+        self.atraviesa_rejillas = activa;
         self
     }
 
@@ -715,6 +729,19 @@ impl<'a> SpatialCollisionGrid<'a> {
         } else {
             self.surfaces.get(r.indice())
         }
+    }
+
+    /// Devuelve el tipo crudo `0x00..=0xFF` de una [`SurfaceRef`] tanto estática como dinámica
+    /// (`AGU-03`, `NIV-03`: indispensable para `bhvDDDWarp` y pisos especiales sobre objetos).
+    #[must_use]
+    pub fn surface_type_raw(&self, r: SurfaceRef) -> Option<u8> {
+        self.surface(r).map(|s| s.surface_type.raw())
+    }
+
+    /// Devuelve la habitación (`room.inc.c`) de una [`SurfaceRef`] estática o dinámica.
+    #[must_use]
+    pub fn surface_room(&self, r: SurfaceRef) -> Option<u8> {
+        self.surface(r).map(|s| s.room)
     }
 
     /// Cuántas superficies miraría una consulta de esta clase en `(x, z)`.
@@ -1062,12 +1089,15 @@ impl<'a> SpatialCollisionGrid<'a> {
             return out;
         }
 
+        let atraviesa = !para_camara && self.atraviesa_rejillas;
+
         if let Some(d) = self.dinamica {
             Self::paredes_de_lista(
                 d.superficies(),
                 d.paredes_en(cx, cz),
                 true,
                 para_camara,
+                atraviesa,
                 (x, y, z),
                 radius,
                 &mut out,
@@ -1079,6 +1109,7 @@ impl<'a> SpatialCollisionGrid<'a> {
             self.paredes_en(cx, cz),
             false,
             para_camara,
+            atraviesa,
             (x, y, z),
             radius,
             &mut out,
@@ -1093,11 +1124,13 @@ impl<'a> SpatialCollisionGrid<'a> {
     /// Las coordenadas de sondeo llegan por parámetro y **no se recalculan**: que el empuje no
     /// las actualice es el bug *Wall Overlaps*, y compartirlas entre las dos listas es lo que
     /// hace que el original acumule igual con paredes de objeto y de nivel mezcladas.
+    #[allow(clippy::too_many_arguments)]
     fn paredes_de_lista(
         surfaces: &[Surface],
         lista: impl Iterator<Item = usize>,
         dinamica: bool,
         para_camara: bool,
+        atraviesa_rejillas: bool,
         sondeo: (f32, f32, f32),
         radius: f32,
         out: &mut WallCollisions,
@@ -1129,8 +1162,13 @@ impl<'a> SpatialCollisionGrid<'a> {
                 continue;
             }
 
-            if !para_camara && surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
-                continue;
+            if !para_camara {
+                if surf.surface_type == SurfaceType::CAMERA_BOUNDARY {
+                    continue;
+                }
+                if atraviesa_rejillas && surf.surface_type == SurfaceType::VANISH_CAP_WALLS {
+                    continue;
+                }
             }
 
             out.pos.x += surf.normal.x * (radius - offset);
@@ -1870,7 +1908,9 @@ mod tests {
         use rm64_assets::collision;
 
         assert_eq!(collision::AREA_COUNT, 45);
-        assert_eq!(collision::TOTAL_TRIS, 38_994);
+        // `38 966` (`38 994 - 28` triángulos corruptos eliminados al cortar `castle_inside/areas/3`
+        // en su primer `COL_END`, `NIV-03` / `DAT-02`).
+        assert_eq!(collision::TOTAL_TRIS, 38_966);
         assert_eq!(
             collision::MAX_AREA_TRIS,
             2150,
@@ -2091,8 +2131,8 @@ mod tests {
     fn los_triangulos_especiales_se_extraen() {
         use rm64_assets::collision;
 
-        // El total incluye los especiales.
-        assert_eq!(collision::TOTAL_TRIS, 38_994);
+        // El total incluye los especiales (sin los 28 triángulos espurios tras `COL_END` en sótano).
+        assert_eq!(collision::TOTAL_TRIS, 38_966);
 
         // Y la Caverna de la Gorra Metálica, que es casi toda río, trae geometría.
         let mut nivel = LevelSurfaces::new();

@@ -280,37 +280,66 @@ impl LevelId {
         self.folder().is_some()
     }
 
-    /// Índice `0..10` en la sección `skyboxes` del blob según `GEO_BACKGROUND` de SM64,
-    /// devolviendo `None` en interiores, cavernas, toboganes cerrados y niveles subacuáticos.
+    /// Índice `0..10` en la sección `skyboxes` del blob según `GEO_BACKGROUND` de las 45 áreas
+    /// (`levels/*/areas/*/geo.inc.c`, `DAT-15`, `TEX-11`), devolviendo `None` en áreas con
+    /// `GEO_BACKGROUND_COLOR` (interiores, cavernas, iglú, barco hundido, submarino, TTC, PSS).
     #[must_use]
     pub const fn skybox_for_area(self, area: u8) -> Option<u8> {
-        if (matches!(self, Self::Ccm | Self::Lll | Self::Ssl | Self::Ttm) && area >= 2)
+        if (matches!(
+            self,
+            Self::Ccm
+                | Self::Ddd
+                | Self::Jrb
+                | Self::Lll
+                | Self::Sl
+                | Self::Ssl
+                | Self::Ttm
+                | Self::Wdw
+        ) && area >= 2)
             || (matches!(self, Self::Thi) && area == 3)
         {
             return None;
         }
         Some(match self {
             // 0: water (BACKGROUND_OCEAN_SKY)
-            Self::Bob | Self::CastleGrounds | Self::Jrb | Self::Thi | Self::Ending => 0,
+            Self::Bob
+            | Self::CastleGrounds
+            | Self::CastleCourtyard
+            | Self::Ddd
+            | Self::Thi
+            | Self::Ttm => 0,
             // 1: bitfs (BACKGROUND_FLAMING_SKY)
             Self::Lll | Self::Bitfs | Self::Bowser2 => 1,
             // 2: wdw (BACKGROUND_UNDERWATER_CITY)
             Self::Wdw => 2,
             // 3: cloud_floor (BACKGROUND_BELOW_CLOUDS)
-            Self::Wf | Self::Ttm | Self::Totwc => 3,
+            Self::Wf | Self::Rr | Self::Sa | Self::Totwc | Self::Wmotr => 3,
             // 4: ccm (BACKGROUND_SNOW_MOUNTAINS)
             Self::Ccm | Self::Sl => 4,
             // 5: ssl (BACKGROUND_DESERT)
             Self::Ssl => 5,
             // 6: bbh (BACKGROUND_HAUNTED)
-            Self::Bbh | Self::CastleCourtyard => 6,
+            Self::Bbh => 6,
             // 7: bidw (BACKGROUND_GREEN_SKY)
             Self::Bitdw | Self::Bowser1 => 7,
             // 8: clouds (BACKGROUND_ABOVE_CLOUDS)
-            Self::Rr | Self::Wmotr => 8,
+            Self::Jrb => 8,
             // 9: bits (BACKGROUND_PURPLE_SKY)
             Self::Bits | Self::Bowser3 => 9,
             _ => return None,
+        })
+    }
+
+    /// Color sólido RGB565 para áreas que usan `GEO_BACKGROUND_COLOR(...)` en lugar de skybox
+    /// (`0xC7FF` RGBA5551 -> `0xC7DF` en `TTC`, `0x0001` -> `0x0000` en interiores/cavernas).
+    #[must_use]
+    pub const fn solid_backdrop_for_area(self, area: u8) -> Option<u16> {
+        if self.skybox_for_area(area).is_some() {
+            return None;
+        }
+        Some(match self {
+            Self::Ttc => 0xC7DF,
+            _ => 0x0000,
         })
     }
 

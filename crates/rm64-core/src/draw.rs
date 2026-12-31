@@ -161,6 +161,41 @@ impl FrameDrawListBuilder {
         view: Option<&Mat4>,
         target_list: &mut DrawList,
     ) {
+        Self::build_full_with_view_and_env(
+            archive,
+            anim_ov,
+            nivel,
+            area,
+            current_room,
+            frame,
+            mario,
+            caps,
+            objects,
+            view,
+            0.0,
+            false,
+            target_list,
+        );
+    }
+
+    /// Igual que [`Self::build_full_with_view_and_overrides`], propagando además el desplazamiento
+    /// vertical vivo de láminas de agua (`AGU-01`) y el retroceso del cuadro de `DDD` (`AGU-08`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_full_with_view_and_env(
+        archive: Option<&AssetArchive<'_>>,
+        anim_ov: crate::skeleton::AnimOverrides<'_>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        frame: u32,
+        mario: &MarioState,
+        caps: Option<&crate::mario::caps::CapState>,
+        objects: &ObjectPool,
+        view: Option<&Mat4>,
+        water_delta_y: f32,
+        ddd_moved_back: bool,
+        target_list: &mut DrawList,
+    ) {
         target_list.clear();
 
         let Some(archive) = archive else {
@@ -168,7 +203,15 @@ impl FrameDrawListBuilder {
         };
 
         // El terreno primero, descartando LOD duplicados y filtrando por habitación activa.
-        Self::push_area_room(archive, nivel, area, current_room, target_list);
+        Self::push_area_room_with_env(
+            archive,
+            nivel,
+            area,
+            current_room,
+            water_delta_y,
+            ddd_moved_back,
+            target_list,
+        );
 
         if mario.visible {
             let visual = crate::skeleton::MarioVisualParams::from_mario_and_caps(mario, caps);
@@ -353,13 +396,14 @@ impl FrameDrawListBuilder {
                 );
                 continue;
             }
-            Self::push_model_con_rot_y_escala(
+            Self::push_model_con_rot_escala_3d_y_caso(
                 archive,
                 nivel_anim,
                 obj.model,
                 obj.pos,
                 obj.face_angle,
-                obj.escala_visual(),
+                obj.escala_visual_3d(),
+                obj.anim_state,
                 obj.es_billboard(),
                 target_list,
             );
@@ -483,15 +527,24 @@ impl FrameDrawListBuilder {
         current_room: u8,
         lista: &mut DrawList,
     ) -> usize {
+        Self::push_area_room_with_env(archive, nivel, area, current_room, 0.0, false, lista)
+    }
+
+    /// Igual que [`Self::push_area_room`], desplazando además en vivo las láminas de agua
+    /// (`PART_UV_SCROLL`, `AGU-01`) y el cuadro móvil de `Dire, Dire Docks` (`AGU-08`).
+    pub fn push_area_room_with_env(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        area: u8,
+        current_room: u8,
+        water_delta_y: f32,
+        ddd_moved_back: bool,
+        lista: &mut DrawList,
+    ) -> usize {
         let Some(piezas) = archive.area(nivel, area) else {
             return 0;
         };
 
-        // En `object_helpers.c:190-196` (`geo_switch_area`), `selectedCase = sp20->room - 1`.
-        // Si Mario aún no ha tocado suelo en el primer frame (`current_room == 0`), la sala de
-        // entrada (`room = 1` -> `branch = 0`) es siempre el vestíbulo de aparición en BBH, HMC y
-        // el interior del Castillo; los marcos de puertas llevan `room >= 15`, cuya rama en el
-        // `GeoLayout` ya incluye ambas salas contiguas a la vez.
         let rama_activa = current_room.saturating_sub(1);
 
         let mut n = 0;
@@ -517,8 +570,22 @@ impl FrameDrawListBuilder {
                 flags |= draw_flags::SHADOW_DECAL;
             }
 
+            let mut tr = Self::transformada(pieza, &Mat4::IDENTITY, &Mat4::IDENTITY).0;
+            if (pieza.part_flags & ModelPart::PART_UV_SCROLL) != 0 && water_delta_y.abs() > 0.5 {
+                tr[3][1] += water_delta_y;
+            }
+            if ddd_moved_back
+                && nivel == crate::level::LevelId::CastleInside as u8
+                && area == 3
+                && (pieza.offset[0] - 3_456).abs() <= 4
+            {
+                // `move_ddd_painting` (`paintings.c:1110`, `AGU-08`): desplaza `ddd_painting` de
+                // `frontPos = 3456.0` a `backPos = 5529.6` (`+2073.6 u`) tras vencer el submarino.
+                tr[3][0] += 2_073.6;
+            }
+
             lista.push(DrawCmd {
-                transform: Self::transformada(pieza, &Mat4::IDENTITY, &Mat4::IDENTITY).0,
+                transform: tr,
                 mesh: MeshRef(pieza.mesh),
                 material: MaterialRef(0),
                 room: u16::from(current_room),
@@ -541,18 +608,12 @@ impl FrameDrawListBuilder {
     ) -> usize {
         let pose = Self::pose_de_mario(mario);
         let yaw = mario.face_angle.0 .0;
+        let mut gfx_pos = mario.pos;
+        gfx_pos.y -= mario.quicksand_depth;
         if archive.model(MARIO_POSE_LEVEL, pose).is_some() {
-            Self::push_model_con(
-                archive,
-                MARIO_POSE_LEVEL,
-                pose,
-                mario.pos,
-                yaw,
-                false,
-                lista,
-            )
+            Self::push_model_con(archive, MARIO_POSE_LEVEL, pose, gfx_pos, yaw, false, lista)
         } else {
-            Self::push_model_con(archive, nivel, MODEL_MARIO, mario.pos, yaw, false, lista)
+            Self::push_model_con(archive, nivel, MODEL_MARIO, gfx_pos, yaw, false, lista)
         }
     }
 
@@ -773,6 +834,33 @@ impl FrameDrawListBuilder {
         billboard: bool,
         lista: &mut DrawList,
     ) -> usize {
+        Self::push_model_con_rot_escala_3d_y_caso(
+            archive,
+            nivel,
+            modelo,
+            pos,
+            face_angle,
+            [escala_obj, escala_obj, escala_obj],
+            0,
+            billboard,
+            lista,
+        )
+    }
+
+    /// Igual que [`FrameDrawListBuilder::push_model_con_rot_y_escala`], respetando escala
+    /// tridimensional `[sx, sy, sz]` (`GEO-03`) y rama `GEO_SWITCH_CASE` (`oAnimState`, `GEO-05`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_model_con_rot_escala_3d_y_caso(
+        archive: &AssetArchive<'_>,
+        nivel: u8,
+        modelo: u8,
+        pos: Vec3f,
+        face_angle: rm64_math::Vec3s,
+        escala_3d: [f32; 3],
+        anim_state: u8,
+        billboard: bool,
+        lista: &mut DrawList,
+    ) -> usize {
         if modelo == MODEL_NONE && nivel != MARIO_POSE_LEVEL {
             return 0;
         }
@@ -785,17 +873,22 @@ impl FrameDrawListBuilder {
         } else {
             Mat4::rotate_zxy_and_translate(Vec3f::ZERO, face_angle)
         };
-        if (escala_obj - 1.0).abs() > 1e-4 {
-            rotacion = rotacion.scale_vec3f(Vec3f::new(escala_obj, escala_obj, escala_obj));
+        let [sx, sy, sz] = escala_3d;
+        if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 || (sz - 1.0).abs() > 1e-4 {
+            rotacion = rotacion.scale_vec3f(Vec3f::new(sx, sy, sz));
         }
         let sitio = Mat4::from_translation(pos.x, pos.y, pos.z);
+        let has_matching_branch = anim_state != 0
+            && anim_state != ModelPart::SIN_RAMA
+            && piezas.iter().any(|p| p.branch == anim_state);
+        let active_branch = if has_matching_branch { anim_state } else { 0 };
 
         let mut n = 0;
         for pieza in piezas {
             if pieza.part_flags & ModelPart::PART_LOD_FAR != 0 {
                 continue;
             }
-            if pieza.branch != ModelPart::SIN_RAMA && pieza.branch != 0 {
+            if pieza.branch != ModelPart::SIN_RAMA && pieza.branch != active_branch {
                 continue;
             }
 

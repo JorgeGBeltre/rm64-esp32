@@ -5,7 +5,7 @@
 use rm64_assets::DrawList;
 use rm64_core::collision::{Surface, SurfaceType};
 use rm64_core::draw::FrameDrawListBuilder;
-use rm64_core::level::{ActiveLevel, LevelId};
+use rm64_core::level::LevelId;
 use rm64_core::save::{SaveReport, SaveSession};
 use rm64_core::simulacion::Simulacion;
 use rm64_core::{ControllerState, InputSource, TraceFrame};
@@ -194,22 +194,15 @@ impl HostRunner {
     /// Son tres llamadas en el orden correcto, y por eso están en un sitio: para no volver a
     /// escribirlas mal por separado en el siguiente binario.
     pub fn entrar_en_area(&mut self, nivel: LevelId, area: u8) -> (usize, usize) {
-        self.sim.level = ActiveLevel::new(nivel);
-        // Los nodos de aviso del área, y de paso el tipo de terreno.
-        self.sim.level.enter_area(nivel, area);
-
-        // La geometría de colisión. Sin carpeta no hay área en la referencia: los niveles de
-        // prueba no tienen.
-        let superficies = match nivel.folder() {
-            Some(carpeta) => self.sim.level_surfaces.load_area(carpeta, area),
-            None => 0,
-        };
-
-        // Y lo que el área sabe y Mario no: si resbala y si es el castillo.
-        self.sim.level.inform_mario(&mut self.sim.mario);
         self.usar_cielo_nivel = true;
-
-        (superficies, self.poblar_area())
+        let res = self.sim.entrar_en_area_con_partida(
+            nivel,
+            area,
+            self.save.file(),
+            self.assets.as_ref(),
+        );
+        self.sim.level.apply_save_environment(self.save.file());
+        res
     }
 
     /// Entra en un área y coloca a Mario en uno de sus puntos de aparición.
@@ -258,10 +251,12 @@ impl HostRunner {
 
         let nivel = self.sim.level.level as u8;
         let area = self.sim.level.area_index;
-        self.sim.poblar_area(&archive, nivel, area)
+        self.sim
+            .poblar_area_con_partida(&archive, nivel, area, self.save.file())
     }
 
-    /// Cuántos objetos **declara** el nivel para el área activa, hayan entrado o no.
+    /// Cuántos objetos **declara** el nivel para el área activa (incluyendo hijos deterministas
+    /// expandidos al poblar el área), hayan entrado o no.
     ///
     /// Comparado con lo que devuelve [`HostRunner::poblar_area`], la diferencia es lo que el
     /// pool no pudo aceptar. Sin este número, un área que se pasa de `MAX_OBJECTS` se ve igual
@@ -274,7 +269,21 @@ impl HostRunner {
                 .filter(|s| {
                     s.acts == 0 || s.acts == 0x1F || s.acts == 0x3F || (s.acts & act_bit) != 0
                 })
-                .count()
+                .map(|s| {
+                    let bhv_name = rm64_assets::behaviors::BEHAVIORS
+                        .get(s.bhv as usize)
+                        .map(|(nm, _)| *nm)
+                        .unwrap_or("");
+                    1 + match bhv_name {
+                        "bhvCheckerboardElevatorGroup" => 2,
+                        "bhvHauntedBookshelfManager"
+                        | "bhvGoombaTripletSpawner"
+                        | "bhvBigBullyWithMinions" => 3,
+                        "bhvPyramidTop" => 4,
+                        _ => 0,
+                    }
+                })
+                .sum()
         })
     }
 

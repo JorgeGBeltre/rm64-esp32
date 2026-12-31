@@ -200,7 +200,8 @@ impl GeoCompiler {
             // aparte porque su segundo argumento NO es un geo layout, y confundirlas dejaría al
             // compilador buscando un árbol que no existe.
             let Some(args) = l
-                .strip_prefix("LOAD_MODEL_FROM_GEO(")
+                .strip_prefix("LOAD_MODEL_FROM_GEO")
+                .and_then(|r| r.trim_start().strip_prefix('('))
                 .and_then(|r| r.split(')').next())
             else {
                 continue;
@@ -223,7 +224,8 @@ impl GeoCompiler {
             let l = crate::sin_comentarios(linea.trim());
             let Some(args) = l
                 .trim()
-                .strip_prefix("LOAD_MODEL_FROM_DL(")
+                .strip_prefix("LOAD_MODEL_FROM_DL")
+                .and_then(|r| r.trim_start().strip_prefix('('))
                 .and_then(|r| r.split(')').next())
             else {
                 continue;

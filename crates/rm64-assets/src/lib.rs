@@ -942,37 +942,39 @@ pub struct Spawn {
     pub behavior: u8,
     /// Dónde aparece.
     pub pos: [i16; 3],
-    /// Su giro alrededor del eje vertical.
+    /// Su giro alrededor del eje vertical (`oFaceAngleYaw` / `oMoveAngleYaw`).
     pub yaw: i16,
-    /// El byte de parámetros del comportamiento.
+    /// Su cabeceo inicial (`oFaceAnglePitch` / `oMoveAnglePitch`, `MOT-06`).
+    pub pitch: i16,
+    /// Su alabeo inicial (`oFaceAngleRoll` / `oMoveAngleRoll`, `MOT-06`).
+    pub roll: i16,
+    /// El byte compacto de parámetros del comportamiento (`BPARAM2` o código legado).
     pub param: u8,
     /// En qué actos aparece. Cero es «en todos».
     pub acts: u8,
     /// Índice en [`behaviors::BEHAVIORS`], o [`Spawn::SIN_COMPORTAMIENTO`].
-    ///
-    /// # Es la única vía entre los 873 objetos y los 533 comportamientos
-    ///
-    /// [`Spawn::behavior`] son siete valores: casi todo cae en «estático». Los scripts de
-    /// comportamiento, en cambio, están compilados enteros —caja, física, escala, billboard,
-    /// tipo de interacción— y **no había forma de llegar de un objeto al suyo**, porque el
-    /// extractor resolvía `bhvSeesawPlatform` a un número de siete valores y tiraba el nombre.
-    ///
-    /// Este índice lo conserva. Y se resuelve **contra la misma tabla estática que lee el
-    /// motor**, no contra una copia: `asset-extract` depende de este crate, así que busca en
-    /// `BEHAVIORS` el nombre que acaba de leer y guarda la posición que encontró. Dos
-    /// generadores distintos sobre la misma referencia habrían podido ordenar distinto y dar
-    /// índices que apuntan a otro comportamiento — sin fallar, que es lo peor.
-    ///
-    /// Aun así se comprueba al leerlo: ver [`Spawn::comportamiento`].
     pub bhv: u16,
+    /// Palabra completa de 32 bits `oBehParams` (`BPARAM1 << 24 | BPARAM2 << 16 | BPARAM3 << 8 | BPARAM4`).
+    pub bhv_params: u32,
 }
 
 impl Spawn {
     /// Valor de [`Spawn::bhv`] cuando el nombre no estaba en la tabla.
-    ///
-    /// No es un error: los scripts que el compilador salta —y los objetos cuyo comportamiento
-    /// vive fuera de `behavior_data.c`— llegan así y entran como estáticos.
     pub const SIN_COMPORTAMIENTO: u16 = u16::MAX;
+
+    /// Primer byte `BPARAM1` (`(oBehParams >> 24) & 0xFF`).
+    #[inline]
+    #[must_use]
+    pub const fn bparam1(&self) -> u8 {
+        ((self.bhv_params >> 24) & 0xFF) as u8
+    }
+
+    /// Segundo byte `BPARAM2` (`(oBehParams >> 16) & 0xFF` = `oBehParams2ndByte`).
+    #[inline]
+    #[must_use]
+    pub const fn bparam2(&self) -> u8 {
+        ((self.bhv_params >> 16) & 0xFF) as u8
+    }
 
     /// El comportamiento compilado de este objeto, si lo tiene.
     ///
@@ -2543,6 +2545,21 @@ pub mod anim {
     pub fn anim_metadata(id: u16) -> Option<AnimMetadata> {
         ANIM_METADATA.get(id as usize).copied().flatten()
     }
+
+    /// Traslación cruda `[dx, dy, dz]` del hueso raíz de Mario en `frame` para las animaciones con
+    /// `ANIM_FLAG_HOR_TRANS`, `ANIM_FLAG_VERT_TRANS` o `ANIM_FLAG_6` (`mario.c:182-225`).
+    #[must_use]
+    pub fn anim_root_translation(id: u16, frame: i16) -> Option<(i16, [i16; 3])> {
+        let meta = anim_metadata(id)?;
+        let (start, len) = (*ANIM_ROOT_TRANS_SLICE.get(id as usize)?)?;
+        if len == 0 {
+            return None;
+        }
+        let f = frame.max(0) as u16;
+        let idx = usize::from(start) + usize::from(f.min(len - 1));
+        let vals = *ANIM_ROOT_TRANS_POOL.get(idx)?;
+        Some((meta.flags, vals))
+    }
 }
 
 /// Comportamientos de objetos compilados desde la referencia (ADR-023).
@@ -2746,6 +2763,27 @@ pub mod collision {
         }
 
         FLOOR_LOWER_LIMIT
+    }
+
+    /// Copia las cajas de entorno `(tipo, x1, z1, x2, z2, y)` declaradas para `(level, area)` en
+    /// `out` respetando su orden exacto de aparición (`gEnvironmentRegions`), y devuelve cuántas
+    /// escribió (`AGU-01`).
+    pub fn area_water_boxes(
+        level: &str,
+        area: u8,
+        out: &mut [(u8, i16, i16, i16, i16, i16)],
+    ) -> usize {
+        let mut n = 0;
+        for (l, a, tipo, x1, z1, x2, z2, y) in WATER_BOXES {
+            if l == level && a == area {
+                if n >= out.len() {
+                    break;
+                }
+                out[n] = (tipo, x1, z1, x2, z2, y);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// La altura superior de una nube de gas tóxico (`tipo >= WATER_TYPE_LIMIT`, p. ej. `HMC` `50`)
@@ -3013,5 +3051,47 @@ pub mod warps {
                 pos: (*x, *y, *z),
                 yaw: *yaw,
             })
+    }
+
+    /// Salto instantáneo de área sin pantalla de carga (`INSTANT_WARP`, `level_update.c:534`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct InstantWarpData {
+        /// Área de destino dentro del mismo nivel.
+        pub dest_area: u8,
+        /// Desplazamiento `(dx, dy, dz)` aplicado a Mario y a la cámara.
+        pub displacement: (i16, i16, i16),
+    }
+
+    /// Busca el `INSTANT_WARP` `index` (`0..=3`, para `SURFACE_INSTANT_WARP_1B..=1E`) de `(level, area)`.
+    #[must_use]
+    pub fn instant_warp(level: u8, area: u8, index: u8) -> Option<InstantWarpData> {
+        INSTANT_WARPS
+            .iter()
+            .rev()
+            .find(|&&(l, a, idx, ..)| l == level && a == area && idx == index)
+            .map(|&(_, _, _, dest_area, dx, dy, dz)| InstantWarpData {
+                dest_area,
+                displacement: (dx, dy, dz),
+            })
+    }
+
+    /// Devuelve `(settings_preset, seq_id)` declarado con `SET_BACKGROUND_MUSIC` para `(level, area)`.
+    #[must_use]
+    pub fn area_music(level: u8, area: u8) -> Option<(u8, u8)> {
+        AREA_MUSIC
+            .iter()
+            .rev()
+            .find(|&&(l, a, ..)| l == level && a == area)
+            .map(|&(_, _, preset, seq)| (preset, seq))
+    }
+
+    /// Devuelve el `dialog_id` declarado con `SHOW_DIALOG` al entrar por primera vez a `(level, area)`.
+    #[must_use]
+    pub fn area_entry_dialog(level: u8, area: u8) -> Option<u8> {
+        AREA_DIALOGS
+            .iter()
+            .rev()
+            .find(|&&(l, a, ..)| l == level && a == area)
+            .map(|&(_, _, _, dlg)| dlg)
     }
 }

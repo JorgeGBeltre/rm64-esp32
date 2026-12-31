@@ -308,30 +308,38 @@ fn interact_warp_door(
         return DoorOutcome::Nothing;
     }
 
-    // Puerta de arriba: pide la llave dos.
-    if door.param == 1 && save.flags & save_flags::HAVE_KEY_2 == 0 {
-        return DoorOutcome::Blocked {
-            dialog_arg: u32::from(if save.flags & save_flags::HAVE_KEY_1 != 0 {
-                dialogs::NEED_OTHER_KEY
-            } else {
-                dialogs::NEED_STARS
-            }),
-        };
+    let mut necesita_escena_llave = false;
+
+    // Puerta de arriba (`doorType == 1`, `interaction.c:903-926`): una vez abierta con
+    // `UNLOCKED_UPSTAIRS_DOOR`, se cruza directamente sin repetir escena ni volver a pedir llave.
+    if door.param == 1 && (save.flags & save_flags::UNLOCKED_UPSTAIRS_DOOR) == 0 {
+        if (save.flags & save_flags::HAVE_KEY_2) == 0 {
+            return DoorOutcome::Blocked {
+                dialog_arg: u32::from(if (save.flags & save_flags::HAVE_KEY_1) != 0 {
+                    dialogs::NEED_OTHER_KEY
+                } else {
+                    dialogs::NEED_STARS
+                }),
+            };
+        }
+        necesita_escena_llave = true;
     }
 
-    // Puerta del sótano: pide la llave uno.
-    if door.param == 2 && save.flags & save_flags::HAVE_KEY_1 == 0 {
-        return DoorOutcome::Blocked {
-            dialog_arg: u32::from(if save.flags & save_flags::HAVE_KEY_2 != 0 {
-                dialogs::NEED_OTHER_KEY
-            } else {
-                dialogs::NEED_STARS
-            }),
-        };
+    // Puerta del sótano (`doorType == 2`): pide `HAVE_KEY_1` solo mientras falte `UNLOCKED_BASEMENT_DOOR`.
+    if door.param == 2 && (save.flags & save_flags::UNLOCKED_BASEMENT_DOOR) == 0 {
+        if (save.flags & save_flags::HAVE_KEY_1) == 0 {
+            return DoorOutcome::Blocked {
+                dialog_arg: u32::from(if (save.flags & save_flags::HAVE_KEY_2) != 0 {
+                    dialogs::NEED_OTHER_KEY
+                } else {
+                    dialogs::NEED_STARS
+                }),
+            };
+        }
+        necesita_escena_llave = true;
     }
 
-    // Con la llave puesta, la escena de abrirla pisa la elección de empujar o tirar.
-    let accion = if door.param == 1 || door.param == 2 {
+    let accion = if necesita_escena_llave {
         actions.unlocking_key_door
     } else if empuje & arg::PULL != 0 {
         actions.pulling
@@ -765,5 +773,30 @@ mod tests {
         assert_eq!(open_flag(arg::PUSH, false), door_flags::OPEN_PUSH);
         assert_eq!(open_flag(arg::PULL, true), door_flags::WARP_PULL);
         assert_eq!(open_flag(arg::PUSH, true), door_flags::WARP_PUSH);
+    }
+
+    #[test]
+    fn puerta_con_llave_ya_desbloqueada_pasa_sin_escena_ni_llave() {
+        let mut sotano = puerta(2);
+        sotano.warp = true;
+        let mut save = SaveFile::new();
+        save.flags |= save_flags::UNLOCKED_BASEMENT_DOOR;
+
+        let r = interact_door(
+            &sotano,
+            &save,
+            (0.0, 0.0, -200.0),
+            true,
+            false,
+            false,
+            &acciones(),
+        );
+        assert_eq!(
+            r,
+            DoorOutcome::Enter {
+                action: acciones().pulling,
+                arg: arg::PULL + arg::WARP
+            }
+        );
     }
 }

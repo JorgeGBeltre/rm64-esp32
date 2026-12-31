@@ -49,3 +49,11 @@ build-std-features = ["compiler-builtins-mem"]
 
 [target.xtensa-esp32s3-none-elf]
 runner = "espflash flash --monitor"
+
+# Activa los 64 KB completos de DCache hardware del ESP32-S3 con línea de 64 B (en lugar del
+# valor por defecto conservador de 32 KB / 32 B de `esp-hal 1.1.1`) para reducir fallos de caché
+# sobre las texturas, vértices, esqueletos y muestras `VADPCM` espejados en PSRAM Octal.
+[env]
+ESP_HAL_CONFIG_DATA_CACHE_SIZE = "64KB"
+ESP_HAL_CONFIG_DATA_CACHE_LINE_SIZE = "64B"
+

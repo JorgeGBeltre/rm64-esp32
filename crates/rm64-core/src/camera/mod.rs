@@ -394,12 +394,23 @@ impl Camera {
     /// altera ningún campo, conservando intactos los 8 golden traces.
     pub fn apply_c_buttons(&mut self, input: &crate::ControllerState) {
         if matches!(self.mode, CameraMode::FirstPerson) {
-            self.manual_yaw = self.manual_yaw.wrapping_sub(i16::from(input.stick_x) * 6);
-            self.manual_pitch = (i32::from(self.manual_pitch) + i32::from(input.stick_y) * 5)
-                .clamp(-0x2E00, 0x2E00) as i16;
-            if input.just_pressed(crate::buttons::B | crate::buttons::A | crate::buttons::C_DOWN) {
+            // `move_mario_head_c_up` (`camera.c:2665-2688`): `sCUpCameraPitch += stickY * 10`
+            // (`[-0x2000, 0x38E3]`, negativo = mirar arriba al techo), `sModeOffsetYaw -= stickX * 10`
+            // (`[-0x5555, 0x5555]`).
+            self.manual_yaw = (i32::from(self.manual_yaw) - i32::from(input.stick_x) * 10)
+                .clamp(-0x5555, 0x5555) as i16;
+            self.manual_pitch = (i32::from(self.manual_pitch) + i32::from(input.stick_y) * 10)
+                .clamp(-0x2000, 0x38E3) as i16;
+            if input.just_pressed(
+                crate::buttons::B
+                    | crate::buttons::A
+                    | crate::buttons::C_DOWN
+                    | crate::buttons::C_LEFT
+                    | crate::buttons::C_RIGHT,
+            ) {
                 self.mode = self.area_default_mode;
                 self.manual_pitch = 0;
+                self.manual_yaw = 0;
             }
             return;
         }
@@ -446,7 +457,7 @@ impl Camera {
                     // Desde zoom cercano, `C-Up` entra en vista libre en primera persona (`camera.c`).
                     self.mode = CameraMode::FirstPerson;
                     self.manual_yaw = 0;
-                    self.manual_pitch = 0x0600;
+                    self.manual_pitch = 0;
                 }
             }
         }
@@ -690,8 +701,9 @@ impl Camera {
             CameraMode::FirstPerson => {
                 self.pos = mario_pos + Vec3f::new(0.0, 140.0, 0.0);
                 let look_yaw = mario_face_yaw.0.wrapping_add(self.manual_yaw);
-                let cp = coss(self.manual_pitch);
-                let sp = sins(self.manual_pitch);
+                let elev = self.manual_pitch.saturating_neg();
+                let cp = coss(elev);
+                let sp = sins(elev);
                 self.focus = self.pos
                     + Vec3f::new(
                         sins(look_yaw) * cp * 200.0,

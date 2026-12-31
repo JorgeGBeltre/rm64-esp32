@@ -263,8 +263,7 @@ fn progresion_completa_120_estrellas_persistencia_y_yoshi_en_tejado() {
     r.sim.mario.pos = Vec3f::new(0.0, 3_174.0, -5_550.0);
     let mut mem = ControllerState::memoria();
     let ev = r.sim.quests.step_quests(
-        LevelId::CastleGrounds,
-        1,
+        &mut r.sim.level,
         10,
         &mut r.sim.mario,
         &mem.siguiente(0, 0, buttons::A),
@@ -1495,4 +1494,370 @@ fn bowser_240_cuadros_86_plataformas_aterrizaje_y_entorno() {
             r.sim.mario.pos
         );
     }
+}
+
+#[test]
+fn auditoria_41_sistemas_castillo_estrellas_gorras_plataformas_y_musica() {
+    use rm64_core::collision::SurfaceType;
+    use rm64_core::mario::{actions, full_actions::catalog as cat};
+    use rm64_core::save::{SAVE_FLAG_HAVE_KEY_1, SAVE_FLAG_HAVE_WING_CAP, SAVE_FLAG_MOAT_DRAINED};
+
+    let mut r = runner_opcional();
+    if r.assets.is_none() || rm64_assets::collision::AREA_COUNT == 0 {
+        return;
+    }
+
+    // 1. Música exacta por `(nivel, área)` (`MUS-04`): `CastleGrounds 1` -> `None`, `CCM 2` -> `StarTheme` (Slider).
+    assert_eq!(
+        MusicTrack::for_area(LevelId::CastleGrounds, 1),
+        MusicTrack::None
+    );
+    assert_eq!(MusicTrack::for_area(LevelId::Ccm, 2), MusicTrack::StarTheme);
+
+    // 2. Interpolación de `[%]` en diálogos de puertas de estrella (`DIALOG_025`, `HUD-08`).
+    let mut dlg = rm64_core::dialog::DialogBox::const_new();
+    dlg.open(25, 1);
+    let mut hud_list = rm64_assets::Hud2DList::new();
+    dlg.emit_2d_elements_with_var(r.assets.as_ref(), 2, &mut hud_list);
+    let tiene_dos = hud_list.as_slice().iter().any(|el| {
+        matches!(
+            el,
+            rm64_assets::DrawElement2D::Text {
+                char_code: b'2',
+                ..
+            }
+        )
+    });
+    let tiene_porcentaje = hud_list.as_slice().iter().any(|el| {
+        matches!(
+            el,
+            rm64_assets::DrawElement2D::Text {
+                char_code: b'%',
+                ..
+            }
+        )
+    });
+    assert!(
+        tiene_dos && !tiene_porcentaje,
+        "el diálogo 25 de puerta de 3 estrellas debe sustituir '[%]' por dialog_var=2"
+    );
+
+    // 3. `SL` Área 2 (`CAJ-01`): rejilla `SURFACE_VANISH_CAP_WALLS (0x7B)` bloquea sin gorra y deja pasar con gorra invisible.
+    let correr_sl2 = |con_vanish: bool| -> f32 {
+        let mut t = runner_opcional();
+        t.entrar_y_colocar(LevelId::Sl, 2, 0x0A);
+        t.sim.mario.pos = Vec3f::new(-300.0, 10.0, 50.0);
+        t.sim.mario.gfx_pos = t.sim.mario.pos;
+        t.sim.mario.face_angle.0 = rm64_math::Angle(-0x8000_i32 as i16);
+        t.sim.camera.yaw = rm64_math::Angle(0);
+        t.sim.mario.set_action(actions::ACT_WALKING);
+        t.sim.cap_state.vanish_timer = if con_vanish { 600 } else { 0 };
+        let mut mem = ControllerState::memoria();
+        for _ in 0..30 {
+            let inp = mem.siguiente(0, 80, 0);
+            t.sim.paso(&inp, t.save.file());
+        }
+        t.sim.mario.pos.z
+    };
+    let z_sin_gorra = correr_sl2(false);
+    let z_con_gorra = correr_sl2(true);
+    assert!(
+        z_sin_gorra > -200.0 && z_con_gorra < -260.0,
+        "gorra invisible debe atravesar 0x7B en SL 2: sin={z_sin_gorra}, con={z_con_gorra}"
+    );
+
+    // 4. `VCutM` (`PLA-01` / `#47` y `ES4-02` / `#28`): plataformas de tablero `bhvCheckerboardPlatformSub`
+    //    creadas como suelo sólido sobre el abismo e interruptor de gorra activable sin salto bomba.
+    r.sim.objects = rm64_core::ObjectPool::VACIO;
+    r.entrar_y_colocar(LevelId::Vcutm, 1, 0x0A);
+    assert!(
+        r.sim.cap_state.is_vanish_active(),
+        "entrar a VCutM debe equipar Vanish Cap inicial (NIV-09)"
+    );
+    let num_checker = r
+        .sim
+        .objects
+        .active_objects()
+        .filter(|o| o.nombre_comportamiento() == Some("bhvCheckerboardPlatformSub"))
+        .count();
+    assert!(
+        num_checker >= 8,
+        "VCutM debe expandir los 4 grupos en >= 8 bhvCheckerboardPlatformSub, hay {num_checker}"
+    );
+    let sw_pos = r
+        .sim
+        .objects
+        .active_objects()
+        .find(|o| o.nombre_comportamiento() == Some("bhvCapSwitch"))
+        .map(|o| o.pos);
+    let mut pm = rm64_core::menu::PauseMenu::default();
+    let mut cc = None;
+    let mut dt = 0_u16;
+
+    if let Some(sw_pos) = sw_pos {
+        r.sim.mario.pos = Vec3f::new(sw_pos.x, sw_pos.y + 210.0, sw_pos.z);
+        r.sim.mario.gfx_pos = r.sim.mario.pos;
+        r.sim.mario.vel = Vec3f::ZERO;
+        r.sim.mario.set_action(actions::ACT_FREEFALL);
+        let mut mem = ControllerState::memoria();
+        for _ in 0..12 {
+            let inp = mem.siguiente(0, 0, 0);
+            let _ = r.sim.paso_interactivo(
+                &inp,
+                &mut r.save,
+                &mut pm,
+                &mut cc,
+                &mut dt,
+                r.assets.as_ref(),
+            );
+            r.sim.dialog_box.close();
+        }
+        assert!(
+            (r.save.file().flags & (1 << 3)) != 0,
+            "subirse al interruptor azul sin pisotón debe guardar SAVE_FLAG_HAVE_VANISH_CAP"
+        );
+    }
+
+    // 5. Bloque `!` de Gorra Alada (`ES4-02`): intangible sin `SAVE_FLAG_HAVE_WING_CAP` y rompible con ella.
+    r.save = rm64_core::save::SaveSession::new();
+    r.entrar_y_colocar(LevelId::Bob, 1, 0x0A);
+    if let Some(wing_box_idx) = (0..240).find(|&i| {
+        r.sim
+            .objects
+            .get(rm64_core::objects::ObjectId(i))
+            .is_some_and(|o| {
+                o.active
+                    && o.nombre_comportamiento() == Some("bhvExclamationBox")
+                    && o.bparam2() == 0
+            })
+    }) {
+        let bpos = r
+            .sim
+            .objects
+            .get(rm64_core::objects::ObjectId(wing_box_idx))
+            .unwrap()
+            .pos;
+        r.sim.mario.pos = bpos;
+        r.sim.mario.gfx_pos = bpos;
+        r.sim.mario.set_action(actions::ACT_GROUND_POUND);
+        let mut mem = ControllerState::memoria();
+        let inp0 = mem.siguiente(0, 0, 0);
+        let _ = r.sim.paso_interactivo(
+            &inp0,
+            &mut r.save,
+            &mut pm,
+            &mut cc,
+            &mut dt,
+            r.assets.as_ref(),
+        );
+        assert!(
+            r.sim
+                .objects
+                .get(rm64_core::objects::ObjectId(wing_box_idx))
+                .unwrap()
+                .active,
+            "sin interruptor rojo, la caja de Wing Cap debe seguir silueteada sin romperse"
+        );
+        r.save.apply_flags(SAVE_FLAG_HAVE_WING_CAP, 0);
+        r.sim.mario.pos = bpos;
+        r.sim.mario.gfx_pos = bpos;
+        r.sim.mario.set_action(actions::ACT_GROUND_POUND);
+        let inp1 = mem.siguiente(0, 0, 0);
+        let _ = r.sim.paso_interactivo(
+            &inp1,
+            &mut r.save,
+            &mut pm,
+            &mut cc,
+            &mut dt,
+            r.assets.as_ref(),
+        );
+        assert!(
+            !r.sim
+                .objects
+                .get(rm64_core::objects::ObjectId(wing_box_idx))
+                .unwrap()
+                .active,
+            "con SAVE_FLAG_HAVE_WING_CAP la caja debe abrirse"
+        );
+    }
+
+    // 6. Cañones persistentes entre áreas (`CAJ-03` / `#24`): abrir con Buddy en `SL 2` deja abierto el cañón de `SL 1`.
+    r.entrar_y_colocar(LevelId::Sl, 2, 0x0A);
+    let buddy_pos = r
+        .sim
+        .objects
+        .active_objects()
+        .find(|o| o.nombre_comportamiento() == Some("bhvBobombBuddyOpensCannon"))
+        .map(|o| o.pos);
+    if let Some(buddy_pos) = buddy_pos {
+        r.sim.mario.pos = buddy_pos + Vec3f::new(0.0, 0.0, 60.0);
+        r.sim.mario.gfx_pos = r.sim.mario.pos;
+        r.sim.mario.set_action(actions::ACT_IDLE);
+        let mut mem = ControllerState::memoria();
+        let inp_b = mem.siguiente(0, 0, buttons::B);
+        let _ = r.sim.paso_interactivo(
+            &inp_b,
+            &mut r.save,
+            &mut pm,
+            &mut cc,
+            &mut dt,
+            r.assets.as_ref(),
+        );
+        r.sim.dialog_box.close();
+        assert!(
+            r.save
+                .file()
+                .is_cannon_unlocked(rm64_core::level::CourseId::Sl as usize - 1),
+            "hablar con el Bob-omb rosa en SL 2 debe persistir el cañón del curso SL"
+        );
+        r.sim
+            .entrar_en_area_con_partida(LevelId::Sl, 1, r.save.file(), r.assets.as_ref());
+        let canon_abierto = r
+            .sim
+            .objects
+            .active_objects()
+            .any(|o| o.nombre_comportamiento() == Some("bhvCannonClosed") && o.model == 0x80);
+        assert!(
+            canon_abierto,
+            "al entrar en SL 1 el cañón debe aparecer ya abierto (model 0x80)"
+        );
+    }
+
+    // 7. `Dorrie` en `HMC` (`#39`) desplazada `+2000` en X (`-1533` en vez de enterrada en `-3533`).
+    r.entrar_y_colocar(LevelId::Hmc, 1, 0x0A);
+    let dorrie = r
+        .sim
+        .objects
+        .active_objects()
+        .find(|o| o.nombre_comportamiento() == Some("bhvDorrie"))
+        .expect("Dorrie debe existir en HMC");
+    assert!(
+        (dorrie.pos.x - (-1_533.0)).abs() < 250.0,
+        "Dorrie debe aparecer en la laguna (~-1533), salió en {:?}",
+        dorrie.pos
+    );
+
+    // 8. `CastleInside` Área 3 (`NIV-03` + `AGU-02`): sin falso suelo sobre la poza de `HMC` y drenaje del foso.
+    r.save.apply_flags(SAVE_FLAG_MOAT_DRAINED, 0);
+    r.sim
+        .entrar_en_area_con_partida(LevelId::CastleInside, 3, r.save.file(), r.assets.as_ref());
+    r.sim.level.apply_save_environment(r.save.file());
+    let piso_hmc = r
+        .sim
+        .level_surfaces
+        .grid()
+        .find_floor(Vec3f::new(2_480.0, -500.0, -2_660.0));
+    if let Some(hit) = piso_hmc {
+        let raw = r
+            .sim
+            .level_surfaces
+            .grid()
+            .surface_type_raw(hit.surface)
+            .unwrap_or(0);
+        assert_eq!(
+            raw, 0xFD,
+            "la poza de HMC no debe quedar tapada por triángulos falsos tras COL_END"
+        );
+    }
+
+    // 9. Mirar al tragaluz del vestíbulo sobre la alfombra solar real (`SURFACE_LOOK_UP_WARP`)
+    //    con `C-Up` y `>= 10` estrellas lleva a `TotWC` (`0xF2`, `GUA-22`).
+    for i in 0..10 {
+        r.save.collect_star(0, i % 7);
+        if i >= 7 {
+            r.save.collect_star(1, i - 7);
+        }
+    }
+    r.entrar_y_colocar(LevelId::CastleInside, 1, 0x01);
+    let sol = r
+        .sim
+        .level_surfaces
+        .grid()
+        .surfaces()
+        .iter()
+        .find(|s| s.surface_type == SurfaceType::LOOK_UP_WARP)
+        .expect("el vestíbulo del Castillo debe tener SURFACE_LOOK_UP_WARP");
+    let cx =
+        (f32::from(sol.vertex1[0]) + f32::from(sol.vertex2[0]) + f32::from(sol.vertex3[0])) / 3.0;
+    let cy = f32::from(sol.vertex1[1].max(sol.vertex2[1]).max(sol.vertex3[1])) + 2.0;
+    let cz =
+        (f32::from(sol.vertex1[2]) + f32::from(sol.vertex2[2]) + f32::from(sol.vertex3[2])) / 3.0;
+    r.sim.mario.pos = Vec3f::new(cx, cy, cz);
+    r.sim.mario.gfx_pos = r.sim.mario.pos;
+    r.sim.mario.face_angle.0 = rm64_math::Angle(-0x8000_i32 as i16);
+    r.sim.mario.set_action(actions::ACT_IDLE);
+    let mut mem = ControllerState::memoria();
+    let inp_cup = mem.siguiente(0, 0, buttons::C_UP);
+    let _ = r.sim.paso_interactivo(
+        &inp_cup,
+        &mut r.save,
+        &mut pm,
+        &mut cc,
+        &mut dt,
+        r.assets.as_ref(),
+    );
+    for _ in 0..12 {
+        let inp_up = mem.siguiente(0, -80, 0);
+        let _ = r.sim.paso_interactivo(
+            &inp_up,
+            &mut r.save,
+            &mut pm,
+            &mut cc,
+            &mut dt,
+            r.assets.as_ref(),
+        );
+    }
+    assert!(
+        r.sim.mario.warp.is_pending(),
+        "mirar arriba en SURFACE_LOOK_UP_WARP con >=10 estrellas debe disparar el warp a TotWC"
+    );
+
+    // 10. Llave física de Bowser 1 (`#49`) y baile de salida de estrella (`#17` + `GUA-12`).
+    r.save = rm64_core::save::SaveSession::new();
+    r.entrar_y_colocar(LevelId::Bowser1, 1, 0x0A);
+    let bhv_key = rm64_assets::behaviors::BEHAVIORS
+        .binary_search_by_key(&"bhvBowserKey", |(n, _)| *n)
+        .expect("bhvBowserKey") as u16;
+    let _ = r.sim.objects.spawn_del_nivel_con_param(
+        r.sim.mario.pos,
+        rm64_core::objects::BehaviorType::Static,
+        0xCC,
+        0,
+        bhv_key,
+        1,
+    );
+    let inp_k = mem.siguiente(0, 0, 0);
+    let _ = r.sim.paso_interactivo(
+        &inp_k,
+        &mut r.save,
+        &mut pm,
+        &mut cc,
+        &mut dt,
+        r.assets.as_ref(),
+    );
+    assert!(
+        (r.save.file().flags & SAVE_FLAG_HAVE_KEY_1) != 0
+            && r.sim.mario.exiting_bowser_course
+            && r.sim.mario.action == cat::ACT_STAR_DANCE_EXIT,
+        "tocar bhvBowserKey debe guardar SAVE_FLAG_HAVE_KEY_1 e iniciar ACT_STAR_DANCE_EXIT"
+    );
+
+    // Bowser 3 Jumbo Star (`GUA-12`): activa `victoria_estrella_gigante` sin sumar una estrella 121.
+    let estrellas_antes = r.save.file().total_stars();
+    r.entrar_y_colocar(LevelId::Bowser3, 1, 0x0A);
+    let _ = r.sim.objects.spawn_power_star(r.sim.mario.pos, 0);
+    let ev_b3 = r.sim.paso_interactivo(
+        &mem.siguiente(0, 0, 0),
+        &mut r.save,
+        &mut pm,
+        &mut cc,
+        &mut dt,
+        r.assets.as_ref(),
+    );
+    assert!(ev_b3.victoria_estrella_gigante);
+    assert_eq!(
+        r.save.file().total_stars(),
+        estrellas_antes,
+        "la Gran Estrella de Bowser 3 no debe incrementar total_stars()"
+    );
 }

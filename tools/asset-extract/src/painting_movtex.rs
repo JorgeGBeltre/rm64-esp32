@@ -113,7 +113,9 @@ fn compile_painting_file(
             continue;
         };
         let fields: Vec<&str> = body_start[..close_b].split(',').map(str::trim).collect();
-        if fields.len() < 31 {
+        // `struct Painting` (`src/game/paintings.h:39-135`) tiene exactamene 39 campos escalares:
+        // `[29] = textureArray`, `[30] = textureWidth`, `[31] = textureHeight`, `[34] = alpha`, `[38] = size`.
+        if fields.len() < 35 {
             continue;
         }
 
@@ -126,9 +128,13 @@ fn compile_painting_file(
         let pos_x = parse_c_float(fields[9]).unwrap_or(0.0);
         let pos_y = parse_c_float(fields[10]).unwrap_or(0.0);
         let pos_z = parse_c_float(fields[11]).unwrap_or(0.0);
-        let tex_arr_sym = fields[24];
-        let alpha = parse_c_int(fields[29]).unwrap_or(255).clamp(40, 255) as u8;
-        let size = parse_c_float(fields[33])
+        let tex_arr_sym = fields[29];
+        let tex_w = parse_c_int(fields[30]).unwrap_or(64).clamp(16, 128) as u16;
+        let tex_h = parse_c_int(fields[31]).unwrap_or(32).clamp(16, 128) as u16;
+        let alpha = parse_c_int(fields[34]).unwrap_or(255).clamp(40, 255) as u8;
+        let size = fields
+            .get(38)
+            .and_then(|s| parse_c_float(s))
             .or_else(|| fields.last().and_then(|s| parse_c_float(s)))
             .unwrap_or(614.0);
 
@@ -136,12 +142,18 @@ fn compile_painting_file(
             continue;
         };
 
+        // En `castle_inside/painting.inc.c`, `hmc_painting` lleva `id = 0x000E` pero vive en el
+        // sótano (`area = 3`, junto a `lll=4`, `ssl=5`, `ddd=7`).
         let area = if level_id == LevelId::CastleInside as u8 {
-            match painting_id {
-                0..=3 => 1,
-                4..=7 => 3,
-                8..=13 => 2,
-                _ => 1,
+            if name == "hmc_painting" {
+                3
+            } else {
+                match painting_id {
+                    0..=3 => 1,
+                    4..=7 => 3,
+                    8..=13 => 2,
+                    _ => 1,
+                }
             }
         } else {
             1
@@ -195,7 +207,9 @@ fn compile_painting_file(
             let p1 = transform(size, y0, 0.0);
             let p2 = transform(size, y1, 0.0);
             let p3 = transform(0.0, y1, 0.0);
-            let uvs = [[0, 992], [2012, 992], [2012, 0], [0, 0]];
+            let u_max = ((tex_w.saturating_sub(1)) as i16) * 32;
+            let v_max = ((tex_h.saturating_sub(1)) as i16) * 32;
+            let uvs = [[0, v_max], [u_max, v_max], [u_max, 0], [0, 0]];
             for (pt, uv) in [p0, p1, p2, p3].into_iter().zip(uvs) {
                 verts.push(Vertex {
                     pos: pt,
@@ -211,8 +225,9 @@ fn compile_painting_file(
                         simbolo: tex_sym.clone(),
                         formato: "RGBA".to_string(),
                         bits: "16b".to_string(),
-                        ancho: 64,
-                        alto: 32,
+                        ancho: tex_w,
+                        alto: tex_h,
+                        byte_offset: 0,
                         flags: tex_flags::CLAMP_S | tex_flags::CLAMP_T,
                     }),
                 });
@@ -297,6 +312,7 @@ fn compile_castle_grounds_waterfall(
                     bits: "16b".to_string(),
                     ancho: 32,
                     alto: 32,
+                    byte_offset: 0,
                     flags: tex_flags::DECAL,
                 }),
             });
@@ -419,6 +435,7 @@ fn compile_all_water_boxes(por_area: &mut HashMap<(u8, u8), Vec<Pieza>>, geo: &m
                             bits: "16b".to_string(),
                             ancho: 32,
                             alto: 32,
+                            byte_offset: 0,
                             flags: if es_gas { 0 } else { tex_flags::DECAL },
                         }),
                     });
@@ -496,6 +513,73 @@ pub fn inject_mario_shadow_mesh(geo: &mut Geometria) -> String {
     }
     push_synthetic_mesh(geo, &dl_name, verts, metas, idxs, mesh_flags::TWO_SIDED);
     dl_name
+}
+
+/// Sintetiza la malla `MODEL_RR_FLYING_CARPET` (`0x37` en `LevelId::Rr`, `GEO-09` / `AGU-09`) a
+/// partir de `flying_carpet_static_vertex_data` (`levels/rr/flying_carpet/model.inc.c`, 21 vértices,
+/// 24 triángulos con `texture_quarter_flying_carpet` `32×32` `RGBA16`).
+pub fn inject_rr_flying_carpet_model(decomp: &Path, geo: &mut Geometria) -> Option<String> {
+    let path = decomp.join("levels/rr/flying_carpet/model.inc.c");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let clean = crate::sin_comentarios(&raw);
+    let pos = clean.find("flying_carpet_static_vertex_data")?;
+    let rest = &clean[pos..];
+    let open_b = rest.find('{')?;
+    let after = &rest[open_b + 1..];
+    let close_b = after.find('}')?;
+    let nums: Vec<i16> = after[..close_b]
+        .split(',')
+        .filter_map(|t| parse_c_int(t).map(|v| v as i16))
+        .collect();
+    if nums.len() < 21 * 4 {
+        return None;
+    }
+
+    let mut verts = Vec::with_capacity(21);
+    let mut metas = Vec::with_capacity(21);
+    for row in nums.chunks_exact(4).take(21) {
+        verts.push(Vertex {
+            pos: [row[0], 0, row[1]],
+            uv: [row[2], row[3]],
+            color: [0xEE, 0xEE, 0xEE, 0xFF],
+            light: Vertex::SIN_LUZ,
+        });
+        metas.push(MetaVertice {
+            iluminado: false,
+            luz_apagada_explicita: true,
+            luz: None,
+            textura: Some(TexturaActiva {
+                simbolo: "texture_quarter_flying_carpet".to_string(),
+                formato: "RGBA".to_string(),
+                bits: "16b".to_string(),
+                ancho: 32,
+                alto: 32,
+                byte_offset: 0,
+                flags: tex_flags::CLAMP_S | tex_flags::CLAMP_T,
+            }),
+        });
+    }
+
+    const HALF_TRIS: [u16; 36] = [
+        0, 1, 3, 3, 1, 4, 1, 2, 4, 4, 2, 5, 3, 4, 6, 6, 4, 7, 4, 5, 7, 7, 5, 8, 6, 7, 9, 9, 7, 10,
+        7, 8, 10, 10, 8, 11,
+    ];
+    let mut idxs = Vec::with_capacity(72);
+    idxs.extend_from_slice(&HALF_TRIS);
+    for &i in &HALF_TRIS {
+        idxs.push(i + 9);
+    }
+
+    let dl_name = "__rr_flying_carpet_dl".to_string();
+    push_synthetic_mesh(
+        geo,
+        &dl_name,
+        verts,
+        metas,
+        idxs,
+        mesh_flags::TEXTURED | mesh_flags::TWO_SIDED,
+    );
+    Some(dl_name)
 }
 
 fn push_synthetic_mesh(

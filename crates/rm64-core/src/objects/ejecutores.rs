@@ -624,9 +624,89 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
             }
             "bhv_elevator_loop"
             | "bhv_hmc_elevator_platform_loop"
-            | "bhv_wdw_express_elevator_loop"
-            | "bhv_ttc_elevator_update" => {
-                // Ascensor vertical periódico de recorrido amplio.
+            | "bhv_rr_elevator_platform_loop" => {
+                // `elevator.inc.c:3-128` (`PLA-04`): alturas exactas `sElevatorHeights` y espera a Mario.
+                const HEIGHTS: [(f32, f32, u8); 7] = [
+                    (-51.0, 0.0, 0),
+                    (-461.0, 0.0, 0),
+                    (-512.0, 0.0, 0),
+                    (-2_611.0, 0.0, 0),
+                    (-2_360.0, 0.0, 0),
+                    (214.0, 0.0, 0),
+                    (-50.0, 1_945.0, 1),
+                ];
+                let idx = usize::from(obj.bparam2()).min(6);
+                let (min_y, alt_top, kind_flag) = HEIGHTS[idx];
+                let max_y = if kind_flag == 0 { obj.home.y } else { alt_top };
+                let mid_y = 0.5 * (min_y + max_y);
+                let is_rr = fn_name == "bhv_rr_elevator_platform_loop";
+                let dx = mario_pos.x - obj.pos.x;
+                let dz = mario_pos.z - obj.pos.z;
+                let mario_encima =
+                    dx * dx + dz * dz < 220.0 * 220.0 && (mario_pos.y - obj.pos.y).abs() < 190.0;
+                match sc.action {
+                    0 => {
+                        obj.vel.y = 0.0;
+                        if kind_flag != 0 {
+                            if mario_encima {
+                                sc.action = if obj.pos.y > mid_y { 2 } else { 1 };
+                            }
+                        } else if mario_pos.y > mid_y || is_rr {
+                            obj.pos.y = max_y;
+                            if mario_encima {
+                                sc.action = 2;
+                            }
+                        } else {
+                            obj.pos.y = min_y;
+                            if mario_encima {
+                                sc.action = 1;
+                            }
+                        }
+                    }
+                    1 => {
+                        obj.vel.y = (obj.vel.y + 2.0).min(10.0);
+                        obj.pos.y += obj.vel.y;
+                        if obj.pos.y >= max_y {
+                            obj.pos.y = max_y;
+                            obj.vel.y = 0.0;
+                            sc.action = if kind_flag == 0 && !is_rr && mario_pos.y < mid_y {
+                                2
+                            } else {
+                                3
+                            };
+                        }
+                    }
+                    2 => {
+                        obj.vel.y = (obj.vel.y - 2.0).max(-10.0);
+                        obj.pos.y += obj.vel.y;
+                        if obj.pos.y <= min_y {
+                            obj.pos.y = min_y;
+                            obj.vel.y = 0.0;
+                            sc.action = if is_rr {
+                                4
+                            } else if kind_flag == 0 && mario_pos.y > mid_y {
+                                1
+                            } else {
+                                3
+                            };
+                        }
+                    }
+                    4 => {
+                        obj.vel.y = 0.0;
+                        if !mario_encima {
+                            sc.action = 1;
+                        }
+                    }
+                    _ => {
+                        obj.vel.y = 0.0;
+                        if !mario_encima {
+                            sc.action = 0;
+                        }
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_wdw_express_elevator_loop" | "bhv_ttc_elevator_update" => {
                 sc.sub_timer = sc.sub_timer.wrapping_add(0x0110);
                 obj.pos.y = obj.home.y + (sins(sc.sub_timer) - 1.0) * 380.0;
                 toco_script = true;
@@ -812,10 +892,104 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
                 obj.pos.z = obj.home.z + dxz * coss(obj.move_yaw);
                 toco_script = true;
             }
-            "bhv_wf_elevator_tower_platform_loop"
-            | "bhv_pyramid_elevator_loop"
-            | "bhv_checkerboard_platform_loop"
-            | "bhv_ssl_moving_pyramid_wall_loop" => {
+            "bhv_pyramid_elevator_loop" => {
+                // `pyramid_elevator.inc.c:13-88` (`PLA-03`): espera a Mario en `y = home.y`,
+                // tiembla 8 cuadros y desciende a `-10 u/frame` hasta `y = 128`.
+                let dx = mario_pos.x - obj.pos.x;
+                let dz = mario_pos.z - obj.pos.z;
+                let mario_encima =
+                    dx * dx + dz * dz < 260.0 * 260.0 && (mario_pos.y - obj.pos.y).abs() < 220.0;
+                match sc.action {
+                    0 => {
+                        if mario_encima {
+                            sc.action = 1;
+                        }
+                    }
+                    1 => {
+                        obj.pos.y = obj.home.y + sins((sc.timer as i16).wrapping_mul(0x2000)) * 2.0;
+                        if sc.timer >= 8 {
+                            obj.pos.y = obj.home.y;
+                            sc.action = 2;
+                        }
+                    }
+                    2 => {
+                        obj.pos.y = (obj.pos.y - 10.0).max(128.0);
+                        if obj.pos.y <= 128.0 {
+                            sc.action = 3;
+                        }
+                    }
+                    _ => {
+                        obj.pos.y = 128.0;
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_checkerboard_platform_loop" => {
+                // `checkerboard_platform.inc.c:75-114` (`PLA-01`): 2 plataformas emparejadas que
+                // suben/bajan `±10 u/frame` durante `behavior_param` cuadros y giran 180° en 64 cuadros.
+                let travel = u16::from(if obj.behavior_param == 0 {
+                    65
+                } else {
+                    obj.behavior_param
+                });
+                let rad_vel = if obj.bparam1() == 0 { 7.0 } else { 11.6 };
+                let mut snap_pitch = false;
+                if sc.action == 0 {
+                    sc.action = if obj.anim_state == 0 { 1 } else { 3 };
+                }
+                match sc.action {
+                    1 => {
+                        sc.move_pitch = 0;
+                        obj.angle_vel.x = 0;
+                        obj.forward_vel = 0.0;
+                        obj.pos.y += 10.0;
+                        if sc.timer > travel {
+                            sc.action = 2;
+                        }
+                    }
+                    2 => {
+                        obj.angle_vel.x = 512;
+                        if sc.timer + 1 >= 64 {
+                            sc.action = 3;
+                            snap_pitch = true;
+                        }
+                    }
+                    3 => {
+                        sc.move_pitch = 0;
+                        obj.angle_vel.x = 0;
+                        obj.forward_vel = 0.0;
+                        obj.pos.y -= 10.0;
+                        if sc.timer > travel {
+                            sc.action = 4;
+                        }
+                    }
+                    _ => {
+                        obj.angle_vel.x = -512;
+                        if sc.timer + 1 >= 64 {
+                            sc.action = 1;
+                            snap_pitch = true;
+                        }
+                    }
+                }
+                let abs_av = obj.angle_vel.x.unsigned_abs() as i16;
+                sc.move_pitch = sc.move_pitch.wrapping_add(abs_av);
+                obj.face_angle.x = obj.face_angle.x.wrapping_add(abs_av);
+                obj.face_angle.y = obj.move_yaw;
+                if sc.move_pitch != 0 {
+                    let sgn = if obj.angle_vel.x >= 0 { 1.0 } else { -1.0 };
+                    let fvel = sgn * sins(sc.move_pitch) * rad_vel;
+                    let vy = sgn * coss(sc.move_pitch) * rad_vel;
+                    obj.pos.x += fvel * sins(obj.move_yaw);
+                    obj.pos.z += fvel * coss(obj.move_yaw);
+                    obj.pos.y += vy;
+                }
+                if snap_pitch {
+                    obj.angle_vel.x = 0;
+                    obj.face_angle.x &= !0x7FFF;
+                }
+                toco_script = true;
+            }
+            "bhv_wf_elevator_tower_platform_loop" | "bhv_ssl_moving_pyramid_wall_loop" => {
                 sc.sub_timer = sc.sub_timer.wrapping_add(0x0130);
                 obj.pos.y = obj.home.y + sins(sc.sub_timer) * 260.0;
                 toco_script = true;
@@ -866,6 +1040,40 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
                 obj.face_angle.y = obj.move_yaw;
                 toco_script = true;
             }
+            "bhv_mr_i_loop" | "bhv_mr_i_body_loop" => {
+                // `ES2-05`: `quests_120.rs` mide el giro real de Mario alrededor de Mr. I y orienta `face_angle.y`.
+                toco_script = true;
+            }
+            "bhv_dorrie_update" => {
+                // `dorrie.inc.c:18-60` (`ES2-06`): Dorrie nada en círculo de radio 2 000 alrededor
+                // del centro de la laguna cuando Mario no la está guiando.
+                let dx = mario_pos.x - obj.pos.x;
+                let dz = mario_pos.z - obj.pos.z;
+                let mario_sobre_lomo =
+                    dx * dx + dz * dz < 380.0 * 380.0 && mario_pos.y >= obj.pos.y + 120.0;
+                if !mario_sobre_lomo {
+                    sc.sub_timer = sc.sub_timer.wrapping_add(0x0050);
+                    let cx = obj.home.x - 2_000.0;
+                    let cz = obj.home.z;
+                    obj.pos.x = cx + coss(sc.sub_timer) * 2_000.0;
+                    obj.pos.z = cz + sins(sc.sub_timer) * 2_000.0;
+                    obj.move_yaw = (-sc.sub_timer).wrapping_add(0x4000);
+                    obj.face_angle.y = obj.move_yaw;
+                }
+                toco_script = true;
+            }
+            "bhv_bowser_key_loop" => {
+                obj.face_angle.y = obj.face_angle.y.wrapping_add(0x0500);
+                if obj.pos.y > obj.home.y || obj.vel.y > 0.0 {
+                    obj.vel.y -= 2.4;
+                    obj.pos.y += obj.vel.y;
+                    if obj.pos.y <= obj.home.y {
+                        obj.pos.y = obj.home.y;
+                        obj.vel.y = 0.0;
+                    }
+                }
+                toco_script = true;
+            }
             "bhv_clam_loop"
             | "bhv_monty_mole_hole_update"
             | "bhv_monty_mole_update"
@@ -887,8 +1095,6 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
             | "bhv_boo_in_castle_loop"
             | "bhv_boo_with_cage_loop"
             | "bhv_flying_bookend_loop"
-            | "bhv_mr_i_loop"
-            | "bhv_mr_i_body_loop"
             | "bhv_wiggler_update"
             | "bhv_eyerok_boss_loop"
             | "bhv_eyerok_hand_loop"
@@ -921,7 +1127,6 @@ pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_p
             "bhv_goomba_triplet_spawner_update"
             | "bhv_water_mist_2_loop"
             | "bhv_water_mist_loop"
-            | "bhv_dorrie_update"
             | "bhv_controllable_platform_loop"
             | "bhv_controllable_platform_sub_loop"
             | "bhv_bowsers_sub_loop"

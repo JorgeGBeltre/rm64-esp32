@@ -688,6 +688,7 @@ ALIGNED8 static const Texture tree_seg3_texture_0302DE28[] = {
             bits: "16b".to_string(),
             ancho: 32,
             alto: 32,
+            byte_offset: 0,
             flags: 0,
         };
         let c_boton = pal.albedo_triangulo(&boton, None, 1, [[0, 0, 0]; 3]);
@@ -702,6 +703,7 @@ ALIGNED8 static const Texture tree_seg3_texture_0302DE28[] = {
             bits: "16b".to_string(),
             ancho: 32,
             alto: 64,
+            byte_offset: 0,
             flags: 0,
         };
         let c_arbol = pal.albedo_triangulo(&arbol, None, 1, [[0, 0, 0]; 3]);

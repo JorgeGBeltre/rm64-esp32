@@ -112,8 +112,23 @@ const COLISIONES_TABLA_C: &[&str] = &[
     "dorrie_seg6_collision_0600F644",
     "dorrie_seg6_collision_0600FBB8",
     "ssl_seg7_collision_07028274",
+    "ssl_seg7_collision_070282F8",
+    "ssl_seg7_collision_07028370",
+    "ssl_seg7_collision_070284B0",
     "wdw_seg7_collision_07018528",
     "breakable_box_seg8_collision_08012D70",
+    "ddd_seg7_collision_bowser_sub_door",
+    "bitdw_seg7_collision_0700FA3C",
+    "bitdw_seg7_collision_0700FB5C",
+    "bitdw_seg7_collision_0700FC7C",
+    "bits_seg7_collision_0701B26C",
+    "bits_seg7_collision_0701B404",
+    "bits_seg7_collision_0701B59C",
+    "rr_seg7_collision_07029C1C",
+    "rr_seg7_collision_07029FA4",
+    "rr_seg7_collision_0702A32C",
+    "capswitch_collision_050033D0",
+    "purple_switch_seg8_collision_0800C7A8",
 ];
 
 /// Cuántas animaciones tiene Mario. `include/mario_animation_ids.h`.
@@ -127,10 +142,10 @@ fn main() {
         // `cargo check` en un clon limpio. La tabla vacía hace que `anim_metadata`
         // devuelva `None`, y quien la consulte lo notará por ahí y no por un valor
         // inventado.
-        emitir(&BTreeMap::new());
+        emitir(&BTreeMap::new(), &BTreeMap::new());
         emitir_comportamientos(&BTreeMap::new(), 0, &[]);
         emitir_colisiones(&[]);
-        emitir_avisos(&[], &[], &[], &[]);
+        emitir_avisos(&[], &[], &[], &[], &ExtrasScript::default());
         return;
     };
 
@@ -138,8 +153,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", dir.display());
 
     let ids = leer_ids(Path::new(&decomp));
-    let metas = leer_metadatos(&dir, &ids);
-    emitir(&metas);
+    let (metas, raices) = leer_metadatos(&dir, &ids);
+    emitir(&metas, &raices);
 
     let ruta_bhv = PathBuf::from(&decomp).join("data/behavior_data.c");
     println!("cargo:rerun-if-changed={}", ruta_bhv.display());
@@ -176,8 +191,8 @@ fn main() {
     let areas = extraer_colisiones(Path::new(&decomp));
     emitir_colisiones(&areas);
 
-    let (nodos, puntos, terrenos, inicios) = extraer_avisos(Path::new(&decomp));
-    emitir_avisos(&nodos, &puntos, &terrenos, &inicios);
+    let (nodos, puntos, terrenos, inicios, extras) = extraer_avisos(Path::new(&decomp));
+    emitir_avisos(&nodos, &puntos, &terrenos, &inicios, &extras);
 }
 
 /// Lee el orden de los identificadores de animación.
@@ -222,17 +237,17 @@ struct Meta {
     loop_end: i16,
 }
 
-/// Lee los cinco primeros campos de cada `struct Animation`.
-///
-/// Los ficheros declaran la estructura con los campos en orden y uno por línea, así que
-/// basta con tomar los cinco primeros valores numéricos tras la apertura. Se ignoran los que
-/// no cuadren en vez de adivinar: una animación que falte sale como ausente, y eso es
-/// visible; una inventada no lo sería.
-fn leer_metadatos(dir: &Path, ids: &[String]) -> BTreeMap<usize, Meta> {
-    let mut por_nombre: BTreeMap<String, Meta> = BTreeMap::new();
+type RootFrames = Vec<[i16; 3]>;
+type AnimMetaMaps = (BTreeMap<usize, Meta>, BTreeMap<usize, RootFrames>);
+
+/// Lee los cinco primeros campos de cada `struct Animation` y, para los clips que desplazan
+/// físicamente la raíz de Mario (`HOR_TRANS | VERT_TRANS | ANIM_FLAG_6`), precalcula los tres
+/// canales de traslación `[dx, dy, dz]` por fotograma (`mario.c:182-225`).
+fn leer_metadatos(dir: &Path, ids: &[String]) -> AnimMetaMaps {
+    let mut por_nombre: BTreeMap<String, (Meta, Option<RootFrames>)> = BTreeMap::new();
 
     let Ok(entradas) = fs::read_dir(dir) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeMap::new());
     };
 
     for e in entradas.flatten() {
@@ -259,26 +274,123 @@ fn leer_metadatos(dir: &Path, ids: &[String]) -> BTreeMap<usize, Meta> {
                 break;
             };
 
-            if let Some(m) = parsear_campos(&cuerpo[..cierre]) {
-                por_nombre.insert(nombre, m);
+            let bloque = &cuerpo[..cierre];
+            if let Some(m) = parsear_campos(bloque) {
+                let raiz = if (m.flags & 0x58) != 0 {
+                    extraer_traslacion_raiz(&texto, bloque, m.loop_end)
+                } else {
+                    None
+                };
+                por_nombre.insert(nombre, (m, raiz));
             }
             resto = &tras[llave..];
         }
     }
 
-    // El nombre del array es `anim_XX`, y el identificador es su posición en el enum. Se
-    // cruzan por orden alfabético del nombre, que coincide con el orden del enum porque los
-    // ficheros se numeran igual.
     let mut ordenados: Vec<_> = por_nombre.into_iter().collect();
     ordenados.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut salida = BTreeMap::new();
-    for (i, (_, m)) in ordenados.into_iter().enumerate() {
+    let mut raices = BTreeMap::new();
+    for (i, (_, (m, r))) in ordenados.into_iter().enumerate() {
         if i < ids.len().max(ANIM_COUNT) {
             salida.insert(i, m);
+            if let Some(tr) = r {
+                if !tr.is_empty() {
+                    raices.insert(i, tr);
+                }
+            }
         }
     }
-    salida
+    (salida, raices)
+}
+
+/// Extrae los tres canales `[dx, dy, dz]` de la raíz para todos los fotogramas `0..loop_end`.
+fn extraer_traslacion_raiz(texto: &str, bloque_anim: &str, loop_end: i16) -> Option<Vec<[i16; 3]>> {
+    let campos: Vec<&str> = bloque_anim
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if campos.len() < 8 {
+        return None;
+    }
+    let sym_vals = campos[6];
+    let sym_idx = campos[7];
+    let indices = leer_array_u16_c(texto, sym_idx, 6)?;
+    if indices.len() < 6 {
+        return None;
+    }
+    let values = leer_array_i16_c(texto, sym_vals)?;
+    let n_frames = loop_end.max(1) as u16;
+    let mut out = Vec::with_capacity(usize::from(n_frames));
+    for f in 0..n_frames {
+        let mut ch = [0_i16; 3];
+        for c in 0..3 {
+            let max_f = indices[c * 2];
+            let base = indices[c * 2 + 1];
+            let k = usize::from(base)
+                + usize::from(if f < max_f {
+                    f
+                } else {
+                    max_f.saturating_sub(1)
+                });
+            ch[c] = values.get(k).copied().unwrap_or(0);
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+fn leer_array_u16_c(texto: &str, sym: &str, max_elems: usize) -> Option<Vec<u16>> {
+    let aguja = format!("{sym}[]");
+    let pos = texto.find(&aguja)?;
+    let tras = &texto[pos + aguja.len()..];
+    let abre = tras.find('{')?;
+    let cuerpo = &tras[abre + 1..];
+    let cierra = cuerpo.find('}')?;
+    let mut out = Vec::new();
+    for tok in cuerpo[..cierra].split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let val = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u16::from_str_radix(h, 16).ok()?
+        } else {
+            t.parse::<i32>().ok()? as u16
+        };
+        out.push(val);
+        if out.len() >= max_elems {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn leer_array_i16_c(texto: &str, sym: &str) -> Option<Vec<i16>> {
+    let aguja = format!("{sym}[]");
+    let pos = texto.find(&aguja)?;
+    let tras = &texto[pos + aguja.len()..];
+    let abre = tras.find('{')?;
+    let cuerpo = &tras[abre + 1..];
+    let cierra = cuerpo.find('}')?;
+    let mut out = Vec::new();
+    for tok in cuerpo[..cierra].split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let val = if let Some(h) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+            -(i32::from_str_radix(h, 16).ok()?) as i16
+        } else if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u16::from_str_radix(h, 16).ok()? as i16
+        } else {
+            t.parse::<i32>().ok()? as i16
+        };
+        out.push(val);
+    }
+    Some(out)
 }
 
 /// Extrae los cinco primeros enteros de un cuerpo de `struct Animation`.
@@ -320,7 +432,7 @@ fn parsear_campos(cuerpo: &str) -> Option<Meta> {
 }
 
 /// Emite la tabla a `OUT_DIR`.
-fn emitir(metas: &BTreeMap<usize, Meta>) {
+fn emitir(metas: &BTreeMap<usize, Meta>, raices: &BTreeMap<usize, Vec<[i16; 3]>>) {
     let mut src = String::new();
     src.push_str("// Generado por build.rs. NO editar ni commitear.\n\n");
 
@@ -346,6 +458,43 @@ fn emitir(metas: &BTreeMap<usize, Meta>) {
                     "    Some(AnimMetadata {{ flags: {}, y_trans_divisor: {}, start_frame: {}, loop_start: {}, loop_end: {} }}),",
                     m.flags, m.y_trans_divisor, m.start_frame, m.loop_start, m.loop_end
                 );
+            }
+            None => {
+                let _ = writeln!(src, "    None,");
+            }
+        }
+    }
+    src.push_str("];\n\n");
+
+    let mut pool: Vec<[i16; 3]> = Vec::new();
+    let mut slices: Vec<Option<(u16, u16)>> = vec![None; ANIM_COUNT];
+    for (i, slot) in slices.iter_mut().enumerate().take(ANIM_COUNT) {
+        if let Some(tr) = raices.get(&i) {
+            let start = pool.len() as u16;
+            let len = tr.len() as u16;
+            pool.extend_from_slice(tr);
+            *slot = Some((start, len));
+        }
+    }
+
+    let _ = writeln!(
+        src,
+        "static ANIM_ROOT_TRANS_POOL: [[i16; 3]; {}] = [",
+        pool.len()
+    );
+    for v in &pool {
+        let _ = writeln!(src, "    [{}, {}, {}],", v[0], v[1], v[2]);
+    }
+    src.push_str("];\n\n");
+
+    let _ = writeln!(
+        src,
+        "static ANIM_ROOT_TRANS_SLICE: [Option<(u16, u16)>; {ANIM_COUNT}] = ["
+    );
+    for sl in &slices {
+        match sl {
+            Some((st, ln)) => {
+                let _ = writeln!(src, "    Some(({st}, {ln})),");
             }
             None => {
                 let _ = writeln!(src, "    None,");
@@ -1185,6 +1334,13 @@ fn parsear_colision(
     for linea in texto.lines() {
         let t = linea.trim();
 
+        // `COL_END()` cierra la malla estática del área (`DAT-02`, `NIV-03`): cualquier array
+        // posterior en el mismo fichero (como `inside_castle_seg7_collision_ddd_warp` y `_2` en
+        // `castle_inside/areas/3/collision.inc.c`) pertenece a objetos dinámicos y NO al terreno.
+        if t.starts_with("COL_END(") || t == "COL_END" {
+            break;
+        }
+
         if let Some(resto) = t.strip_prefix("COL_VERTEX(") {
             let n = leer_enteros(resto);
             if n.len() >= 3 {
@@ -1618,6 +1774,95 @@ struct InicioMario {
     yaw: i16,
 }
 
+/// Desplazamiento continuo `INSTANT_WARP(index, destArea, dx, dy, dz)` (`SURFACE_INSTANT_WARP_1B..=1E`).
+struct SaltoInstantaneo {
+    nivel: u8,
+    area: u8,
+    indice: u8,
+    dest_area: u8,
+    desplaza: [i16; 3],
+}
+
+/// Música por área `SET_BACKGROUND_MUSIC(settingsPreset, seq)`.
+struct MusicaArea {
+    nivel: u8,
+    area: u8,
+    preset: u8,
+    seq: u8,
+}
+
+/// Diálogo de entrada por área `SHOW_DIALOG(index, DIALOG_NNN)`.
+struct DialogoArea {
+    nivel: u8,
+    area: u8,
+    indice: u8,
+    dialog_id: u8,
+}
+
+/// Metadatos adicionales por área extraídos de `levels/*/script.c`.
+#[derive(Default)]
+struct ExtrasScript {
+    instant_warps: Vec<SaltoInstantaneo>,
+    musicas: Vec<MusicaArea>,
+    dialogos: Vec<DialogoArea>,
+}
+
+/// Traduce una expresión de `SEQ_*` (`include/seq_ids.h`, incluido `| SEQ_VARIATION`) a su byte.
+fn seq_por_expr(expr: &str) -> Option<u8> {
+    let mut val = 0_u8;
+    let mut vio = false;
+    for tok in expr
+        .trim()
+        .trim_matches(|c| c == '(' || c == ')')
+        .split('|')
+    {
+        let t = tok.trim().trim_matches(|c| c == '(' || c == ')');
+        let b = match t {
+            "SEQ_VARIATION" => 0x80,
+            "SEQ_SOUND_PLAYER" => 0x00,
+            "SEQ_EVENT_CUTSCENE_COLLECT_STAR" => 0x01,
+            "SEQ_MENU_TITLE_SCREEN" => 0x02,
+            "SEQ_MENU_GAME_OVER" => 0x82,
+            "SEQ_LEVEL_GRASS" => 0x03,
+            "SEQ_LEVEL_INSIDE_CASTLE" => 0x04,
+            "SEQ_LEVEL_WATER" => 0x05,
+            "SEQ_LEVEL_HOT" => 0x06,
+            "SEQ_LEVEL_BOSS_KOOPA" => 0x07,
+            "SEQ_LEVEL_SNOW" => 0x08,
+            "SEQ_LEVEL_SLIDE" => 0x09,
+            "SEQ_LEVEL_SPOOKY" => 0x0A,
+            "SEQ_EVENT_PIRANHA_PLANT" => 0x0B,
+            "SEQ_LEVEL_UNDERGROUND" => 0x0C,
+            "SEQ_MENU_STAR_SELECT" => 0x0D,
+            "SEQ_EVENT_POWERUP" => 0x0E,
+            "SEQ_EVENT_METAL_CAP" => 0x0F,
+            "SEQ_EVENT_KOOPA_MESSAGE" => 0x10,
+            "SEQ_LEVEL_KOOPA_ROAD" => 0x11,
+            "SEQ_EVENT_HIGH_SCORE" => 0x12,
+            "SEQ_EVENT_MERRY_GO_ROUND" => 0x13,
+            "SEQ_EVENT_RACE" => 0x14,
+            "SEQ_EVENT_CUTSCENE_STAR_SPAWN" => 0x15,
+            "SEQ_EVENT_BOSS" => 0x16,
+            "SEQ_EVENT_CUTSCENE_COLLECT_KEY" => 0x17,
+            "SEQ_EVENT_ENDLESS_STAIRS" => 0x18,
+            "SEQ_LEVEL_BOSS_KOOPA_FINAL" => 0x19,
+            "SEQ_EVENT_CUTSCENE_CREDITS" => 0x1A,
+            "SEQ_EVENT_SOLVE_PUZZLE" => 0x1B,
+            "SEQ_EVENT_TOAD_MESSAGE" => 0x1C,
+            "SEQ_EVENT_PEACH_MESSAGE" => 0x1D,
+            "SEQ_EVENT_CUTSCENE_INTRO" => 0x1E,
+            "SEQ_EVENT_CUTSCENE_VICTORY" => 0x1F,
+            "SEQ_EVENT_CUTSCENE_ENDING" => 0x20,
+            "SEQ_MENU_FILE_SELECT" => 0x21,
+            "SEQ_EVENT_CUTSCENE_LAKITU" => 0x22,
+            _ => parsear_entero_u8(t)?,
+        };
+        val |= b;
+        vio = true;
+    }
+    vio.then_some(val)
+}
+
 /// Traduce el nombre de un tipo de terreno a su valor.
 fn terreno_por_nombre(nombre: &str) -> Option<u8> {
     Some(match nombre.trim() {
@@ -1693,15 +1938,17 @@ fn extraer_avisos(
     Vec<PuntoAparicion>,
     Vec<TerrenoArea>,
     Vec<InicioMario>,
+    ExtrasScript,
 ) {
     let mut nodos = Vec::new();
     let mut puntos = Vec::new();
     let mut terrenos = Vec::new();
     let mut inicios = Vec::new();
+    let mut extras = ExtrasScript::default();
 
     let raiz = decomp.join("levels");
     let Ok(entradas) = fs::read_dir(&raiz) else {
-        return (nodos, puntos, terrenos, inicios);
+        return (nodos, puntos, terrenos, inicios, extras);
     };
     let mut dirs: Vec<PathBuf> = entradas.flatten().map(|e| e.path()).collect();
     // Orden estable: los índices generados tienen que salir iguales en cada build.
@@ -1719,6 +1966,7 @@ fn extraer_avisos(
         let Ok(texto) = fs::read_to_string(dir.join("script.c")) else {
             continue;
         };
+        let texto = rama_de_version(&texto);
 
         parsear_script_nivel(
             &texto,
@@ -1727,12 +1975,13 @@ fn extraer_avisos(
             &mut puntos,
             &mut terrenos,
             &mut inicios,
+            &mut extras,
         );
     }
 
     extraer_aparaciones_especiales(decomp, &mut puntos);
 
-    (nodos, puntos, terrenos, inicios)
+    (nodos, puntos, terrenos, inicios, extras)
 }
 
 /// Lee el script de un nivel.
@@ -1756,6 +2005,7 @@ fn parsear_script_nivel(
     puntos: &mut Vec<PuntoAparicion>,
     terrenos: &mut Vec<TerrenoArea>,
     inicios: &mut Vec<InicioMario>,
+    extras: &mut ExtrasScript,
 ) {
     let bloques = leer_subrutinas(texto);
     let mut area: Option<u8> = None;
@@ -1811,13 +2061,13 @@ fn parsear_script_nivel(
         if let Some(nombre) = nombre_de_subrutina(t) {
             if let Some((_, cuerpo)) = bloques.iter().find(|(n, _)| n == nombre) {
                 for l in cuerpo {
-                    procesar_comando(l, nivel, a, nodos, puntos, terrenos);
+                    procesar_comando(l, nivel, a, nodos, puntos, terrenos, extras);
                 }
             }
             continue;
         }
 
-        procesar_comando(t, nivel, a, nodos, puntos, terrenos);
+        procesar_comando(t, nivel, a, nodos, puntos, terrenos, extras);
     }
 }
 
@@ -1865,11 +2115,77 @@ fn procesar_comando(
     nodos: &mut Vec<NodoAviso>,
     puntos: &mut Vec<PuntoAparicion>,
     terrenos: &mut Vec<TerrenoArea>,
+    extras: &mut ExtrasScript,
 ) {
     if let Some(resto) = t.strip_prefix("TERRAIN_TYPE(") {
         let campos = resto.trim_end_matches([')', ',']);
         if let Some(tipo) = leer_campo_nivel(campos, 0).and_then(terreno_por_nombre) {
             terrenos.push(TerrenoArea { nivel, area, tipo });
+        }
+        return;
+    }
+
+    if let Some(resto) = t.strip_prefix("INSTANT_WARP(") {
+        let campos: Vec<&str> = resto.trim_end_matches([')', ',']).split(',').collect();
+        if campos.len() >= 5 {
+            if let (Some(indice), Ok(dest_area), Ok(dx), Ok(dy), Ok(dz)) = (
+                parsear_entero_u8(limpiar_campo(campos[0])),
+                limpiar_campo(campos[1]).parse::<u8>(),
+                limpiar_campo(campos[2]).parse::<i32>(),
+                limpiar_campo(campos[3]).parse::<i32>(),
+                limpiar_campo(campos[4]).parse::<i32>(),
+            ) {
+                extras.instant_warps.push(SaltoInstantaneo {
+                    nivel,
+                    area,
+                    indice,
+                    dest_area,
+                    desplaza: [dx as i16, dy as i16, dz as i16],
+                });
+            }
+        }
+        return;
+    }
+
+    if let Some(resto) = t.strip_prefix("SET_BACKGROUND_MUSIC(") {
+        let campos: Vec<&str> = resto.trim_end_matches([')', ',']).split(',').collect();
+        if campos.len() >= 2 {
+            let preset_raw = limpiar_campo(campos[0]);
+            let preset = preset_raw
+                .strip_prefix("0x")
+                .or_else(|| preset_raw.strip_prefix("0X"))
+                .and_then(|h| u16::from_str_radix(h, 16).ok())
+                .or_else(|| preset_raw.parse::<u16>().ok())
+                .unwrap_or(0) as u8;
+            if let Some(seq) = seq_por_expr(limpiar_campo(campos[1])) {
+                extras.musicas.push(MusicaArea {
+                    nivel,
+                    area,
+                    preset,
+                    seq,
+                });
+            }
+        }
+        return;
+    }
+
+    if let Some(resto) = t.strip_prefix("SHOW_DIALOG(") {
+        let campos: Vec<&str> = resto.trim_end_matches([')', ',']).split(',').collect();
+        if campos.len() >= 2 {
+            let idx = parsear_entero_u8(limpiar_campo(campos[0])).unwrap_or(0);
+            let dlg_str = limpiar_campo(campos[1]);
+            let dlg_opt = dlg_str
+                .strip_prefix("DIALOG_")
+                .and_then(|d| d.parse::<u16>().ok())
+                .or_else(|| parsear_entero_u8(dlg_str).map(u16::from));
+            if let Some(dlg) = dlg_opt.and_then(|d| u8::try_from(d).ok()) {
+                extras.dialogos.push(DialogoArea {
+                    nivel,
+                    area,
+                    indice: idx,
+                    dialog_id: dlg,
+                });
+            }
         }
         return;
     }
@@ -2004,6 +2320,7 @@ fn emitir_avisos(
     puntos: &[PuntoAparicion],
     terrenos: &[TerrenoArea],
     inicios: &[InicioMario],
+    extras: &ExtrasScript,
 ) {
     let mut src = String::new();
     src.push_str("// Generado por build.rs. NO editar ni commitear.\n\n");
@@ -2149,6 +2466,84 @@ fn emitir_avisos(
     }
     src.push_str("];\n");
 
+    let _ = writeln!(
+        src,
+        "\n/// Salto continuo `INSTANT_WARP`: `(nivel, área, índice_0..3, área_destino, dx, dy, dz)`."
+    );
+    let _ = writeln!(
+        src,
+        "pub type InstantWarpRow = (u8, u8, u8, u8, i16, i16, i16);"
+    );
+    let _ = writeln!(
+        src,
+        "/// Tabla `INSTANT_WARP` extraída de `levels/*/script.c` (`SURFACE_INSTANT_WARP_1B..=1E`)."
+    );
+    let _ = writeln!(
+        src,
+        "pub static INSTANT_WARPS: [InstantWarpRow; {}] = [",
+        extras.instant_warps.len()
+    );
+    for iw in &extras.instant_warps {
+        let _ = writeln!(
+            src,
+            "    ({}, {}, {}, {}, {}, {}, {}),",
+            iw.nivel,
+            iw.area,
+            iw.indice,
+            iw.dest_area,
+            iw.desplaza[0],
+            iw.desplaza[1],
+            iw.desplaza[2]
+        );
+    }
+    src.push_str("];\n");
+
+    let _ = writeln!(
+        src,
+        "\n/// Música por área `SET_BACKGROUND_MUSIC`: `(nivel, área, preset, seq_id)`."
+    );
+    let _ = writeln!(src, "pub type AreaMusicRow = (u8, u8, u8, u8);");
+    let _ = writeln!(
+        src,
+        "/// Tabla `SET_BACKGROUND_MUSIC` por `(nivel, área)` extraída de `levels/*/script.c`."
+    );
+    let _ = writeln!(
+        src,
+        "pub static AREA_MUSIC: [AreaMusicRow; {}] = [",
+        extras.musicas.len()
+    );
+    for ma in &extras.musicas {
+        let _ = writeln!(
+            src,
+            "    ({}, {}, {}, {}),",
+            ma.nivel, ma.area, ma.preset, ma.seq
+        );
+    }
+    src.push_str("];\n");
+
+    let _ = writeln!(
+        src,
+        "\n/// Diálogo de entrada por área `SHOW_DIALOG`: `(nivel, área, índice, dialog_id)`."
+    );
+    let _ = writeln!(src, "pub type AreaDialogRow = (u8, u8, u8, u8);");
+    let _ = writeln!(
+        src,
+        "/// Tabla `SHOW_DIALOG` por `(nivel, área)` extraída de `levels/*/script.c`."
+    );
+    let _ = writeln!(
+        src,
+        "pub static AREA_DIALOGS: [AreaDialogRow; {}] = [",
+        extras.dialogos.len()
+    );
+    for da in &extras.dialogos {
+        let _ = writeln!(
+            src,
+            "    ({}, {}, {}, {}),",
+            da.nivel, da.area, da.indice, da.dialog_id
+        );
+    }
+    src.push_str("];\n");
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("warps.rs"), src).expect("no se pudo escribir los avisos");
 }
@@ -2234,6 +2629,7 @@ fn extraer_aparaciones_especiales(decomp: &Path, puntos: &mut Vec<PuntoAparicion
             let Ok(texto) = fs::read_to_string(adir.join("collision.inc.c")) else {
                 continue;
             };
+            let texto = rama_de_version(&texto);
 
             for linea in texto.lines() {
                 if let Some(p) = parsear_objeto_especial(linea.trim(), nivel, area) {
