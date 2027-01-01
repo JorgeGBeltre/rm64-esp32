@@ -51,10 +51,10 @@ Los números de abajo están **medidos sobre los traces grabados**, no supuestos
 | `walk` | 600 | `bob` | 9 718 u | dos alturas de suelo, marcha continua a `v_máx=34,5` (6 acciones) |
 | `jumps` | 690 | `bob` | 7 774 u | saltos variables, aterrizajes con inercia y 14 acciones distintas |
 | `edge` | 700 | `bob` | 6 924 u | baja de `y=1200` a `y=0` cayéndose por el borde (10 acciones) |
-| `slide` | 750 | `tobogan` | 45 360 u | **deslizamiento completo por *Princess's Secret Slide* sin falso plano de muerte (`v_máx=100,2`, 7 acciones)** |
+| `slide` | 750 | `tobogan` | 45 360 u | deslizamiento por *Princess's Secret Slide* (`v_máx=100,2`, 7 acciones; Mario se sale de la rampa y cae en el frame 666) |
 | `wallkick` | 696 | `castillo` | 1 877 u | impacto, retroceso y patadas contra pared en el castillo (9 acciones) |
 | `water` | 728 | `agua` | 1 681 u | **728 frames sumergidos con brazadas encadenadas N64 de 13 frames (`v_máx=14,5`) y partículas** |
-| `enemies` | 722 | `enemigos` | 5 844 u | pisoteo, daño con 30 frames de invulnerabilidad N64 y botín (12 acciones) |
+| `enemies` | 722 | `enemigos` | 5 844 u | pisoteo y daño con 30 frames de invulnerabilidad N64 (12 acciones; no llega a recoger monedas, `monedas=0`) |
 
 ### `water` sí ejercita el agua, desde que existe la transición
 

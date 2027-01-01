@@ -298,6 +298,8 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
         | "bhv_floor_trap_in_castle_loop"
         | "bhv_jrb_floating_box_loop"
         | "bhv_jrb_sliding_box_loop"
+        | "bhv_donut_platform_spawner_update"
+        | "bhv_donut_platform_update"
         | "bhv_sunken_ship_part_loop"
         | "bhv_ship_part_3_loop"
         | "bhv_openable_cage_door_loop"
@@ -321,6 +323,154 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
 /// comportamiento proviene de la tabla compilada `BEHAVIORS`.
 pub fn ejecutar_bucle(obj: &mut GameObject, grid: &SpatialCollisionGrid, mario_pos: Vec3f) {
     ejecutar_bucle_ext(obj, grid, mario_pos, false, -11_000.0);
+}
+
+/// `lll_octagonal_rotating_mesh.inc.c`: va y viene acelerando y frenando, se mece entre 0 y -20 y
+/// baja 80 más con Mario encima. La segunda variante no arranca hasta que Mario se sube.
+fn bhv_lll_moving_octagonal_mesh_platform_loop(
+    obj: &mut GameObject,
+    sc: &mut EstadoScript,
+    encima: bool,
+) {
+    const IDA_Y_VUELTA: [[i16; 26]; 2] = [
+        [
+            2, 30, 0x4000, 0, 1, 220, 900, 30, 1, 30, 0, -30, 2, 30, -0x4000, 0, 1, 220, 900, 30,
+            1, 30, 0, -30, 3, 0,
+        ],
+        [
+            4,
+            0,
+            0,
+            0,
+            1,
+            475,
+            900,
+            30,
+            1,
+            30,
+            0,
+            -30,
+            2,
+            30,
+            i16::MIN,
+            0,
+            1,
+            475,
+            900,
+            30,
+            1,
+            30,
+            0,
+            -30,
+            3,
+            0,
+        ],
+    ];
+    let guion = &IDA_Y_VUELTA[usize::from(obj.bparam2() & 1)];
+    let i = usize::from(sc.anim_state).min(24);
+    if sc.action == 0 {
+        sc.anim_state = 0;
+        sc.action = 1;
+    } else {
+        let espera = i32::from(sc.timer) > i32::from(guion[i + 1]);
+        let mut sigue = false;
+        match guion[i] {
+            4 | 2 => {
+                obj.move_yaw = guion[i + 2];
+                obj.forward_vel = f32::from(guion[i + 3]) / 100.0;
+                sigue = if guion[i] == 4 { encima } else { espera };
+            }
+            1 => {
+                let (meta, paso) = (
+                    f32::from(guion[i + 2]) / 100.0,
+                    f32::from(guion[i + 3]) / 100.0,
+                );
+                obj.forward_vel += paso;
+                obj.forward_vel = if paso >= 0.0 {
+                    obj.forward_vel.min(meta)
+                } else {
+                    obj.forward_vel.max(meta)
+                };
+                sigue = espera;
+            }
+            _ => {
+                obj.forward_vel = 0.0;
+                sc.anim_state = 0;
+            }
+        }
+        if sigue {
+            sc.anim_state = (i + 4) as u16;
+            sc.timer = 0;
+        }
+    }
+    obj.pos.x += obj.forward_vel * sins(obj.move_yaw);
+    obj.pos.z += obj.forward_vel * coss(obj.move_yaw);
+
+    // `sub_timer`: cuánto se ha hundido con Mario encima (0..0x4000). `move_pitch`: pasos del vaivén.
+    sc.sub_timer = if encima {
+        sc.sub_timer.saturating_add(0x400).min(0x4000)
+    } else {
+        (sc.sub_timer - 0x400).max(0)
+    };
+    if sc.sub_timer == 0 || sc.sub_timer == 0x4000 {
+        sc.move_pitch = (sc.move_pitch + 1) % 32;
+    }
+    let vaiven: f32 = (1..=sc.move_pitch)
+        .map(|n| sins(n.wrapping_mul(0x800)) * 2.0)
+        .sum();
+    // El guion baja la malla 50 antes de fijar su casa, así que esas 50 no cuentan.
+    obj.pos.y = obj.home.y + 50.0 - vaiven - 80.0 * sins(sc.sub_timer);
+}
+
+/// `mad_piano.inc.c`: duerme hasta que Mario corre a menos de 500, lo persigue a 5 por cuadro sin
+/// alejarse más de 400 de su sitio y vuelve a dormirse 80 cuadros después de que se vaya.
+///
+/// La cara va siempre 90 grados por detrás del avance: `ADD_INT(oMoveAngleYaw, 0x4000)`.
+fn bhv_mad_piano_update(
+    obj: &mut GameObject,
+    grid: &SpatialCollisionGrid,
+    sc: &mut EstadoScript,
+    mario_pos: Vec3f,
+) {
+    let d = mario_pos - obj.pos;
+    let lejos = d.x * d.x + d.y * d.y + d.z * d.z >= 500.0 * 500.0;
+    if sc.action == 0 {
+        // `gMarioStates[0].forwardVel > 10`, medido con lo que ha avanzado Mario desde el cuadro
+        // anterior (guardado en `sub_timer` y `move_pitch`).
+        let ax = mario_pos.x - f32::from(sc.sub_timer);
+        let az = mario_pos.z - f32::from(sc.move_pitch);
+        let corre = ax * ax + az * az > 10.0 * 10.0;
+        sc.sub_timer = mario_pos.x as i16;
+        sc.move_pitch = mario_pos.z as i16;
+        if lejos {
+            sc.timer = 0;
+        } else if sc.timer > 20 && corre {
+            sc.action = 1;
+        }
+    } else {
+        if !lejos {
+            sc.timer = 0;
+        }
+        if sc.timer > 80 {
+            sc.action = 0;
+        } else {
+            obj.move_yaw = approach_yaw(obj.move_yaw, atan2s(d.z, d.x), 400);
+            let mut x = obj.pos.x + sins(obj.move_yaw) * 5.0;
+            let mut z = obj.pos.z + coss(obj.move_yaw) * 5.0;
+            let (hx, hz) = (x - obj.home.x, z - obj.home.z);
+            let a_casa = libm::sqrtf(hx * hx + hz * hz);
+            if a_casa > 400.0 {
+                x = obj.home.x + hx * 400.0 / a_casa;
+                z = obj.home.z + hz * 400.0 / a_casa;
+            }
+            if let Some(suelo) = grid.find_floor(Vec3f::new(x, obj.pos.y + 80.0, z)) {
+                if (suelo.height - obj.pos.y).abs() < 78.0 {
+                    obj.pos = Vec3f::new(x, suelo.height, z);
+                }
+            }
+        }
+    }
+    obj.face_angle.y = obj.move_yaw.wrapping_sub(0x4000);
 }
 
 /// Igual que [`ejecutar_bucle`], recibiendo si Mario está apoyado exactamente sobre `obj`
@@ -355,14 +505,20 @@ pub fn ejecutar_bucle_ext(
         obj.face_angle.y = obj.face_angle.y.wrapping_add(b.loop_angle_vel[1]);
         obj.face_angle.z = obj.face_angle.z.wrapping_add(b.loop_angle_vel[2]);
         obj.move_yaw = obj.move_yaw.wrapping_add(b.loop_angle_vel[1]);
+        // `SET_INT(oAngleVelYaw, 0x100)`: sin esto la plataforma gira y Mario se queda en el sitio.
+        if rm64_assets::behaviors::BEHAVIORS
+            .get(obj.bhv as usize)
+            .is_some_and(|(n, _)| *n == "bhvLLLRotatingHexagonalPlatform")
+        {
+            obj.angle_vel.y = b.loop_angle_vel[1];
+        }
     }
     if b.anim_tex_states > 0 && obj.anim_state != 0xFF {
+        // `ADD_INT(oAnimState, 1)` avanza un dibujo por cuadro; `ANIMATE_TEXTURE(oAnimState, n)`,
+        // uno cada `n`. El guion no dice cuántos dibujos hay: todos los que usan esto tienen 8 o
+        // menos y el dibujo ya da la vuelta solo.
         sc.anim_state = sc.anim_state.wrapping_add(1);
-        obj.anim_state = if b.anim_tex_states == 1 {
-            ((sc.anim_state >> 1) & 0x07) as u8
-        } else {
-            ((sc.anim_state >> 1) % u16::from(b.anim_tex_states)) as u8
-        };
+        obj.anim_state = ((sc.anim_state / u16::from(b.anim_tex_states)) & 0x07) as u8;
     }
 
     let mut toco_script = b.anim_tex_states > 0 || b.loop_angle_vel != [0, 0, 0];
@@ -378,9 +534,12 @@ pub fn ejecutar_bucle_ext(
             }
             "bhv_yellow_coin_loop" | "bhv_red_coin_loop" => {
                 // `coin.inc.c:43-46` / `red_coin.inc.c`: avanza `oAnimState` y lo expone al dibujo (`GEO-05`).
-                let mut anim = u32::from(sc.anim_state);
-                collectible::coin_loop(&mut anim);
-                sc.anim_state = anim as u16;
+                // Si el guion ya lleva `ADD_INT(oAnimState, 1)` (la roja) no hay que sumar otra vez.
+                if b.anim_tex_states == 0 {
+                    let mut anim = u32::from(sc.anim_state);
+                    collectible::coin_loop(&mut anim);
+                    sc.anim_state = anim as u16;
+                }
                 if obj.anim_state != 0xFF {
                     obj.anim_state = (sc.anim_state & 0x07) as u8;
                 }
@@ -565,8 +724,51 @@ pub fn ejecutar_bucle_ext(
                 }
                 toco_script = true;
             }
-            "bhv_koopa_update"
-            | "bhv_scuttlebug_loop"
+            "bhv_koopa_update" => {
+                // `koopa.inc.c`: Koopa the Quick (`bparam2 >= 2`) aguarda en la salida mirando a
+                // Mario; el Koopa normal (`bparam2 <= 1`) se desliza tras perder el caparazón
+                // (`model == 0xBF`, `sc.action == 10`) y luego huye de Mario.
+                let a_mario = mario_pos - obj.pos;
+                if obj.bparam2() >= 2 {
+                    if a_mario.x * a_mario.x + a_mario.z * a_mario.z < 900.0 * 900.0 {
+                        let h = atan2s(a_mario.z, a_mario.x);
+                        obj.face_angle.y = approach_yaw(obj.face_angle.y, h, 0x200);
+                        obj.move_yaw = obj.face_angle.y;
+                    }
+                } else {
+                    let a_casa = obj.home - obj.pos;
+                    let (objetivo, speed) = if obj.model == 0xBF {
+                        if sc.action == 10 && sc.timer <= 18 {
+                            (obj.move_yaw, (20.0 - f32::from(sc.timer) * 0.9).max(0.0))
+                        } else if a_casa.x * a_casa.x + a_casa.z * a_casa.z > 750.0 * 750.0 {
+                            (atan2s(a_casa.z, a_casa.x), 8.0)
+                        } else {
+                            (atan2s(-a_mario.z, -a_mario.x), 9.0)
+                        }
+                    } else if a_casa.x * a_casa.x + a_casa.z * a_casa.z > 620.0 * 620.0 {
+                        (atan2s(a_casa.z, a_casa.x), 3.0)
+                    } else if a_mario.x * a_mario.x + a_mario.z * a_mario.z < 500.0 * 500.0 {
+                        (atan2s(-a_mario.z, -a_mario.x), 8.0)
+                    } else {
+                        (obj.move_yaw.wrapping_add(0x0100), 2.5)
+                    };
+                    obj.move_yaw = approach_yaw(obj.move_yaw, objetivo, 0x400);
+                    obj.face_angle.y = obj.move_yaw;
+                    if speed > 0.0 {
+                        let nx = obj.pos.x + sins(obj.move_yaw) * speed;
+                        let nz = obj.pos.z + coss(obj.move_yaw) * speed;
+                        if let Some(suelo) = grid.find_floor(Vec3f::new(nx, obj.pos.y + 80.0, nz)) {
+                            if (suelo.height - obj.pos.y).abs() < 110.0 {
+                                obj.pos.x = nx;
+                                obj.pos.z = nz;
+                                obj.pos.y = suelo.height;
+                            }
+                        }
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_scuttlebug_loop"
             | "bhv_spindrift_loop"
             | "bhv_bully_loop"
             | "bhv_big_bully_with_minions_loop"
@@ -574,8 +776,7 @@ pub fn ejecutar_bucle_ext(
             | "bhv_skeeter_update"
             | "bhv_chuckya_loop"
             | "bhv_heave_ho_loop"
-            | "bhv_chain_chomp_update"
-            | "bhv_mad_piano_update" => {
+            | "bhv_chain_chomp_update" => {
                 // Patrulla terrestre acotada a `home` con persecución local de Mario.
                 let a_mario = mario_pos - obj.pos;
                 let a_casa = obj.home - obj.pos;
@@ -604,6 +805,10 @@ pub fn ejecutar_bucle_ext(
                         }
                     }
                 }
+                toco_script = true;
+            }
+            "bhv_mad_piano_update" => {
+                bhv_mad_piano_update(obj, grid, &mut sc, mario_pos);
                 toco_script = true;
             }
             "bhv_seesaw_platform_update" => {
@@ -657,7 +862,7 @@ pub fn ejecutar_bucle_ext(
                 toco_script = true;
             }
             "bhv_platform_on_track_update" => {
-                bhv_platform_on_track_update(obj, &mut sc, mario_en_plataforma);
+                bhv_platform_on_track_update(obj, &mut sc, mario_pos, mario_en_plataforma);
                 toco_script = true;
             }
             "bhv_elevator_loop"
@@ -677,7 +882,10 @@ pub fn ejecutar_bucle_ext(
                 let (min_y, alt_top, kind_flag) = HEIGHTS[idx];
                 let max_y = if kind_flag == 0 { obj.home.y } else { alt_top };
                 let mid_y = 0.5 * (min_y + max_y);
-                let is_rr = fn_name == "bhv_rr_elevator_platform_loop";
+                let is_rr = fn_name == "bhv_rr_elevator_platform_loop"
+                    || rm64_assets::behaviors::BEHAVIORS
+                        .get(obj.bhv as usize)
+                        .is_some_and(|(n, _)| *n == "bhvRRElevatorPlatform");
                 let mario_encima = mario_en_plataforma;
                 match sc.action {
                     0 => {
@@ -781,8 +989,31 @@ pub fn ejecutar_bucle_ext(
                 toco_script = true;
             }
             "bhv_ttc_elevator_update" => {
-                sc.sub_timer = sc.sub_timer.wrapping_add(0x0110);
-                obj.pos.y = obj.home.y + (sins(sc.sub_timer) - 1.0) * 380.0;
+                // `ttc_elevator.inc.c:19-51`: sube `100 * param` (`500` si `0`, `600` el alto y
+                // `200` el bajo) a `6 u/frame` desde `home.y` y da la vuelta en ambos extremos.
+                let raw_p = if obj.bhv_params != 0 {
+                    ((obj.bhv_params >> 16) & 0xFFFF) as u16
+                } else {
+                    u16::from(obj.behavior_param)
+                };
+                let peak_offset = if raw_p != 0 {
+                    100.0 * f32::from(raw_p)
+                } else {
+                    500.0
+                };
+                let peak_y = obj.home.y + peak_offset;
+                if sc.move_pitch == 0 {
+                    sc.move_pitch = 1;
+                }
+                obj.vel.y = 6.0 * f32::from(sc.move_pitch);
+                obj.pos.y += obj.vel.y;
+                if obj.pos.y <= obj.home.y {
+                    obj.pos.y = obj.home.y;
+                    sc.move_pitch = 1;
+                } else if obj.pos.y >= peak_y {
+                    obj.pos.y = peak_y;
+                    sc.move_pitch = -1;
+                }
                 toco_script = true;
             }
             "bhv_ttc_rotating_solid_update" => {
@@ -860,8 +1091,7 @@ pub fn ejecutar_bucle_ext(
             }
             "bhv_rotating_octagonal_plat_loop"
             | "bhv_lll_rotating_hexagonal_ring_loop"
-            | "bhv_lll_rotating_block_fire_bars_loop"
-            | "bhv_rr_rotating_bridge_platform_loop" => {
+            | "bhv_lll_rotating_block_fire_bars_loop" => {
                 let vel = if (obj.behavior_param & 1) != 0 {
                     -0x120
                 } else {
@@ -871,25 +1101,93 @@ pub fn ejecutar_bucle_ext(
                 rotar_cara_con_vel(obj);
                 toco_script = true;
             }
+            "bhv_rr_rotating_bridge_platform_loop" => {
+                // `flamethrower.inc.c:95-100`: `oMoveAngleYaw -= 0x80; oAngleVelYaw = -0x80`.
+                obj.move_yaw = obj.move_yaw.wrapping_sub(0x80);
+                obj.angle_vel.y = -0x80;
+                obj.face_angle.y = obj.move_yaw;
+                toco_script = true;
+            }
             "bhv_rotating_clock_arm_loop" => {
                 obj.angle_vel.z = -0x100;
                 rotar_cara_con_vel(obj);
                 toco_script = true;
             }
-            "bhv_decorative_pendulum_loop" | "bhv_swing_platform_update" => {
+            "bhv_decorative_pendulum_loop" => {
                 sc.sub_timer = sc.sub_timer.wrapping_add(0x0220);
                 let target = (sins(sc.sub_timer) * 5_600.0) as i16;
                 obj.angle_vel.z = target.wrapping_sub(obj.face_angle.z);
                 obj.face_angle.z = target;
                 toco_script = true;
             }
-            "bhv_floating_platform_loop" | "bhv_jrb_floating_box_loop" => {
-                // `floating_platform.inc.c:3-76` (`#22`): flota sobre el nivel vivo del agua
-                // (`agua_bajo_obj`) en WDW/JRB y se hunde suavemente cuando Mario está encima.
+            "bhv_swing_platform_update" => {
+                // `swing_platform.inc.c:3-19`: péndulo `±0x2000` con aceleración `±4` por fotograma.
+                if sc.action == 0 {
+                    sc.sub_timer = 0x2000;
+                    sc.move_pitch = 0;
+                    obj.face_angle.z = 0x2000;
+                    sc.action = 1;
+                }
+                let start_roll = obj.face_angle.z;
+                if obj.face_angle.z < 0 {
+                    sc.move_pitch = sc.move_pitch.saturating_add(4);
+                } else {
+                    sc.move_pitch = sc.move_pitch.saturating_sub(4);
+                }
+                sc.sub_timer = sc.sub_timer.wrapping_add(sc.move_pitch);
+                obj.face_angle.z = sc.sub_timer;
+                obj.angle_vel.z = obj.face_angle.z.wrapping_sub(start_roll);
+                toco_script = true;
+            }
+            "bhv_donut_platform_spawner_update" => {
+                toco_script = true;
+            }
+            "bhv_donut_platform_update" => {
+                // `donut_platform.inc.c:41-69`: tiembla 16 fotogramas bajo Mario, cae con
+                // aceleración `-0.1` y renace en `home` al tocar fondo o alejarse Mario.
+                match sc.action {
+                    0 => {
+                        if mario_en_plataforma {
+                            let shake = if (sc.timer & 1) == 0 { 4.0 } else { -4.0 };
+                            obj.pos.y = obj.home.y + shake;
+                            if sc.timer > 15 {
+                                sc.action = 1;
+                                obj.vel.y = 0.0;
+                            }
+                        } else {
+                            obj.pos = obj.home;
+                            obj.vel.y = 0.0;
+                            sc.timer = 0;
+                        }
+                    }
+                    _ => {
+                        obj.vel.y = (obj.vel.y - 0.1).max(-75.0);
+                        obj.pos.y += obj.vel.y;
+                        let floor_y = grid
+                            .find_floor_estatico(obj.pos)
+                            .map_or(-11_000.0, |f| f.height);
+                        let d = mario_pos - obj.pos;
+                        let lejos = d.x * d.x + d.y * d.y + d.z * d.z > 2_500.0 * 2_500.0;
+                        if (obj.pos.y <= floor_y && sc.timer > 4) || lejos || sc.timer > 240 {
+                            obj.pos = obj.home;
+                            obj.vel = Vec3f::ZERO;
+                            sc.action = 0;
+                        }
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_jrb_floating_box_loop" => {
+                obj.pos.y = obj.home.y + sins((sc.timer as i16).wrapping_mul(0x400)) * 10.0;
+                toco_script = true;
+            }
+            "bhv_floating_platform_loop" => {
+                // `floating_platform.inc.c:3-76`: flota 64 sobre el agua y se hunde con Mario; sin
+                // agua descansa 64 por encima del suelo del nivel.
                 let floor_y = grid
-                    .find_floor(Vec3f::new(obj.pos.x, obj.pos.y + 80.0, obj.pos.z))
+                    .find_floor_estatico(obj.pos)
                     .map_or(-11_000.0, |f| f.height);
-                if agua_bajo_obj > floor_y {
+                if agua_bajo_obj > floor_y + 64.0 {
                     if mario_en_plataforma {
                         let dx = mario_pos.x - obj.pos.x;
                         let dz = mario_pos.z - obj.pos.z;
@@ -899,19 +1197,20 @@ pub fn ejecutar_bucle_ext(
                         let sp4 = (dz * cy - dx * sy) as i16;
                         obj.face_angle.x = sp4.saturating_mul(2);
                         obj.face_angle.z = (-sp6).saturating_mul(2);
-                        sc.move_pitch = (sc.move_pitch + 6).min(90);
+                        // `anim_state`: lo que le queda de empuje al hundirse.
+                        sc.anim_state = sc.anim_state.saturating_sub(2);
+                        sc.move_pitch = (sc.move_pitch + (sc.anim_state / 2) as i16).min(90);
                     } else {
                         obj.face_angle.x /= 2;
                         obj.face_angle.z /= 2;
                         sc.move_pitch = (sc.move_pitch - 5).max(0);
+                        sc.anim_state = 20;
                     }
-                    sc.sub_timer = (sc.sub_timer + 1) & 31;
-                    obj.pos.y = agua_bajo_obj - 64.0 - f32::from(sc.move_pitch)
+                    obj.pos.y = agua_bajo_obj - f32::from(sc.move_pitch)
                         + sins(sc.sub_timer.wrapping_mul(0x800)) * 10.0;
+                    sc.sub_timer = (sc.sub_timer + 1) & 31;
                 } else {
-                    obj.face_angle.x = 0;
-                    obj.face_angle.z = 0;
-                    obj.pos.y = floor_y;
+                    obj.pos.y = floor_y + 64.0;
                 }
                 toco_script = true;
             }
@@ -1053,18 +1352,36 @@ pub fn ejecutar_bucle_ext(
                     sc.sub_timer = next;
                 }
                 let dist = f32::from(sc.sub_timer);
-                obj.pos.x = obj.home.x + dist * sins(obj.move_yaw);
-                obj.pos.z = obj.home.z + dist * coss(obj.move_yaw);
+                a_distancia_de_casa(obj, dist);
                 toco_script = true;
             }
             "bhv_ddd_moving_pole_loop" => {
                 // El mástil hijo copia la posición de su jaula padre en `ObjectPool::step`.
                 toco_script = true;
             }
+            "bhv_lll_moving_octagonal_mesh_platform_loop" => {
+                bhv_lll_moving_octagonal_mesh_platform_loop(obj, &mut sc, mario_en_plataforma);
+                toco_script = true;
+            }
+            "bhv_wf_sliding_tower_platform_loop" => {
+                // `tower_platform.inc.c:46-71`: entra y sale `380 u` a `3 u/frame` (`sp24 = 126`).
+                if sc.action == 0 {
+                    if sc.timer > 126 {
+                        sc.action = 1;
+                    }
+                    obj.forward_vel = -3.0;
+                } else {
+                    if sc.timer > 126 {
+                        sc.action = 0;
+                    }
+                    obj.forward_vel = 3.0;
+                }
+                obj.pos.x += obj.forward_vel * sins(obj.move_yaw);
+                obj.pos.z += obj.forward_vel * coss(obj.move_yaw);
+                toco_script = true;
+            }
             "bhv_horizontal_grindel_update"
-            | "bhv_lll_moving_octagonal_mesh_platform_loop"
             | "bhv_wf_sliding_platform_loop"
-            | "bhv_wf_sliding_tower_platform_loop"
             | "bhv_jrb_sliding_box_loop"
             | "bhv_small_bomp_loop"
             | "bhv_large_bomp_loop" => {
@@ -1080,16 +1397,18 @@ pub fn ejecutar_bucle_ext(
                 toco_script = true;
             }
             "bhv_ferris_wheel_platform_update" => {
-                // `ferris_wheel.inc.c:52-70`: órbita circular de radio 400 alrededor del eje.
+                // `ferris_wheel.inc.c:52-70` + `ADD_INT(oFaceAngleRoll, 400)`: órbita circular de
+                // radio 400 en el plano `parent_move_yaw = face_angle.y + 0x4000`.
                 let slot = i16::from((obj.behavior_param >> 2) & 0x03);
                 let ang0 = slot.wrapping_mul(0x4000);
-                sc.sub_timer = sc.sub_timer.wrapping_add(0x0100);
+                let move_yaw = obj.face_angle.y.wrapping_add(0x4000);
+                sc.sub_timer = sc.sub_timer.wrapping_add(400);
                 let ang = ang0.wrapping_add(sc.sub_timer);
                 let dxz = 400.0 * (coss(ang) - coss(ang0));
                 let dy = 400.0 * (sins(ang) - sins(ang0));
-                obj.pos.x = obj.home.x + dxz * sins(obj.move_yaw);
+                obj.pos.x = obj.home.x + dxz * sins(move_yaw);
                 obj.pos.y = obj.home.y + dy;
-                obj.pos.z = obj.home.z + dxz * coss(obj.move_yaw);
+                obj.pos.z = obj.home.z + dxz * coss(move_yaw);
                 toco_script = true;
             }
             "bhv_pyramid_elevator_loop" => {
@@ -1165,9 +1484,11 @@ pub fn ejecutar_bucle_ext(
                     }
                     _ => {
                         obj.angle_vel.x = -512;
+                        // Abajo va plana todo el giro (`oCheckerBoardPlatformUnkF8 == 1`): solo
+                        // arriba da la media vuelta.
+                        snap_pitch = true;
                         if sc.timer + 1 >= 64 {
                             sc.action = 1;
-                            snap_pitch = true;
                         }
                     }
                 }
@@ -1189,7 +1510,39 @@ pub fn ejecutar_bucle_ext(
                 }
                 toco_script = true;
             }
-            "bhv_wf_elevator_tower_platform_loop" | "bhv_ssl_moving_pyramid_wall_loop" => {
+            "bhv_wf_elevator_tower_platform_loop" => {
+                // `tower_platform.inc.c:9-44`: al pisarla Mario sube `+5 u/frame` durante 141
+                // fotogramas (`+705 u` hasta la cima de la torre), espera 60 y baja `-5 u/frame`.
+                match sc.action {
+                    0 => {
+                        if mario_en_plataforma {
+                            sc.action = 1;
+                        }
+                    }
+                    1 => {
+                        if sc.timer > 140 {
+                            sc.action = 2;
+                        } else {
+                            obj.pos.y += 5.0;
+                        }
+                    }
+                    2 => {
+                        if sc.timer > 60 {
+                            sc.action = 3;
+                        }
+                    }
+                    _ => {
+                        if sc.timer > 140 {
+                            obj.pos.y = obj.home.y;
+                            sc.action = 0;
+                        } else {
+                            obj.pos.y -= 5.0;
+                        }
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_ssl_moving_pyramid_wall_loop" => {
                 sc.sub_timer = sc.sub_timer.wrapping_add(0x0130);
                 obj.pos.y = obj.home.y + sins(sc.sub_timer) * 260.0;
                 toco_script = true;
@@ -1506,9 +1859,7 @@ fn bhv_activated_back_and_forth_platform_update(
         obj.pos.y = obj.home.y + off;
     } else {
         obj.pos.y = (obj.pos.y + vel_y_dip).clamp(obj.home.y - 20.0, obj.home.y);
-        let start_yaw = obj.move_yaw;
-        obj.pos.x = obj.home.x - off * sins(start_yaw);
-        obj.pos.z = obj.home.z - off * coss(start_yaw);
+        a_distancia_de_casa(obj, -off);
     }
 }
 
@@ -1539,134 +1890,222 @@ fn bhv_sliding_plat_2_loop(obj: &mut GameObject, sc: &mut EstadoScript) {
         let dir = if (p16 & 0x0040) != 0 { -1.0 } else { 1.0 };
         obj.pos.y = obj.home.y + dist * dir;
     } else {
-        obj.pos.x = obj.home.x + dist * sins(obj.move_yaw);
-        obj.pos.z = obj.home.z + dist * coss(obj.move_yaw);
+        a_distancia_de_casa(obj, dist);
     }
 }
 
-/// Plataformas sobre raíles, telesilla de `CCM`, rejilla de `BitFS` y alfombras mágicas de `RR`
-/// (`platform_on_track.inc.c:55-290`, `#2` `PLA-02`, `AGU-09`).
+/// `obj_set_dist_from_home` (`obj_behaviors_2.c:112-115`): aquí el coseno va en X y el seno en Z,
+/// al revés que en el resto del juego.
+fn a_distancia_de_casa(obj: &mut GameObject, dist: f32) {
+    obj.pos.x = obj.home.x + dist * coss(obj.move_yaw);
+    obj.pos.z = obj.home.z + dist * sins(obj.move_yaw);
+}
+
+/// Plataformas sobre raíles, teleférico de `CCM`, rejilla de `BitFS` y alfombras de `RR`
+/// (`platform_on_track.inc.c:36-310` y `platform_on_track_update_pos_or_spawn_ball`).
+///
+/// `sc.sub_timer` = punto anterior de la ruta; `sc.anim_state` = marca del punto que se acaba de
+/// pasar (`FIN`, `PAUSA` o el número del punto).
 fn bhv_platform_on_track_update(
     obj: &mut GameObject,
     sc: &mut EstadoScript,
+    mario_pos: Vec3f,
     mario_en_plataforma: bool,
 ) {
+    const FIN: u16 = 0xFFFF;
+    const PAUSA: u16 = 3;
     let p16 = ((obj.bhv_params >> 16) & 0xFFFF) as u16;
-    let path_idx = usize::from(p16 & 0x000F);
-    let track_type = ((p16 & 0x0070) >> 4) as u8;
-    let return_to_start = (p16 & 0x0100) != 0;
-    let dont_disappear = (p16 & 0x0200) != 0;
-    let dont_turn_yaw = (p16 & 0x0400) != 0;
+    let tipo = ((p16 & 0x0070) >> 4) as u8;
+    let teleferico = tipo == 1;
+    let vuelve_al_inicio = (p16 & 0x0100) != 0;
+    let no_desaparece = (p16 & 0x0200) != 0;
+    let no_gira = (p16 & 0x0400) != 0;
+    let se_inclina = (p16 & 0x0800) != 0;
 
-    let Some(&path) = rm64_assets::behaviors::PLATFORM_ON_TRACK_PATHS.get(path_idx) else {
+    let Some(&ruta) =
+        rm64_assets::behaviors::PLATFORM_ON_TRACK_PATHS.get(usize::from(p16 & 0x000F))
+    else {
         return;
     };
-    if path.len() < 2 {
+    if ruta.len() < 2 {
         return;
     }
+    let punto = |i: usize| {
+        let (_, x, y, z) = ruta[i];
+        Vec3f::new(f32::from(x), f32::from(y), f32::from(z))
+    };
+    // Sin Mario encima, las que desaparecen esperan 150, parpadean y vuelven al principio.
+    let sin_mario = |sc: &mut EstadoScript| {
+        if mario_en_plataforma {
+            sc.timer = 0;
+        } else if !no_desaparece && sc.timer >= 233 {
+            sc.action = 0;
+        }
+    };
 
     match sc.action {
-        // `PLATFORM_ON_TRACK_ACT_INIT`
         0 => {
-            let (_, x0, y0, z0) = path[0];
-            obj.pos = Vec3f::new(f32::from(x0), f32::from(y0), f32::from(z0));
-            obj.forward_vel = 0.0;
-            obj.vel = Vec3f::ZERO;
-            obj.angle_vel = rm64_math::Vec3s::ZERO;
-            if track_type != 1 {
+            // `bhv_platform_on_track_init` guarda el rumbo de nacimiento en el parámetro del objeto
+            // para devolvérselo al reiniciar. Aquí va en los 16 bits bajos, que esta plataforma no usa;
+            // el `| 1` (una 65.536ª parte de vuelta) distingue «guardado» de «rumbo cero».
+            if obj.bhv_params & 0xFFFF == 0 {
+                obj.bhv_params |= u32::from(obj.face_angle.y as u16 | 1);
+            }
+            obj.pos = punto(0);
+            obj.face_angle.y = obj.bhv_params as u16 as i16;
+            if !teleferico {
                 obj.face_angle.z = 0;
             }
-            sc.sub_timer = 1; // siguiente waypoint
+            obj.forward_vel = 0.0;
+            obj.angle_vel = rm64_math::Vec3s::ZERO;
+            sc.sub_timer = 0;
+            sc.anim_state = 0;
+            if !teleferico {
+                sc.move_pitch = 0;
+            }
             sc.action = 1;
         }
-        // `PLATFORM_ON_TRACK_ACT_WAIT_FOR_MARIO`
         1 => {
             if mario_en_plataforma {
                 if sc.timer > 20 {
                     sc.action = 2;
-                    obj.forward_vel = if track_type == 1 { 0.1 } else { 10.0 };
                 }
             } else {
                 sc.timer = 0;
             }
         }
-        // `PLATFORM_ON_TRACK_ACT_MOVE_ALONG_TRACK`
         2 => {
-            if track_type == 1 {
-                obj.forward_vel = (obj.forward_vel + 0.1).min(10.0);
+            if sc.anim_state == FIN && !vuelve_al_inicio {
+                sc.action = 4;
             } else {
-                obj.forward_vel = 10.0;
-            }
-            let mut wp_idx = (sc.sub_timer.max(1) as usize).min(path.len() - 1);
-            let mut rem = obj.forward_vel;
-            let mut reached_end = false;
-            while rem > 0.001 {
-                let (_, tx_i, ty_i, tz_i) = path[wp_idx];
-                let target = Vec3f::new(f32::from(tx_i), f32::from(ty_i), f32::from(tz_i));
-                let delta = target - obj.pos;
-                let dist = libm::sqrtf(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-                if delta.x.abs() > 0.01 || delta.z.abs() > 0.01 {
-                    obj.move_yaw = atan2s(delta.z, delta.x);
+                if sc.anim_state != 0 && teleferico {
+                    if sc.anim_state == FIN || sc.anim_state == PAUSA {
+                        obj.forward_vel = 0.0;
+                        sc.action = if sc.anim_state == FIN { 0 } else { 3 };
+                    }
+                } else if teleferico {
+                    obj.forward_vel = (obj.forward_vel + 0.1).min(10.0);
+                } else {
+                    obj.forward_vel = 10.0;
                 }
-                if dist <= rem {
-                    obj.pos = target;
-                    rem -= dist;
-                    if wp_idx + 1 < path.len() {
-                        wp_idx += 1;
-                    } else if return_to_start {
-                        wp_idx = 0;
-                    } else {
-                        reached_end = true;
+
+                // Avanza `forward_vel` a lo largo de la ruta.
+                let antes = obj.pos;
+                let inicial = (sc.sub_timer.max(0) as usize).min(ruta.len() - 1);
+                let mut previo;
+                let mut siguiente = inicial;
+                let mut queda = obj.forward_vel;
+                let mut pos = obj.pos;
+                let mut marca = 0_u16;
+                let mut parada = false;
+                let (mut d, mut dist);
+                loop {
+                    previo = siguiente;
+                    siguiente += 1;
+                    if siguiente >= ruta.len() {
+                        marca = FIN;
+                        if vuelve_al_inicio {
+                            siguiente = 0;
+                        } else {
+                            // Aquí se queda quieta un fotograma y luego cae con la velocidad que
+                            // llevaba. `home` ya no hace falta y la guarda.
+                            parada = true;
+                            obj.home = obj.vel;
+                            break;
+                        }
+                    }
+                    d = punto(siguiente) - pos;
+                    dist = libm::sqrtf(d.x * d.x + d.y * d.y + d.z * d.z).max(0.001);
+                    queda -= dist;
+                    pos = pos + d;
+                    if queda <= 0.0 {
+                        let k = queda / dist;
+                        pos = Vec3f::new(pos.x + d.x * k, pos.y + d.y * k, pos.z + d.z * k);
                         break;
                     }
-                } else {
-                    let inv = rem / dist;
-                    obj.pos.x += delta.x * inv;
-                    obj.pos.y += delta.y * inv;
-                    obj.pos.z += delta.z * inv;
-                    break;
+                }
+                if !parada {
+                    if previo != inicial {
+                        if marca == 0 {
+                            marca = ruta[inicial].0 as u16;
+                        }
+                        sc.sub_timer = previo as i16;
+                    }
+                    obj.pos = pos;
+                }
+                sc.anim_state = marca;
+
+                let v = if parada { obj.vel } else { obj.pos - antes };
+                let pitch = atan2s(libm::sqrtf(v.x * v.x + v.z * v.z), -v.y);
+                obj.move_yaw = atan2s(v.z, v.x);
+                if !no_gira {
+                    let meta = obj.move_yaw.wrapping_add(0x4000);
+                    let paso =
+                        (i32::from(meta.wrapping_sub(obj.face_angle.y)).abs() / 20).clamp(100, 500);
+                    let antes = obj.face_angle.y;
+                    obj.face_angle.y = approach_yaw(antes, meta, paso);
+                    obj.angle_vel.y = obj.face_angle.y.wrapping_sub(antes);
+                }
+                if se_inclina {
+                    let paso = (i32::from(pitch.wrapping_sub(obj.face_angle.z)).abs() / 20)
+                        .clamp(100, 500);
+                    let antes = obj.face_angle.z;
+                    obj.face_angle.z = approach_yaw(antes, pitch, paso);
+                    obj.angle_vel.z = obj.face_angle.z.wrapping_sub(antes);
                 }
             }
-            sc.sub_timer = wp_idx as i16;
-
-            if !dont_turn_yaw {
-                let target_face = obj.move_yaw.wrapping_add(0x4000);
-                let diff = target_face.wrapping_sub(obj.face_angle.y).unsigned_abs() as i16;
-                let speed = (diff / 20).clamp(100, 500);
-                let prev_face = obj.face_angle.y;
-                obj.face_angle.y = approach_yaw(obj.face_angle.y, target_face, i32::from(speed));
-                obj.angle_vel.y = obj.face_angle.y.wrapping_sub(prev_face);
-            } else {
-                obj.angle_vel.y = 0;
-            }
-
-            if reached_end {
-                obj.angle_vel.y = 0;
-                sc.action = if track_type == 1 { 0 } else { 4 };
-                obj.vel.y = 0.0;
-            } else if mario_en_plataforma {
-                sc.timer = 0;
-            } else if !dont_disappear && sc.timer > 190 {
-                sc.action = 0;
-            }
+            sin_mario(sc);
         }
-        // `PLATFORM_ON_TRACK_ACT_PAUSE_BRIEFLY`
         3 => {
             if sc.timer > 20 {
                 sc.action = 2;
             }
         }
-        // `PLATFORM_ON_TRACK_ACT_FALL`
         _ => {
-            obj.angle_vel.y = 0;
-            obj.vel.y -= 4.0;
-            obj.pos.y += obj.vel.y;
-            if mario_en_plataforma {
-                sc.timer = 0;
-            } else if (!dont_disappear && sc.timer > 190) || obj.pos.y < -12_000.0 {
-                sc.action = 0;
+            // `cur_obj_move_using_vel_and_gravity`: gravedad 1 y sin tope de velocidad.
+            if obj.pos.y > -12_000.0 {
+                obj.home.y -= 1.0;
+                obj.pos = obj.pos + obj.home;
             }
+            sin_mario(sc);
         }
+    }
+
+    if teleferico {
+        // Se inclina hacia Mario y contra la marcha (`platform_on_track_rock_ski_lift`).
+        // `move_pitch`: velocidad del balanceo, en medias unidades.
+        let mut vel = f32::from(sc.move_pitch) / 2.0;
+        obj.face_angle.z = obj.face_angle.z.wrapping_add(vel as i16);
+        let meta = if mario_en_plataforma {
+            let dx = mario_pos.x - obj.pos.x;
+            let dz = mario_pos.z - obj.pos.z;
+            let lejos = libm::sqrtf(dx * dx + dz * dz);
+            let hacia = atan2s(dz, dx).wrapping_sub(obj.face_angle.y);
+            (obj.forward_vel * sins(obj.move_yaw) * -50.0) as i32
+                + (lejos * sins(hacia) * -4.0) as i32
+        } else {
+            0
+        };
+        let inicio = i32::from(obj.face_angle.z);
+        let valor = inicio + vel as i32;
+        let lento = vel > -5.0 && vel < 5.0;
+        if valor == meta || ((valor - meta) * (inicio - meta) < 0 && lento) {
+            obj.face_angle.z = meta as i16;
+            vel = 0.0;
+        } else {
+            obj.face_angle.z = valor as i16;
+            let mut acel = if valor >= meta { -6.0 } else { 6.0 };
+            if vel * acel < 0.0 {
+                acel *= 1.5;
+            }
+            vel = (vel + acel).clamp(-100.0, 100.0);
+        }
+        sc.move_pitch = (vel * 2.0) as i16;
+    } else if tipo == 0 && (sc.move_pitch != 0 || mario_en_plataforma) {
+        // La alfombra se hunde un poco la primera vez que Mario la pisa: baja 7,5 y va frenando
+        // hasta quedarse quieta (`move_pitch` de 1 a 16).
+        sc.move_pitch = (sc.move_pitch + 1).min(16);
+        obj.pos.y += f32::from(sc.move_pitch - 16) / 2.0;
     }
 }
 

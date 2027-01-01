@@ -471,7 +471,7 @@ impl Simulacion {
             Some(crate::audio::MusicTrack::MetalCapTheme)
         } else if self.cap_state.is_wing_active()
             || self.cap_state.is_vanish_active()
-            || self.mario.riding_shell
+            || (self.mario.riding_shell && self.mario.va_en_caparazon())
         {
             Some(crate::audio::MusicTrack::PowerCapTheme)
         } else {
@@ -580,6 +580,17 @@ impl Simulacion {
                 continue;
             }
             let mut yaw_spawn = s.yaw;
+            // `ADD_INT(oMoveAngleYaw, n)` gira el rumbo de avance y no la cara, salvo que el guion
+            // lleve `OBJ_FLAG_SET_FACE_YAW_TO_MOVE_YAW` (bit 3).
+            let cara_sin_girar =
+                bhv_meta.is_some_and(|b| b.init_yaw_offset != 0 && (b.flags & (1 << 3)) == 0);
+            // `DROP_TO_FLOOR`: el guion baja (o sube) el objeto hasta el suelo que tenga debajo de
+            // `y + 200`. En todos los guiones va antes del ajuste de posición.
+            if bhv_meta.is_some_and(|b| b.drop_to_floor) {
+                if let Some(f) = grid.find_floor(Vec3f::new(pos.x, pos.y + 200.0, pos.z)) {
+                    pos.y = f.height;
+                }
+            }
             if let Some(bm) = bhv_meta {
                 pos.x += bm.init_pos_offset[0];
                 pos.y += bm.init_pos_offset[1];
@@ -628,6 +639,9 @@ impl Simulacion {
                         s.pitch
                     };
                     obj.face_angle.z = s.roll;
+                    if cara_sin_girar {
+                        obj.face_angle.y = s.yaw;
+                    }
                     obj.bhv_params = s.bhv_params;
                     if let Some(bp2_init) = bhv_meta.and_then(|bm| bm.init_bparam2) {
                         obj.behavior_param = bp2_init;
@@ -638,6 +652,13 @@ impl Simulacion {
                     b1_val = obj.bparam1();
                     b2_val = obj.bparam2();
                     match bhv_name {
+                        // La caja de gorra nace ya silueteada si falta su interruptor.
+                        "bhvExclamationBox"
+                            if b2_val <= 2 && (save_file.flags & (1_u32 << (b2_val + 1))) == 0 =>
+                        {
+                            obj.model = 0x83;
+                            obj.anim_state = 0xFF;
+                        }
                         "bhvCapSwitch" => {
                             let kind = b2_val & 3;
                             let unlocked = (save_file.flags & (1_u32 << (kind + 1))) != 0;

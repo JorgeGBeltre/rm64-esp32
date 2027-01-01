@@ -812,8 +812,10 @@ impl<'a> SpatialCollisionGrid<'a> {
         }
     }
 
-    /// El suelo que da la geometría del nivel, sin mirar los objetos.
-    fn find_floor_estatico(&self, pos: Vec3f) -> Option<FloorHit> {
+    /// El suelo que da la geometría del nivel, sin mirar los objetos. Lo usan las plataformas que
+    /// buscan su propio suelo: en el original su malla aún no está cargada cuando preguntan.
+    #[must_use]
+    pub fn find_floor_estatico(&self, pos: Vec3f) -> Option<FloorHit> {
         // La referencia trunca la posición a `s16` antes de nada. Ver `trunca_coord`.
         let x = trunca_coord(pos.x);
         let z = trunca_coord(pos.z);

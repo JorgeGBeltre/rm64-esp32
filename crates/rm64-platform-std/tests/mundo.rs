@@ -668,19 +668,27 @@ fn unagi_sale_de_la_cueva_en_jrb_acto_2_y_entrega_estrella_de_la_cola() {
         .set_action(rm64_core::mario::actions::ACT_WATER_IDLE);
 
     let mut save = SaveSession::new();
-    let mut x_asomo = 0.0_f32;
+    let mut pos_f180 = Vec3f::ZERO;
+    let mut pos_f270 = Vec3f::ZERO;
     let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
     let mut estrella_cola = false;
 
     for f in 1..=450 {
         r.sim.mario.pos = Vec3f::new(6_500.0, -3_200.0, 2_100.0);
         let u = r.sim.objects.get(unagi_id).expect("unagi activa");
-        if f == 120 {
-            x_asomo = u.pos.x;
+        if f == 180 {
+            pos_f180 = u.pos;
+        }
+        if f == 270 {
+            pos_f270 = u.pos;
         }
         min_x = min_x.min(u.pos.x);
-        // Cuando Unagi ya salió fuera de la cueva (`u.pos.x < 6 350`), Mario toca la cola (`-1200 u`).
-        if u.pos.x < 6_350.0 && u.anim_state != 0 {
+        min_y = min_y.min(u.pos.y);
+        max_y = max_y.max(u.pos.y);
+        // Tras comprobar el tramo 3D `f1..=270` contra `orig.exe`, Mario toca la cola (`-1200 u`).
+        if f > 270 && u.pos.x < 6_350.0 && u.anim_state != 0 {
             let pitch = u.face_angle.x;
             let yaw = u.face_angle.y;
             let v_xz = rm64_math::coss(pitch / 2) * (-1_200.0);
@@ -712,9 +720,23 @@ fn unagi_sale_de_la_cueva_en_jrb_acto_2_y_entrega_estrella_de_la_cola() {
         }
     }
 
+    // Recorrido 3D `(X, Y, Z)` verificado contra `orig.exe` (`f180 = (7480, -3130, 2057)`,
+    // `f270 = (7296, -3124, 2103)`, `Y` siempre sumergida en `[-5400, -3000]`).
     assert!(
-        (x_asomo - 7_480.0).abs() < 15.0,
-        "Unagi debía asomar hasta x≈7480 en unagi_act_3: x_asomo={x_asomo}"
+        (pos_f180.x - 7_480.0).abs() < 20.0
+            && (pos_f180.y - (-3_130.0)).abs() < 20.0
+            && (pos_f180.z - 2_057.0).abs() < 20.0,
+        "Unagi en f180 debía coincidir en (X,Y,Z) con orig.exe (7480,-3130,2057): {pos_f180:?}"
+    );
+    assert!(
+        (pos_f270.x - 7_296.0).abs() < 35.0
+            && (pos_f270.y - (-3_124.0)).abs() < 35.0
+            && (pos_f270.z - 2_103.0).abs() < 35.0,
+        "Unagi en f270 debía coincidir en (X,Y,Z) con orig.exe (7296,-3124,2103): {pos_f270:?}"
+    );
+    assert!(
+        min_y >= -5_400.0 && max_y <= -3_000.0,
+        "Unagi jamás debe volar fuera del agua (`min_y={min_y}`, `max_y={max_y}`)"
     );
     assert!(
         min_x < 6_400.0,
@@ -723,5 +745,206 @@ fn unagi_sale_de_la_cueva_en_jrb_acto_2_y_entrega_estrella_de_la_cola() {
     assert!(
         estrella_cola,
         "tocar la cola de Unagi debía soltar la estrella #2 en (6833, -3654, 2230)"
+    );
+}
+
+/// **Verifica los arreglos diferenciales de `TTC` (ascensores `±600 / ±200`), rebote en torbellino de `Spindrift`, daño de contacto y separación en dos golpes del `Koopa`.**
+#[test]
+fn ascensor_ttc_rebote_spindrift_dano_enemigos_y_koopa_en_dos_golpes() {
+    use rm64_core::{
+        console_flow::ConsolaN64,
+        mario::{actions, full_actions::catalog as act_cat, stationary},
+        objects::ObjectId,
+        save::SaveSession,
+    };
+    use rm64_math::Vec3f;
+
+    if !hay_geometria() {
+        return;
+    }
+    let Some(mut r) = runner() else { return };
+    let mut consola = Box::new(ConsolaN64::const_new());
+    let mut save = SaveSession::new();
+    // Con >= 10 estrellas no se abre el diálogo de bienvenida (`SHOW_DIALOG`) que congela el paso.
+    for s in 0..7 {
+        r.save.collect_star(0, s);
+        r.save.collect_star(1, s);
+        save.collect_star(0, s);
+        save.collect_star(1, s);
+    }
+
+    // 1. `TTC`: el ascensor alto (`bparam2 == 6`) sube `+600 u` desde `home.y` (`451 -> 1051`).
+    consola.jump_to_gameplay(
+        &mut r.sim,
+        &r.save,
+        LevelId::Ttc,
+        1,
+        0x0A,
+        r.assets.as_ref(),
+    );
+    r.sim.act_select.active = false;
+    r.sim.dialog_box.close();
+    let elev_id = (0..240_u16)
+        .map(ObjectId)
+        .find(|&id| {
+            r.sim.objects.get(id).is_some_and(|o| {
+                o.active
+                    && o.bparam2() == 6
+                    && rm64_assets::behaviors::BEHAVIORS
+                        .get(o.bhv as usize)
+                        .is_some_and(|(n, _)| *n == "bhvTTCElevator")
+            })
+        })
+        .expect("ascensor alto bhvTTCElevator param=6 en TTC");
+    let y0 = r.sim.objects.get(elev_id).unwrap().home.y;
+    let mut y_min = f32::MAX;
+    let mut y_max = f32::MIN;
+    for _ in 0..220 {
+        let _ = consola.step_and_build(
+            &mut r.sim,
+            &mut save,
+            r.assets.as_ref(),
+            &rm64_core::ControllerState::default(),
+            &[],
+            None,
+            &mut r.draw_list,
+        );
+        let y = r.sim.objects.get(elev_id).unwrap().pos.y;
+        y_min = y_min.min(y);
+        y_max = y_max.max(y);
+    }
+    assert!(
+        (y_min - y0).abs() < 1.0 && (y_max - (y0 + 600.0)).abs() < 1.0,
+        "ascensor alto de TTC debía recorrer [home, home+600]: home={y0}, min={y_min}, max={y_max}"
+    );
+
+    // 2. `SL`: pisar un `bhvSpindrift` desde arriba lanza a Mario en `ACT_TWIRLING` (`vel.y = 80`),
+    //    y tocar un `bhvMrBlizzard` dando un puñetazo no lo mata sino que hiere a Mario.
+    consola.jump_to_gameplay(&mut r.sim, &r.save, LevelId::Sl, 1, 0x0A, r.assets.as_ref());
+    r.sim.act_select.active = false;
+    r.sim.dialog_box.close();
+    let _ = consola.step_and_build(
+        &mut r.sim,
+        &mut save,
+        r.assets.as_ref(),
+        &rm64_core::ControllerState::default(),
+        &[],
+        None,
+        &mut r.draw_list,
+    );
+    let spin_id = (0..240_u16)
+        .map(ObjectId)
+        .find(|&id| {
+            r.sim.objects.get(id).is_some_and(|o| {
+                o.active
+                    && rm64_assets::behaviors::BEHAVIORS
+                        .get(o.bhv as usize)
+                        .is_some_and(|(n, _)| *n == "bhvSpindrift")
+            })
+        })
+        .expect("bhvSpindrift en SL");
+    let spos = r.sim.objects.get(spin_id).unwrap().pos;
+    r.sim.mario.pos = spos + Vec3f::new(0.0, 55.0, 0.0);
+    r.sim.mario.peak_height = spos.y + 120.0;
+    r.sim.mario.set_action(actions::ACT_FREEFALL);
+    r.sim.mario.vel.y = -20.0;
+    let _ = consola.step_and_build(
+        &mut r.sim,
+        &mut save,
+        r.assets.as_ref(),
+        &rm64_core::ControllerState::default(),
+        &[],
+        None,
+        &mut r.draw_list,
+    );
+    assert_eq!(r.sim.mario.action, act_cat::ACT_TWIRLING);
+    assert!(r.sim.mario.vel.y > 70.0);
+
+    let bliz_id = (0..240_u16)
+        .map(ObjectId)
+        .find(|&id| {
+            r.sim.objects.get(id).is_some_and(|o| {
+                o.active
+                    && rm64_assets::behaviors::BEHAVIORS
+                        .get(o.bhv as usize)
+                        .is_some_and(|(n, _)| *n == "bhvMrBlizzard")
+            })
+        })
+        .expect("bhvMrBlizzard en SL");
+    let bpos = r.sim.objects.get(bliz_id).unwrap().pos;
+    r.sim.mario.invinc_timer = 0;
+    r.sim.mario.hurt_counter = 0;
+    r.sim.mario.pos = bpos + Vec3f::new(0.0, 0.0, 40.0);
+    r.sim.mario.set_action(stationary::ids::PUNCHING);
+    let _ = consola.step_and_build(
+        &mut r.sim,
+        &mut save,
+        r.assets.as_ref(),
+        &rm64_core::ControllerState::default(),
+        &[],
+        None,
+        &mut r.draw_list,
+    );
+    assert!(
+        r.sim.objects.get(bliz_id).unwrap().active && r.sim.mario.hurt_counter > 0,
+        "Mr. Blizzard no debe morir a puñetazos y debe herir a Mario"
+    );
+
+    // 3. `BoB` (Acto 3): un solo puñetazo al `bhvKoopa` normal (`bparam2 == 1`) le quita el caparazón
+    //    (`model == 0xBF`) sin matarlo en los cuadros siguientes del mismo puñetazo.
+    r.sim.level.curr_act = 3;
+    consola.jump_to_gameplay(
+        &mut r.sim,
+        &r.save,
+        LevelId::Bob,
+        1,
+        0x0A,
+        r.assets.as_ref(),
+    );
+    r.sim.act_select.active = false;
+    r.sim.dialog_box.close();
+    let _ = consola.step_and_build(
+        &mut r.sim,
+        &mut save,
+        r.assets.as_ref(),
+        &rm64_core::ControllerState::default(),
+        &[],
+        None,
+        &mut r.draw_list,
+    );
+    let koopa_id = (0..240_u16)
+        .map(ObjectId)
+        .find(|&id| {
+            r.sim.objects.get(id).is_some_and(|o| {
+                o.active
+                    && o.bparam2() == 1
+                    && rm64_assets::behaviors::BEHAVIORS
+                        .get(o.bhv as usize)
+                        .is_some_and(|(n, _)| *n == "bhvKoopa")
+            })
+        })
+        .expect("bhvKoopa normal en BoB");
+    let kpos = r.sim.objects.get(koopa_id).unwrap().pos;
+    r.sim.mario.invinc_timer = 0;
+    r.sim.mario.pos = kpos - Vec3f::new(0.0, 0.0, 50.0);
+    r.sim.mario.face_angle.0 = rm64_math::Angle(0);
+    r.sim.mario.set_action(stationary::ids::PUNCHING);
+    for _ in 0..8 {
+        let _ = consola.step_and_build(
+            &mut r.sim,
+            &mut save,
+            r.assets.as_ref(),
+            &rm64_core::ControllerState::default(),
+            &[],
+            None,
+            &mut r.draw_list,
+        );
+    }
+    let k_after = r.sim.objects.get(koopa_id).unwrap();
+    assert!(
+        k_after.active && k_after.model == 0xBF,
+        "un solo golpe debe dejar vivo al Koopa sin caparazón (0xBF): active={}, model={:#x}",
+        k_after.active,
+        k_after.model
     );
 }

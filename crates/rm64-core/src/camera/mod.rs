@@ -348,6 +348,32 @@ impl Camera {
         }
     }
 
+    /// `set_camera_height` (`camera.c`): la cámara nunca queda a menos de 125 del suelo que tiene
+    /// debajo ni del suelo de Mario, y baja si toca el techo.
+    fn subir_sobre_el_suelo(
+        &mut self,
+        mario_pos: Vec3f,
+        grid: &crate::collision::SpatialCollisionGrid,
+    ) {
+        const MARGEN: f32 = 125.0;
+        let suelo = |x: f32, y: f32, z: f32| {
+            grid.find_floor(Vec3f::new(x, y, z))
+                .map_or(-11_000.0, |s| s.height)
+        };
+        let suelo_mario = suelo(mario_pos.x, mario_pos.y + 10.0, mario_pos.z);
+        let minimo = suelo(self.pos.x, self.pos.y + 100.0, self.pos.z).max(suelo_mario) + MARGEN;
+        if self.pos.y < minimo {
+            self.pos.y = minimo;
+        }
+        if let Some(techo) = grid.find_ceil(Vec3f::new(self.pos.x, self.pos.y - 50.0, self.pos.z)) {
+            let maximo = techo.height - MARGEN;
+            if self.pos.y > maximo && suelo_mario + MARGEN < maximo {
+                self.pos.y = maximo;
+            }
+        }
+        self.visual_pos_y = self.pos.y;
+    }
+
     fn step_smooth(
         &mut self,
         goal_cam_yaw: i16,
@@ -476,12 +502,17 @@ impl Camera {
         // - `C_DOWN` aleja `+400 u` si está cercano; si ya empezó o está alejado, no hace nada.
         // - `C_UP` acerca a la distancia normal si está alejado (la entrada en `FirstPerson`
         //   desde estado cercano la gestiona `simulacion.rs` solo cuando Mario lo permite).
-        if input.just_pressed(crate::buttons::C_UP) && self.zoomed_out {
+        // Nadando, volando y en el tobogán no hay zoom: tampoco se apunta para después.
+        let con_zoom = !matches!(
+            self.mode,
+            CameraMode::WaterSurface { .. } | CameraMode::BehindMario { .. } | CameraMode::Slide
+        );
+        if con_zoom && input.just_pressed(crate::buttons::C_UP) && self.zoomed_out {
             self.zoomed_out = false;
             self.zoom_mode = 0;
             self.distance = 800.0;
         }
-        if input.just_pressed(crate::buttons::C_DOWN) && !self.zoomed_out {
+        if con_zoom && input.just_pressed(crate::buttons::C_DOWN) && !self.zoomed_out {
             self.zoomed_out = true;
             self.zoom_mode = 2;
         }
@@ -543,6 +574,12 @@ impl Camera {
                 let goal_y = if en_sala_bbh {
                     self.focus.y + 95.0
                 } else {
+                    // En interiores (`CAMERA_MODE_CLOSE`) alejar la cámara no la sube.
+                    let zoom_y = if self.free_roam_extra_y > 0.0 {
+                        zoom_y
+                    } else {
+                        0.0
+                    };
                     self.focus.y + 5.0 + self.free_roam_extra_y + zoom_y
                 };
                 if !self.initialized {
@@ -899,6 +936,7 @@ impl Camera {
                 | CameraMode::OutwardRadial { .. }
                 | CameraMode::BossFight { .. }
         ) {
+            self.subir_sobre_el_suelo(mario_pos, grid);
             return;
         }
 

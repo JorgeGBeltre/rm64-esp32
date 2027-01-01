@@ -21,8 +21,11 @@ use crate::{buttons, ControllerState, Memoria};
 
 /// Radio en píxeles de `480×320` que produce la deflexión máxima `±80` del stick N64.
 const STICK_RADIUS_PX: i32 = 46;
-/// Distancia máxima al cuadrado (`150 px`) para seguir al dedo capturado del stick aunque cruce `x = 220` o `y = 52`.
+/// Distancia máxima al cuadrado (`150 px`) para seguir al dedo capturado del stick dentro de su zona (`x < 220, y >= 52`).
 const STICK_CAPTURE_DIST_SQ: i32 = 150 * 150;
+/// Paso máximo al cuadrado (`65 px`) en un fotograma al cruzar desde el stick hacia zonas de botones (`x >= 220 || y < 52`),
+/// evitando que levantar el pulgar del stick y pulsar un botón a la vez robe ese botón como arrastre del stick.
+const STICK_BORDER_CROSS_DIST_SQ: i32 = 65 * 65;
 
 /// Estado del mando virtual multitáctil N64.
 #[derive(Clone, Copy, Debug, Default)]
@@ -85,7 +88,13 @@ impl TouchGamepad {
                         continue;
                     }
                 }
-                if d2 <= best_d2 {
+                let en_zona_boton = x >= 220 || y < 52;
+                let max_d2 = if en_zona_boton {
+                    STICK_BORDER_CROSS_DIST_SQ.min(best_d2)
+                } else {
+                    best_d2
+                };
+                if d2 <= max_d2 {
                     best_d2 = d2;
                     stick_idx = Some(idx);
                     stick_touch = Some((x, y));
@@ -244,5 +253,20 @@ mod tests {
         let _ = pad.update(&[]);
         let r_btn = pad.update(&[(445, 24)]);
         assert!(r_btn.just_pressed(buttons::R));
+    }
+
+    #[test]
+    fn levantar_stick_y_pulsar_z_en_el_mismo_cuadro_da_stick_cero_y_z() {
+        let mut pad = TouchGamepad::new();
+        let _ = pad.update(&[(180, 240)]);
+        let en_marcha = pad.update(&[(180, 200)]);
+        assert!(en_marcha.stick_y > 0);
+        assert_eq!(en_marcha.buttons, 0);
+
+        // En el cuadro siguiente se levanta el pulgar del stick y otro dedo pulsa Z en (260, 250).
+        let cambio = pad.update(&[(260, 250)]);
+        assert_eq!((cambio.stick_x, cambio.stick_y), (0, 0));
+        assert!(cambio.just_pressed(buttons::Z));
+        assert!(cambio.held(buttons::Z));
     }
 }

@@ -453,7 +453,9 @@ impl SpawnCompiler {
             } else {
                 "MODEL_BITDW_BLUE_PLATFORM"
             };
-            let rad = (f64::from(s.yaw) * std::f64::consts::PI) / 180.0;
+            // `data/behavior_data.c:5403` + `ferris_wheel.inc.c:59-67`: el eje suma `+0x4000`
+            // (`+90°`) a `oMoveAngleYaw` sin girar `oFaceAngleYaw`.
+            let rad = ((f64::from(s.yaw) + 90.0) * std::f64::consts::PI) / 180.0;
             let (sy, cy) = (rad.sin(), rad.cos());
             let base = s.clone();
             out.push(s);
@@ -475,6 +477,97 @@ impl SpawnCompiler {
                     param: tipo | ((i as u8) << 2),
                     bhv_params: u32::from(tipo | ((i as u8) << 2)) << 16,
                     actos: base.actos,
+                });
+            }
+            return;
+        }
+
+        if s.comportamiento == "bhvTowerPlatformGroup" {
+            // `tower_platform.inc.c:89-108`: 8 plataformas alrededor de la torre de Whomp (`WF` #2).
+            for i in 0..8_i32 {
+                let yaw_deg = (i * 45) as i16;
+                let yaw_s16 = (i as i16).wrapping_mul(0x2000);
+                let rad = (f64::from(yaw_deg) * std::f64::consts::PI) / 180.0;
+                let wx = i32::from(s.pos[0]) + (704.0 * rad.sin()).round() as i32;
+                let wy = i32::from(s.pos[1]) + 100 * i;
+                let wz = i32::from(s.pos[2]) + (704.0 * rad.cos()).round() as i32;
+                let (modelo, bhv) = if i == 7 {
+                    (
+                        "MODEL_WF_TOWER_SQUARE_PLATORM_ELEVATOR",
+                        "bhvWFElevatorTowerPlatform",
+                    )
+                } else if i % 2 == 1 {
+                    ("MODEL_WF_TOWER_SQUARE_PLATORM", "bhvWFSlidingTowerPlatform")
+                } else {
+                    ("MODEL_WF_TOWER_SQUARE_PLATORM", "bhvWFSolidTowerPlatform")
+                };
+                out.push(Spawn {
+                    modelo: modelo.to_string(),
+                    pos: [
+                        wx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                        wy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                        wz.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                    ],
+                    yaw: yaw_deg,
+                    yaw_s16,
+                    pitch_s16: 0,
+                    roll_s16: 0,
+                    comportamiento: bhv.to_string(),
+                    param: i as u8,
+                    bhv_params: (i as u32) << 16,
+                    actos: s.actos,
+                });
+            }
+            return;
+        }
+
+        if s.comportamiento == "bhvDonutPlatformSpawner" {
+            // `donut_platform.inc.c:3-18`: 31 bloques rosquilla que caen y renacen en `Rainbow Ride`.
+            const DONUTS: [[u16; 3]; 31] = [
+                [0x0B4C, 0xF7D7, 0x19A4],
+                [0xF794, 0x08A3, 0xFFA9],
+                [0x069C, 0x09D8, 0xFFE0],
+                [0x05CF, 0x09D8, 0xFFE0],
+                [0x0502, 0x09D8, 0xFFE0],
+                [0x054C, 0xF7D7, 0x19A4],
+                [0x0A7F, 0xF7D7, 0x19A4],
+                [0x09B2, 0xF7D7, 0x19A4],
+                [0x06E6, 0xF7D7, 0x19A4],
+                [0x0619, 0xF7D7, 0x19A4],
+                [0xEFB5, 0xF7D7, 0x19A4],
+                [0x00E6, 0xF7D7, 0x19A4],
+                [0x0019, 0xF7D7, 0x19A4],
+                [0xFF4D, 0xF7D7, 0x19A4],
+                [0xF081, 0xF7D7, 0x19A4],
+                [0xE34F, 0xF671, 0x197A],
+                [0xEEE8, 0xF7D7, 0x19A4],
+                [0xE74F, 0xF7D7, 0x197A],
+                [0xE683, 0xF7D7, 0x197A],
+                [0xE5B6, 0xF7D7, 0x197A],
+                [0xEE83, 0xF4A4, 0x19A4],
+                [0xE41C, 0xF671, 0x197A],
+                [0xE4E9, 0xF671, 0x197A],
+                [0xECE9, 0xF4A4, 0x19A4],
+                [0xEDB6, 0xF4A4, 0x19A4],
+                [0xFC3F, 0x0A66, 0xFF45],
+                [0x00EF, 0x04CD, 0xFF53],
+                [0x0022, 0x04CD, 0xFF53],
+                [0xFF57, 0x04CD, 0xFF53],
+                [0xFB73, 0x0A66, 0xFF45],
+                [0xFD0C, 0x0A66, 0xFF45],
+            ];
+            for (i, &[ux, uy, uz]) in DONUTS.iter().enumerate() {
+                out.push(Spawn {
+                    modelo: "MODEL_RR_DONUT_PLATFORM".to_string(),
+                    pos: [ux as i16, uy as i16, uz as i16],
+                    yaw: 0,
+                    yaw_s16: 0,
+                    pitch_s16: 0,
+                    roll_s16: 0,
+                    comportamiento: "bhvDonutPlatform".to_string(),
+                    param: i as u8,
+                    bhv_params: (i as u32) << 16,
+                    actos: s.actos,
                 });
             }
             return;
@@ -773,12 +866,18 @@ impl SpawnCompiler {
         if p.len() < 4 {
             return None;
         }
+        if matches!(p[0], "special_null_start" | "special_null_end") {
+            return None;
+        }
         let (modelo, bhv, def_param): (String, String, u8) =
             if let Some((m, b, dp)) = Self::preset_especial(p[0]) {
                 (m.to_string(), b.to_string(), dp)
             } else if let Some((m, b, dp)) = cat.and_then(|c| c.specials.get(p[0])) {
                 (m.clone(), b.clone(), *dp)
             } else {
+                if cat.is_some() {
+                    panic!("preset SPECIAL_OBJECT desconocido: `{}`", p[0]);
+                }
                 return None;
             };
         let num = |s: &str| Self::entero_literal(s).unwrap_or(0) as i16;
@@ -852,6 +951,9 @@ impl SpawnCompiler {
             } else if let Some((m, b, dp)) = Self::preset_macro(p[0]) {
                 (m.to_string(), b.to_string(), u16::from(dp))
             } else {
+                if cat.is_some() {
+                    panic!("preset MACRO_OBJECT desconocido: `{}`", p[0]);
+                }
                 return None;
             };
         let num = |s: &str| Self::entero_literal(s).unwrap_or(0) as i16;

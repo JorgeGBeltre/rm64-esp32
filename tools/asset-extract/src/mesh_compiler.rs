@@ -782,13 +782,24 @@ impl MeshCompiler {
         Some((lee(p[3])?, lee(p[4])?))
     }
 
-    /// El tamaño que se deduce de un `gsDPLoadBlock(_, _, _, W * H - 1, _)`.
+    /// El tamaño que se deduce de un `gsDPLoadBlock(_, _, _, W * H - 1, CALC_DXT(W, _))`.
+    ///
+    /// El producto solo dice cuántos texels se cargan: en ocho modelos viene al revés (`16 * 32`
+    /// para una imagen de 32x16). El ancho de verdad es el de `CALC_DXT`.
     fn tamano_de_bloque(args: &str) -> Option<(u16, u16)> {
         let p: Vec<&str> = args.split(',').map(str::trim).collect();
         let campo = p.get(3)?;
         let (mul, _) = campo.split_once('-')?;
         let (a, b) = mul.split_once('*')?;
-        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        let (a, b): (u16, u16) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+        let ancho = p
+            .get(4)
+            .and_then(|d| d.strip_prefix("CALC_DXT("))
+            .and_then(|d| d.trim_end_matches(')').trim().parse::<u16>().ok())
+            .filter(|w| *w > 0)
+            .unwrap_or(a);
+        let texels = u32::from(a) * u32::from(b);
+        Some((ancho, u16::try_from(texels / u32::from(ancho)).ok()?))
     }
 
     /// Aplica a `estado` un cambio de modo de geometría, si la línea es uno.
