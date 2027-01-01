@@ -167,18 +167,15 @@ impl RomTextureBuilder {
         if entry.width == 0 || entry.height == 0 {
             return None;
         }
-        let target_w =
-            if sub_w > 0 && sub_w <= entry.width && (byte_offset > 0 || sub_w < entry.width) {
-                sub_w
-            } else {
-                entry.width
-            };
-        let target_h =
-            if sub_h > 0 && sub_h <= entry.height && (byte_offset > 0 || sub_h < entry.height) {
-                sub_h
-            } else {
-                entry.height
-            };
+        // Manda la forma que declara el modelo, no la del PNG: los datos son una tira de texels y
+        // la reja de BitFS, guardada como 32x64, se dibuja como 64x32. Si no cabe, la del PNG.
+        let texels = u32::from(sub_w) * u32::from(sub_h);
+        let cabe = texels > 0 && texels <= u32::from(entry.width) * u32::from(entry.height);
+        let (target_w, target_h) = if cabe {
+            (sub_w, sub_h)
+        } else {
+            (entry.width, entry.height)
+        };
         let sub_key = if byte_offset == 0 && target_w == entry.width && target_h == entry.height {
             png_key.clone()
         } else {

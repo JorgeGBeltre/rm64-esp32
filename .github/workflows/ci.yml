@@ -223,6 +223,8 @@ jobs:
   build-esp32s3:
     name: Build ESP32-S3
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
@@ -234,7 +236,11 @@ jobs:
         # `esp >= 1.96` (`esp-16.1.0`), `rustc` restablece `.text` entre bloques `global_asm!`,
         # enviando esos tres literales a `.literal` (Flash `0x4200_0020`) detrás de `.rwtext`
         # (IRAM `0x4037_8400`) y rompiendo el enlace con `l32r: literal placed after use`.
+        # `esp-rs/xtensa-toolchain@v1.5` no expone `github.token` a `espup`, por lo que se
+        # inyecta `GITHUB_TOKEN` de solo lectura para evitar el límite de 60 req/h sin autenticar.
         uses: esp-rs/xtensa-toolchain@v1.5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           default: true
           version: "1.95.0.0"

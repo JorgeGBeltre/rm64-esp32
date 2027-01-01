@@ -237,6 +237,25 @@ pub const CASTLE_ENTRY_DIALOG: u16 = 21;
 /// escrito en la propia acción de la referencia y no sale de ninguna tabla.
 pub const DEATH_EXIT_LAND_FRICTION: f32 = 0.9;
 
+/// Poste, mástil o árbol al que va agarrado Mario.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Poste {
+    /// Objeto del poste.
+    pub id: u16,
+    /// Base del poste; se renueva cada fotograma porque algunos se mueven.
+    pub base: Vec3f,
+    /// `hitboxHeight`: Mario sube como mucho hasta `alto - 100`.
+    pub alto: f32,
+    /// `hitboxDownOffset`.
+    pub bajo: f32,
+    /// `bhvGiantPole` no deja hacer el pino.
+    pub gigante: bool,
+    /// Altura de Mario sobre la base (`oMarioPolePos`).
+    pub pos: f32,
+    /// Giro alrededor del poste (`oMarioPoleYawVel`).
+    pub vel_yaw: i32,
+}
+
 /// Estado numérico de Mario durante un frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarioState {
@@ -306,6 +325,8 @@ pub struct MarioState {
     /// No es solo decorativo: **cambia de acción**. Cogiendo algo, Mario pasa a la variante
     /// con objeto de lo que estuviera haciendo, y soltándolo vuelve a la normal.
     pub held: Option<holding::Carry>,
+    /// Si lo que lleva es un personaje (`INT_SUBTYPE_HOLDABLE_NPC`): se posa, nunca se lanza.
+    pub lleva_personaje: bool,
 
     /// Aviso de nivel en curso, si lo hay.
     ///
@@ -555,7 +576,12 @@ pub struct MarioState {
     /// Evento de cronómetro disparado por suelo especial (`1 = 0x33 START`, `2 = 0x34 END`, `HUD-01`).
     pub pss_timer_event: u8,
     /// Altura base del mástil/árbol durante el pino (`ACT_TOP_OF_POLE*`, `GEO-01`).
-    pub pole_top_y: f32,
+    /// Poste, mástil o árbol al que va agarrado (`usedObj` + `oMarioPolePos` + `oMarioPoleYawVel`).
+    pub pole: Option<Poste>,
+    /// Giro de la cámara de este fotograma (`m->area->camera->yaw`).
+    pub camera_yaw: i16,
+    /// Giro solo del dibujo durante `ACT_TWIRLING` (`m->twirlYaw`).
+    pub twirl_yaw: i16,
     /// Última acción de aterrizaje con ventana de doble/triple salto (`doubleJumpTimer`).
     pub last_land_action: u32,
     /// Si el techo inmediatamente sobre Mario es una rejilla `SurfaceType::HANGABLE`.
@@ -580,6 +606,7 @@ impl Default for MarioState {
             stick_x: 0.0,
             stick_y: 0.0,
             held: None,
+            lleva_personaje: false,
             warp: crate::level::warp::DelayedWarp::default(),
             requests: requests::Requests::default(),
             num_lives: 4,
@@ -648,7 +675,9 @@ impl Default for MarioState {
             env_water_level: None,
             env_gas_level: None,
             pss_timer_event: 0,
-            pole_top_y: 0.0,
+            pole: None,
+            camera_yaw: 0,
+            twirl_yaw: 0,
             last_land_action: 0,
             ceil_is_hangable: false,
         }
@@ -815,6 +844,14 @@ impl MarioState {
         Some(holding::drop_position(held_last_pos, self.pos.y))
     }
 
+    /// Si Mario va montado en un caparazón, en tierra o bajo el agua.
+    #[must_use]
+    pub fn va_en_caparazon(&self) -> bool {
+        const RIDING_SHELL: u32 = 1 << 16;
+        self.action & RIDING_SHELL != 0
+            || self.action == full_actions::catalog::ACT_WATER_SHELL_SWIMMING
+    }
+
     /// Recibe daño de un objeto y sale despedido. Devuelve el daño aplicado.
     ///
     /// Equivalente a `take_damage_and_knock_back`. Es el punto de entrada que usarán los
@@ -966,6 +1003,16 @@ impl MarioState {
             action
         };
 
+        // `mario_actions_object.c:251`
+        let action = if action == full_actions::catalog::ACT_THROWING
+            && self.is_holding()
+            && self.lleva_personaje
+        {
+            full_actions::catalog::ACT_PLACING_DOWN
+        } else {
+            action
+        };
+
         let action = if self.is_holding() {
             holding::held_variant(action).unwrap_or(action)
         } else {
@@ -1063,6 +1110,10 @@ impl MarioState {
                         jumps::ids::JUMP_KICK => {
                             self.vel.y = 20.0;
                         }
+                        // `mario.c:805-810`: con argumento 0 el salto fuera del agua arranca con 42.
+                        water::ids::WATER_JUMP if action_arg == 0 => {
+                            self.vel.y = 42.0;
+                        }
                         full_actions::catalog::ACT_LAVA_BOOST => {
                             self.vel.y = 84.0;
                             if action_arg == 0 {
@@ -1148,6 +1199,7 @@ impl MarioState {
             // `-stick_y` porque el eje Y del mando crece hacia arriba y el eje Z del mundo
             // crece hacia el otro lado. Sin la negación Mario camina hacia el jugador
             // cuando el stick pide alejarse.
+            self.camera_yaw = cam_yaw.0;
             let stick_angle = Angle(atan2s(-stick_y, stick_x));
             self.intended_yaw = cam_yaw.wrapping_add(stick_angle);
             self.input |= stationary::input_flags::NONZERO_ANALOG;
@@ -2624,23 +2676,40 @@ impl MarioState {
     fn apply_pre_step_environment(&mut self, grid: &SpatialCollisionGrid) {
         use crate::collision::SurfaceType as S;
 
-        // Viento vertical (`apply_vertical_wind`, `mario_step.c:579-605`).
+        // El caparazón se pierde en cuanto Mario hace otra cosa (un golpe, salir del agua…). Lo
+        // conservan recogerlo y lanzarlo, que duran unos fotogramas.
+        self.riding_shell &= self.va_en_caparazon()
+            || matches!(
+                self.action,
+                full_actions::catalog::ACT_WATER_PUNCH | full_actions::catalog::ACT_WATER_THROW
+            );
+
+        // Viento vertical (`apply_vertical_wind`, `mario_step.c:583-607`): solo en el aire y sin
+        // ground pound. Es lo único que empuja a Mario hacia arriba.
         if self.floor_type == S::VERTICAL_WIND
-            && (self.action & water::action_flags::SWIMMING) == 0
+            && (self.action & actions::ACT_FLAG_AIR) != 0
             && self.action != jumps::ids::GROUND_POUND
         {
-            let offset_y = (self.pos.y - -1_500.0).max(0.0);
-            if offset_y < 2_000.0 {
-                let max_wind_vel = 16_000.0 / (offset_y + 200.0);
-                if self.vel.y < max_wind_vel {
-                    self.vel.y = (self.vel.y + max_wind_vel / 8.0).min(max_wind_vel);
-                }
-                if (self.action & actions::ACT_FLAG_AIR) != 0
-                    && self.action != full_actions::catalog::ACT_VERTICAL_WIND
-                {
-                    self.set_action(full_actions::catalog::ACT_VERTICAL_WIND);
+            let offset_y = self.pos.y + 1_500.0;
+            if offset_y > -3_000.0 && offset_y < 2_000.0 {
+                let max_vel_y = if offset_y >= 0.0 {
+                    10_000.0 / (offset_y + 200.0)
+                } else {
+                    50.0
+                };
+                if self.vel.y < max_vel_y {
+                    self.vel.y = (self.vel.y + max_vel_y / 8.0).min(max_vel_y);
                 }
             }
+        }
+        // `check_common_airborne_cancels` (`mario_actions_airborne.c`): a cualquier altura, pero solo
+        // desde las acciones que lo permiten (`ACT_FLAG_ALLOW_VERTICAL_WIND_ACTION`, bit 24).
+        if self.floor_type == S::VERTICAL_WIND
+            && (self.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_AIRBORNE
+            && (self.action & (1 << 24)) != 0
+        {
+            self.held = None;
+            self.set_action(full_actions::catalog::ACT_VERTICAL_WIND);
         }
 
         let en_tierra = (self.action
@@ -5071,7 +5140,9 @@ impl MarioState {
                     self.set_action(next);
                     return true;
                 }
-            } else if (self.input & stationary::input_flags::B_PRESSED) != 0 {
+            } else if (self.input & stationary::input_flags::B_PRESSED) != 0
+                && !self.lleva_personaje
+            {
                 self.set_action(full_actions::catalog::ACT_AIR_THROW);
                 return true;
             } else if j.z_ground_pound && (self.input & stationary::input_flags::Z_PRESSED) != 0 {
@@ -5444,7 +5515,6 @@ impl MarioState {
                 self.stick_y,
             )
         {
-            self.vel.y = water::WATER_JUMP_VEL_Y;
             self.set_action(water::ids::WATER_JUMP);
             return true;
         }
@@ -5581,7 +5651,7 @@ impl MarioState {
                     getting_blown_gravity: 0.0,
                 };
                 self.vel.y = step::apply_gravity(&gctx, self.vel.y);
-                self.set_visual_animation(if self.is_holding() {
+                self.set_animation(if self.is_holding() {
                     animation::ids::JUMP_WITH_LIGHT_OBJ
                 } else {
                     animation::ids::SINGLE_JUMP
@@ -5613,7 +5683,7 @@ impl MarioState {
                     ));
                 }
 
-                self.set_visual_animation(animation::ids::GENERAL_FALL);
+                self.set_animation(animation::ids::GENERAL_FALL);
 
                 let buoyancy = water::get_buoyancy(self.action, self.water_level, self.pos.y, true);
                 let mut sw = self.to_swim_state();

@@ -249,7 +249,9 @@ impl FrameDrawListBuilder {
             target_list,
         );
 
-        if mario.visible {
+        // `mario.c:1628`: con la protección activa Mario no se dibuja en los cuadros impares.
+        let parpadeo = mario.invinc_timer >= 3 && (frame & 1) != 0;
+        if mario.visible && !parpadeo {
             let visual = crate::skeleton::MarioVisualParams::from_mario_and_caps(mario, caps);
             if crate::skeleton::try_push_mario_realtime_ov(
                 archive,

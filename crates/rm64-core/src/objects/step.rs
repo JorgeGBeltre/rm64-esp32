@@ -322,7 +322,14 @@ pub fn step_transpiled_behavior_ext(
                 | "bhvHiddenStaircaseStep"
         );
     let gravedad_efectiva = if usa_gravedad_libre {
-        -obj.gravity
+        // Los matones no llevan `SET_OBJ_PHYSICS`: su gravedad la ponen `bhv_small_bully_init` (4)
+        // y `bhv_big_bully_init` (5). El jefe con secuaces está escondido hasta que caen.
+        match nombre_bhv {
+            _ if obj.model == super::modelos::NONE => -obj.gravity,
+            "bhvSmallBully" | "bhvSmallChillBully" => 4.0,
+            "bhvBigBully" | "bhvBigBullyWithMinions" | "bhvBigChillBully" => 5.0,
+            _ => -obj.gravity,
+        }
     } else {
         0.0
     };
@@ -338,14 +345,26 @@ pub fn step_transpiled_behavior_ext(
         friction: obj.friction.clamp(0.0, 1.0),
     };
 
-    if !bowser_en_agarre_o_vuelo && (gravedad_efectiva != 0.0 || obj.forward_vel != 0.0) {
+    // Solo caen los objetos que el original mueve con su física. Los que llevan su propia ruta
+    // (raíles, pirámides de BitDW, anguila) ya se mueven solos en su ejecutor: aquí `obj.vel` es el
+    // desplazamiento del fotograma anterior y volver a sumarlo los manda al cielo.
+    if usa_gravedad_libre && gravedad_efectiva != 0.0 {
         // Consultar desde `pos.y + 120` para cubrir aleros inclinados (ej. tejado de Tuxie en CCM)
         // y no desplomar actores estacionarios miles de unidades a una ladera inferior si su soporte
         // dinámico está fuera de `oCollisionDistance` de Mario (excepto `bhvKoopaShell`, que nace
         // en el aire al romper su caja `!` en `SSL`/`LLL` y debe caer al suelo, `CAJ-10`).
         let probe = Vec3f::new(st.pos.x, st.pos.y + 120.0, st.pos.z);
         if let Some(floor) = grid.find_floor(probe).or_else(|| grid.find_floor(st.pos)) {
-            let vacio_bajo_soporte = nombre_bhv != "bhvKoopaShell"
+            // Solo si Mario está lejos: de cerca el soporte móvil ya está cargado y, si no hay suelo,
+            // es que de verdad tiene que caer (el matón de `SL` al agua, las monedas de botín).
+            let lejos = {
+                let dx = mario_pos.x - st.pos.x;
+                let dz = mario_pos.z - st.pos.z;
+                dx * dx + dz * dz > 2_000.0 * 2_000.0
+            };
+            // Lo que está dentro del agua flota o nada: tampoco se cae al fondo.
+            let vacio_bajo_soporte = (lejos || agua_bajo_obj > st.pos.y)
+                && nombre_bhv != "bhvKoopaShell"
                 && obj.forward_vel == 0.0
                 && floor.height < obj.home.y - 320.0
                 && st.pos.y >= obj.home.y - 16.0;

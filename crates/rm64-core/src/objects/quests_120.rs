@@ -84,8 +84,6 @@ pub struct QuestTracker {
     pub race_active: bool,
     /// Si Mario usó un atajo ilegal en el tobogán de `CCM` (descalifica con el pingüino).
     pub race_cheated: bool,
-    /// Si Mario lleva en brazos al bebé pingüino *Tuxie* (`CCM` #2).
-    pub carrying_tuxie: bool,
     /// Índice `1..=4` del siguiente cofre del tesoro esperado (`JRB`/`DDD`/`THI`).
     pub next_chest_order: u8,
     /// Anillos de agua consecutivos atravesados (`DDD` #4 / *Jet Stream*, `0..=5`).
@@ -134,7 +132,6 @@ impl QuestTracker {
             stopwatch_frames: None,
             race_active: false,
             race_cheated: false,
-            carrying_tuxie: false,
             next_chest_order: 1,
             water_rings: 0,
             bbh_boos_hunted: 0,
@@ -162,9 +159,6 @@ impl QuestTracker {
         *self = Self::const_new();
         self.ttc_speed = keep_ttc;
         self.ccm_slide_finished = keep_ccm_slide;
-        if level == LevelId::Ccm && area == 2 {
-            self.race_active = true;
-        }
     }
 }
 
@@ -395,23 +389,54 @@ impl QuestTracker {
                 // 1. Árboles y mástiles escalables (`bhvTree`, `bhvPoleGrabbing`, `bhvGiantPole`,
                 //    `bhvDDDPole`, `bhvDDDMovingPole`, `#2` `PLA-02` / `#62` `MAW-04`).
                 "bhvTree" | "bhvPoleGrabbing" | "bhvGiantPole" | "bhvDDDPole"
-                | "bhvDDDMovingPole" => {
-                    let en_aire = (mario.action & actions::ACT_FLAG_AIR) != 0;
-                    let down_off = if bhv_name == "bhvDDDPole" {
-                        100.0
-                    } else {
-                        20.0
+                | "bhvDDDMovingPole" | "bhvKoopaFlag" => {
+                    // Caja de cada poste (`data/behavior_data.c`): radio 80 + 37 de Mario.
+                    let (alto, bajo) = match bhv_name {
+                        "bhvTree" => (500.0, 0.0),
+                        "bhvPoleGrabbing" => (f32::from(pool.objects[idx].bparam2()) * 10.0, 0.0),
+                        "bhvGiantPole" => (2_100.0, 0.0),
+                        "bhvDDDPole" => (800.0, 100.0),
+                        "bhvKoopaFlag" => (700.0, 0.0),
+                        _ => (710.0, 0.0),
                     };
-                    if en_aire
-                        && mario.action != act_cat::ACT_TOP_OF_POLE_JUMP
-                        && mario.action != actions::ACT_WALL_KICK_AIR
-                        && dist_xz_sq < 80.0 * 80.0
-                        && mario.pos.y >= obj_pos.y - down_off
-                        && mario.pos.y <= obj_pos.y + 710.0
+                    const EN_POSTE: u32 = 1 << 20; // `ACT_FLAG_ON_POLE`
+                    let mismo = mario.pole.is_some_and(|p| usize::from(p.id) == idx);
+                    if mismo && (mario.action & EN_POSTE) != 0 {
+                        // Los postes de DDD y de BitFS se mueven y llevan a Mario.
+                        if let Some(p) = mario.pole.as_mut() {
+                            p.base = obj_pos;
+                        }
+                    }
+                    // `interact_pole` (`interaction.c:1510-1558`): acciones aéreas 0x080-0x09F y nunca
+                    // el mismo poste que se acaba de soltar.
+                    if (0x080..0x0A0).contains(&(mario.action & 0x1FF))
+                        && ((mario.prev_action & EN_POSTE) == 0 || !mismo)
+                        && dist_xz_sq < 117.0 * 117.0
+                        && mario.pos.y <= obj_pos.y - bajo + alto
+                        && mario.pos.y + 160.0 >= obj_pos.y - bajo
                     {
-                        mario.pos.x = obj_pos.x;
-                        mario.pos.z = obj_pos.z;
-                        mario.set_action(act_cat::ACT_GRAB_POLE_FAST);
+                        let lento = mario.forward_vel <= 10.0;
+                        mario.held = None;
+                        mario.riding_shell = false;
+                        mario.vel.y = 0.0;
+                        mario.forward_vel = 0.0;
+                        mario.pole = Some(crate::mario::Poste {
+                            id: idx as u16,
+                            base: obj_pos,
+                            alto,
+                            bajo,
+                            gigante: bhv_name == "bhvGiantPole",
+                            pos: mario.pos.y - obj_pos.y,
+                            vel_yaw: if lento { 0 } else { 0x1000 },
+                        });
+                        if !lento {
+                            mario.face_angle.1 = rm64_math::Angle::ZERO;
+                        }
+                        mario.set_action(if lento {
+                            act_cat::ACT_GRAB_POLE_SLOW
+                        } else {
+                            act_cat::ACT_GRAB_POLE_FAST
+                        });
                         out.sfx = Some(SoundEffect::MarioJump);
                     }
                 }
@@ -424,7 +449,10 @@ impl QuestTracker {
                     } else {
                         120.0 * 120.0
                     };
-                    if dist_xz_sq < grab_range && dy_abs < 145.0 && !mario.riding_shell {
+                    // El submarino solo se coge con el puñetazo, no al rozarlo.
+                    let lo_coge = bhv_name != "bhvKoopaShellUnderwater"
+                        || (mario.action == act_cat::ACT_WATER_PUNCH && mario.action_state == 0);
+                    if lo_coge && dist_xz_sq < grab_range && dy_abs < 145.0 && !mario.riding_shell {
                         pool.objects[idx].active = false;
                         pool.active_count = pool.active_count.saturating_sub(1);
                         mario.riding_shell = true;
@@ -621,17 +649,18 @@ impl QuestTracker {
                     }
                 }
 
-                // 8. Búho Hoot (`bhvHoot` en `WF` #5): eleva a Mario sobre la fortaleza.
+                // 8. Búho Hoot (`bhvHoot` en `WF` #5): eleva a Mario sobre la fortaleza (`y >= 4096`).
                 "bhvHoot" => {
                     if mario.action == act_cat::ACT_RIDING_HOOT {
                         let yaw = mario.intended_yaw.0;
                         pool.objects[idx].face_angle.y = yaw;
                         pool.objects[idx].pos.x += sins(yaw) * 14.0;
                         pool.objects[idx].pos.z += coss(yaw) * 14.0;
-                        pool.objects[idx].pos.y = (pool.objects[idx].pos.y + 8.5).min(3_650.0);
+                        pool.objects[idx].pos.y = (pool.objects[idx].pos.y + 10.0).min(5_000.0);
                         mario.pos = pool.objects[idx].pos - Vec3f::new(0.0, 85.0, 0.0);
                     } else if dist_xz_sq < 140.0 * 140.0 && dy_abs < 180.0 && mario.vel.y != 0.0 {
-                        mario.set_action(act_cat::ACT_RIDING_HOOT);
+                        let a_held = u32::from(input.held(buttons::A));
+                        mario.set_action_with_arg(act_cat::ACT_RIDING_HOOT, a_held);
                         out.sfx = Some(SoundEffect::MarioYahoo);
                     }
                 }
@@ -667,6 +696,21 @@ impl QuestTracker {
                 }
 
                 // 10. Carrera y entrega de pingüinos en Cool, Cool Mountain (`CCM` #2 y #3).
+                // Solo hay carrera si el pingüino existe (actos 2 a 6) y Mario habla con él.
+                "bhvRacingPenguin" => {
+                    if !self.race_active
+                        && dist_xz_sq < 400.0 * 400.0
+                        && dy_abs < 400.0
+                        && mario.pos.y >= obj_pos.y
+                        && input.just_pressed(buttons::B)
+                    {
+                        self.race_active = true;
+                        self.race_cheated = false;
+                        self.stopwatch_frames = Some(0);
+                        out.music_override = Some(MusicTrack::RaceTheme);
+                        out.opened_dialog = Some(55);
+                    }
+                }
                 "bhvPenguinRaceShortcutCheck" => {
                     if self.race_active && dist_xz_sq < 320.0 * 320.0 {
                         self.race_cheated = true;
@@ -683,7 +727,8 @@ impl QuestTracker {
                         if self.race_cheated {
                             out.opened_dialog = Some(132);
                         } else if elapsed <= 1_650 {
-                            spawn_star = Some((obj_pos + Vec3f::new(0.0, 180.0, 0.0), 2));
+                            // `racing_penguin.inc.c:62`
+                            spawn_star = Some((Vec3f::new(-7_339.0, -5_700.0, -6_774.0), 2));
                             out.opened_dialog = Some(56);
                             out.sfx = Some(SoundEffect::Star);
                         } else {
@@ -691,52 +736,49 @@ impl QuestTracker {
                         }
                     }
                 }
-                "bhvSmallPenguin" if level == LevelId::Ccm && area == 1 => {
-                    if self.carrying_tuxie {
-                        let yaw = mario.face_angle.0 .0;
-                        pool.objects[idx].pos = Vec3f::new(
-                            mario.pos.x + sins(yaw) * 65.0,
-                            mario.pos.y + 42.0,
-                            mario.pos.z + coss(yaw) * 65.0,
-                        );
-                        pool.objects[idx].face_angle.y = yaw;
-                    } else if dist_xz_sq < 130.0 * 130.0
-                        && dy_abs < 140.0
-                        && input.just_pressed(buttons::B)
-                    {
-                        self.carrying_tuxie = true;
-                        out.sfx = Some(SoundEffect::MarioJump);
-                    }
-                }
+                // `tuxie.inc.c:20-150`: la madre pide su bebé (057), se queda con el suyo (058 y
+                // estrella) y devuelve el que no es (059). Ya entregado, no vuelve a dar nada.
                 "bhvTuxiesMother" => {
-                    let holding_penguin = self.carrying_tuxie
-                        || mario.held.is_some_and(|c| {
-                            pool.objects
-                                .get(c.id().0 as usize)
-                                .filter(|o| o.active)
-                                .and_then(|o| rm64_assets::behaviors::BEHAVIORS.get(o.bhv as usize))
+                    let es_bebe = |o: &super::GameObject| {
+                        o.active
+                            && rm64_assets::behaviors::BEHAVIORS
+                                .get(o.bhv as usize)
                                 .is_some_and(|(nm, _)| *nm == "bhvSmallPenguin")
-                        })
-                        || pool.objects.iter().any(|o| {
-                            o.active
-                                && rm64_assets::behaviors::BEHAVIORS
-                                    .get(o.bhv as usize)
-                                    .is_some_and(|(nm, _)| *nm == "bhvSmallPenguin")
-                                && (o.pos - obj_pos).length_squared() < 220.0 * 220.0
-                        });
+                    };
+                    let cerca =
+                        |o: &super::GameObject, r: f32| (o.pos - obj_pos).length_squared() < r * r;
+                    let en_brazos = mario
+                        .held
+                        .map(|c| c.id().0 as usize)
+                        .filter(|&i| es_bebe(&pool.objects[i]) && cerca(&pool.objects[i], 300.0));
+                    let bebe_cerca = pool.objects.iter().any(|o| es_bebe(o) && cerca(o, 500.0));
                     let mut sc = script_of(&pool.objects[idx]);
-                    if sc.action == 0
-                        && holding_penguin
-                        && dist_xz_sq < 260.0 * 260.0
-                        && dy_abs < 200.0
-                    {
-                        self.carrying_tuxie = false;
+                    // `sub_timer`: 0 espera, 1 ya ha hablado (hasta que Mario se aleje), 2 entregado.
+                    if let Some(i) = en_brazos.filter(|_| sc.sub_timer != 2) {
                         mario.held = None;
-                        sc.action = 1;
+                        pool.objects[i].pos.y = mario.pos.y;
+                        if pool.objects[i].bparam2() == pool.objects[idx].bparam2() {
+                            sc.sub_timer = 2;
+                            spawn_star = Some((Vec3f::new(3_167.0, -4_300.0, 5_108.0), 1));
+                            out.opened_dialog = Some(58);
+                            out.sfx = Some(SoundEffect::Star);
+                        } else {
+                            sc.sub_timer = 1;
+                            out.opened_dialog = Some(59);
+                        }
                         pool.objects[idx].state = ObjectState::Script(sc);
-                        spawn_star = Some((obj_pos + Vec3f::new(0.0, 200.0, 140.0), 1));
-                        out.opened_dialog = Some(58);
-                        out.sfx = Some(SoundEffect::Star);
+                    } else if sc.sub_timer == 0
+                        && !bebe_cerca
+                        && mario.held.is_none()
+                        && dist_xz_sq < 300.0 * 300.0
+                        && dy_abs < 100.0
+                    {
+                        sc.sub_timer = 1;
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                        out.opened_dialog = Some(57);
+                    } else if sc.sub_timer == 1 && dist_xz_sq + dy_abs * dy_abs > 450.0 * 450.0 {
+                        sc.sub_timer = 0;
+                        pool.objects[idx].state = ObjectState::Script(sc);
                     }
                 }
 
@@ -888,7 +930,7 @@ impl QuestTracker {
                                         let ang = i16::from(spawned).wrapping_mul(0x3333);
                                         let bpos = Vec3f::new(
                                             obj_pos.x + sins(ang) * 320.0,
-                                            obj_pos.y + 40.0,
+                                            obj_pos.y - 130.0,
                                             obj_pos.z + coss(ang) * 320.0,
                                         );
                                         let room = pool.objects[idx].room;
@@ -1261,9 +1303,17 @@ impl QuestTracker {
                         // `animated_floor_switch.inc.c:1-60` (`CAJ-06`): al pisarlo arranca una
                         // cuenta atrás de `[250, 200, 200]` fotogramas que sigue contando al bajarse,
                         // avanzando `f8` `0..=9` (`stage = (f8 / 2)` en `0..=4`) sobre `D_80331A54`.
-                        let dur: u16 = match pool.objects[idx].bparam2() {
-                            0 => 250,
-                            _ => 200,
+                        // El tiempo lo dice la escalera, no el interruptor.
+                        let dur: u16 = if pool.objects.iter().any(|e| {
+                            e.active
+                                && e.bparam2() == 0
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(e.bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvAnimatesOnFloorSwitchPress")
+                        }) {
+                            250
+                        } else {
+                            200
                         };
                         if pisado && sc.action == 0 {
                             sc.action = 1;
@@ -1273,7 +1323,11 @@ impl QuestTracker {
                         if sc.action == 1 {
                             pool.objects[idx].scale = [1.0, 0.2, 1.0];
                             sc.sub_timer = (sc.sub_timer + 1).min(9);
-                            if sc.timer >= dur && !pisado {
+                            if pisado {
+                                // La cuenta empieza cuando Mario se baja.
+                                sc.timer = 0;
+                            }
+                            if sc.timer >= dur {
                                 sc.action = 0;
                                 sc.timer = 0;
                             }

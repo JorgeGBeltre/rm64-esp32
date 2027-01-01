@@ -96,13 +96,12 @@ impl MarioVisualParams {
         );
         let metal_cap = mario.metal_cap || caps.is_some_and(CapState::is_metal_active);
         let vanish_cap = caps.is_some_and(CapState::is_vanish_active);
-        let damage_blink = mario.invinc_timer >= 3 && (mario.invinc_timer & 1) != 0;
         let submerged = (mario.action & actions::ACT_GROUP_MASK) == actions::ACT_GROUP_SUBMERGED
             && (mario.action & crate::mario::water::action_flags::METAL_WATER) == 0;
         Self {
             wing_cap,
             metal_cap,
-            vanish_translucent: vanish_cap || damage_blink,
+            vanish_translucent: vanish_cap,
             head_pitch: if submerged { mario.water_head_pitch } else { 0 },
             head_yaw: 0,
         }
@@ -218,6 +217,8 @@ pub fn try_push_mario_realtime_ov(
     gfx_pos.y -= mario.quicksand_depth;
     let visual_yaw = if mario.action == actions::ACT_FINISH_TURNING_AROUND {
         mario.face_angle.0 .0.wrapping_add(-0x8000_i32 as i16)
+    } else if mario.action == crate::mario::full_actions::catalog::ACT_TWIRLING {
+        mario.face_angle.0 .0.wrapping_add(mario.twirl_yaw)
     } else {
         mario.face_angle.0 .0
     };
