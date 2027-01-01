@@ -1332,13 +1332,8 @@ pub fn try_step_extended_airborne(
         }
         c::ACT_RIDING_HOOT => {
             mario.set_animation(anim::HANG_ON_OWL);
-            mario.action_timer = mario.action_timer.saturating_add(1);
-            let suelta_a =
-                mario.action_arg == 1 && (mario.input & stationary::input_flags::A_DOWN) == 0;
-            let pulsa_para_soltar =
-                mario.action_timer > 8 && (mario.input & stationary::input_flags::A_PRESSED) != 0;
-            if (mario.input & stationary::input_flags::Z_DOWN) != 0 || suelta_a || pulsa_para_soltar
-            {
+            // `act_riding_hoot`: se suelta al soltar A.
+            if (mario.input & stationary::input_flags::A_DOWN) == 0 {
                 mario.set_action(actions::ACT_FREEFALL);
                 return Some(true);
             }

@@ -489,7 +489,8 @@ impl SpawnCompiler {
                 let yaw_s16 = (i as i16).wrapping_mul(0x2000);
                 let rad = (f64::from(yaw_deg) * std::f64::consts::PI) / 180.0;
                 let wx = i32::from(s.pos[0]) + (704.0 * rad.sin()).round() as i32;
-                let wy = i32::from(s.pos[1]) + 100 * i;
+                // `bhvTowerPlatformGroup` empieza con `ADD_FLOAT(oPosY, 300)`.
+                let wy = i32::from(s.pos[1]) + 300 + 100 * i;
                 let wz = i32::from(s.pos[2]) + (704.0 * rad.cos()).round() as i32;
                 let (modelo, bhv) = if i == 7 {
                     (
