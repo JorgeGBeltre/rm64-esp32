@@ -4,7 +4,7 @@
 [![Target Platform](https://img.shields.io/badge/Platform-ESP32--S3--N16R8%20%2F%20ES3C35P-blue?logo=espressif)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![esp-hal](https://img.shields.io/badge/esp--hal-1.1.1%20(no__std)-blue?logo=espressif)](https://github.com/esp-rs/esp-hal)
 [![Performance](https://img.shields.io/badge/Hardware%20FPS-25.9--30.3%20FPS%20TE--Locked%20(240%20MHz%20Dual--Core)-brightgreen)](#22-measured-esp32-s3-frame-telemetry--cycle-breakdown)
-[![CI / Tests](https://img.shields.io/badge/Tests-1%2C054%20Passing%20%7C%208%2F8%20Golden%20Traces-brightgreen)](#44-running-on-desktop--executing-the-test-suite)
+[![CI / Tests](https://img.shields.io/badge/Tests-1%2C058%20Passing%20%7C%208%2F8%20Golden%20Traces-brightgreen)](#44-running-on-desktop--executing-the-test-suite)
 [![License](https://img.shields.io/badge/License-MIT)](LICENSE)
 [![Donate](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal)](https://www.paypal.com/donate/?hosted_button_id=2VLA8BWT967LU)
 
@@ -520,7 +520,7 @@ cargo run --release -p asset-extract -- --decomp ../sm64 --rom "../Super Mario 6
 Run the complete automated verification suite on your host machine (`x86_64` or `aarch64`):
 
 ```bash
-# Format, Clippy (-D warnings across all workspace targets), and full 1,054-test suite
+# Format, Clippy (-D warnings across all workspace targets), and full 1,058-test suite
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test

@@ -649,22 +649,6 @@ impl QuestTracker {
                     }
                 }
 
-                // 8. Búho Hoot (`bhvHoot` en `WF` #5): eleva a Mario sobre la fortaleza (`y >= 4096`).
-                "bhvHoot" => {
-                    if mario.action == act_cat::ACT_RIDING_HOOT {
-                        let yaw = mario.intended_yaw.0;
-                        pool.objects[idx].face_angle.y = yaw;
-                        pool.objects[idx].pos.x += sins(yaw) * 14.0;
-                        pool.objects[idx].pos.z += coss(yaw) * 14.0;
-                        pool.objects[idx].pos.y = (pool.objects[idx].pos.y + 10.0).min(5_000.0);
-                        mario.pos = pool.objects[idx].pos - Vec3f::new(0.0, 85.0, 0.0);
-                    } else if dist_xz_sq < 140.0 * 140.0 && dy_abs < 180.0 && mario.vel.y != 0.0 {
-                        let a_held = u32::from(input.held(buttons::A));
-                        mario.set_action_with_arg(act_cat::ACT_RIDING_HOOT, a_held);
-                        out.sfx = Some(SoundEffect::MarioYahoo);
-                    }
-                }
-
                 // 9. Carrera contra Koopa the Quick (`bhvKoopa` + `bhvKoopaRaceEndpoint`, `BoB` #2 & `THI` #3).
                 //    `MUS-18`: filtrar estrictamente `bparam2 in {2, 3}` (`KOOPA_THE_QUICK_*`) para
                 //    que los Koopas pequeños normales (`bparam2 == 1`) nunca arranquen una carrera.
@@ -779,41 +763,6 @@ impl QuestTracker {
                     } else if sc.sub_timer == 1 && dist_xz_sq + dy_abs * dy_abs > 450.0 * 450.0 {
                         sc.sub_timer = 0;
                         pool.objects[idx].state = ObjectState::Script(sc);
-                    }
-                }
-
-                // 11. Muñeco de nieve sin cabeza (`bhvSnowmansBottom` -> `bhvSnowmansHead`, `CCM` #5).
-                "bhvSnowmansBottom" => {
-                    if dist_xz_sq < 420.0 * 420.0 {
-                        // Rueda cuesta abajo hacia la cabeza cuando Mario lo guía.
-                        let mut head_pos = None;
-                        for h in &pool.objects {
-                            if h.active
-                                && rm64_assets::behaviors::BEHAVIORS
-                                    .get(h.bhv as usize)
-                                    .is_some_and(|(n, _)| *n == "bhvSnowmansHead")
-                            {
-                                head_pos = Some(h.pos);
-                                break;
-                            }
-                        }
-                        if let Some(hp) = head_pos {
-                            let dir = hp - obj_pos;
-                            if dir.length_squared() < 260.0 * 260.0 {
-                                pool.objects[idx].pos = hp - Vec3f::new(0.0, 120.0, 0.0);
-                                let mut sc = script_of(&pool.objects[idx]);
-                                if sc.action == 0 {
-                                    sc.action = 1;
-                                    pool.objects[idx].state = ObjectState::Script(sc);
-                                    spawn_star = Some((hp + Vec3f::new(0.0, 240.0, 0.0), 4));
-                                    out.sfx = Some(SoundEffect::Star);
-                                }
-                            } else {
-                                let step = dir.normalize();
-                                pool.objects[idx].pos =
-                                    obj_pos + Vec3f::new(step.x * 9.0, step.y * 9.0, step.z * 9.0);
-                            }
-                        }
                     }
                 }
 

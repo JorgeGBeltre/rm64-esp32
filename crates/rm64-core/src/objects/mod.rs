@@ -10,14 +10,17 @@ pub mod bosses;
 pub mod cola;
 pub mod collectible;
 pub mod complex_enemies;
+pub mod con_mario;
 pub mod door;
 pub mod door_interact;
 pub mod ejecutores;
 pub mod enemies;
 pub mod mechanisms;
+pub mod pasos;
 pub mod plataforma;
 pub mod quests_120;
 pub mod random;
+pub mod reloj;
 pub mod step;
 
 use rm64_math::Vec3f;
@@ -401,6 +404,8 @@ impl GameObject {
                 0 => "ttc_seg7_collision_070152B4",
                 _ => "ttc_seg7_collision_070153E0",
             },
+            // `bhv_ttc_2d_rotator_update`: los engranajes planos del fondo no son sólidos.
+            "bhvTTC2DRotator" if p & 0x01 == 1 => return None,
             "bhvTTCPitBlock" => match p & 0x01 {
                 0 => "ttc_seg7_collision_07015754",
                 _ => "ttc_seg7_collision_070157D8",
@@ -679,6 +684,8 @@ pub struct ObjectPool {
     active_count: usize,
     /// Qué llevaba Mario en el cuadro anterior, para posarlo si lo suelta de golpe.
     llevaba: Option<usize>,
+    /// Lo que comparten las piezas de Tick Tock Clock.
+    pub reloj: reloj::Reloj,
 }
 
 impl Default for ObjectPool {
@@ -721,6 +728,7 @@ impl ObjectPool {
             objects: [EMPTY_OBJ; MAX_OBJECTS],
             cola: cola::SpawnQueue::new(),
             llevaba: None,
+            reloj: reloj::Reloj::nuevo(quests_120::TtcClockSpeed::Slow),
             active_count: 0,
             showing_door_text: false,
         }
@@ -1273,7 +1281,13 @@ impl ObjectPool {
         // **Se desestructura para prestar el array y la cola por separado.** Con `self.objects`
         // prestado entero no se puede llamar a nada de `self`, y un objeto que muere tiene que
         // poder pedir su botín. Sacando los dos campos, el comprobador ve que son disjuntos.
-        let Self { objects, cola, .. } = self;
+        let Self {
+            objects,
+            cola,
+            reloj,
+            ..
+        } = self;
+        reloj.nuevo_cuadro();
 
         for (idx, obj) in objects.iter_mut().enumerate() {
             if !obj.active {
@@ -1326,6 +1340,16 @@ impl ObjectPool {
                 }
                 // Transpilados del blob o sin estado propio: se procesan con step_transpiled_behavior.
                 ObjectState::None | ObjectState::Script(_) => {
+                    if reloj::paso(obj, reloj, rng) {
+                        continue;
+                    }
+                    // Estos tres van después del paso de Mario: `paso_con_mario`.
+                    if matches!(
+                        obj.nombre_comportamiento(),
+                        Some("bhvHoot" | "bhvSnowmansBottom" | "bhvSnowmansHead")
+                    ) {
+                        continue;
+                    }
                     let mario_encima = plataforma_de_mario == Some(ObjectId(idx as u16));
                     let agua_y =
                         level_env.map_or(-11_000.0, |lv| lv.find_water_level(obj.pos.x, obj.pos.z));

@@ -535,6 +535,7 @@ impl Simulacion {
         save_file: &crate::save::SaveFile,
     ) -> usize {
         self.objects = ObjectPool::VACIO;
+        self.objects.reloj = crate::objects::reloj::Reloj::nuevo(self.quests.ttc_speed);
         let grid = self.level_surfaces.grid();
         let act_bit = 1_u8 << self.level.curr_act.clamp(1, 6).saturating_sub(1);
         let cannon_open = self
@@ -1272,6 +1273,31 @@ impl Simulacion {
         if let Some(s) = quest_ev.sfx {
             ev.sfx = Some(s);
         }
+        // 3d. Objetos que necesitan a la vez a Mario, el mando y la malla (Hoot, muñeco de CCM).
+        let pide = {
+            let grid = self
+                .level_surfaces
+                .grid()
+                .con_dinamica(&self.colision_dinamica);
+            let estrellas = self
+                .level
+                .level
+                .course()
+                .and_then(|c| save.file().course_stars.get((c as usize).wrapping_sub(1)))
+                .copied()
+                .unwrap_or(0);
+            let acto = self.level.curr_act;
+            self.objects
+                .paso_con_mario(&mut self.mario, input, &grid, |n| {
+                    estrellas & (1 << (n & 7)) != 0 && acto != n + 1
+                })
+        };
+        if let Some(d) = pide.dialogo {
+            self.dialog_box.open_from_archive(d, archivo);
+        }
+        if let Some((pos, n)) = pide.estrella {
+            let _ = self.objects.spawn_power_star(pos, n);
+        }
         if let Some(m) = quest_ev.music_override {
             ev.music_override = Some(m);
         }
@@ -1457,6 +1483,11 @@ impl Simulacion {
             {
                 let prev_lvl = self.level.level;
                 self.level.painting_entry_y = self.mario.pos.y;
+                if dest_l == crate::level::LevelId::Ttc {
+                    if let Some(v) = self.objects.velocidad_del_minutero() {
+                        self.quests.ttc_speed = v;
+                    }
+                }
                 self.entrar_en_area_con_partida(dest_l, dest_a, save.file(), archivo);
                 self.level.apply_save_environment(save.file());
                 self.colocar_a_mario(dest_l, dest_a, dest_n);
