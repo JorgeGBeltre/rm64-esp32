@@ -86,8 +86,12 @@ pub struct QuestTracker {
     pub race_cheated: bool,
     /// Índice `1..=4` del siguiente cofre del tesoro esperado (`JRB`/`DDD`/`THI`).
     pub next_chest_order: u8,
-    /// Anillos de agua consecutivos atravesados (`DDD` #4 / *Jet Stream*, `0..=5`).
+    /// Anillos de agua consecutivos atravesados (`DDD` #4 y #5, `0..=5`).
     pub water_rings: u8,
+    /// Fuente de la racha actual de anillos de agua (`1` = Jet Stream, `2` = Mantarraya).
+    pub water_ring_source: u8,
+    /// Índice secuencial del último anillo de agua atravesado (`oWaterRingMgrLastRingCollected`).
+    pub last_water_ring_seq: u16,
     /// Fantasmas *Boo* derrotados en la planta baja de `BBH` (`0..=5` -> invoca `GhostHuntBigBoo`).
     pub bbh_boos_hunted: u8,
     /// Fantasmas derrotados en el sótano del carrusel de `BBH` (`0..=5` -> `MerryGoRoundBigBoo`).
@@ -134,6 +138,8 @@ impl QuestTracker {
             race_cheated: false,
             next_chest_order: 1,
             water_rings: 0,
+            water_ring_source: 0,
+            last_water_ring_seq: 0,
             bbh_boos_hunted: 0,
             bbh_mgr_boos: 0,
             bbh_books_hit: 0,
@@ -605,8 +611,12 @@ impl QuestTracker {
                     }
                 }
 
-                // 6. Poste de madera de Chain Chomp (`bhvWoodenPost` en `BoB` #6: 3 saltos bomba).
-                "bhvWoodenPost" if level == LevelId::Bob => {
+                // 6. Postes de madera (`bhvWoodenPost`, `chain_chomp.inc.c:488-524`, `OEA-11` / `Paso 14`):
+                //    - 3 saltos bomba lo hunden `-190 u`; únicamente el poste hijo de Chain Chomp
+                //      (`bhv_params & 0x01 != 0`, o junto a la verja si no fue expandido) libera `BoB` #6.
+                //    - Dar 3 vueltas alrededor de cualquier poste sin hundir (`|total| > 0x30000` en
+                //      `< 200` cuadros y sin `WOODEN_POST_BP_NO_COINS_MASK = 0xFF00`) suelta `5` monedas.
+                "bhvWoodenPost" => {
                     let mut sc = script_of(&pool.objects[idx]);
                     if sc.action < 3
                         && sc.timer > 12
@@ -616,11 +626,50 @@ impl QuestTracker {
                     {
                         sc.action += 1;
                         sc.timer = 0;
-                        pool.objects[idx].pos.y -= 55.0;
+                        pool.objects[idx].pos.y -= 63.333_332;
                         out.sfx = Some(SoundEffect::MarioLand);
-                        if sc.action >= 3 {
-                            break_chomp_gate = true;
+                        if sc.action >= 3 && level == LevelId::Bob {
+                            let es_poste_chomp = (pool.objects[idx].bhv_params & 0x01) != 0;
+                            let hay_poste_marcado = pool.objects.iter().any(|o| {
+                                o.active
+                                    && (o.bhv_params & 0x01) != 0
+                                    && rm64_assets::behaviors::BEHAVIORS
+                                        .get(o.bhv as usize)
+                                        .is_some_and(|(nm, _)| *nm == "bhvWoodenPost")
+                            });
+                            let cerca_verja = !hay_poste_marcado
+                                && pool.objects.iter().any(|o| {
+                                    o.active
+                                        && rm64_assets::behaviors::BEHAVIORS
+                                            .get(o.bhv as usize)
+                                            .is_some_and(|(nm, _)| *nm == "bhvChainChompGate")
+                                        && (o.pos - obj_pos).length_squared() < 950.0 * 950.0
+                                });
+                            if es_poste_chomp || cerca_verja {
+                                break_chomp_gate = true;
+                            }
                         }
+                    } else if sc.action == 0 && (pool.objects[idx].bhv_params & 0xFF02) == 0 {
+                        let dist_3d_sq = dist_xz_sq + d.y * d.y;
+                        let ang_mario = atan2s(-d.z, -d.x);
+                        if dist_3d_sq > 400.0 * 400.0 {
+                            sc.anim_state = 0;
+                            sc.sub_timer = 0;
+                        } else {
+                            if sc.anim_state == 0 && sc.sub_timer == 0 {
+                                sc.move_pitch = ang_mario;
+                            }
+                            let delta = ang_mario.wrapping_sub(sc.move_pitch);
+                            // Escala `1/64` (`>> 6`): `3 * 0x10000 / 64 = 3072`, sin desbordar `i16`.
+                            sc.sub_timer = sc.sub_timer.saturating_add(delta >> 6);
+                            sc.anim_state = sc.anim_state.saturating_add(1);
+                            if sc.sub_timer.unsigned_abs() > 3_072 && sc.anim_state <= 200 {
+                                pool.objects[idx].bhv_params |= 0x02;
+                                pool.objects[idx].suelta_botin(&mut pool.cola, 5);
+                                out.sfx = Some(SoundEffect::Coin);
+                            }
+                        }
+                        sc.move_pitch = ang_mario;
                     }
                     sc.timer = sc.timer.saturating_add(1);
                     pool.objects[idx].state = ObjectState::Script(sc);
@@ -831,34 +880,126 @@ impl QuestTracker {
                     }
                 }
 
-                // 13. Anillos acuáticos de la mantarraya (`DDD` #5 -> slot `4`) y Jet Stream (`DDD` #4 -> slot `3`).
+                // 13. Anillos acuáticos físicos de la mantarraya (`DDD` #5 -> slot `4`, `(-3180,-3600,120)`)
+                //     y del chorro Jet Stream (`DDD` #4 -> slot `3`, `(3400,-3200,-500)`).
                 "bhvMantaRay" | "bhvJetStreamRingSpawner" => {
-                    if dist_xz_sq < 240.0 * 240.0 && dy_abs < 240.0 && frame.is_multiple_of(24) {
-                        self.water_rings = (self.water_rings + 1).min(5);
-                        mario.heal_counter = mario.heal_counter.saturating_add(8);
-                        self.floating_number = Some((
-                            self.water_rings,
-                            45,
-                            mario.pos + Vec3f::new(0.0, 110.0, 0.0),
-                        ));
-                        out.sfx = Some(SoundEffect::RedCoin);
-                        if self.water_rings == 5 {
-                            self.water_rings = 6;
-                            let b1 = pool.objects[idx].bparam1();
-                            let slot = if pool.objects[idx].bhv_params != 0 {
-                                b1
-                            } else if bhv_name == "bhvMantaRay" {
-                                4
+                    let es_manta = bhv_name == "bhvMantaRay";
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if sc.action == 0 {
+                        let cycle = sc.timer % 300;
+                        if matches!(cycle, 0 | 50 | 150 | 200 | 250) {
+                            let ring_bhv_name = if es_manta {
+                                "bhvMantaRayWaterRing"
                             } else {
-                                3
+                                "bhvJetStreamWaterRing"
                             };
-                            let spos = if bhv_name == "bhvJetStreamRingSpawner" {
-                                Vec3f::new(3_400.0, -3_200.0, -500.0)
+                            if let Ok(rbhv) = rm64_assets::behaviors::BEHAVIORS
+                                .binary_search_by_key(&ring_bhv_name, |(n, _)| n)
+                            {
+                                let rpos = if es_manta {
+                                    let myaw = pool.objects[idx].move_yaw.wrapping_add(-0x8000);
+                                    let mpitch = sc.move_pitch;
+                                    Vec3f::new(
+                                        obj_pos.x + 200.0 * sins(myaw),
+                                        obj_pos.y + 10.0 + 200.0 * sins(mpitch),
+                                        obj_pos.z + 200.0 * coss(myaw),
+                                    )
+                                } else {
+                                    obj_pos
+                                };
+                                let ryaw = pool.objects[idx].move_yaw;
+                                let rpitch = if es_manta {
+                                    sc.move_pitch.wrapping_add(0x4000)
+                                } else {
+                                    -0x8000
+                                };
+                                let seq = sc.sub_timer.wrapping_add(1).max(1);
+                                sc.sub_timer = if seq > 10_000 { 1 } else { seq };
+                                let room = pool.objects[idx].room;
+                                pool.objects[idx].state = ObjectState::Script(sc);
+                                if let Some(rid) = pool.spawn_del_nivel_con_param(
+                                    rpos,
+                                    super::BehaviorType::Static,
+                                    0x68, // `MODEL_WATER_RING`
+                                    ryaw,
+                                    rbhv as u16,
+                                    if es_manta { 1 } else { 0 },
+                                ) {
+                                    if let Some(ro) = pool.get_mut(rid) {
+                                        ro.room = room;
+                                        ro.face_angle.x = rpitch;
+                                        ro.bhv_params =
+                                            (u32::from(es_manta) << 24) | (seq as u16 as u32);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "bhvMantaRayWaterRing" | "bhvJetStreamWaterRing" => {
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if sc.action == 0 {
+                        let es_manta = bhv_name == "bhvMantaRayWaterRing";
+                        let avg_scale = pool.objects[idx].scale[0].max(0.6);
+                        let capture_r = (avg_scale + 0.35) * 135.0;
+                        let dy_center = (obj_pos.y - (mario.pos.y + 80.0)).abs();
+                        if dist_xz_sq + dy_center * dy_center < capture_r * capture_r {
+                            let ring_seq = (pool.objects[idx].bhv_params & 0xFFFF) as u16;
+                            sc.action = 1;
+                            sc.timer = 0;
+                            pool.objects[idx].state = ObjectState::Script(sc);
+
+                            // `water_ring.inc.c:60-73`: exige anillos consecutivos de la misma fuente
+                            // (`last_seq + 1`, o primer anillo de la racha).
+                            let expected_src = u8::from(es_manta) + 1;
+                            let consecutive = self.water_rings == 0
+                                || (self.water_ring_source == expected_src
+                                    && ring_seq == self.last_water_ring_seq.wrapping_add(1));
+                            self.water_ring_source = expected_src;
+                            self.last_water_ring_seq = ring_seq;
+                            if consecutive {
+                                self.water_rings = (self.water_rings + 1).min(5);
                             } else {
-                                obj_pos + Vec3f::new(0.0, 180.0, 0.0)
-                            };
-                            spawn_star = Some((spos, slot));
-                            out.sfx = Some(SoundEffect::Star);
+                                self.water_rings = 1;
+                            }
+                            mario.heal_counter = mario.heal_counter.saturating_add(8);
+                            self.floating_number = Some((
+                                self.water_rings,
+                                45,
+                                mario.pos + Vec3f::new(0.0, 110.0, 0.0),
+                            ));
+                            out.sfx = Some(SoundEffect::RedCoin);
+
+                            if self.water_rings == 5 {
+                                self.water_rings = 0;
+                                let spawner_name = if es_manta {
+                                    "bhvMantaRay"
+                                } else {
+                                    "bhvJetStreamRingSpawner"
+                                };
+                                let mut slot = if es_manta { 4_u8 } else { 3_u8 };
+                                for sp in &mut pool.objects {
+                                    if sp.active
+                                        && rm64_assets::behaviors::BEHAVIORS
+                                            .get(sp.bhv as usize)
+                                            .is_some_and(|(nm, _)| *nm == spawner_name)
+                                    {
+                                        if sp.bhv_params != 0 {
+                                            slot = sp.bparam1();
+                                        }
+                                        let mut sp_sc = script_of(sp);
+                                        sp_sc.action = 1;
+                                        sp.state = ObjectState::Script(sp_sc);
+                                    }
+                                }
+                                let spos = if es_manta {
+                                    Vec3f::new(-3_180.0, -3_600.0, 120.0)
+                                } else {
+                                    Vec3f::new(3_400.0, -3_200.0, -500.0)
+                                };
+                                spawn_star = Some((spos, slot));
+                                out.sfx = Some(SoundEffect::Star);
+                            }
                         }
                     }
                 }
@@ -957,12 +1098,27 @@ impl QuestTracker {
                         if bhv_name == "bhvBooWithCage" {
                             out.area_pipe_warp = Some((LevelId::Bbh, 1, 0x0A));
                         } else {
-                            for _ in 0..5 {
-                                let _ = pool.cola.pedir(
-                                    obj_pos,
-                                    super::BehaviorType::Coin,
-                                    super::enemies::BOTIN_VEL_Y,
-                                );
+                            // `boo.inc.c:218` (`bhvCoinInsideBoo`): los Boos de `BBH` llevan una
+                            // moneda azul (`MODEL_BLUE_COIN = 0x76`, valor `5`) en vez de 5 amarillas.
+                            if let Ok(bc_bhv) = rm64_assets::behaviors::BEHAVIORS
+                                .binary_search_by_key(&"bhvMovingBlueCoin", |(n, _)| n)
+                            {
+                                let room = pool.objects[idx].room;
+                                if let Some(cid) = pool.spawn_del_nivel(
+                                    obj_pos + Vec3f::new(0.0, 30.0, 0.0),
+                                    super::BehaviorType::Static,
+                                    0x76,
+                                    0,
+                                    bc_bhv as u16,
+                                ) {
+                                    if let Some(co) = pool.get_mut(cid) {
+                                        co.room = room;
+                                        co.vel.y = 28.0;
+                                        co.gravity = -4.0;
+                                    }
+                                }
+                            } else {
+                                pool.objects[idx].suelta_botin(&mut pool.cola, 5);
                             }
                             if bhv_name == "bhvGhostHuntBoo" {
                                 self.bbh_boos_hunted = self.bbh_boos_hunted.saturating_add(1);
@@ -1692,5 +1848,256 @@ mod tests {
         assert_eq!(mario.num_lives, 100);
         assert!(mario.special_triple_jump);
         assert_eq!(out.opened_dialog, Some(161));
+    }
+
+    #[test]
+    fn poste_de_madera_distingue_chain_chomp_y_entrega_5_monedas_tras_3_vueltas() {
+        let bhv_post = rm64_assets::behaviors::BEHAVIORS
+            .binary_search_by_key(&"bhvWoodenPost", |(n, _)| n)
+            .expect("bhvWoodenPost") as u16;
+        let bhv_gate = rm64_assets::behaviors::BEHAVIORS
+            .binary_search_by_key(&"bhvChainChompGate", |(n, _)| n)
+            .expect("bhvChainChompGate") as u16;
+
+        let mut pool = ObjectPool::new();
+        // Poste lejano normal (`bhv_params = 0`) + poste hijo de Chain Chomp (`bhv_params = 1`) + verja.
+        let far_post = pool
+            .spawn_del_nivel(
+                Vec3f::new(3_000.0, 0.0, 3_000.0),
+                BehaviorType::MovingPlatform,
+                0x6B,
+                0,
+                bhv_post,
+            )
+            .unwrap();
+        let chomp_post = pool
+            .spawn_del_nivel(
+                Vec3f::new(0.0, 0.0, 0.0),
+                BehaviorType::MovingPlatform,
+                0x6B,
+                0,
+                bhv_post,
+            )
+            .unwrap();
+        pool.get_mut(chomp_post).unwrap().bhv_params = 1;
+        let gate_id = pool
+            .spawn_del_nivel(
+                Vec3f::new(200.0, 0.0, 0.0),
+                BehaviorType::MovingPlatform,
+                0x36,
+                0,
+                bhv_gate,
+            )
+            .unwrap();
+
+        let save = SaveFile::new();
+        let mut qt = QuestTracker::const_new();
+        let mut lvl = crate::level::ActiveLevel::new(LevelId::Bob);
+        lvl.enter_area(LevelId::Bob, 1);
+
+        // 1) Dar 3,5 vueltas en < 200 cuadros alrededor del poste lejano suelta 5 monedas de botín.
+        let mut mario = MarioState::new(Vec3f::new(3_150.0, 0.0, 3_000.0));
+        for step_i in 0..72_i32 {
+            let ang = ((step_i * 0x1000) as u16) as i16;
+            mario.pos = Vec3f::new(
+                3_000.0 + coss(ang) * 150.0,
+                0.0,
+                3_000.0 + sins(ang) * 150.0,
+            );
+            let _ = qt.step_quests(
+                &mut lvl,
+                step_i as u32,
+                &mut mario,
+                &ControllerState::NEUTRAL,
+                &save,
+                &mut pool,
+            );
+        }
+        let loot_coins = pool
+            .active_objects()
+            .filter(|o| o.behavior == BehaviorType::Coin)
+            .count();
+        assert_eq!(
+            loot_coins, 5,
+            "3 vueltas alrededor del poste deben soltar 5 monedas"
+        );
+
+        // 2) Hundir 3 veces el poste lejano NO rompe la verja de Chain Chomp.
+        mario.pos = Vec3f::new(3_000.0, 80.0, 3_000.0);
+        for hit in 0..3 {
+            for w in 0..15 {
+                mario.set_action(actions::ACT_IDLE);
+                let _ = qt.step_quests(
+                    &mut lvl,
+                    (100 + hit * 20 + w) as u32,
+                    &mut mario,
+                    &ControllerState::NEUTRAL,
+                    &save,
+                    &mut pool,
+                );
+            }
+            mario.set_action(actions::ACT_GROUND_POUND);
+            let _ = qt.step_quests(
+                &mut lvl,
+                (116 + hit * 20) as u32,
+                &mut mario,
+                &ControllerState::NEUTRAL,
+                &save,
+                &mut pool,
+            );
+        }
+        assert!(
+            pool.get(gate_id).unwrap().active && pool.get(far_post).unwrap().pos.y < -180.0,
+            "un poste ajeno en BoB no debe abrir la verja de Chain Chomp"
+        );
+
+        // 3) Hundir 3 veces el poste de Chain Chomp SÍ rompe la verja y genera la Estrella #6.
+        mario.pos = Vec3f::new(0.0, 80.0, 0.0);
+        for hit in 0..3 {
+            for w in 0..15 {
+                mario.set_action(actions::ACT_IDLE);
+                let _ = qt.step_quests(
+                    &mut lvl,
+                    (200 + hit * 20 + w) as u32,
+                    &mut mario,
+                    &ControllerState::NEUTRAL,
+                    &save,
+                    &mut pool,
+                );
+            }
+            mario.set_action(actions::ACT_GROUND_POUND);
+            let _ = qt.step_quests(
+                &mut lvl,
+                (216 + hit * 20) as u32,
+                &mut mario,
+                &ControllerState::NEUTRAL,
+                &save,
+                &mut pool,
+            );
+        }
+        assert!(
+            !pool.get(gate_id).unwrap().active,
+            "la verja de Chain Chomp debe romperse"
+        );
+        assert_eq!(
+            pool.active_objects()
+                .filter(|o| o.behavior == BehaviorType::Star)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn interruptor_azul_expira_a_los_240_cuadros_y_toad_mips_crean_estrella_fisica() {
+        let bhv_sw = rm64_assets::behaviors::BEHAVIORS
+            .binary_search_by_key(&"bhvBlueCoinSwitch", |(n, _)| n)
+            .expect("bhvBlueCoinSwitch") as u16;
+        let bhv_bc = rm64_assets::behaviors::BEHAVIORS
+            .binary_search_by_key(&"bhvHiddenBlueCoin", |(n, _)| n)
+            .expect("bhvHiddenBlueCoin") as u16;
+        let bhv_toad = rm64_assets::behaviors::BEHAVIORS
+            .binary_search_by_key(&"bhvToadMessage", |(n, _)| n)
+            .expect("bhvToadMessage") as u16;
+
+        let mut pool = ObjectPool::new();
+        let sw_id = pool
+            .spawn_del_nivel(Vec3f::ZERO, BehaviorType::MovingPlatform, 0x8C, 0, bhv_sw)
+            .unwrap();
+        let bc_id = pool
+            .spawn_del_nivel(
+                Vec3f::new(500.0, 0.0, 0.0),
+                BehaviorType::Static,
+                modelos::NONE,
+                0,
+                bhv_bc,
+            )
+            .unwrap();
+        let toad_lobby = pool
+            .spawn_del_nivel_con_param(
+                Vec3f::new(1_000.0, 0.0, 0.0),
+                BehaviorType::Static,
+                0xDD,
+                0,
+                bhv_toad,
+                133,
+            )
+            .unwrap();
+        let toad_12 = pool
+            .spawn_del_nivel_con_param(
+                Vec3f::new(1_500.0, 0.0, 0.0),
+                BehaviorType::Static,
+                0xDD,
+                0,
+                bhv_toad,
+                82,
+            )
+            .unwrap();
+
+        let mut save = SaveFile::new();
+        for c in 0..12 {
+            save.collect_star(c, 0);
+        }
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.set_action(actions::ACT_GROUND_POUND);
+        let _ = pool.process_world_gameplay(
+            &mut mario,
+            &ControllerState::NEUTRAL,
+            &save,
+            LevelId::Hmc,
+            0,
+            false,
+        );
+        assert_eq!(pool.get(bc_id).unwrap().model, 0x76, "moneda azul revelada");
+
+        let pisos: [crate::collision::Surface; 0] = [];
+        let grid = crate::collision::SpatialCollisionGrid::new(&pisos);
+        let mut rng = crate::objects::random::Rng::new(1);
+        for _ in 0..242 {
+            pool.step(&grid, Vec3f::new(9_000.0, 0.0, 0.0), &mut rng);
+        }
+        assert!(
+            !pool.get(sw_id).unwrap().active && !pool.get(bc_id).unwrap().active,
+            "el interruptor y las monedas azules ocultas deben desaparecer tras 240 cuadros"
+        );
+
+        // El Toad del vestíbulo (133) nunca da estrella; el de 12* (82) crea una estrella física y pasa a 154.
+        let mut mem = ControllerState::memoria();
+        let press_b = mem.siguiente(0, 0, buttons::B);
+        mario.set_action(actions::ACT_IDLE);
+        mario.pos = pool.get(toad_lobby).unwrap().pos + Vec3f::new(40.0, 0.0, 40.0);
+        let ev_lobby = pool.process_world_gameplay(
+            &mut mario,
+            &press_b,
+            &save,
+            LevelId::CastleInside,
+            0,
+            false,
+        );
+        assert_eq!(ev_lobby.opened_dialog, Some(133));
+        assert_eq!(
+            pool.active_objects()
+                .filter(|o| o.behavior == BehaviorType::Star)
+                .count(),
+            0
+        );
+
+        mario.pos = pool.get(toad_12).unwrap().pos + Vec3f::new(40.0, 0.0, 40.0);
+        let ev_star = pool.process_world_gameplay(
+            &mut mario,
+            &press_b,
+            &save,
+            LevelId::CastleInside,
+            0,
+            false,
+        );
+        assert_eq!(ev_star.opened_dialog, Some(82));
+        assert_eq!(pool.get(toad_12).unwrap().behavior_param, 154);
+        assert_eq!(
+            pool.active_objects()
+                .filter(|o| o.behavior == BehaviorType::Star)
+                .count(),
+            1,
+            "el Toad de 12 estrellas debe generar una bhvSpawnedStarNoLevelExit física"
+        );
     }
 }

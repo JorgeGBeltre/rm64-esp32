@@ -36,6 +36,9 @@ use crate::objects::{plataforma, ObjectId, ObjectPool};
 use crate::save::SaveFile;
 use crate::ControllerState;
 
+/// Cuadros de elevación y amartillado del tubo del cañón antes de habilitar el disparo (`cannon.inc.c:39-90`).
+pub const CANNON_RISE_FRAMES: u8 = 24;
+
 /// El estado del juego que avanza cada frame.
 ///
 /// # Es grande, y conviene saber cuánto
@@ -63,8 +66,8 @@ pub struct Simulacion {
     pub red_coins: u8,
     /// Si ya apareció la estrella de las 100 monedas en la visita actual.
     pub hundred_coin_spawned: bool,
-    /// Estado de apuntado dentro de un cañón `(pos_cañon, base_yaw, input_yaw, pitch)`.
-    pub cannon_aim: Option<(Vec3f, i16, i16, i16)>,
+    /// Estado de apuntado dentro de un cañón `(pos_cañon, base_yaw, input_yaw, pitch, rise_timer)`.
+    pub cannon_aim: Option<(Vec3f, i16, i16, i16, u8)>,
     /// Antirrebote `sJustTeleported` (`interaction.c:861, 1815`) para no reentrar en `bhvFadingWarp`.
     pub just_teleported: bool,
     /// Si la música actual fue reemplazada por `EndlessStairs` en la Escalera Infinita (`MUS-09`).
@@ -570,13 +573,35 @@ impl Simulacion {
                 & (crate::objects::door_interact::save_flags::HAVE_KEY_2
                     | crate::objects::door_interact::save_flags::UNLOCKED_UPSTAIRS_DOOR))
                 != 0;
-            // `ddd_sub.inc.c:3-7`, `ddd_pole.inc.c:3-10` & `yoshi.inc.c:60` (`ES3-12` / `PRU-11`):
-            // el submarino de Bowser desaparece al obtener la segunda llave (dejando los postes), y
-            // Yoshi solo existe en el tejado con las 120 estrellas (la reja desaparece a la vez).
-            if (bhv_name == "bhvBowsersSub" && beat_bowser2)
+            let total_stars = save_file.total_stars();
+            // `ddd_sub.inc.c:3-7`, `ddd/script.c:37` (`bhvBowserSubDoor`), `ddd_pole.inc.c:3-10`,
+            // `mario_misc.c:180-218` (`bhvToadMessage`), `mips.inc.c:10-32` (`bhvMips`) & `yoshi.inc.c:60`:
+            let raw_toad_dlg = if s.bhv_params != 0 {
+                ((s.bhv_params >> 24) & 0xFF) as u8
+            } else {
+                s.param
+            };
+            let toad_missing_stars = bhv_name == "bhvToadMessage"
+                && ((raw_toad_dlg == 82 && total_stars < 12)
+                    || (raw_toad_dlg == 76 && total_stars < 25)
+                    || (raw_toad_dlg == 83 && total_stars < 35));
+            let mips_variant: Option<u8> = if bhv_name == "bhvMips" {
+                if total_stars >= 15 && (save_file.flags & (1 << 27)) == 0 {
+                    Some(0)
+                } else if total_stars >= 50 && (save_file.flags & (1 << 28)) == 0 {
+                    Some(1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if (matches!(bhv_name, "bhvBowsersSub" | "bhvBowserSubDoor") && beat_bowser2)
                 || (bhv_name == "bhvDDDPole" && !beat_bowser2)
-                || (bhv_name == "bhvYoshi" && save_file.total_stars() < 120)
-                || (bhv_name == "bhvHiddenAt120Stars" && save_file.total_stars() >= 120)
+                || toad_missing_stars
+                || (bhv_name == "bhvMips" && mips_variant.is_none())
+                || (bhv_name == "bhvYoshi" && total_stars < 120)
+                || (bhv_name == "bhvHiddenAt120Stars" && total_stars >= 120)
             {
                 continue;
             }
@@ -619,6 +644,7 @@ impl Simulacion {
                     | "bhvGhostHuntBigBoo"
                     | "bhvMerryGoRoundBigBoo"
                     | "bhvBigBullyWithMinions"
+                    | "bhvJetStreamRingSpawner"
             ) {
                 crate::objects::modelos::NONE
             } else if bhv_name == "bhvCannonClosed" && cannon_open {
@@ -709,6 +735,19 @@ impl Simulacion {
                         }
                         "bhvBigBullyWithMinions" => {
                             obj.pos.y = obj.home.y + 1_200.0;
+                        }
+                        "bhvToadMessage" => {
+                            obj.behavior_param = match raw_toad_dlg {
+                                82 if (save_file.flags & (1 << 24)) != 0 => 154,
+                                76 if (save_file.flags & (1 << 25)) != 0 => 155,
+                                83 if (save_file.flags & (1 << 26)) != 0 => 156,
+                                d => d,
+                            };
+                        }
+                        "bhvMips" => {
+                            let bp = mips_variant.unwrap_or(0);
+                            obj.behavior_param = bp;
+                            obj.bhv_params = (obj.bhv_params & 0xFF00_FFFF) | (u32::from(bp) << 16);
                         }
                         _ => {}
                     }
@@ -924,6 +963,27 @@ impl Simulacion {
                             }
                         }
                     }
+                    "bhvChainChomp" => {
+                        // `data/behavior_data.c:5202` (`OEA-11`): `SPAWN_CHILD_WITH_PARAM(0, MODEL_WOODEN_POST, bhvWoodenPost)`.
+                        // Se marca `bhv_params = 1` en el byte bajo para distinguirlo del resto de postes de `BoB`.
+                        if let Some(post_bhv) = bhv_idx_of("bhvWoodenPost") {
+                            if let Some(pid) = self.objects.spawn_del_nivel_con_param(
+                                pos,
+                                crate::objects::BehaviorType::MovingPlatform,
+                                0x6B, // `MODEL_WOODEN_POST`
+                                yaw_spawn,
+                                post_bhv,
+                                0,
+                            ) {
+                                if let Some(po) = self.objects.get_mut(pid) {
+                                    po.room = room;
+                                    po.scale = [0.5, 0.5, 0.5];
+                                    po.bhv_params = 1;
+                                }
+                                n += 1;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1000,18 +1060,48 @@ impl Simulacion {
             return ev;
         }
 
-        // 1d. Apuntado en primera persona dentro de un cañón (`act_in_cannon`,
-        //     `mario_actions_automatic.c:674-760`, `#6` `MAW-22` / `CAJ-02`).
-        if let Some((cpos, base_yaw, mut in_yaw, mut cpitch)) = self.cannon_aim {
-            let sx = i32::from(input.stick_x).clamp(-64, 64);
-            let sy = i32::from(input.stick_y).clamp(-64, 64);
+        // 1d. Apuntado en primera persona dentro de un cañón (`act_in_cannon` + `opened_cannon_act_4..1`,
+        //     `mario_actions_automatic.c:674-760`, `cannon.inc.c:39-90`, `#6` `MAW-22` / `CAJ-02`):
+        //     elevación previa `0..CANNON_RISE_FRAMES` antes de armar el disparo y normalización circular
+        //     de radio `64` para que la diagonal no apunte un `41 %` más rápido.
+        if let Some((cpos, base_yaw, mut in_yaw, mut cpitch, mut rise)) = self.cannon_aim {
+            self.mario.vel = Vec3f::ZERO;
+            self.mario.forward_vel = 0.0;
+            self.mario.visible = false;
+            if rise < CANNON_RISE_FRAMES {
+                rise += 1;
+                let t = f32::from(rise) / f32::from(CANNON_RISE_FRAMES);
+                let eff_pitch = (f32::from(cpitch) * t) as i16;
+                let cyaw = base_yaw.wrapping_add(in_yaw);
+                self.mario.pos = cpos + Vec3f::new(0.0, 10.0 * t, 0.0);
+                self.camera.mode = crate::camera::CameraMode::InsideCannon {
+                    yaw: cyaw,
+                    pitch: eff_pitch,
+                };
+                self.camera.update(self.mario.pos, rm64_math::Angle(cyaw));
+                self.cannon_aim = Some((cpos, base_yaw, in_yaw, cpitch, rise));
+                self.frame += 1;
+                return ev;
+            }
+
+            let raw_sx = i32::from(input.stick_x).clamp(-64, 64);
+            let raw_sy = i32::from(input.stick_y).clamp(-64, 64);
+            let mag_sq = raw_sx * raw_sx + raw_sy * raw_sy;
+            let (sx, sy) = if mag_sq > 64 * 64 {
+                let mag = libm::sqrtf(mag_sq as f32);
+                (
+                    ((raw_sx as f32) * 64.0 / mag) as i32,
+                    ((raw_sy as f32) * 64.0 / mag) as i32,
+                )
+            } else {
+                (raw_sx, raw_sy)
+            };
+            let prev_in_yaw = in_yaw;
+            let prev_cpitch = cpitch;
             in_yaw = (i32::from(in_yaw) - sx * 10).clamp(-0x4000, 0x4000) as i16;
             cpitch = (i32::from(cpitch) - sy * 10).clamp(0, 0x38E3) as i16;
             let cyaw = base_yaw.wrapping_add(in_yaw);
             self.mario.pos = cpos + Vec3f::new(0.0, 10.0, 0.0);
-            self.mario.vel = Vec3f::ZERO;
-            self.mario.forward_vel = 0.0;
-            self.mario.visible = false;
             self.camera.mode = crate::camera::CameraMode::InsideCannon {
                 yaw: cyaw,
                 pitch: cpitch,
@@ -1036,7 +1126,11 @@ impl Simulacion {
                 self.camera.mode = self.camera.area_default_mode;
                 ev.sfx = Some(crate::audio::SoundEffect::CannonFire);
             } else {
-                self.cannon_aim = Some((cpos, base_yaw, in_yaw, cpitch));
+                if (in_yaw != prev_in_yaw || cpitch != prev_cpitch) && self.frame.is_multiple_of(6)
+                {
+                    ev.sfx = Some(crate::audio::SoundEffect::MenuMove);
+                }
+                self.cannon_aim = Some((cpos, base_yaw, in_yaw, cpitch, rise));
             }
             self.frame += 1;
             return ev;
@@ -1228,7 +1322,7 @@ impl Simulacion {
                 // `cannon.inc.c:67` (`#6` `MAW-22` / `ES1-38` / `ES3-04`): rumbo base siempre
                 // `(bparam2 << 8) + 16305`, también cuando `bparam2 == 0`.
                 let barrel_yaw = ((i32::from(cobj.bparam2()) << 8) + 16_305) as i16;
-                self.cannon_aim = Some((cobj.pos, barrel_yaw, 0, 0x2000));
+                self.cannon_aim = Some((cobj.pos, barrel_yaw, 0, 0x2000, 0));
                 ev.sfx = Some(crate::audio::SoundEffect::DoorOpen);
             }
         }
@@ -1429,6 +1523,42 @@ impl Simulacion {
         }
         self.objects.refresh_used_door(&mut self.mario);
 
+        // 5b. `load_level_init_text` (`level_update.c:241-273`): al completar el aterrizaje inicial
+        //     de entrada a un curso sin estrellas (o nivel de interruptor de gorra no pulsado),
+        //     abrir el diálogo de presentación declarado con `SHOW_DIALOG` en el script del área.
+        let era_aterrizaje_spawn = matches!(
+            prev_action,
+            crate::level::spawn::ids::ACT_SPAWN_SPIN_LANDING
+                | crate::level::spawn::ids::ACT_SPAWN_NO_SPIN_LANDING
+        );
+        let salio_de_spawn = era_aterrizaje_spawn && self.mario.action != prev_action;
+        let entro_volando_totwc = ev.cambio_de_area
+            && self.level.level == crate::level::LevelId::Totwc
+            && self.mario.action == crate::mario::caps::ids::FLYING;
+        if (salio_de_spawn || entro_volando_totwc)
+            && !self.act_select.active
+            && !self.dialog_box.active
+            && self.mario.dialog_id == crate::dialog::DIALOG_NONE
+        {
+            if let Some(dlg_id) =
+                rm64_assets::warps::area_entry_dialog(self.level.level as u8, self.level.area_index)
+            {
+                let ya_conseguido = match dlg_id {
+                    129 => (save.file().flags & (1 << 3)) != 0,
+                    130 => (save.file().flags & (1 << 2)) != 0,
+                    131 => (save.file().flags & (1 << 1)) != 0,
+                    255 => true,
+                    _ => self.level.level.course().is_none_or(|c| {
+                        (c as usize) == 0 || save.file().course_star_count((c as usize) - 1) > 0
+                    }),
+                };
+                if !ya_conseguido {
+                    self.dialog_box
+                        .open_from_archive(u16::from(dlg_id), archivo);
+                }
+            }
+        }
+
         // 6. Mostrar diálogos automáticos del motor (bienvenida al Castillo, puertas de estrella o
         //    llaves de Bowser) en `DialogBox` paginado cuando hay blob disponible.
         if self.mario.dialog_id != crate::dialog::DIALOG_NONE && !self.dialog_box.active {
@@ -1574,6 +1704,9 @@ impl Simulacion {
                     );
                     save.collect_star(c_idx, star_idx);
                     self.mario.num_stars = i16::from(save.file().total_stars());
+                } else if let Some(secret_idx) = world_ev.collected_star_slot.filter(|&s| s < 7) {
+                    save.collect_castle_secret_star(secret_idx);
+                    self.mario.num_stars = i16::from(save.file().total_stars());
                 }
             }
             ev.guardar_partida = true;
@@ -1623,6 +1756,18 @@ impl Simulacion {
                 )
             {
                 ev.sfx = Some(crate::audio::SoundEffect::DoorOpen);
+            } else if self.objects.active_objects().any(|o| {
+                matches!(
+                    o.state,
+                    crate::objects::ObjectState::Door {
+                        kind: crate::objects::door::DoorKind::Normal
+                            | crate::objects::door::DoorKind::Warp,
+                        state,
+                    } if state.action != 0
+                        && state.timer == crate::objects::door::reset_timer(state.action)
+                )
+            }) {
+                ev.sfx = Some(crate::audio::SoundEffect::DoorClose);
             } else if self.mario.take_step_sfx() {
                 ev.sfx = Some(crate::audio::SoundEffect::MarioStep);
             }

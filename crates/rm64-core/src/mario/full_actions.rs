@@ -163,6 +163,8 @@ pub mod catalog {
     pub const ACT_RIDING_SHELL_FALL: u32 = 0x0081_089B;
     /// Flotando en corriente de viento ascendente (`0x09C`).
     pub const ACT_VERTICAL_WIND: u32 = 0x1008_089C;
+    /// Caída libre llevando objeto ligero (`0x0A1`).
+    pub const ACT_HOLD_FREEFALL: u32 = 0x0100_08A1;
     /// Descenso girando en helicóptero (`0x0A4`).
     pub const ACT_TWIRLING: u32 = 0x1080_08A4;
     /// Volando agarrado al búho Hoot (`0x0A8`).
@@ -640,22 +642,57 @@ pub fn try_step_extended_moving(
             Some(false)
         }
         c::ACT_QUICKSAND_JUMP_LAND | c::ACT_HOLD_QUICKSAND_JUMP_LAND => {
-            mario.quicksand_depth = (mario.quicksand_depth + 4.0).min(30.0);
-            if (mario.input & stationary::input_flags::A_PRESSED) != 0 {
-                mario.quicksand_depth = 0.0;
-                mario.set_jumping_action(actions::ACT_DOUBLE_JUMP, 0);
-                return Some(true);
+            // `quicksand_jump_land_action` (`mario_actions_moving.c:1914-1943`, `MAI-34`):
+            // cuadros `0..=5` elevan a Mario fuera de la arena (`(7 - timer) * 0.8`, mín `1.1`),
+            // `>= 13` pasa a `ACT_*_JUMP_LAND_STOP`, `state == 1` hunde `+1.0` hasta `11.0 -> ACT_IN_QUICKSAND`,
+            // y cada cuadro frena `forward_vel *= 0.95` con `perform_ground_step`.
+            let es_hold = mario.action == c::ACT_HOLD_QUICKSAND_JUMP_LAND;
+            if mario.action_state == 0 {
+                if mario.action_timer < 6 {
+                    mario.quicksand_depth -= (7.0 - f32::from(mario.action_timer)) * 0.8;
+                    if mario.quicksand_depth < 1.1 {
+                        mario.quicksand_depth = 1.1;
+                    }
+                    mario.set_animation(if es_hold {
+                        anim::JUMP_WITH_LIGHT_OBJ
+                    } else {
+                        anim::SINGLE_JUMP
+                    });
+                } else if mario.action_timer >= 13 {
+                    mario.set_action(if es_hold {
+                        c::ACT_HOLD_JUMP_LAND_STOP
+                    } else {
+                        stationary::ids::JUMP_LAND_STOP
+                    });
+                    return Some(true);
+                } else {
+                    mario.action_state = 1;
+                }
+            } else {
+                mario.quicksand_depth += 1.0;
+                if mario.quicksand_depth >= 11.0 {
+                    mario.quicksand_depth = 11.0;
+                    mario.set_action(c::ACT_IN_QUICKSAND);
+                    return Some(true);
+                }
             }
-            let res = mario.stationary_ground_step(grid);
+
+            mario.action_timer = mario.action_timer.saturating_add(1);
+            mario.forward_vel *= 0.95;
+            let mut mv = mario.to_move_state();
+            moving::set_forward_vel(&mut mv, mario.forward_vel);
+            mario.apply_move_state(mv);
+            let mut st = mario.to_step_state();
+            let res = step::perform_ground_step(&mut st, grid);
+            mario.apply_step_state(st);
             if res == step::GroundStep::LeftGround {
                 mario.quicksand_depth = 0.0;
-                mario.set_action(actions::ACT_FREEFALL);
+                mario.set_action(if es_hold {
+                    c::ACT_HOLD_FREEFALL
+                } else {
+                    actions::ACT_FREEFALL
+                });
                 return Some(true);
-            }
-            mario.set_animation(anim::GENERAL_LAND);
-            mario.action_timer = mario.action_timer.saturating_add(1);
-            if mario.is_anim_at_end() || mario.action_timer >= 8 {
-                mario.set_action(c::ACT_IN_QUICKSAND);
             }
             Some(false)
         }
@@ -931,14 +968,24 @@ pub fn try_step_extended_airborne(
                 return Some(true);
             }
             if res == step::AirStep::HitWall {
-                mario.face_angle.1 = Angle::ZERO;
-                mario.face_angle.2 = Angle::ZERO;
-                let mut mv = mario.to_move_state();
-                moving::set_forward_vel(&mut mv, -16.0);
-                mario.apply_move_state(mv);
-                mario.particle_flags |= particulas::flags::VERTICAL_STAR;
-                mario.set_action(super::knockback::ids::BACKWARD_AIR_KB);
-                return Some(true);
+                // `act_flying` (`mario_actions_airborne.c:1788-1818`): `perform_air_step` devuelve
+                // `AIR_STEP_HIT_WALL` tanto contra pared (`wall != NULL`) como al rozar un techo
+                // inclinado (`wall == NULL`, p. ej. torre central de `TotWC`). Solo una pared real
+                // derriba a Mario; un techo desvía el cabeceo `-0x200` hacia abajo sin cortar el vuelo.
+                if mario.wall.is_some() {
+                    mario.face_angle.1 = Angle::ZERO;
+                    mario.face_angle.2 = Angle::ZERO;
+                    let mut mv = mario.to_move_state();
+                    moving::set_forward_vel(&mut mv, -16.0);
+                    mario.apply_move_state(mv);
+                    mario.particle_flags |= particulas::flags::VERTICAL_STAR;
+                    mario.set_action(super::knockback::ids::BACKWARD_AIR_KB);
+                    return Some(true);
+                }
+                if mario.face_angle.1 .0 > -0x2AAA {
+                    mario.face_angle.1 = Angle((mario.face_angle.1 .0 - 0x200).max(-0x2AAA));
+                }
+                return Some(false);
             }
             if res == step::AirStep::HitLavaWall {
                 mario.face_angle.1 = Angle::ZERO;
@@ -2413,5 +2460,65 @@ mod tests {
         mario.input = stationary::input_flags::B_PRESSED;
         mario.step(&grid);
         assert_eq!(mario.action, catalog::ACT_RELEASING_BOWSER);
+    }
+
+    #[test]
+    fn vuelo_wing_cap_roza_techo_inclinado_sin_knockback_y_choca_contra_pared_real() {
+        // Techo empinado (`normal.y < -0.5` -> `perform_air_step` devuelve `AirStep::HitWall` con `wall == None`).
+        let techo = Surface::from_f32(
+            Vec3f::new(-800.0, 220.0, -800.0),
+            Vec3f::new(800.0, 220.0, -800.0),
+            Vec3f::new(0.0, 120.0, 800.0),
+            SurfaceType::DEFAULT,
+        )
+        .expect("techo");
+        let arr = [suelo()[0], techo];
+        let grid = SpatialCollisionGrid::new(&arr);
+
+        let mut mario = MarioState::new(Vec3f::new(0.0, 100.0, 0.0));
+        mario.wing_cap = true;
+        mario.forward_vel = 36.0;
+        mario.face_angle.1 = Angle(0x1800);
+        mario.set_action(catalog::ACT_FLYING);
+
+        for _ in 0..8 {
+            mario.step(&grid);
+        }
+        assert_eq!(
+            mario.action,
+            catalog::ACT_FLYING,
+            "rozar un techo inclinado en TotWC no debe derribar a Mario con BACKWARD_AIR_KB"
+        );
+    }
+
+    #[test]
+    fn quicksand_jump_land_eleva_seis_cuadros_y_entra_en_in_quicksand() {
+        let arena = [Surface::from_f32(
+            Vec3f::new(-2000.0, 0.0, -2000.0),
+            Vec3f::new(0.0, 0.0, 2000.0),
+            Vec3f::new(2000.0, 0.0, -2000.0),
+            SurfaceType::QUICKSAND,
+        )
+        .expect("arena")];
+        let grid = SpatialCollisionGrid::new(&arena);
+        let mut mario = MarioState::new(Vec3f::ZERO);
+        mario.quicksand_depth = 18.0;
+        mario.forward_vel = 20.0;
+        mario.set_action(catalog::ACT_QUICKSAND_JUMP_LAND);
+
+        mario.step(&grid);
+        assert!(
+            mario.quicksand_depth < 18.0,
+            "los primeros 6 cuadros deben elevar a Mario fuera de la arena en vez de hundirlo +4"
+        );
+        // `action_state == 0` eleva 6 cuadros hasta `1.1`; en el 7º activa `action_state = 1`,
+        // que hunde `+1/cuadro` durante 10 cuadros más hasta `11.1 >= 11.0 -> ACT_IN_QUICKSAND`.
+        for _ in 0..18 {
+            mario.step(&grid);
+            if mario.action == catalog::ACT_IN_QUICKSAND {
+                break;
+            }
+        }
+        assert_eq!(mario.action, catalog::ACT_IN_QUICKSAND);
     }
 }

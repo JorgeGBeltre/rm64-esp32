@@ -180,7 +180,9 @@ static mut AUDIO_MAILBOX: (
     Option<rm64_core::audio::SoundMode>,
     Option<rm64_core::audio::MusicTrack>,
     Option<rm64_core::audio::SoundEffect>,
-) = (None, None, None);
+    bool,
+    Option<bool>,
+) = (None, None, None, false, None);
 static AUDIO_CMD_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static AUDIO_PAUSE_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -698,9 +700,16 @@ fn pump_audio_c1() {
     unsafe {
         let eng = &mut *eng_ptr;
         if AUDIO_CMD_PENDING.load(Ordering::Acquire) {
-            let (m_opt, tr_opt, sfx_opt) = *core::ptr::addr_of!(AUDIO_MAILBOX);
-            *core::ptr::addr_of_mut!(AUDIO_MAILBOX) = (None, None, None);
+            let (m_opt, tr_opt, sfx_opt, reset_rc, muffle_opt) =
+                *core::ptr::addr_of!(AUDIO_MAILBOX);
+            *core::ptr::addr_of_mut!(AUDIO_MAILBOX) = (None, None, None, false, None);
             AUDIO_CMD_PENDING.store(false, Ordering::Release);
+            if reset_rc {
+                eng.reset_red_coin_pitch();
+            }
+            if let Some(muffle) = muffle_opt {
+                eng.set_channel_mute_mask(if muffle { 0x01C0 } else { 0 });
+            }
             if let Some(mode) = m_opt {
                 eng.set_sound_mode(mode);
             }
@@ -1728,6 +1737,7 @@ fn main() -> ! {
     let mut t0_vuelo = last_ccount;
     let mut touch_cooldown: u8 = 0;
     let mut touch_skip_odd = false;
+    let mut prev_underwater_muffle = false;
     let mut cached_touch = (
         rm64_core::ControllerState::NEUTRAL,
         [(0_u16, 0_u16); 2],
@@ -1816,7 +1826,14 @@ fn main() -> ! {
                 lista,
             );
 
-            if out.sound_mode.is_some() || out.music.is_some() || out.sfx.is_some() {
+            let muffle_changed = out.underwater_muffle != prev_underwater_muffle;
+            prev_underwater_muffle = out.underwater_muffle;
+            if out.sound_mode.is_some()
+                || out.music.is_some()
+                || out.sfx.is_some()
+                || out.reset_red_coins_audio
+                || muffle_changed
+            {
                 let t_aud = profiler::ccount();
                 while AUDIO_CMD_PENDING.load(Ordering::Acquire) {
                     if profiler::cycles_since(t_aud) > 240_000 {
@@ -1835,6 +1852,12 @@ fn main() -> ! {
                     }
                     if let Some(s) = out.sfx {
                         cur.2 = Some(s);
+                    }
+                    if out.reset_red_coins_audio {
+                        cur.3 = true;
+                    }
+                    if muffle_changed {
+                        cur.4 = Some(out.underwater_muffle);
                     }
                 }
                 AUDIO_CMD_PENDING.store(true, Ordering::Release);

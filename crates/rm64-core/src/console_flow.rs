@@ -20,7 +20,7 @@
 
 #![allow(clippy::float_arithmetic)]
 
-use rm64_assets::{AssetArchive, DrawList, Vertex};
+use rm64_assets::{AssetArchive, DrawList, ScreenTransition, Vertex};
 use rm64_math::screen::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rm64_math::{Mat4, Vec3f};
 
@@ -92,6 +92,10 @@ pub struct ConsoleStepOutput {
     pub sfx: Option<SoundEffect>,
     /// Nuevo modo de mezcla de salida de audio (`Stereo`, `Mono`, `Headset`).
     pub sound_mode: Option<SoundMode>,
+    /// Si acaba de cambiar de área (reinicia la escala ascendente de monedas rojas en `AudioEngine`).
+    pub reset_red_coins_audio: bool,
+    /// Si Mario está sumergido bajo el agua (atenúa canales agudos `.m64` en `AudioEngine`).
+    pub underwater_muffle: bool,
     /// Petición de persistencia para `FlashSave` / disco.
     pub save_op: ConsoleSaveOp,
 }
@@ -123,6 +127,10 @@ pub struct ConsolaN64 {
     pub slot_files: [SaveFile; 4],
     /// Índice `0..4` de la ranura activa.
     pub active_slot: u8,
+    /// Fotogramas restantes de apertura de iris al entrar en una nueva área (`CIE-01`).
+    pub transition_timer: u8,
+    /// Variante de iris activa (`1` = estrella, `2` = silueta de Bowser).
+    pub transition_kind: u8,
     /// Espejo opcional en PSRAM Octal del banco de esqueletos y animaciones (`BlobHeader v4`).
     pub anim_overrides: crate::skeleton::AnimOverrides<'static>,
 }
@@ -149,6 +157,8 @@ impl ConsolaN64 {
             dialog_timer: 0,
             slot_files: [SaveFile::const_new(); 4],
             active_slot: 0,
+            transition_timer: 0,
+            transition_kind: 0,
             anim_overrides: crate::skeleton::AnimOverrides::const_none(),
         }
     }
@@ -236,6 +246,8 @@ impl ConsolaN64 {
             music: None,
             sfx: None,
             sound_mode: None,
+            reset_red_coins_audio: false,
+            underwater_muffle: false,
             save_op: ConsoleSaveOp::None,
         };
 
@@ -451,6 +463,9 @@ impl ConsolaN64 {
                             }
 
                             self.mode = ConsoleMode::Gameplay;
+                            self.transition_timer = 18;
+                            self.transition_kind = 1;
+                            out.reset_red_coins_audio = true;
                             out.music = Some(MusicTrack::for_area(LevelId::CastleGrounds, 1));
                             out.sfx = Some(SoundEffect::MarioLetsAGo);
                             self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
@@ -529,12 +544,31 @@ impl ConsolaN64 {
                     out.save_op = ConsoleSaveOp::FlushActiveSlot;
                 }
                 if ev.cambio_de_area {
+                    out.reset_red_coins_audio = true;
                     out.music = Some(if sim.act_select.active {
                         MusicTrack::StarSelect
                     } else {
                         sim.effective_area_music()
                     });
+                    if !sim.act_select.active {
+                        self.transition_timer = 18;
+                        self.transition_kind = if matches!(
+                            sim.level.level,
+                            LevelId::Bitdw
+                                | LevelId::Bitfs
+                                | LevelId::Bits
+                                | LevelId::Bowser1
+                                | LevelId::Bowser2
+                                | LevelId::Bowser3
+                        ) {
+                            2
+                        } else {
+                            1
+                        };
+                    }
                 }
+                out.underwater_muffle = (sim.mario.action & crate::mario::actions::ACT_GROUP_MASK)
+                    == crate::mario::actions::ACT_GROUP_SUBMERGED;
                 if let Some(m) = ev.music_override {
                     out.music = Some(m);
                 }
@@ -584,11 +618,34 @@ impl ConsolaN64 {
                 }
 
                 if sim.act_select.active {
+                    self.transition_timer = 0;
                     let (v, p) = sim.act_select.emit_3d_scene(archive, list);
                     out.view = v;
                     out.proj = p;
                 } else {
                     self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
+                    if self.transition_timer > 0 {
+                        let elapsed = 18_u8.saturating_sub(self.transition_timer);
+                        let radius_px = (u16::from(elapsed) * 11 + 14).min(210) as u8;
+                        list.transition = if self.transition_kind == 2 {
+                            ScreenTransition::BowserIris {
+                                rgb565: 0x0000,
+                                radius_px,
+                                angle_s16: (i16::from(elapsed) * 0x0300),
+                                cx: 120,
+                                cy: 80,
+                            }
+                        } else {
+                            ScreenTransition::StarIris {
+                                rgb565: 0x0000,
+                                radius_px,
+                                angle_s16: (i16::from(elapsed) * 0x0500),
+                                cx: 120,
+                                cy: 80,
+                            }
+                        };
+                        self.transition_timer -= 1;
+                    }
                 }
             }
 
@@ -714,6 +771,9 @@ impl ConsolaN64 {
         let mut hud = HudState::from_mario_y_partida(&sim.mario, save_session.file());
         hud.power_meter_y = sim.power_meter_y;
         hud.stopwatch_frames = sim.quests.stopwatch_frames;
+        hud.cannon_reticle = sim
+            .cannon_aim
+            .is_some_and(|c| c.4 >= crate::simulacion::CANNON_RISE_FRAMES);
         let cam_base = match sim.camera.mode {
             CameraMode::Fixed | CameraMode::FirstPerson | CameraMode::InsideCannon { .. } => 3,
             CameraMode::Radial8Dir => 2,

@@ -280,8 +280,21 @@ impl HostRunner {
                         .get(s.bhv as usize)
                         .map(|(nm, _)| *nm)
                         .unwrap_or("");
-                    if (bhv_name == "bhvBowsersSub" && beat_bowser2)
+                    let raw_toad_dlg = if s.bhv_params != 0 {
+                        ((s.bhv_params >> 24) & 0xFF) as u8
+                    } else {
+                        s.param
+                    };
+                    let toad_missing_stars = bhv_name == "bhvToadMessage"
+                        && ((raw_toad_dlg == 82 && total_stars < 12)
+                            || (raw_toad_dlg == 76 && total_stars < 25)
+                            || (raw_toad_dlg == 83 && total_stars < 35));
+                    let mips_active = (total_stars >= 15 && (save_file.flags & (1 << 27)) == 0)
+                        || (total_stars >= 50 && (save_file.flags & (1 << 28)) == 0);
+                    if (matches!(bhv_name, "bhvBowsersSub" | "bhvBowserSubDoor") && beat_bowser2)
                         || (bhv_name == "bhvDDDPole" && !beat_bowser2)
+                        || toad_missing_stars
+                        || (bhv_name == "bhvMips" && !mips_active)
                         || (bhv_name == "bhvYoshi" && total_stars < 120)
                         || (bhv_name == "bhvHiddenAt120Stars" && total_stars >= 120)
                     {
@@ -291,7 +304,8 @@ impl HostRunner {
                         1 + match bhv_name {
                             "bhvCheckerboardElevatorGroup"
                             | "bhvScuttlebugSpawn"
-                            | "bhvBitFSSinkingCagePlatform" => 1,
+                            | "bhvBitFSSinkingCagePlatform"
+                            | "bhvChainChomp" => 1,
                             "bhvEyerokBoss" => 2,
                             "bhvHauntedBookshelfManager"
                             | "bhvGoombaTripletSpawner"

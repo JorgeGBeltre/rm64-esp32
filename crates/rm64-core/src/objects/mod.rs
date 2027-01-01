@@ -1126,19 +1126,45 @@ impl ObjectPool {
     /// El modelo sale del comportamiento; quien lo sepa mejor usa
     /// [`ObjectPool::spawn_del_nivel`].
     pub fn spawn(&mut self, pos: Vec3f, behavior: BehaviorType) -> Option<ObjectId> {
+        self.spawn_desde(0, pos, behavior)
+    }
+
+    fn spawn_evitando(
+        &mut self,
+        evitar: [u64; 4],
+        pos: Vec3f,
+        behavior: BehaviorType,
+    ) -> Option<ObjectId> {
         for (idx, obj) in self.objects.iter_mut().enumerate() {
+            if !obj.active && (evitar[idx >> 6] & (1_u64 << (idx & 63))) == 0 {
+                *obj = GameObject {
+                    pos,
+                    prev_pos: pos,
+                    behavior,
+                    model: behavior.modelo_por_defecto(),
+                    active: true,
+                    home: pos,
+                    state: behavior.estado_por_defecto(),
+                    ..GameObject::default()
+                };
+                self.active_count += 1;
+                return Some(ObjectId(idx as u16));
+            }
+        }
+        None
+    }
+    /// objetos creados a mitad de fotograma (botín o estrellas) no pisen el `ObjectId` de un
+    /// objeto eliminado en ese mismo barrido (`unload_deactivated_objects` en C corre al final).
+    fn spawn_desde(
+        &mut self,
+        inicio: usize,
+        pos: Vec3f,
+        behavior: BehaviorType,
+    ) -> Option<ObjectId> {
+        for paso in 0..MAX_OBJECTS {
+            let idx = (inicio + paso) % MAX_OBJECTS;
+            let obj = &mut self.objects[idx];
             if !obj.active {
-                // **La ranura se limpia entera, no se rellenan cuatro campos.**
-                //
-                // Antes esto escribía posición, velocidad, comportamiento y modelo, y dejaba el
-                // resto como lo hubiera dejado el objeto anterior. El despacho de `step` va por
-                // `state`, no por `behavior`, así que una ranura liberada por un Bob-omb que
-                // estalló conservaba su `ObjectState::Bobomb` con la mecha a medias: el objeto
-                // nuevo ejecutaba `step_bobomb` y volvía a estallar.
-                //
-                // Hoy no se nota porque en producción solo se llama al entrar en un área, sobre
-                // un pool recién hecho. En cuanto algo recicle ranuras de verdad —una partícula
-                // vive unos pocos frames y muere— se nota el primer segundo.
                 *obj = GameObject {
                     pos,
                     prev_pos: pos,
@@ -1278,6 +1304,13 @@ impl ObjectPool {
             }
         }
 
+        let mut ocupadas = [0_u64; 4];
+        for (idx, obj) in self.objects.iter().enumerate() {
+            if obj.active {
+                ocupadas[idx >> 6] |= 1_u64 << (idx & 63);
+            }
+        }
+
         // **Se desestructura para prestar el array y la cola por separado.** Con `self.objects`
         // prestado entero no se puede llamar a nada de `self`, y un objeto que muere tiene que
         // poder pedir su botín. Sacando los dos campos, el comprobador ve que son disjuntos.
@@ -1382,26 +1415,15 @@ impl ObjectPool {
         }
 
         self.active_count = self.objects.iter().filter(|o| o.active).count();
-        self.drena_cola();
+        self.drena_cola_evitando(ocupadas);
     }
 
     /// Crea los objetos que se pidieron durante el recorrido. Devuelve cuántos nacieron.
-    ///
-    /// # Nacen en el mismo frame en que se piden, y eso es de la referencia
-    ///
-    /// `try_allocate_object` inserta **al final** de la lista de destino y el recorrido va hacia
-    /// delante, así que el original visita lo que se acaba de añadir. Además, un Goomba está en
-    /// `OBJ_LIST_GENACTOR` y sus monedas en `OBJ_LIST_LEVEL`, que se actualiza después. Las dos
-    /// cosas apuntan a lo mismo: el botín tiene su primer frame de vida el frame en que el
-    /// enemigo muere.
-    ///
-    /// # Lo que se pida durante el drenaje espera al frame siguiente
-    ///
-    /// Se drena **una vez**, no en bucle. Es una diferencia con el original —allí el recorrido
-    /// alcanzaría también lo que naciera durante el drenaje— y se acota a propósito: una cadena
-    /// de objetos que se crean unos a otros congelaría el frame, y en el ESP32 un frame congelado
-    /// es un reinicio por watchdog. Ningún objeto del juego encadena más de un nivel.
     pub fn drena_cola(&mut self) -> usize {
+        self.drena_cola_evitando([0_u64; 4])
+    }
+
+    fn drena_cola_evitando(&mut self, evitar: [u64; 4]) -> usize {
         if self.cola.is_empty() {
             return 0;
         }
@@ -1422,19 +1444,27 @@ impl ObjectPool {
             .map_or(rm64_assets::Spawn::SIN_COMPORTAMIENTO, |i| i as u16);
 
         for p in pendientes.pendientes() {
-            let Some(id) = self.spawn(p.pos, p.behavior) else {
+            let Some(id) = self
+                .spawn_evitando(evitar, p.pos, p.behavior)
+                .or_else(|| self.spawn(p.pos, p.behavior))
+            else {
                 break;
             };
-            // El botín sale hacia arriba (`oCoinBaseVelY = 20`) y cae con gravedad al suelo
-            // (`bhvSingleCoinGetsSpawned`, `MOT-03` / `MON-08`) en vez de quedar flotando.
+            // El botín sale hacia arriba (`oCoinBaseVelY = 20`) con dispersión radial horizontal,
+            // rebote en suelo y parpadeo a los 400 cuadros (`bhvSingleCoinGetsSpawned`, `coin.inc.c:57-123`)
+            // sin consumir `Simulacion::rng` para conservar intactos los 8 golden traces.
             let slot = &mut self.objects[id.0 as usize];
             slot.vel.y = p.vel_y;
             if p.behavior == BehaviorType::Coin && p.vel_y != 0.0 {
                 slot.bhv = bhv_loot_coin;
-                // `step_transpiled_behavior` niega `slot.gravity` siguiendo `SET_OBJ_PHYSICS`
-                // (`-400 -> -4.0`), por lo que `-4.0` produce gravedad hacia abajo (`MON-08`).
                 slot.gravity = -4.0;
-                slot.friction = 0.96;
+                slot.friction = 0.90;
+                let yaw_seed =
+                    id.0.wrapping_mul(0x4F1B)
+                        .wrapping_add((n as u16).wrapping_mul(0x3333));
+                slot.move_yaw = yaw_seed as i16;
+                slot.forward_vel = 3.0 + ((n % 5) as f32) * 1.5;
+                slot.state = ObjectState::Script(ejecutores::EstadoScript::default());
             }
             n += 1;
         }
@@ -1757,11 +1787,18 @@ impl GameObject {
                     approach_yaw(self.move_yaw, angulo_a_mario, enemies::BOBOMB_TURN_CHASING);
             }
 
-            // Estallar y morir sacan al objeto del pool (`bobomb_act_explode` no suelta moneda).
-            enemies::BobombAct::Explode
-            | enemies::BobombAct::LavaDeath
-            | enemies::BobombAct::DeathPlaneDeath => {
-                let _ = cola;
+            // `bobomb_act_explode` (`bobomb.inc.c:21-41`): al estallar suelta 1 moneda amarilla
+            // (`bobomb_spawn_coin`) si aún no la había soltado; muerte por lava o vacío no suelta botín.
+            enemies::BobombAct::Explode => {
+                if (self.bhv_params & 0x0100) == 0 {
+                    self.bhv_params |= 0x0100;
+                    self.suelta_botin(cola, 1);
+                }
+                self.active = false;
+                return;
+            }
+
+            enemies::BobombAct::LavaDeath | enemies::BobombAct::DeathPlaneDeath => {
                 self.active = false;
                 return;
             }
@@ -1870,6 +1907,7 @@ impl ObjectPool {
         let mario_tangible = (mario.action & crate::mario::actions::ACT_FLAG_INTANGIBLE) == 0
             && mario.health >= 0x100;
         let mut spawn_star_at: Option<(Vec3f, u8)> = None;
+        let mut spawn_no_exit_star_at: Option<(Vec3f, u8)> = None;
         let mut coin_formations = [(Vec3f::ZERO, 0_u8, 0_i16, 0_u8); 8];
         let mut num_coin_formations = 0_usize;
         let mut spawn_koopa_shell_at: Option<Vec3f> = None;
@@ -1935,21 +1973,27 @@ impl ObjectPool {
                     self.objects[h_idx].pos = drop_pos;
                     match h_name {
                         "bhvMips" => {
-                            let stars = save.total_stars();
-                            let bit = if (save.flags & (1 << 27)) == 0 {
-                                1_u32 << 27
-                            } else if stars >= 50 && (save.flags & (1 << 28)) == 0 {
-                                1_u32 << 28
-                            } else {
-                                0
+                            // `mips.inc.c:260-275` (`PER-06`): al posarlo en el suelo pasa a estado
+                            // inactivo (`action = 3`) y crea una `bhvSpawnedStarNoLevelExit` física
+                            // con ranura secreta `3` (15 estrellas) o `4` (50 estrellas).
+                            let mut sc = match self.objects[h_idx].state {
+                                ObjectState::Script(s) => s,
+                                _ => ejecutores::EstadoScript::default(),
                             };
-                            self.objects[h_idx].active = false;
-                            self.active_count = self.active_count.saturating_sub(1);
-                            if bit != 0 {
-                                out.unlocked_save_flags |= bit;
-                                mario.num_stars = mario.num_stars.saturating_add(1);
-                                out.sfx = Some(crate::audio::SoundEffect::Star);
-                                out.opened_dialog = Some(84);
+                            if sc.action < 3 {
+                                sc.action = 3;
+                                sc.timer = 0;
+                                self.objects[h_idx].forward_vel = 0.0;
+                                self.objects[h_idx].vel = Vec3f::ZERO;
+                                self.objects[h_idx].state = ObjectState::Script(sc);
+                                let secret_slot = 3 + (self.objects[h_idx].bparam2() & 1);
+                                let mask = 1_u32 << (24 + secret_slot);
+                                if (save.flags & mask) == 0 {
+                                    spawn_no_exit_star_at =
+                                        Some((drop_pos + Vec3f::new(0.0, 120.0, 0.0), secret_slot));
+                                    out.sfx = Some(crate::audio::SoundEffect::Star);
+                                    out.opened_dialog = Some(84);
+                                }
                             }
                         }
                         "bhvKingBobomb" => {
@@ -1989,10 +2033,18 @@ impl ObjectPool {
                             out.sfx = Some(crate::audio::SoundEffect::Coin);
                         }
                         "bhvBreakableBoxSmall" if release_mode == 2 => {
-                            self.objects[h_idx].suelta_botin(&mut self.cola, 3);
-                            self.objects[h_idx].active = false;
-                            self.active_count = self.active_count.saturating_sub(1);
-                            out.sfx = Some(crate::audio::SoundEffect::Coin);
+                            // `breakable_box_small.inc.c:32-55` (`CAJ-18`): la caja pequeña lanzada
+                            // sale a `forward_vel = 40, vel.y = 20` y solo estalla en 3 monedas al
+                            // golpear una pared (o por salto bomba / patada deslizante).
+                            self.objects[h_idx].move_yaw = yaw;
+                            self.objects[h_idx].forward_vel = 40.0;
+                            self.objects[h_idx].vel.y = 20.0;
+                            self.objects[h_idx].state =
+                                ObjectState::Script(ejecutores::EstadoScript {
+                                    action: 2,
+                                    prev_action: 2,
+                                    ..ejecutores::EstadoScript::default()
+                                });
                         }
                         _ => {
                             self.objects[h_idx].move_yaw = yaw;
@@ -2162,8 +2214,13 @@ impl ObjectPool {
                 if front_arc {
                     let is_light = matches!(
                         bhv_name,
-                        "bhvBreakableBoxSmall" | "bhvJumpingBox" | "bhvSmallPenguin" | "bhvMips"
-                    ) || self.objects[idx].behavior == BehaviorType::Bobomb;
+                        "bhvBreakableBoxSmall" | "bhvJumpingBox" | "bhvSmallPenguin"
+                    ) || (bhv_name == "bhvMips"
+                        && !matches!(
+                            self.objects[idx].state,
+                            ObjectState::Script(s) if s.action >= 3
+                        ))
+                        || self.objects[idx].behavior == BehaviorType::Bobomb;
                     let behind_heavy = matches!(bhv_name, "bhvKingBobomb" | "bhvChuckya")
                         && ang_to
                             .wrapping_sub(self.objects[idx].face_angle.y)
@@ -2233,6 +2290,17 @@ impl ObjectPool {
                 self.objects[idx].state = ObjectState::Script(sc);
                 out.sfx = Some(crate::audio::SoundEffect::Coin);
                 continue;
+            } else if bhv_name == "bhvBreakableBoxSmall"
+                && matches!(
+                    self.objects[idx].state,
+                    ObjectState::Script(s) if s.action == 3
+                )
+            {
+                self.objects[idx].suelta_botin(&mut self.cola, 3);
+                self.objects[idx].active = false;
+                self.active_count = self.active_count.saturating_sub(1);
+                out.sfx = Some(crate::audio::SoundEffect::Coin);
+                continue;
             } else if matches!(bhv_name, "bhvBreakableBoxSmall" | "bhvJumpingBox")
                 && mario.held.is_none_or(|c| c.id().0 as usize != idx)
                 && dist_xz_sq < 120.0 * 120.0
@@ -2250,28 +2318,46 @@ impl ObjectPool {
                 continue;
             }
             if bhv_name == "bhvBlueCoinSwitch"
+                && !matches!(
+                    self.objects[idx].state,
+                    ObjectState::Script(s) if s.action != 0
+                )
                 && dist_xz_sq < 120.0 * 120.0
                 && dy_abs < 140.0
                 && mario.action == crate::mario::actions::ACT_GROUND_POUND
             {
-                self.objects[idx].active = false;
-                self.active_count = self.active_count.saturating_sub(1);
+                // `blue_coin.inc.c:103-131` (`MON-07`): aplasta el interruptor e inicia la cuenta
+                // atrás de `240` cuadros en vez de revelar las monedas azules para siempre.
+                self.objects[idx].scale = [1.0, 0.1, 1.0];
+                self.objects[idx].anim_state = 0xFF;
+                self.objects[idx].state = ObjectState::Script(ejecutores::EstadoScript {
+                    action: 1,
+                    prev_action: 1,
+                    ..ejecutores::EstadoScript::default()
+                });
                 activate_blue_coins = true;
                 out.sfx = Some(crate::audio::SoundEffect::PowerUp);
                 continue;
             }
 
-            // 1. Monedas amarillas, rojas y azules.
+            // 1. Monedas amarillas, rojas y azules (incluidos los fotogramas de parpadeo previo a expirar).
+            let blinking_collectible = matches!(bhv_name, "bhvSingleCoinGetsSpawned")
+                || (bhv_name == "bhvHiddenBlueCoin"
+                    && matches!(
+                        self.objects[idx].state,
+                        ObjectState::Script(s) if s.action == 1
+                    ));
             if (self.objects[idx].behavior == BehaviorType::Coin
                 || matches!(
                     bhv_name,
                     "bhvYellowCoin"
                         | "bhvOneCoin"
+                        | "bhvSingleCoinGetsSpawned"
                         | "bhvRedCoin"
                         | "bhvMovingBlueCoin"
                         | "bhvHiddenBlueCoin"
                 ))
-                && self.objects[idx].model != modelos::NONE
+                && (self.objects[idx].model != modelos::NONE || blinking_collectible)
                 && dist_xz_sq < 105.0 * 105.0
                 && dy_abs < 160.0
             {
@@ -2573,28 +2659,57 @@ impl ObjectPool {
                         106
                     }
                 } else if bhv_name == "bhvToadMessage" {
-                    let stars = save.total_stars();
-                    if stars >= 12 && (save.flags & (1 << 24)) == 0 {
-                        out.unlocked_save_flags |= 1 << 24;
-                        mario.num_stars = mario.num_stars.saturating_add(1);
-                        out.sfx = Some(crate::audio::SoundEffect::Star);
-                        82
-                    } else if stars >= 25 && (save.flags & (1 << 25)) == 0 {
-                        out.unlocked_save_flags |= 1 << 25;
-                        mario.num_stars = mario.num_stars.saturating_add(1);
-                        out.sfx = Some(crate::audio::SoundEffect::Star);
-                        76
-                    } else if stars >= 35 && (save.flags & (1 << 26)) == 0 {
-                        out.unlocked_save_flags |= 1 << 26;
-                        mario.num_stars = mario.num_stars.saturating_add(1);
-                        out.sfx = Some(crate::audio::SoundEffect::Star);
-                        83
+                    // `mario_misc.c:112-127, 180-218` (`PER-05`): cada Toad lee su propio diálogo
+                    // (`82 -> 12* -> 154`, `76 -> 25* -> 155`, `83 -> 35* -> 156`; los del vestíbulo
+                    // `133..137` nunca dan estrella) y genera una `bhvSpawnedStarNoLevelExit` física.
+                    let raw_dlg = if self.objects[idx].behavior_param != 0 {
+                        self.objects[idx].behavior_param
                     } else {
-                        u16::from(self.objects[idx].behavior_param).min(169)
+                        self.objects[idx].bparam1()
+                    };
+                    let tyaw = self.objects[idx].face_angle.y;
+                    let star_pos = self.objects[idx].pos
+                        + Vec3f::new(
+                            rm64_math::sins(tyaw) * 140.0,
+                            110.0,
+                            rm64_math::coss(tyaw) * 140.0,
+                        );
+                    match raw_dlg {
+                        82 if (save.flags & (1 << 24)) == 0 => {
+                            self.objects[idx].behavior_param = 154;
+                            spawn_no_exit_star_at = Some((star_pos, 0));
+                            out.sfx = Some(crate::audio::SoundEffect::Star);
+                            82
+                        }
+                        82 => 154,
+                        76 if (save.flags & (1 << 25)) == 0 => {
+                            self.objects[idx].behavior_param = 155;
+                            spawn_no_exit_star_at = Some((star_pos, 1));
+                            out.sfx = Some(crate::audio::SoundEffect::Star);
+                            76
+                        }
+                        76 => 155,
+                        83 if (save.flags & (1 << 26)) == 0 => {
+                            self.objects[idx].behavior_param = 156;
+                            spawn_no_exit_star_at = Some((star_pos, 2));
+                            out.sfx = Some(crate::audio::SoundEffect::Star);
+                            83
+                        }
+                        83 => 156,
+                        other => u16::from(other).min(169),
                     }
                 } else {
-                    u16::from(self.objects[idx].behavior_param).min(169)
+                    let p = if self.objects[idx].behavior_param != 0 {
+                        self.objects[idx].behavior_param
+                    } else {
+                        self.objects[idx].bparam2()
+                    };
+                    u16::from(p).min(169)
                 };
+                if let Some((spos, slot)) = spawn_no_exit_star_at.take() {
+                    self.spawn_no_exit_star(spos, slot);
+                }
+                self.drena_cola();
                 out.opened_dialog = Some(dlg);
                 return out;
             }
@@ -3417,6 +3532,11 @@ impl ObjectPool {
                     rm64_assets::behaviors::BEHAVIORS.get(o.bhv as usize)
                 {
                     o.model = 0x76; // MODEL_BLUE_COIN
+                    o.state = ObjectState::Script(ejecutores::EstadoScript {
+                        action: 1,
+                        prev_action: 1,
+                        ..ejecutores::EstadoScript::default()
+                    });
                 }
             }
         }
@@ -3492,6 +3612,9 @@ impl ObjectPool {
 
         if let Some((spos, slot)) = spawn_star_at {
             self.spawn_power_star(spos, slot);
+        }
+        if let Some((spos, slot)) = spawn_no_exit_star_at {
+            self.spawn_no_exit_star(spos, slot);
         }
 
         self.drena_cola();
@@ -3583,7 +3706,43 @@ impl ObjectPool {
         let bhv = rm64_assets::behaviors::BEHAVIORS
             .binary_search_by_key(&"bhvStar", |(n, _)| n)
             .map_or(rm64_assets::Spawn::SIN_COMPORTAMIENTO, |i| i as u16);
-        self.spawn_del_nivel_con_param(pos, BehaviorType::Star, modelos::STAR, 0, bhv, star_slot)
+        let despues_de = self
+            .objects
+            .iter()
+            .rposition(|o| o.active)
+            .map_or(0, |i| (i + 1) % MAX_OBJECTS);
+        let id = self.spawn_desde(despues_de, pos, BehaviorType::Star)?;
+        if let Some(o) = self.get_mut(id) {
+            o.model = modelos::STAR;
+            o.bhv = bhv;
+            o.behavior_param = star_slot;
+            o.bhv_params = u32::from(star_slot) << 24;
+        }
+        Some(id)
+    }
+
+    /// Crea una Estrella de Poder `bhvSpawnedStarNoLevelExit` que no expulsa a Mario del área
+    /// (estrellas secretas de Toad, MIPS y monedas rojas de cursos de Bowser).
+    pub fn spawn_no_exit_star(&mut self, pos: Vec3f, star_slot: u8) -> Option<ObjectId> {
+        let bhv = rm64_assets::behaviors::BEHAVIORS
+            .binary_search_by_key(&"bhvSpawnedStarNoLevelExit", |(n, _)| n)
+            .or_else(|_| {
+                rm64_assets::behaviors::BEHAVIORS.binary_search_by_key(&"bhvStar", |(n, _)| n)
+            })
+            .map_or(rm64_assets::Spawn::SIN_COMPORTAMIENTO, |i| i as u16);
+        let despues_de = self
+            .objects
+            .iter()
+            .rposition(|o| o.active)
+            .map_or(0, |i| (i + 1) % MAX_OBJECTS);
+        let id = self.spawn_desde(despues_de, pos, BehaviorType::Star)?;
+        if let Some(o) = self.get_mut(id) {
+            o.model = modelos::STAR;
+            o.bhv = bhv;
+            o.behavior_param = star_slot;
+            o.bhv_params = u32::from(star_slot) << 24;
+        }
+        Some(id)
     }
 
     /// Resuelve el contacto de Mario con todos los objetos activos.

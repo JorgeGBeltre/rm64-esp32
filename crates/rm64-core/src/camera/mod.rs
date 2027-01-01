@@ -562,7 +562,7 @@ impl Camera {
                 let behind_yaw = mario_face_yaw.0.wrapping_add(HALF_TURN);
                 let en_sala_bbh = self.indoor_bbh_room >= 2;
                 let (zoom_d, zoom_y) = if self.zoomed_out && !en_sala_bbh {
-                    (400.0, 280.0)
+                    (310.0, 205.0)
                 } else {
                     (0.0, 0.0)
                 };
@@ -671,7 +671,7 @@ impl Camera {
                     .wrapping_add(self.mode_offset_yaw)
                     .wrapping_add(self.manual_yaw);
                 let (extra_dist, extra_y) = if self.zoomed_out {
-                    (400.0, 392.0)
+                    (310.0, 317.0)
                 } else {
                     (0.0, 0.0)
                 };
@@ -697,7 +697,7 @@ impl Camera {
                 self.focus = mario_pos + Vec3f::new(0.0, 125.0, 0.0);
                 let octante = ((i32::from(self.manual_yaw) + 0x1000) & !0x1FFF) as i16;
                 let (extra_dist, extra_y) = if self.zoomed_out {
-                    (425.0, 392.0)
+                    (335.0, 317.0)
                 } else {
                     (0.0, 0.0)
                 };
@@ -868,7 +868,7 @@ impl Camera {
                     .wrapping_add(self.manual_yaw)
                     .wrapping_add(HALF_TURN);
                 let (extra_dist, extra_y) = if self.zoomed_out {
-                    (400.0, 392.0)
+                    (310.0, 317.0)
                 } else {
                     (0.0, 0.0)
                 };
