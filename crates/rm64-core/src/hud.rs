@@ -30,6 +30,8 @@ pub struct HudState {
     /// Estado del indicador de cámara abajo a la derecha (`bits 0..3`: `1`=Lakitu, `2`=Mario, `3`=Fija;
     /// `0x10`=flecha `C-Up`, `0x20`=flecha `C-Down`).
     pub camera_badge: u8,
+    /// Si se muestra la mirilla central de apuntado en primera persona dentro de un cañón (`HUD-17`).
+    pub cannon_reticle: bool,
     /// Si el HUD está visible en este frame.
     pub visible: bool,
 }
@@ -44,6 +46,7 @@ impl Default for HudState {
             power_meter_y: 25,
             stopwatch_frames: None,
             camera_badge: 0,
+            cannon_reticle: false,
             visible: true,
         }
     }
@@ -76,6 +79,7 @@ impl HudState {
             power_meter_y: 25,
             stopwatch_frames: None,
             camera_badge: 0,
+            cannon_reticle: false,
             visible: true,
         }
     }
@@ -276,6 +280,22 @@ impl HudState {
                     sprite_id: 7, // Flecha C-Down
                 });
             }
+        }
+
+        // 7. Retícula central de apuntado dentro de un cañón (`hud.c:render_hud_cannon_reticle`, `HUD-17`).
+        if self.cannon_reticle {
+            list.push(DrawElement2D::Panel {
+                x: 113,
+                y: 79,
+                w: 14,
+                h: 2 | 0x80,
+            });
+            list.push(DrawElement2D::Panel {
+                x: 119,
+                y: 73,
+                w: 2,
+                h: 14 | 0x80,
+            });
         }
     }
 }

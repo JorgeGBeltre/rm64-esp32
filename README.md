@@ -520,7 +520,7 @@ cargo run --release -p asset-extract -- --decomp ../sm64 --rom "../Super Mario 6
 Run the complete automated verification suite on your host machine (`x86_64` or `aarch64`):
 
 ```bash
-# Format, Clippy (-D warnings across all workspace targets), and full 1,058-test suite
+# Format, Clippy (-D warnings across all workspace targets), and full 1,062-test suite
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test

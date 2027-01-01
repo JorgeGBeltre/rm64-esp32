@@ -64,7 +64,9 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
         }
         // Ejecutores nativos de este módulo.
         "bhv_collect_star_loop"
+        | "bhv_spawned_star_loop"
         | "bhv_yellow_coin_loop"
+        | "bhv_spawned_coin_loop"
         | "bhv_red_coin_loop"
         | "bhv_moving_blue_coin_loop"
         | "bhv_hidden_blue_coin_loop"
@@ -186,6 +188,7 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
         | "bhv_unagi_loop"
         | "bhv_manta_ray_loop"
         | "bhv_manta_ray_water_ring_loop"
+        | "bhv_jet_stream_water_ring_loop"
         | "bhv_jet_stream_loop"
         | "bhv_jet_stream_ring_spawner_loop"
         | "bhv_whirlpool_loop"
@@ -528,9 +531,41 @@ pub fn ejecutar_bucle_ext(
             "load_object_collision_model" => {
                 // Ya ejecutada al inicio del frame en `ObjectPool::cargar_colisiones`.
             }
-            "bhv_collect_star_loop" => {
+            "bhv_collect_star_loop" | "bhv_spawned_star_loop" => {
                 // `spawn_star.inc.c:28-35`: giro constante de 0x800 unidades angulares por frame.
                 obj.face_angle.y = obj.face_angle.y.wrapping_add(0x800);
+                toco_script = true;
+            }
+            "bhv_spawned_coin_loop" => {
+                // `coin.inc.c:66-123` (`bhvSingleCoinGetsSpawned`): dispersión horizontal con rebote
+                // en suelo y paredes, eliminación sobre lava/vacío y parpadeo a los 360..400 cuadros.
+                let ch = super::pasos::object_step(obj, grid, (30.0, 64.0), 4.0, 0.90);
+                if ch.suelo {
+                    if let Some(f) =
+                        grid.find_floor(Vec3f::new(obj.pos.x, obj.pos.y + 40.0, obj.pos.z))
+                    {
+                        if matches!(
+                            f.surface_type,
+                            crate::collision::SurfaceType::BURNING
+                                | crate::collision::SurfaceType::DEATH_PLANE
+                        ) {
+                            obj.active = false;
+                            return;
+                        }
+                    }
+                }
+                if sc.timer > 400 {
+                    obj.active = false;
+                    return;
+                } else if sc.timer > 360 {
+                    obj.model = if (sc.timer & 1) == 0 {
+                        super::modelos::YELLOW_COIN
+                    } else {
+                        super::modelos::NONE
+                    };
+                } else {
+                    obj.model = super::modelos::YELLOW_COIN;
+                }
                 toco_script = true;
             }
             "bhv_yellow_coin_loop" | "bhv_red_coin_loop" => {
@@ -609,9 +644,63 @@ pub fn ejecutar_bucle_ext(
                 }
                 toco_script = true;
             }
+            "bhv_blue_coin_switch_loop" => {
+                // `blue_coin.inc.c:96-131` (`MON-07`): tras el salto bomba (`action == 1`) cuenta
+                // `240` cuadros antes de desaparecer junto con las monedas azules restantes.
+                if sc.action == 1 && sc.timer > 240 {
+                    obj.active = false;
+                    return;
+                }
+                toco_script = true;
+            }
+            "bhv_hidden_blue_coin_loop" => {
+                // `blue_coin.inc.c:30-60` (`MON-07`): revelada durante `240` cuadros, parpadeando
+                // en los últimos `40` cuadros (`cur_obj_wait_then_blink(200, 20)`).
+                if sc.action == 1 {
+                    obj.face_angle.y = obj.face_angle.y.wrapping_add(0x600);
+                    if sc.timer > 240 {
+                        obj.active = false;
+                        return;
+                    } else if sc.timer > 200 {
+                        obj.model = if (sc.timer & 1) == 0 {
+                            0x76
+                        } else {
+                            super::modelos::NONE
+                        };
+                    } else {
+                        obj.model = 0x76;
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_breakable_box_small_loop" => {
+                // `breakable_box_small.inc.c:32-90` (`CAJ-18`): al lanzarla (`action == 2`) se
+                // desliza con `object_step`, rompe en `3` monedas al chocar contra pared (`action = 3`)
+                // o parpadea a los `810..900` cuadros.
+                if sc.action == 2 {
+                    let ch = super::pasos::object_step(obj, grid, (50.0, 100.0), 4.0, 0.92);
+                    if ch.pared {
+                        sc.action = 3;
+                    } else if sc.timer > 900 {
+                        obj.active = false;
+                        return;
+                    } else if sc.timer > 810 {
+                        obj.model = if (sc.timer & 1) == 0 {
+                            0x81
+                        } else {
+                            super::modelos::NONE
+                        };
+                    } else if ch.suelo && obj.forward_vel < 0.5 && sc.timer > 8 {
+                        sc.action = 0;
+                        obj.forward_vel = 0.0;
+                        obj.model = 0x81;
+                    }
+                } else if sc.action == 0 {
+                    let _ = super::pasos::object_step(obj, grid, (50.0, 100.0), 4.0, 0.85);
+                }
+                toco_script = true;
+            }
             "bhv_moving_blue_coin_loop"
-            | "bhv_hidden_blue_coin_loop"
-            | "bhv_blue_coin_switch_loop"
             | "bhv_coin_formation_loop"
             | "bhv_1up_walking_loop"
             | "bhv_1up_sliding_loop"
@@ -619,7 +708,6 @@ pub fn ejecutar_bucle_ext(
             | "bhv_exclamation_box_loop"
             | "bhv_hidden_object_loop"
             | "bhv_breakable_box_loop"
-            | "bhv_breakable_box_small_loop"
             | "bhv_cap_switch_loop"
             | "bhv_pushable_loop"
             | "bhv_warp_loop"
@@ -670,22 +758,27 @@ pub fn ejecutar_bucle_ext(
                 toco_script = true;
             }
             "bhv_mips_loop" => {
-                // `mips.inc.c`: MIPS se aleja dando saltitos en los sótanos del Castillo.
-                let d = obj.pos - mario_pos;
-                let dist_sq = d.x * d.x + d.z * d.z;
-                if dist_sq < 650.0 * 650.0 && dist_sq > 1.0 {
-                    let away = atan2s(d.z, d.x);
-                    obj.move_yaw = approach_yaw(obj.move_yaw, away, 0x400);
-                    obj.face_angle.y = obj.move_yaw;
-                    let nx = obj.pos.x + sins(obj.move_yaw) * 6.5;
-                    let nz = obj.pos.z + coss(obj.move_yaw) * 6.5;
-                    if let Some(suelo) = grid.find_floor(Vec3f::new(nx, obj.pos.y + 80.0, nz)) {
-                        if (suelo.height - obj.pos.y).abs() < 120.0 {
-                            obj.pos.x = nx;
-                            obj.pos.z = nz;
-                            obj.pos.y = suelo.height;
-                        }
+                // `mips.inc.c:77-275` (`PER-06`): mientras no haya entregado su estrella (`action < 3`),
+                // huye de Mario cuando se acerca a `< 500 u` usando `object_step` para respetar paredes
+                // del sótano; tras soltar la estrella (`action == 3`) permanece sentado en reposo.
+                if sc.action >= 3 {
+                    obj.forward_vel = 0.0;
+                    let d = mario_pos - obj.pos;
+                    if d.x * d.x + d.z * d.z < 800.0 * 800.0 {
+                        obj.face_angle.y = approach_yaw(obj.face_angle.y, atan2s(d.z, d.x), 0x200);
                     }
+                } else {
+                    let d = obj.pos - mario_pos;
+                    let dist_sq = d.x * d.x + d.z * d.z;
+                    if dist_sq < 500.0 * 500.0 && dist_sq > 1.0 {
+                        let away = atan2s(d.z, d.x);
+                        obj.move_yaw = approach_yaw(obj.move_yaw, away, 0x600);
+                        obj.forward_vel = if obj.bparam2() == 0 { 16.0 } else { 19.0 };
+                    } else if dist_sq > 620.0 * 620.0 {
+                        obj.forward_vel = 0.0;
+                    }
+                    let _ = super::pasos::object_step(obj, grid, (40.0, 80.0), 4.0, 0.89);
+                    obj.face_angle.y = obj.move_yaw;
                 }
                 toco_script = true;
             }
@@ -1498,8 +1591,47 @@ pub fn ejecutar_bucle_ext(
                 bhv_unagi_loop(obj, &mut sc, mario_pos);
                 toco_script = true;
             }
-            "bhv_manta_ray_loop"
-            | "bhv_sushi_shark_loop"
+            "bhv_manta_ray_loop" => {
+                // `manta_ray.inc.c:8-76` (`DDD` #5): trayectoria 3D exacta de 8 puntos `sMantaRayTraj`
+                // a `10.0 u/frame`, escala `2.5` e inclinación lateral al virar.
+                const TRAJ: [(f32, f32, f32); 8] = [
+                    (-4_500.0, -1_380.0, -40.0),
+                    (-4_120.0, -2_240.0, 740.0),
+                    (-3_280.0, -3_080.0, 1_040.0),
+                    (-2_240.0, -3_320.0, 720.0),
+                    (-1_840.0, -3_140.0, -280.0),
+                    (-2_320.0, -2_480.0, -1_100.0),
+                    (-3_220.0, -1_600.0, -1_360.0),
+                    (-4_180.0, -1_020.0, -1_040.0),
+                ];
+                obj.scale = [2.5, 2.5, 2.5];
+                let wp_idx = (sc.anim_state as usize) & 7;
+                let (wx, wy, wz) = TRAJ[wp_idx];
+                let (dx, dy, dz) = (wx - obj.pos.x, wy - obj.pos.y, wz - obj.pos.z);
+                if dx * dx + dy * dy + dz * dz < 180.0 * 180.0 {
+                    sc.anim_state = ((wp_idx + 1) & 7) as u16;
+                }
+                let horiz = libm::sqrtf(dx * dx + dz * dz).max(1.0);
+                let target_yaw = atan2s(dz, dx);
+                let target_pitch = atan2s(horiz, -dy);
+                obj.move_yaw = approach_yaw(obj.move_yaw, target_yaw, 0x80);
+                sc.move_pitch = approach_yaw(sc.move_pitch, target_pitch, 0x80);
+                if target_yaw != obj.move_yaw {
+                    obj.face_angle.z = (i32::from(obj.face_angle.z) - 91).max(-5_461) as i16;
+                } else {
+                    obj.face_angle.z = (i32::from(obj.face_angle.z) + 91).min(5_461) as i16;
+                }
+                let cp = coss(sc.move_pitch);
+                let sp = sins(sc.move_pitch);
+                obj.forward_vel = 10.0;
+                obj.pos.x += 10.0 * cp * sins(obj.move_yaw);
+                obj.pos.y -= 10.0 * sp;
+                obj.pos.z += 10.0 * cp * coss(obj.move_yaw);
+                obj.face_angle.x = sc.move_pitch;
+                obj.face_angle.y = obj.move_yaw;
+                toco_script = true;
+            }
+            "bhv_sushi_shark_loop"
             | "bhv_klepto_update"
             | "bhv_tweester_loop"
             | "bhv_bub_loop"
@@ -1594,11 +1726,53 @@ pub fn ejecutar_bucle_ext(
                 }
                 toco_script = true;
             }
-            "bhv_grand_star_loop"
-            | "bhv_water_level_diamond_loop"
-            | "bhv_whirlpool_loop"
-            | "bhv_manta_ray_water_ring_loop" => {
+            "bhv_grand_star_loop" | "bhv_water_level_diamond_loop" | "bhv_whirlpool_loop" => {
                 obj.face_angle.y = obj.face_angle.y.wrapping_add(0x500);
+                toco_script = true;
+            }
+            "bhv_manta_ray_water_ring_loop" => {
+                // `water_ring.inc.c:89-103, 195-226`: el anillo de la mantarraya crece hasta `1.3`
+                // y se desvanece tras `180` cuadros (o se expande `20` cuadros al atravesarlo).
+                if sc.action == 1 {
+                    let s = 1.3 + f32::from(sc.timer) * 0.2;
+                    obj.scale = [s, s, s];
+                    if sc.timer > 20 {
+                        obj.active = false;
+                        return;
+                    }
+                } else {
+                    let avg = ((f32::from(sc.timer) / 50.0) * 1.3 + 0.1).min(1.3);
+                    sc.sub_timer = sc.sub_timer.wrapping_add(0x1700);
+                    let w = sins(sc.sub_timer);
+                    obj.scale = [avg + w * 0.1, avg + w * 0.35, avg + w * 0.1];
+                    if sc.timer > 210 {
+                        obj.active = false;
+                        return;
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_jet_stream_water_ring_loop" => {
+                // `water_ring.inc.c:105-145`: asciende `+10 u/frame`, gira `0x100` y crece de `0.5` a `3.5`.
+                if sc.action == 1 {
+                    let s = 1.8 + f32::from(sc.timer) * 0.2;
+                    obj.scale = [s, s, s];
+                    if sc.timer > 20 {
+                        obj.active = false;
+                        return;
+                    }
+                } else {
+                    let avg = (f32::from(sc.timer) / 225.0) * 3.0 + 0.5;
+                    sc.sub_timer = sc.sub_timer.wrapping_add(0x1700);
+                    let w = sins(sc.sub_timer);
+                    obj.scale = [avg + w * 0.1, avg + w * 0.35, avg + w * 0.1];
+                    obj.pos.y += 10.0;
+                    obj.face_angle.y = obj.face_angle.y.wrapping_add(0x100);
+                    if sc.timer > 255 {
+                        obj.active = false;
+                        return;
+                    }
+                }
                 toco_script = true;
             }
             "bhv_goomba_triplet_spawner_update"

@@ -320,6 +320,10 @@ pub fn step_transpiled_behavior_ext(
                 | "bhvDDDMovingPole"
                 | "bhvUnagi"
                 | "bhvHiddenStaircaseStep"
+                | "bhvSingleCoinGetsSpawned"
+                | "bhvBreakableBoxSmall"
+                | "bhvMantaRayWaterRing"
+                | "bhvJetStreamWaterRing"
         );
     let gravedad_efectiva = if usa_gravedad_libre {
         // Los matones no llevan `SET_OBJ_PHYSICS`: su gravedad la ponen `bhv_small_bully_init` (4)
@@ -386,8 +390,11 @@ pub fn step_transpiled_behavior_ext(
     if obj.es_billboard() {
         let dx = mario_pos.x - obj.pos.x;
         let dz = mario_pos.z - obj.pos.z;
-        obj.move_yaw = atan2s(dz, dx);
-        obj.face_angle.y = obj.move_yaw;
+        let yaw_cam = atan2s(dz, dx);
+        if obj.forward_vel == 0.0 {
+            obj.move_yaw = yaw_cam;
+        }
+        obj.face_angle.y = yaw_cam;
     }
 }
 

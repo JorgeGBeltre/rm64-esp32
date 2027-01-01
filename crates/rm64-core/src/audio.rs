@@ -89,6 +89,8 @@ pub enum SoundEffect {
     CannonFire,
     /// Apertura de puerta del Castillo
     DoorOpen,
+    /// Cierre de puerta del Castillo (`SOUND_GENERAL_CLOSE_WOOD_DOOR`)
+    DoorClose,
     /// Obturador de pausa / cámara Lakitu
     PauseOpen,
     /// Desplazamiento de cursor en menú (`SOUND_MENU_CHANGE_SELECT`)
@@ -2130,6 +2132,7 @@ impl AudioEngine {
             SoundEffect::BowserRoar => (VOICE_SLOT_SFX, 0x06, 2, 0.9),
             SoundEffect::CannonFire => (VOICE_SLOT_SFX, 0x05, 2, 0.9),
             SoundEffect::DoorOpen => (VOICE_SLOT_SFX, 0x05, 4, 1.0),
+            SoundEffect::DoorClose => (VOICE_SLOT_SFX, 0x05, 5, 1.0),
             SoundEffect::PauseOpen => (VOICE_SLOT_SFX, 0x09, 5, 1.0),
             SoundEffect::MenuMove => (VOICE_SLOT_SFX, 0x09, 0, 1.15),
             SoundEffect::MenuConfirm => (VOICE_SLOT_SFX, 0x06, 11, 1.0),
@@ -2328,7 +2331,7 @@ impl AudioEngine {
         let (freq_hz, max_ms, amp): (u32, u32, i32) = match sfx {
             SoundEffect::MarioJump | SoundEffect::MarioYahoo => (320 + t_ms * 3, 160, 4_800),
             SoundEffect::MarioStep => (115_u32.saturating_sub(t_ms), 38, 1_600),
-            SoundEffect::MarioLand | SoundEffect::DoorOpen => {
+            SoundEffect::MarioLand | SoundEffect::DoorOpen | SoundEffect::DoorClose => {
                 (150_u32.saturating_sub(t_ms), 65, 3_000)
             }
             SoundEffect::Coin
