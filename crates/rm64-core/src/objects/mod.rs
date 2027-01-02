@@ -500,7 +500,9 @@ impl GameObject {
                 }
             }
             "bhvDorrie" => {
-                if self.face_angle.x > 0x0800 {
+                if self.face_angle.x > 0x0800
+                    || matches!(self.state, ObjectState::Script(sc) if sc.action == 2)
+                {
                     "dorrie_seg6_collision_0600FBB8"
                 } else {
                     "dorrie_seg6_collision_0600F644"
@@ -1322,6 +1324,18 @@ impl ObjectPool {
         } = self;
         reloj.nuevo_cuadro();
 
+        let plataforma_padre_ctrl = plataforma_de_mario.and_then(|ObjectId(pid)| {
+            let pu = pid as usize;
+            if pu < MAX_OBJECTS
+                && objects[pu].active
+                && objects[pu].nombre_comportamiento() == Some("bhvControllablePlatformSub")
+            {
+                Some((objects[pu].bhv_params & 0xFFFF) as usize)
+            } else {
+                None
+            }
+        });
+
         for (idx, obj) in objects.iter_mut().enumerate() {
             if !obj.active {
                 continue;
@@ -1383,7 +1397,17 @@ impl ObjectPool {
                     ) {
                         continue;
                     }
-                    let mario_encima = plataforma_de_mario == Some(ObjectId(idx as u16));
+                    // `dorrie.inc.c:115`: `if (!(o->activeFlags & ACTIVE_FLAG_IN_DIFFERENT_ROOM))`.
+                    if obj.nombre_comportamiento() == Some("bhvDorrie")
+                        && level_env.is_some_and(|lv| {
+                            lv.current_room != 0 && obj.room != 0 && obj.room != lv.current_room
+                        })
+                    {
+                        obj.vel = Vec3f::ZERO;
+                        continue;
+                    }
+                    let mario_encima = plataforma_de_mario == Some(ObjectId(idx as u16))
+                        || plataforma_padre_ctrl == Some(idx);
                     let agua_y =
                         level_env.map_or(-11_000.0, |lv| lv.find_water_level(obj.pos.x, obj.pos.z));
                     step::step_transpiled_behavior_ext(obj, grid, mario_pos, mario_encima, agua_y);
@@ -1397,30 +1421,294 @@ impl ObjectPool {
             }
         }
 
-        // Sincronizar hijos anclados (`bhvDDDMovingPole` sobre su jaula `bhvBitFSSinkingCagePlatform`, `#2`).
+        // Sincronizar hijos anclados (`bhvDDDMovingPole` sobre `bhvBitFSSinkingCagePlatform` y los
+        // 4 botones `bhvControllablePlatformSub` sobre `bhvControllablePlatform`).
         for idx in 0..MAX_OBJECTS {
             if !objects[idx].active {
                 continue;
             }
-            if rm64_assets::behaviors::BEHAVIORS
-                .get(objects[idx].bhv as usize)
-                .is_some_and(|(nm, _)| *nm == "bhvDDDMovingPole")
-            {
-                let p_idx = objects[idx].bhv_params as usize;
-                if p_idx < MAX_OBJECTS && objects[p_idx].active {
-                    objects[idx].pos = objects[p_idx].pos;
-                    objects[idx].face_angle = objects[p_idx].face_angle;
+            match objects[idx].nombre_comportamiento() {
+                Some("bhvDDDMovingPole") => {
+                    let p_idx = objects[idx].bhv_params as usize;
+                    if p_idx < MAX_OBJECTS && objects[p_idx].active {
+                        objects[idx].pos = objects[p_idx].pos;
+                        objects[idx].face_angle = objects[p_idx].face_angle;
+                    }
                 }
+                Some("bhvControllablePlatformSub") => {
+                    let p_idx = (objects[idx].bhv_params & 0xFFFF) as usize;
+                    let bp = objects[idx].bparam2();
+                    if p_idx < MAX_OBJECTS && objects[p_idx].active {
+                        let antes_sub = objects[idx].pos;
+                        let mut p_sc = match objects[p_idx].state {
+                            ObjectState::Script(s) => s,
+                            _ => ejecutores::EstadoScript::default(),
+                        };
+                        let pisado = plataforma_de_mario == Some(ObjectId(idx as u16));
+                        if pisado && (1..=4).contains(&bp) && p_sc.action != 5 {
+                            p_sc.action = bp;
+                            objects[p_idx].state = ObjectState::Script(p_sc);
+                        }
+                        let (ox, oz) = match bp {
+                            1 => (0.0, 204.0),
+                            2 => (0.0, -204.0),
+                            3 => (204.0, 0.0),
+                            _ => (-204.0, 0.0),
+                        };
+                        let oy = if p_sc.action == bp { 41.0 } else { 51.0 };
+                        let ppos = objects[p_idx].pos;
+                        objects[idx].pos = Vec3f::new(ppos.x + ox, ppos.y + oy, ppos.z + oz);
+                        objects[idx].vel = objects[idx].pos - antes_sub;
+                    }
+                }
+                _ => {}
             }
         }
 
+        // Emisores dinámicos del mundo (`bhv*BowlingBallSpawner`, `bhvMontyMole`, `bhvFirePiranhaPlant`,
+        // `bhvHidden1UpInPoleSpawner`, `bhvWaterBombSpawner`, `bhvSnowMoundSpawn`) sin consumir `rng`.
         self.active_count = self.objects.iter().filter(|o| o.active).count();
+        self.step_world_spawners(mario_pos);
         self.drena_cola_evitando(ocupadas);
     }
 
     /// Crea los objetos que se pidieron durante el recorrido. Devuelve cuántos nacieron.
     pub fn drena_cola(&mut self) -> usize {
         self.drena_cola_evitando([0_u64; 4])
+    }
+
+    /// Ejecuta la emisión de proyectiles y actores dinámicos pedidos por los scripts de bucle.
+    fn step_world_spawners(&mut self, mario_pos: Vec3f) {
+        let bhv_of = |name: &str| -> Option<u16> {
+            rm64_assets::behaviors::BEHAVIORS
+                .binary_search_by_key(&name, |(n, _)| n)
+                .ok()
+                .map(|i| i as u16)
+        };
+        let mut active_balls_by_bp = [0_u8; 5];
+        let mut has_active_water_bomb = false;
+        for o in &self.objects {
+            if !o.active {
+                continue;
+            }
+            match o.nombre_comportamiento() {
+                Some("bhvBowlingBall") => {
+                    let bp = usize::from(o.bparam2()).min(4);
+                    active_balls_by_bp[bp] = active_balls_by_bp[bp].saturating_add(1);
+                }
+                Some("bhvWaterBomb") => has_active_water_bomb = true,
+                _ => {}
+            }
+        }
+
+        for idx in 0..MAX_OBJECTS {
+            if !self.objects[idx].active {
+                continue;
+            }
+            let Some(name) = self.objects[idx].nombre_comportamiento() else {
+                continue;
+            };
+            let opos = self.objects[idx].pos;
+            let room = self.objects[idx].room;
+            let bp2 = self.objects[idx].bparam2();
+            let mut sc = match self.objects[idx].state {
+                ObjectState::Script(s) => s,
+                _ => continue,
+            };
+
+            match name {
+                "bhvTTMBowlingBallSpawner"
+                | "bhvBoBBowlingBallSpawner"
+                | "bhvTHIBowlingBallSpawner" => {
+                    let period: u16 = if name == "bhvBoBBowlingBallSpawner" {
+                        128
+                    } else {
+                        64
+                    };
+                    let min_d = if name == "bhvTHIBowlingBallSpawner" {
+                        800.0_f32
+                    } else {
+                        1_000.0
+                    };
+                    let max_d = match bp2 {
+                        0 => 7_000.0_f32,
+                        1 => 8_000.0,
+                        2 => 6_000.0,
+                        _ => 12_000.0,
+                    };
+                    let d2 = (mario_pos - opos).length_squared();
+                    let bp_slot = usize::from(bp2).min(4);
+                    if sc.timer % period == 1
+                        && opos.y >= mario_pos.y
+                        && d2 > min_d * min_d
+                        && d2 < max_d * max_d
+                        && active_balls_by_bp[bp_slot] < 4
+                    {
+                        if let Some(b_bhv) = bhv_of("bhvBowlingBall") {
+                            if let Some(bid) = self.spawn_del_nivel_con_param(
+                                opos,
+                                BehaviorType::Static,
+                                0xB4, // `MODEL_BOWLING_BALL`
+                                0,
+                                b_bhv,
+                                bp2,
+                            ) {
+                                if let Some(bo) = self.get_mut(bid) {
+                                    bo.room = room;
+                                    bo.bhv_params = u32::from(bp2) << 16;
+                                }
+                                active_balls_by_bp[bp_slot] += 1;
+                            }
+                        }
+                    }
+                }
+                "bhvMontyMole" if sc.action == 0 && sc.timer > 25 => {
+                    // Busca un agujero libre `bhvMontyMoleHole` a `200..1500 u` de Mario.
+                    let mut chosen_hole = None;
+                    let seed = (idx + usize::from(sc.timer)) % MAX_OBJECTS;
+                    for step_i in 0..MAX_OBJECTS {
+                        let hi = (seed + step_i) % MAX_OBJECTS;
+                        let ho = &self.objects[hi];
+                        if !ho.active || ho.nombre_comportamiento() != Some("bhvMontyMoleHole") {
+                            continue;
+                        }
+                        let hd2 = (mario_pos - ho.pos).length_squared();
+                        if !(200.0 * 200.0..=1_500.0 * 1_500.0).contains(&hd2) {
+                            continue;
+                        }
+                        let occupied = self.objects.iter().any(|m| {
+                            m.active
+                                && m.model != modelos::NONE
+                                && m.nombre_comportamiento() == Some("bhvMontyMole")
+                                && (m.home - ho.pos).length_squared() < 40.0 * 40.0
+                        });
+                        if !occupied {
+                            chosen_hole = Some(ho.pos);
+                            break;
+                        }
+                    }
+                    if let Some(hpos) = chosen_hole {
+                        let yaw = rm64_math::atan2s(mario_pos.z - hpos.z, mario_pos.x - hpos.x);
+                        let m = &mut self.objects[idx];
+                        m.home = hpos;
+                        m.pos = Vec3f::new(hpos.x, hpos.y - 16.0, hpos.z);
+                        m.move_yaw = yaw;
+                        m.face_angle.y = yaw;
+                        m.model = 0x55; // `MODEL_MONTY_MOLE`
+                        m.anim_state = 0;
+                        sc.action = 1;
+                        sc.prev_action = 1;
+                        sc.timer = 0;
+                        m.state = ObjectState::Script(sc);
+                    }
+                }
+                "bhvFirePiranhaPlant" if sc.sub_timer == 1 => {
+                    sc.sub_timer = 0;
+                    self.objects[idx].state = ObjectState::Script(sc);
+                    if let Some(f_bhv) = bhv_of("bhvFlameMovingForwardGrowing") {
+                        let fyaw = self.objects[idx].face_angle.y;
+                        let s = self.objects[idx].scale[0].max(0.5);
+                        let fpos = Vec3f::new(
+                            opos.x + rm64_math::sins(fyaw) * 30.0 * s,
+                            opos.y + 70.0 * s,
+                            opos.z + rm64_math::coss(fyaw) * 30.0 * s,
+                        );
+                        if let Some(fid) = self.spawn_del_nivel(
+                            fpos,
+                            BehaviorType::Static,
+                            0x90, // `MODEL_RED_FLAME`
+                            fyaw,
+                            f_bhv,
+                        ) {
+                            if let Some(fo) = self.get_mut(fid) {
+                                fo.room = room;
+                                let fs = 1.2 * s;
+                                fo.scale = [fs, fs, fs];
+                            }
+                        }
+                    }
+                }
+                "bhvHidden1UpInPoleSpawner" if sc.action == 1 => {
+                    self.objects[idx].active = false;
+                    self.active_count = self.active_count.saturating_sub(1);
+                    if let Some(u_bhv) = bhv_of("bhvHidden1UpInPole") {
+                        if let Some(uid) = self.spawn_del_nivel_con_param(
+                            opos + Vec3f::new(0.0, 50.0, 0.0),
+                            BehaviorType::Static,
+                            modelos::NONE,
+                            0,
+                            u_bhv,
+                            2,
+                        ) {
+                            if let Some(uo) = self.get_mut(uid) {
+                                uo.room = room;
+                                uo.anim_state = 0xFF;
+                                uo.bhv_params = 2_u32 << 16;
+                            }
+                        }
+                    }
+                    if let Some(t_bhv) = bhv_of("bhvHidden1UpInPoleTrigger") {
+                        for ti in 0..=1_i32 {
+                            if let Some(tid) = self.spawn_del_nivel(
+                                opos + Vec3f::new(0.0, (ti * -200) as f32, 0.0),
+                                BehaviorType::Static,
+                                modelos::NONE,
+                                0,
+                                t_bhv,
+                            ) {
+                                if let Some(to) = self.get_mut(tid) {
+                                    to.room = room;
+                                }
+                            }
+                        }
+                    }
+                }
+                "bhvWaterBombSpawner" if sc.action == 1 => {
+                    sc.action = 0;
+                    self.objects[idx].state = ObjectState::Script(sc);
+                    if !has_active_water_bomb {
+                        if let Some(wb_bhv) = bhv_of("bhvWaterBomb") {
+                            let wpos = Vec3f::new(mario_pos.x, opos.y + 2_000.0, mario_pos.z);
+                            if let Some(wid) = self.spawn_del_nivel(
+                                wpos,
+                                BehaviorType::Static,
+                                0x54, // `MODEL_WATER_BOMB`
+                                0,
+                                wb_bhv,
+                            ) {
+                                if let Some(wo) = self.get_mut(wid) {
+                                    wo.room = room;
+                                }
+                                has_active_water_bomb = true;
+                            }
+                        }
+                    }
+                }
+                "bhvSnowMoundSpawn" if sc.sub_timer != 0 => {
+                    let big = sc.sub_timer == 2;
+                    sc.sub_timer = 0;
+                    self.objects[idx].state = ObjectState::Script(sc);
+                    if let Some(sm_bhv) = bhv_of("bhvSlidingSnowMound") {
+                        let yaw = self.objects[idx].face_angle.y;
+                        if let Some(sid) = self.spawn_del_nivel(
+                            opos,
+                            BehaviorType::MovingPlatform,
+                            0x36, // `MODEL_SL_SNOW_TRIANGLE`
+                            yaw,
+                            sm_bhv,
+                        ) {
+                            if let Some(so) = self.get_mut(sid) {
+                                so.room = room;
+                                if big {
+                                    so.scale = [2.0, 2.0, 1.0];
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn drena_cola_evitando(&mut self, evitar: [u64; 4]) -> usize {
@@ -1976,6 +2264,7 @@ impl ObjectPool {
         let mut spawn_koopa_shell_at: Option<Vec3f> = None;
         let mut spawn_bowser_key_at: Option<(Vec3f, u8)> = None;
         let mut spawn_bbh_staircase = false;
+        let mut spawn_lll_bully_bridge = false;
         let mut activate_blue_coins = false;
         let mut reveal_hidden_1ups = false;
         let mut red_star_anchor: Option<(Vec3f, u8)> = None;
@@ -2282,8 +2571,29 @@ impl ObjectPool {
                 continue;
             }
             if bhv_name == "bhvHidden1UpTrigger" && dist_xz_sq < 150.0 * 150.0 && dy_abs < 200.0 {
+                let tpos = self.objects[idx].pos;
                 self.objects[idx].active = false;
                 self.active_count = self.active_count.saturating_sub(1);
+                // `mushroom_1up.inc.c:268`: incrementa el `bhvHidden1Up` más cercano.
+                let mut best = None;
+                let mut best_d2 = f32::MAX;
+                for (hi, ho) in self.objects.iter().enumerate() {
+                    if ho.active && ho.nombre_comportamiento() == Some("bhvHidden1Up") {
+                        let hd2 = (ho.pos - tpos).length_squared();
+                        if hd2 < best_d2 {
+                            best_d2 = hd2;
+                            best = Some(hi);
+                        }
+                    }
+                }
+                if let Some(hi) = best {
+                    let mut hsc = match self.objects[hi].state {
+                        ObjectState::Script(s) => s,
+                        _ => ejecutores::EstadoScript::default(),
+                    };
+                    hsc.sub_timer = hsc.sub_timer.saturating_add(1);
+                    self.objects[hi].state = ObjectState::Script(hsc);
+                }
                 let any_trigger_left = self.objects.iter().any(|o| {
                     o.active
                         && rm64_assets::behaviors::BEHAVIORS
@@ -2294,6 +2604,126 @@ impl ObjectPool {
                     reveal_hidden_1ups = true;
                 }
                 continue;
+            }
+            if bhv_name == "bhvHidden1UpInPoleTrigger"
+                && dist_xz_sq < 130.0 * 130.0
+                && dy_abs < 180.0
+            {
+                let tpos = self.objects[idx].pos;
+                self.objects[idx].active = false;
+                self.active_count = self.active_count.saturating_sub(1);
+                let mut best = None;
+                let mut best_d2 = f32::MAX;
+                for (hi, ho) in self.objects.iter().enumerate() {
+                    if ho.active && ho.nombre_comportamiento() == Some("bhvHidden1UpInPole") {
+                        let hd2 = (ho.pos - tpos).length_squared();
+                        if hd2 < best_d2 {
+                            best_d2 = hd2;
+                            best = Some(hi);
+                        }
+                    }
+                }
+                if let Some(hi) = best {
+                    let mut hsc = match self.objects[hi].state {
+                        ObjectState::Script(s) => s,
+                        _ => ejecutores::EstadoScript::default(),
+                    };
+                    hsc.sub_timer = hsc.sub_timer.saturating_add(1);
+                    self.objects[hi].state = ObjectState::Script(hsc);
+                }
+                continue;
+            }
+            if matches!(bhv_name, "bhvHidden1Up" | "bhvHidden1UpInPole")
+                && self.objects[idx].model != modelos::NONE
+                && dist_xz_sq < 105.0 * 105.0
+                && dy_abs < 140.0
+            {
+                self.objects[idx].active = false;
+                self.active_count = self.active_count.saturating_sub(1);
+                mario.num_lives = mario.num_lives.saturating_add(1);
+                out.sfx = Some(crate::audio::SoundEffect::OneUp);
+                continue;
+            }
+            if bhv_name == "bhvPlayMusicTrackWhenTouched"
+                && dist_xz_sq < 200.0 * 200.0
+                && dy_abs < 200.0
+            {
+                let mut sc = match self.objects[idx].state {
+                    ObjectState::Script(s) => s,
+                    _ => ejecutores::EstadoScript::default(),
+                };
+                if sc.prev_action != 9 {
+                    sc.action = 1;
+                    sc.prev_action = 9;
+                    self.objects[idx].state = ObjectState::Script(sc);
+                    out.sfx = Some(crate::audio::SoundEffect::Star);
+                }
+                continue;
+            }
+            if bhv_name == "bhvHorizontalGrindel"
+                && self.objects[idx].vel.y < -1.0
+                && mario_tangible
+                && !metal_invuln
+                && dist_xz_sq < 195.0 * 195.0
+                && mario.pos.y <= self.objects[idx].pos.y + 40.0
+                && mario.pos.y + 160.0 >= self.objects[idx].pos.y - 24.0
+            {
+                if mario.invinc_timer == 0 {
+                    let _ = mario.take_damage_and_knock_back(self.objects[idx].pos, 3, true);
+                    mario.set_action(crate::mario::full_actions::catalog::ACT_SQUISHED);
+                    out.sfx = Some(crate::audio::SoundEffect::MarioOof);
+                }
+                continue;
+            }
+            if matches!(
+                bhv_name,
+                "bhvBowlingBall"
+                    | "bhvPitBowlingBall"
+                    | "bhvFreeBowlingBall"
+                    | "bhvWaterBomb"
+                    | "bhvFlameMovingForwardGrowing"
+            ) {
+                let s = self.objects[idx].scale[0].max(0.3);
+                let (rad, hh, dmg) = match bhv_name {
+                    "bhvWaterBomb" => (80.0, 75.0, 1_i16),
+                    "bhvFlameMovingForwardGrowing" => (45.0 * s, 90.0 * s, 2),
+                    _ => (100.0 * s, 150.0 * s, 2),
+                };
+                let hr = rad + MARIO_HITBOX_RADIUS;
+                if dist_xz_sq < hr * hr
+                    && mario.pos.y <= self.objects[idx].pos.y + hh
+                    && mario.pos.y + 160.0 >= self.objects[idx].pos.y - 20.0
+                {
+                    if bhv_name == "bhvWaterBomb" {
+                        self.objects[idx].active = false;
+                        self.active_count = self.active_count.saturating_sub(1);
+                    }
+                    if mario.invinc_timer == 0
+                        && !metal_invuln
+                        && mario
+                            .take_damage_and_knock_back(self.objects[idx].pos, dmg, false)
+                            .is_some()
+                    {
+                        out.sfx = Some(crate::audio::SoundEffect::MarioOof);
+                    }
+                    continue;
+                }
+            }
+            if bhv_name == "bhvMontyMole" && self.objects[idx].model != modelos::NONE {
+                let hr = 70.0 + MARIO_HITBOX_RADIUS;
+                if dist_xz_sq < hr * hr && dy_abs < 120.0 && (atacando || pisoton) {
+                    if pisoton {
+                        mario.vel.y = 26.0;
+                    }
+                    self.objects[idx].suelta_botin(&mut self.cola, 1);
+                    self.objects[idx].model = modelos::NONE;
+                    self.objects[idx].anim_state = 0xFF;
+                    self.objects[idx].pos.y = -8_191.0;
+                    self.objects[idx].state =
+                        ObjectState::Script(ejecutores::EstadoScript::default());
+                    out.sfx = Some(crate::audio::SoundEffect::Coin);
+                    continue;
+                }
             }
 
             // Agarre terrestre con `B` (`PUNCHING` / `MOVE_PUNCHING` / `DIVE` / `DIVE_SLIDE`, `MAS-01`).
@@ -2841,6 +3271,11 @@ impl ObjectPool {
                 out.sfx = Some(crate::audio::SoundEffect::Coin);
                 continue;
             }
+            if bhv_name == "bhvFirePiranhaPlant"
+                && (self.objects[idx].model == modelos::NONE || self.objects[idx].scale[0] < 0.25)
+            {
+                continue;
+            }
             if matches!(
                 bhv_name,
                 "bhvPiranhaPlant"
@@ -2953,7 +3388,8 @@ impl ObjectPool {
                         let is_huge_special =
                             bhv_name == "bhvFirePiranhaPlant" && self.objects[idx].bparam2() != 0;
                         let slot = self.objects[idx].bparam1();
-                        let spos = obj_pos + Vec3f::new(0.0, 180.0, 0.0);
+                        // `fire_piranha_plant.inc.c:77`: `spawn_default_star(-6300, -1850, -6300)`.
+                        let spos = Vec3f::new(-6_300.0, -1_850.0, -6_300.0);
                         if desde_arriba {
                             mario.pos.y = obj_pos.y + hh;
                             if mode == 3 {
@@ -3209,9 +3645,15 @@ impl ObjectPool {
                                         .get(boss.bhv as usize)
                                         .is_some_and(|(nm, _)| *nm == "bhvBigBullyWithMinions")
                                 {
-                                    boss.model = 0x57; // `MODEL_BULLY_BOSS` (`#29` `JEF-27`)
-                                    boss.pos.y = 307.0;
-                                    boss.home.y = 307.0;
+                                    // `bully.inc.c:331-342`: jingle + espera de 90 cuadros antes de
+                                    // `BULLY_ACT_ACTIVATE_AND_FALL` (`sc.action = 4`).
+                                    boss.state = ObjectState::Script(ejecutores::EstadoScript {
+                                        action: 4,
+                                        prev_action: 4,
+                                        timer: 0,
+                                        ..ejecutores::EstadoScript::default()
+                                    });
+                                    out.sfx = Some(crate::audio::SoundEffect::Star);
                                 }
                             }
                         }
@@ -3350,7 +3792,8 @@ impl ObjectPool {
                     | "bhvWigglerHead"
                     | "bhvEyerokBoss"
             ) {
-                if (bhv_name != "bhvEyerokBoss" && self.objects[idx].model == modelos::NONE)
+                if (!matches!(bhv_name, "bhvEyerokBoss" | "bhvBigBullyWithMinions")
+                    && self.objects[idx].model == modelos::NONE)
                     || mario.held.is_some_and(|c| c.id().0 as usize == idx)
                 {
                     continue;
@@ -3359,10 +3802,53 @@ impl ObjectPool {
                     ObjectState::Script(s) => s,
                     _ => ejecutores::EstadoScript::default(),
                 };
+                if bhv_name == "bhvBigBullyWithMinions" && self.objects[idx].model == modelos::NONE
+                {
+                    if sc.action == 4 {
+                        sc.timer = sc.timer.saturating_add(1);
+                        if sc.timer > 90 {
+                            self.objects[idx].model = 0x57; // `MODEL_BULLY_BOSS`
+                            self.objects[idx].pos.y = self.objects[idx].home.y + 850.0;
+                            self.objects[idx].home.y = 307.0;
+                            sc.action = 1;
+                            sc.prev_action = 1;
+                            sc.timer = 0;
+                        }
+                        self.objects[idx].state = ObjectState::Script(sc);
+                    }
+                    continue;
+                }
                 if bhv_name == "bhvEyerokBoss" {
-                    if sc.action == 0 && dist_xz_sq < 500.0 * 500.0 && dy_abs < 360.0 {
+                    if sc.action == 0
+                        && (mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0
+                        && dist_xz_sq < 1_500.0 * 1_500.0
+                        && dy_abs < 600.0
+                    {
                         sc.action = 1;
+                        sc.timer = 0;
+                        mario.face_angle.0 = rm64_math::Angle(rm64_math::atan2s(d.z, d.x));
+                        mario.forward_vel = 0.0;
+                        mario.vel = Vec3f::ZERO;
+                        mario.dialog_id = 117;
+                        mario.set_action(
+                            crate::mario::full_actions::catalog::ACT_READING_NPC_DIALOG,
+                        );
                         out.opened_dialog = Some(117);
+                    } else if sc.action == 1 && !en_dialogo {
+                        sc.action = 2;
+                        sc.timer = 0;
+                        for hand in &mut self.objects {
+                            if hand.active && hand.nombre_comportamiento() == Some("bhvEyerokHand")
+                            {
+                                let mut hsc = match hand.state {
+                                    ObjectState::Script(s) => s,
+                                    _ => ejecutores::EstadoScript::default(),
+                                };
+                                hsc.action = 1;
+                                hsc.prev_action = 1;
+                                hand.state = ObjectState::Script(hsc);
+                            }
+                        }
                     }
                     let has_hands = self.objects.iter().any(|o| {
                         o.active
@@ -3399,9 +3885,9 @@ impl ObjectPool {
                 }
 
                 if bhv_name == "bhvKingBobomb" {
-                    // `king_bobomb.inc.c:23-140`: espera en `home` hasta que Mario pisa la cima
-                    // (`DIALOG_017`), persigue a `3.0 u/frame`, y si Mario choca de frente sin estar
-                    // a su espalda lo agarra y lanza hacia adelante (`ACT_THROWN_FORWARD`).
+                    // `king_bobomb.inc.c:23-195` (`BOB 1`): `DIALOG_017` al pisar la cima, espera
+                    // a que termine el diálogo, persigue a `3.0 u/frame`, y en choque frontal sujeta
+                    // a Mario en `ACT_GRABBED` (`sc.action == 3`) antes de lanzarlo (`ACT_THROWN_FORWARD`).
                     if sc.action == 0 {
                         if (mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0
                             && dist_xz_sq < 500.0 * 500.0
@@ -3419,18 +3905,46 @@ impl ObjectPool {
                             );
                             out.opened_dialog = Some(17);
                         }
+                    } else if sc.action == 3 {
+                        let next_yaw = approach_yaw(self.objects[idx].face_angle.y, 0, 0x300);
+                        self.objects[idx].face_angle.y = next_yaw;
+                        self.objects[idx].move_yaw = next_yaw;
+                        mario.pos = Vec3f::new(
+                            self.objects[idx].pos.x + rm64_math::sins(next_yaw) * 65.0,
+                            self.objects[idx].pos.y + 50.0,
+                            self.objects[idx].pos.z + rm64_math::coss(next_yaw) * 65.0,
+                        );
+                        mario.vel = Vec3f::ZERO;
+                        mario.forward_vel = 0.0;
+                        mario.face_angle.0 = rm64_math::Angle(next_yaw);
+                        if mario.action != crate::mario::full_actions::catalog::ACT_GRABBED {
+                            mario.set_action(crate::mario::full_actions::catalog::ACT_GRABBED);
+                        }
+                        if sc.timer >= 28 {
+                            sc.action = 2;
+                            sc.timer = 0;
+                            mario.forward_vel = 32.0;
+                            mario.vel.y = 42.0;
+                            mario.set_action(
+                                crate::mario::full_actions::catalog::ACT_THROWN_FORWARD,
+                            );
+                            out.sfx = Some(crate::audio::SoundEffect::MarioOof);
+                        }
+                    } else if en_dialogo {
+                        sc.timer = 0;
                     } else if dist_xz_sq < 1_600.0 * 1_600.0 {
+                        sc.action = 2;
                         let yaw_to_mario = rm64_math::atan2s(-d.z, -d.x);
                         let next_yaw =
                             approach_yaw(self.objects[idx].face_angle.y, yaw_to_mario, 0x100);
                         self.objects[idx].face_angle.y = next_yaw;
                         self.objects[idx].move_yaw = next_yaw;
-                        if dist_xz_sq > 130.0 * 130.0 && sc.timer > 15 {
+                        if dist_xz_sq > 105.0 * 105.0 && sc.timer > 10 {
                             let nx = self.objects[idx].pos.x + rm64_math::sins(next_yaw) * 3.0;
                             let nz = self.objects[idx].pos.z + rm64_math::coss(next_yaw) * 3.0;
                             let hdx = nx - self.objects[idx].home.x;
                             let hdz = nz - self.objects[idx].home.z;
-                            if hdx * hdx + hdz * hdz <= 920.0 * 920.0 {
+                            if hdx * hdx + hdz * hdz <= 960.0 * 960.0 {
                                 self.objects[idx].pos.x = nx;
                                 self.objects[idx].pos.z = nz;
                             }
@@ -3445,17 +3959,13 @@ impl ObjectPool {
                             && mario.held.is_none()
                             && dist_xz_sq < 120.0 * 120.0
                             && dy_abs < 130.0
-                            && sc.timer > 40
+                            && sc.timer > 25
                         {
+                            sc.action = 3;
                             sc.timer = 0;
-                            let kyaw = self.objects[idx].face_angle.y;
-                            mario.face_angle.0 = rm64_math::Angle(kyaw);
-                            mario.forward_vel = 32.0;
-                            mario.vel.y = 42.0;
-                            mario.pos.y += 25.0;
-                            mario.set_action(
-                                crate::mario::full_actions::catalog::ACT_THROWN_FORWARD,
-                            );
+                            mario.forward_vel = 0.0;
+                            mario.vel = Vec3f::ZERO;
+                            mario.set_action(crate::mario::full_actions::catalog::ACT_GRABBED);
                             out.sfx = Some(crate::audio::SoundEffect::MarioOof);
                         }
                     }
@@ -3465,9 +3975,9 @@ impl ObjectPool {
                 }
 
                 if bhv_name == "bhvWhompKingBoss" {
-                    // `whomp.inc.c:20-200`: presentación `DIALOG_114` al acercarse, persecución,
-                    // salto y planchazo boca abajo (`face_angle.x = 0x4000`, ventana vulnerable al
-                    // salto bomba sobre la espalda) y derrota con `DIALOG_115` tras 3 impactos.
+                    // `whomp.inc.c:20-260` (`WF 1`): presentación `DIALOG_114` en `READING_NPC_DIALOG`,
+                    // persecución continua a `3..9 u/frame` tras cerrar el diálogo, salto y planchazo
+                    // (`face_angle.x = 0x4000`) y derrota con `DIALOG_115` tras 3 impactos.
                     self.objects[idx].scale = [2.0, 2.0, 2.0];
                     let yaw_to_mario = rm64_math::atan2s(-d.z, -d.x);
                     match sc.action {
@@ -3490,37 +4000,57 @@ impl ObjectPool {
                         }
                         1 => {
                             self.objects[idx].face_angle.x = 0;
-                            let next_yaw =
-                                approach_yaw(self.objects[idx].face_angle.y, yaw_to_mario, 0x200);
-                            self.objects[idx].face_angle.y = next_yaw;
-                            self.objects[idx].move_yaw = next_yaw;
-                            let aligned = yaw_to_mario.wrapping_sub(next_yaw).unsigned_abs();
-                            let spd = if aligned < 0x2000 && dist_xz_sq < 1_400.0 * 1_400.0 {
-                                8.0
-                            } else {
-                                3.0
-                            };
-                            if dist_xz_sq > 190.0 * 190.0 {
-                                let nx = self.objects[idx].pos.x + rm64_math::sins(next_yaw) * spd;
-                                let nz = self.objects[idx].pos.z + rm64_math::coss(next_yaw) * spd;
-                                let hdx = nx - self.objects[idx].home.x;
-                                let hdz = nz - self.objects[idx].home.z;
-                                if hdx * hdx + hdz * hdz <= 820.0 * 820.0 {
-                                    self.objects[idx].pos.x = nx;
-                                    self.objects[idx].pos.z = nz;
-                                }
-                            }
-                            if sc.timer > 30 && dist_xz_sq < 320.0 * 320.0 && aligned < 0x2800 {
-                                sc.action = 2;
+                            if en_dialogo {
                                 sc.timer = 0;
-                            } else if metal_invuln
-                                && dist_xz_sq < 230.0 * 230.0
-                                && dy_abs < 240.0
-                                && sc.timer > 25
-                            {
-                                sc.action = 2;
-                                sc.timer = 30;
-                                self.objects[idx].face_angle.x = 0x4000;
+                            } else {
+                                let next_yaw = approach_yaw(
+                                    self.objects[idx].face_angle.y,
+                                    yaw_to_mario,
+                                    0x200,
+                                );
+                                self.objects[idx].face_angle.y = next_yaw;
+                                self.objects[idx].move_yaw = next_yaw;
+                                let aligned = yaw_to_mario.wrapping_sub(next_yaw).unsigned_abs();
+                                let spd = if sc.timer > 30
+                                    && aligned < 0x2000
+                                    && dist_xz_sq < 1_500.0 * 1_500.0
+                                {
+                                    9.0
+                                } else {
+                                    3.0
+                                };
+                                if dist_xz_sq > 210.0 * 210.0 {
+                                    let nx =
+                                        self.objects[idx].pos.x + rm64_math::sins(next_yaw) * spd;
+                                    let nz =
+                                        self.objects[idx].pos.z + rm64_math::coss(next_yaw) * spd;
+                                    let floor_ok = grid.is_none_or(|g| {
+                                        g.find_floor_estatico(Vec3f::new(
+                                            nx,
+                                            self.objects[idx].pos.y + 120.0,
+                                            nz,
+                                        ))
+                                        .is_some_and(
+                                            |f| (f.height - self.objects[idx].home.y).abs() < 80.0,
+                                        )
+                                    });
+                                    if floor_ok {
+                                        self.objects[idx].pos.x = nx;
+                                        self.objects[idx].pos.z = nz;
+                                    }
+                                }
+                                if sc.timer > 30 && dist_xz_sq < 300.0 * 300.0 && aligned < 0x2000 {
+                                    sc.action = 2;
+                                    sc.timer = 0;
+                                } else if metal_invuln
+                                    && dist_xz_sq < 230.0 * 230.0
+                                    && dy_abs < 240.0
+                                    && sc.timer > 25
+                                {
+                                    sc.action = 2;
+                                    sc.timer = 30;
+                                    self.objects[idx].face_angle.x = 0x4000;
+                                }
                             }
                         }
                         _ => {
@@ -3593,13 +4123,30 @@ impl ObjectPool {
                 }
 
                 if bhv_name == "bhvWigglerHead" {
-                    // `wiggler.inc.c:133-380`: diálogo inicial `150`, aceleración progresiva tras
+                    // `wiggler.inc.c:133-380` (`THI 6`): diálogo inicial `150` en `READING_NPC_DIALOG`,
+                    // espera a que termine el diálogo antes de patrullar, aceleración progresiva tras
                     // cada pisotón (`151`, `152`), encogimiento final (`168`) y arrastre encadenado
                     // de sus 3 segmentos `bhvWigglerBody`.
-                    if sc.action == 0 && dist_xz_sq < 850.0 * 850.0 && dy_abs < 360.0 {
-                        sc.action = 1;
+                    if sc.action == 0 {
+                        if (mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0 {
+                            sc.action = 1;
+                            sc.timer = 0;
+                            mario.face_angle.0 = rm64_math::Angle(rm64_math::atan2s(d.z, d.x));
+                            mario.forward_vel = 0.0;
+                            mario.vel = Vec3f::ZERO;
+                            mario.dialog_id = 150;
+                            mario.set_action(
+                                crate::mario::full_actions::catalog::ACT_READING_NPC_DIALOG,
+                            );
+                            out.opened_dialog = Some(150);
+                        }
+                        self.objects[idx].state = ObjectState::Script(sc);
+                        continue;
+                    }
+                    if en_dialogo {
                         sc.timer = 0;
-                        out.opened_dialog = Some(150);
+                        self.objects[idx].state = ObjectState::Script(sc);
+                        continue;
                     }
                     let yaw_to_mario = rm64_math::atan2s(-d.z, -d.x);
                     let turn = if sc.sub_timer == 0 { 0x160 } else { 0x2E0 };
@@ -3760,7 +4307,10 @@ impl ObjectPool {
                         let spos = match bhv_name {
                             "bhvBigBullyWithMinions" => Vec3f::new(3_700.0, 600.0, -5_500.0),
                             "bhvBigChillBully" => Vec3f::new(130.0, 1_600.0, -4_335.0),
-                            _ => Vec3f::new(0.0, 950.0, -6_800.0),
+                            _ => {
+                                spawn_lll_bully_bridge = true;
+                                Vec3f::new(0.0, 950.0, -6_800.0)
+                            }
                         };
                         self.objects[idx].active = false;
                         self.active_count = self.active_count.saturating_sub(1);
@@ -3770,6 +4320,10 @@ impl ObjectPool {
                     }
                 }
 
+                let es_bully_jefe = matches!(
+                    bhv_name,
+                    "bhvBigBully" | "bhvBigBullyWithMinions" | "bhvBigChillBully"
+                );
                 if mario_tangible && dist_xz_sq < 230.0 * 230.0 && dy_abs < 240.0 && sc.timer > 25 {
                     let golpe_jefe = if bhv_name == "bhvWhompKingBoss" {
                         mario.action == crate::mario::actions::ACT_GROUND_POUND
@@ -3785,25 +4339,13 @@ impl ObjectPool {
                         sc.timer = 0;
                         sc.sub_timer += 1;
                         let push_yaw = mario.face_angle.0 .0;
-                        let push_dist = if matches!(
-                            bhv_name,
-                            "bhvBigBully" | "bhvBigBullyWithMinions" | "bhvBigChillBully"
-                        ) {
-                            340.0
-                        } else {
-                            140.0
-                        };
+                        let push_dist = if es_bully_jefe { 340.0 } else { 140.0 };
                         self.objects[idx].pos.x += rm64_math::sins(push_yaw) * push_dist;
                         self.objects[idx].pos.z += rm64_math::coss(push_yaw) * push_dist;
                         mario.vel.y = 28.0;
                         out.sfx = Some(crate::audio::SoundEffect::MarioYahoo);
 
-                        if sc.sub_timer >= 3
-                            && !matches!(
-                                bhv_name,
-                                "bhvBigBully" | "bhvBigBullyWithMinions" | "bhvBigChillBully"
-                            )
-                        {
+                        if sc.sub_timer >= 3 && !es_bully_jefe {
                             let slot = self.objects[idx].bparam1();
                             let spos = match bhv_name {
                                 "bhvWhompKingBoss" => Vec3f::new(180.0, 3_880.0, 340.0),
@@ -3816,6 +4358,29 @@ impl ObjectPool {
                             out.sfx = Some(crate::audio::SoundEffect::MarioHereWeGo);
                             continue;
                         }
+                    } else if es_bully_jefe {
+                        // `INTERACT_BULLY` (`interaction.c:553-595`, `LLL 1` & `LLL 2`): empujón
+                        // mutuo de inercia con `0` pérdida de salud.
+                        if !metal_invuln
+                            && dist_xz_sq < 175.0 * 175.0
+                            && ((mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0
+                                || mario.pos.y <= self.objects[idx].pos.y + 10.0)
+                        {
+                            let face_bully = rm64_math::atan2s(d.z, d.x);
+                            let away_yaw = rm64_math::atan2s(-d.z, -d.x);
+                            mario.face_angle.0 = rm64_math::Angle(face_bully);
+                            mario.pos.x += rm64_math::sins(away_yaw) * 28.0;
+                            mario.pos.z += rm64_math::coss(away_yaw) * 28.0;
+                            mario.forward_vel = -24.0;
+                            if (mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0 {
+                                mario.set_action(
+                                    crate::mario::knockback::ids::SOFT_BACKWARD_GROUND_KB,
+                                );
+                            }
+                            self.objects[idx].pos.x += rm64_math::sins(face_bully) * 48.0;
+                            self.objects[idx].pos.z += rm64_math::coss(face_bully) * 48.0;
+                            out.sfx = Some(crate::audio::SoundEffect::MarioOof);
+                        }
                     } else if !metal_invuln
                         && mario
                             .take_damage_and_knock_back(self.objects[idx].pos, 2, false)
@@ -3825,19 +4390,19 @@ impl ObjectPool {
                     }
                 } else if mario_tangible
                     && !metal_invuln
-                    && matches!(
-                        bhv_name,
-                        "bhvBigBully" | "bhvBigBullyWithMinions" | "bhvBigChillBully"
-                    )
-                    && dist_xz_sq < 165.0 * 165.0
-                    && dy_abs < 180.0
+                    && es_bully_jefe
+                    && dist_xz_sq < 175.0 * 175.0
+                    && ((mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0
+                        || mario.pos.y <= self.objects[idx].pos.y + 10.0)
                     && !atacando
                     && !pisoton
                 {
+                    let face_bully = rm64_math::atan2s(d.z, d.x);
                     let away_yaw = rm64_math::atan2s(-d.z, -d.x);
+                    mario.face_angle.0 = rm64_math::Angle(face_bully);
                     mario.pos.x += rm64_math::sins(away_yaw) * 28.0;
                     mario.pos.z += rm64_math::coss(away_yaw) * 28.0;
-                    mario.forward_vel = -22.0;
+                    mario.forward_vel = -24.0;
                     out.sfx = Some(crate::audio::SoundEffect::MarioOof);
                 }
                 self.objects[idx].state = ObjectState::Script(sc);
@@ -3861,7 +4426,10 @@ impl ObjectPool {
                             approach_yaw(self.objects[idx].face_angle.y, yaw_to_mario, 0x160);
                         self.objects[idx].face_angle.y = next_yaw;
                         self.objects[idx].move_yaw = next_yaw;
-                        if dist_xz_sq > 280.0 * 280.0 && dist_xz_sq < 2_200.0 * 2_200.0 {
+                        if sc.timer > 90
+                            && dist_xz_sq > 280.0 * 280.0
+                            && dist_xz_sq < 2_200.0 * 2_200.0
+                        {
                             self.objects[idx].forward_vel = 3.0;
                             self.objects[idx].pos.x += rm64_math::sins(next_yaw) * 3.0;
                             self.objects[idx].pos.z += rm64_math::coss(next_yaw) * 3.0;
@@ -3871,6 +4439,11 @@ impl ObjectPool {
 
                         // Mario detrás de la cola de Bowser (`|diff| > 110°`) y pulsa B o ataca.
                         let detras_de_cola = diff.unsigned_abs() > 0x4E00;
+                        let bowser_dmg = if level == crate::level::LevelId::Bowser3 {
+                            3
+                        } else {
+                            2
+                        };
                         if mario_tangible
                             && dist_xz_sq < 290.0 * 290.0
                             && dy_abs < 220.0
@@ -3881,12 +4454,16 @@ impl ObjectPool {
                             sc.move_pitch = 0x280;
                             out.sfx = Some(crate::audio::SoundEffect::MarioJump);
                         } else if mario_tangible
-                            && dist_xz_sq < 180.0 * 180.0
+                            && dist_xz_sq < 137.0 * 137.0
                             && dy_abs < 200.0
                             && !detras_de_cola
                             && !metal_invuln
                             && mario
-                                .take_damage_and_knock_back(self.objects[idx].pos, 3, false)
+                                .take_damage_and_knock_back(
+                                    self.objects[idx].pos,
+                                    bowser_dmg,
+                                    false,
+                                )
                                 .is_some()
                         {
                             out.sfx = Some(crate::audio::SoundEffect::BowserRoar);
@@ -4011,6 +4588,35 @@ impl ObjectPool {
                         .is_some_and(|(nm, _)| *nm == "bhvHidden1Up")
                 {
                     o.model = 0xD4; // `MODEL_1UP`
+                }
+            }
+        }
+
+        if spawn_lll_bully_bridge {
+            // `bully.inc.c:215` + `tumbling_bridge.inc.c:73-96`: escalera de 9 plataformas sólidas
+            // hacia la estrella `(0, 950, -6800)` tras vencer a `bhvBigBully`.
+            if let Ok(plat_bhv) = rm64_assets::behaviors::BEHAVIORS
+                .binary_search_by_key(&"bhvTumblingBridgePlatform", |(n, _)| n)
+            {
+                let mut rel_y = 0_i32;
+                for i in 0..9_i32 {
+                    if i % 3 == 0 {
+                        rel_y -= 150;
+                    }
+                    let py = (154 + 450 + rel_y) as f32;
+                    let pz = (-5_631 - 512 + 128 * i) as f32;
+                    if let Some(pid) = self.spawn_del_nivel_con_param(
+                        Vec3f::new(0.0, py, pz),
+                        BehaviorType::MovingPlatform,
+                        0x3C, // `MODEL_LLL_FALLING_PLATFORM`
+                        0,
+                        plat_bhv as u16,
+                        2,
+                    ) {
+                        if let Some(po) = self.get_mut(pid) {
+                            po.bhv_params = 2_u32 << 16;
+                        }
+                    }
                 }
             }
         }

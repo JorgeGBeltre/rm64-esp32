@@ -26,28 +26,28 @@ pub struct GoddardCompiled {
     pub weights: Vec<GoddardSkinWeight>,
 }
 
-/// Materiales de `dynlist_mario_face.c` (`SetId(0..=7)`).
+/// Materiales exactos de `dynlist_mario_face.c` (`SetId(0..=7)`, `CAR-16`).
 const FACE_MATERIALS: [[u8; 3]; 8] = [
-    [255, 255, 255], // 0: Dientes
+    [255, 255, 255], // 0: Dientes (1.0, 1.0, 1.0)
     [225, 154, 104], // 1: Piel (0.883, 0.602, 0.408)
-    [92, 0, 0],      // 2: Sombra trasera gorra (0.362, 0, 0)
-    [255, 255, 255], // 3: Emblema blanco gorra
-    [255, 255, 255], // 4: Esclerótica blanca
-    [112, 46, 12],   // 5: Pelo castaño de Mario (0.362 cálido)
-    [134, 0, 0],     // 6: Interior boca (0.526, 0, 0)
-    [240, 16, 16],   // 7: Gorra roja (1.0, 0.0, 0.0)
+    [92, 0, 0],      // 2: Sombra trasera gorra (0.362, 0.0, 0.0)
+    [255, 255, 255], // 3: Emblema blanco gorra (1.0, 1.0, 1.0)
+    [255, 255, 255], // 4: Esclerótica blanca (1.0, 1.0, 1.0)
+    [92, 0, 0],      // 5: Pelo de Mario (0.362, 0.0, 0.0)
+    [134, 0, 0],     // 6: Interior boca (0.526, 0.0, 0.0)
+    [255, 0, 0],     // 7: Gorra roja pura (1.0, 0.0, 0.0)
 ];
 
-/// Materiales de `dynlists_mario_eyes.c` (`SetId(0..=3)`).
+/// Materiales exactos de `dynlists_mario_eyes.c` (`SetId(0..=3)`, `CAR-16`).
 const EYE_MATERIALS: [[u8; 3]; 4] = [
     [0, 74, 255],    // 0: Borde azul intenso
     [0, 147, 255],   // 1: Iris azul celeste (0.0, 0.576, 1.0)
-    [12, 12, 16],    // 2: Pupila negra
+    [0, 0, 0],       // 2: Pupila negra pura (0.0, 0.0, 0.0)
     [255, 255, 255], // 3: Brillo blanco pupila
 ];
 
-/// Color oscuro de cejas y bigote (`dynlists_mario_eyebrows_mustache.c`).
-const HAIR_DARK_RGB: [u8; 3] = [36, 18, 8];
+/// Color negro puro de cejas y bigote (`dynlists_mario_eyebrows_mustache.c`: `(0, 0, 0)`, `CAR-16`).
+const HAIR_DARK_RGB: [u8; 3] = [0, 0, 0];
 
 struct SubShapeSpec<'a> {
     part: u8,

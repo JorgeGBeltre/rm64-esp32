@@ -324,6 +324,12 @@ pub fn step_transpiled_behavior_ext(
                 | "bhvBreakableBoxSmall"
                 | "bhvMantaRayWaterRing"
                 | "bhvJetStreamWaterRing"
+                | "bhvBowlingBall"
+                | "bhvHidden1Up"
+                | "bhvHidden1UpInPole"
+                | "bhvFirePiranhaPlant"
+                | "bhvMontyMole"
+                | "bhvSLWalkingPenguin"
         );
     let gravedad_efectiva = if usa_gravedad_libre {
         // Los matones no llevan `SET_OBJ_PHYSICS`: su gravedad la ponen `bhv_small_bully_init` (4)

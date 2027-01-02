@@ -347,6 +347,28 @@ impl Simulacion {
         {
             self.level.current_room = r;
         }
+        if self.camera.smooth_follow && self.level.level == crate::level::LevelId::Wf {
+            let mut whomp_boss = None;
+            for obj in self.objects.active_objects() {
+                if rm64_assets::behaviors::BEHAVIORS
+                    .get(obj.bhv as usize)
+                    .is_some_and(|(nm, _)| *nm == "bhvWhompKingBoss")
+                    && matches!(obj.state, crate::objects::ObjectState::Script(sc) if sc.action >= 1)
+                    && self.mario.pos.y >= obj.home.y - 300.0
+                {
+                    whomp_boss = Some(obj.pos);
+                    break;
+                }
+            }
+            if let Some(bpos) = whomp_boss {
+                self.camera.mode = crate::camera::CameraMode::BossFight { boss_pos: bpos };
+            } else if matches!(
+                self.camera.mode,
+                crate::camera::CameraMode::BossFight { .. }
+            ) {
+                self.camera.mode = self.camera.area_default_mode;
+            }
+        }
         if matches!(
             self.camera.mode,
             crate::camera::CameraMode::BossFight { .. }
@@ -355,7 +377,7 @@ impl Simulacion {
             for obj in self.objects.active_objects() {
                 if rm64_assets::behaviors::BEHAVIORS
                     .get(obj.bhv as usize)
-                    .is_some_and(|(nm, _)| *nm == "bhvBowser")
+                    .is_some_and(|(nm, _)| matches!(*nm, "bhvBowser" | "bhvWhompKingBoss"))
                 {
                     boss_pos = obj.pos;
                     break;
@@ -744,9 +766,25 @@ impl Simulacion {
                                 );
                             }
                         }
-                        "bhvHiddenObject" | "bhvHidden1Up" => {
+                        "bhvHiddenObject" | "bhvHidden1Up" | "bhvHidden1UpInPole" => {
                             obj.model = crate::objects::modelos::NONE;
                             obj.anim_state = 0xFF;
+                        }
+                        "bhvFirePiranhaPlant" => {
+                            obj.model = crate::objects::modelos::NONE;
+                            obj.anim_state = 0xFF;
+                            obj.scale = [0.01, 0.01, 0.01];
+                        }
+                        "bhvMontyMole" => {
+                            obj.model = crate::objects::modelos::NONE;
+                            obj.anim_state = 0xFF;
+                            obj.pos.y = -8_191.0;
+                        }
+                        "bhvDorrie" => {
+                            // `data/behavior_data.c`: `SET_HOME()` va antes de `ADD_INT(oPosX, 2000)`
+                            // y `SET_FLOAT(oForwardVel, 1)`.
+                            obj.home.x = pos.x - 2_000.0;
+                            obj.forward_vel = 1.0;
                         }
                         "bhvUnagi" => {
                             if b2_val == 1 {
@@ -1117,10 +1155,74 @@ impl Simulacion {
                             }
                         }
                     }
+                    "bhvControllablePlatform" => {
+                        // `controllable_platform.inc.c:58-77` (`HMC 2`): 4 botones hijos direccionales
+                        // `bhvControllablePlatformSub` (`MODEL_HMC_METAL_ARROW_PLATFORM = 0x37`).
+                        if let Some(sub_bhv) = bhv_idx_of("bhvControllablePlatformSub") {
+                            const SUBS: [(f32, f32, f32, i16, u8); 4] = [
+                                (0.0, 51.0, 204.0, 0, 1),
+                                (0.0, 51.0, -204.0, -0x8000_i32 as i16, 2),
+                                (204.0, 51.0, 0.0, 0x4000, 3),
+                                (-204.0, 51.0, 0.0, -0x4000, 4),
+                            ];
+                            for &(dx, dy, dz, syaw, bp) in &SUBS {
+                                let spos = Vec3f::new(pos.x + dx, pos.y + dy, pos.z + dz);
+                                if let Some(sid) = self.objects.spawn_del_nivel_con_param(
+                                    spos,
+                                    crate::objects::BehaviorType::MovingPlatform,
+                                    0x37,
+                                    syaw,
+                                    sub_bhv,
+                                    bp,
+                                ) {
+                                    if let Some(so) = self.objects.get_mut(sid) {
+                                        so.room = room;
+                                        so.bhv_params = (u32::from(bp) << 16) | u32::from(id.0);
+                                    }
+                                    n += 1;
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
+
+        // `bhv_hidden_star_init` (`hidden_star.inc.c:3-14`): cuenta los `bhvHiddenStarTrigger` del
+        // área; si es `0` convierte `bhvHiddenStar` directamente en `bhvStar`, si no fija `5 - count`.
+        let trigger_count = self
+            .objects
+            .active_objects()
+            .filter(|o| o.nombre_comportamiento() == Some("bhvHiddenStarTrigger"))
+            .count() as i16;
+        let mut hs_to_star: Option<(crate::objects::ObjectId, Vec3f, u8)> = None;
+        for idx in 0..512_u16 {
+            let oid = crate::objects::ObjectId(idx);
+            if let Some(o) = self.objects.get_mut(oid) {
+                if o.active && o.nombre_comportamiento() == Some("bhvHiddenStar") {
+                    if trigger_count == 0 {
+                        let slot = if o.bhv_params != 0 { o.bparam1() } else { 3 };
+                        hs_to_star = Some((oid, o.pos, slot));
+                    } else {
+                        o.state = crate::objects::ObjectState::Script(
+                            crate::objects::ejecutores::EstadoScript {
+                                sub_timer: (5 - trigger_count).max(0),
+                                ..crate::objects::ejecutores::EstadoScript::default()
+                            },
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((oid, spos, slot)) = hs_to_star {
+            self.objects.despawn(oid);
+            if self.objects.spawn_power_star(spos, slot).is_some() {
+                n += 0;
+            }
+        }
+
         n
     }
 

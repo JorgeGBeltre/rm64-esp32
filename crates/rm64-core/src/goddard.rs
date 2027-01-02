@@ -22,9 +22,9 @@ pub const MAX_GODDARD_VERTS: usize = 832;
 /// Capacidad estática de articulaciones elásticas de Goddard (`19` reales en `assets.bin`).
 pub const MAX_GODDARD_JOINTS: usize = 24;
 
-/// Distancia de la cámara frontal a la cabeza de Mario en espacio Goddard (`~1 650 u`).
-const GODDARD_CAM_Z: f32 = 1_680.0;
-const GODDARD_CAM_Y: f32 = 65.0;
+/// Cámara frontal oficial de Goddard (`dynlist_mario_master.c`: `(0, 200, 2000) -> (0, 200, 0)`, `CAR-10`).
+const GODDARD_CAM_Z: f32 = 2_000.0;
+const GODDARD_CAM_Y: f32 = 200.0;
 
 /// Expresión activa de la cabeza 3D de Mario (`LOAD_MARIO_HEAD`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -50,6 +50,14 @@ pub struct GoddardHeadState {
     pub grabbing: bool,
     /// Índice `0..19` de la articulación facial actualmente agarrada.
     pub picked_joint: Option<u8>,
+    /// Nivel de zoom con `B` (`0` = `2000`, `1` = `1450`, `2` = `2600`, `CAR-14`).
+    pub zoom_level: u8,
+    /// Guiñada orbital de la cámara controlada con `C-Left` / `C-Right` (`CAR-14`).
+    pub cam_orbit_yaw: i16,
+    /// Elevación orbital de la cámara controlada con `C-Up` / `C-Down` (`CAR-14`).
+    pub cam_orbit_pitch: i16,
+    /// Fotogramas sin mover el guante (`>= 300` oculta el cursor, `CAR-19`).
+    pub cursor_idle_frames: u16,
     /// Giro horizontal autónomo de toda la cabeza en unidades N64 (`s16`).
     pub head_yaw: i16,
     /// Cabeceo vertical autónomo de toda la cabeza en unidades N64 (`s16`).
@@ -93,6 +101,10 @@ impl GoddardHeadState {
             cursor_y: 118.0,
             grabbing: false,
             picked_joint: None,
+            zoom_level: 0,
+            cam_orbit_yaw: 0,
+            cam_orbit_pitch: 0,
+            cursor_idle_frames: 0,
             head_yaw: 0,
             head_pitch: 0,
             head_roll: 0,
@@ -113,6 +125,10 @@ impl GoddardHeadState {
         self.cursor_y = 118.0;
         self.grabbing = false;
         self.picked_joint = None;
+        self.zoom_level = 0;
+        self.cam_orbit_yaw = 0;
+        self.cam_orbit_pitch = 0;
+        self.cursor_idle_frames = 0;
         self.head_yaw = 0;
         self.head_pitch = 0;
         self.head_roll = 0;
@@ -134,14 +150,34 @@ impl GoddardHeadState {
         Some((&self.deformed[..self.deformed_len as usize], indices))
     }
 
-    /// Matrices `(view, projection)` de la cámara frontal de Goddard.
+    /// Matrices `(view, projection)` por defecto de la cámara frontal de Goddard (`(0, 200, 2000) -> (0, 200, 0)`).
     #[must_use]
     pub fn camera_matrices() -> (Mat4, Mat4) {
         let view = Mat4::look_at(
             Vec3f::new(0.0, GODDARD_CAM_Y, GODDARD_CAM_Z),
-            Vec3f::new(0.0, 55.0, 0.0),
+            Vec3f::new(0.0, GODDARD_CAM_Y, 0.0),
             0,
         );
+        let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 128.0, 16_384.0, 1.0);
+        (view, proj)
+    }
+
+    /// Matrices `(view, projection)` activas incluyendo el zoom con `B` y la órbita con botones `C` (`CAR-14`).
+    #[must_use]
+    pub fn active_camera_matrices(&self) -> (Mat4, Mat4) {
+        let dist = match self.zoom_level {
+            1 => 1_450.0,
+            2 => 2_600.0,
+            _ => GODDARD_CAM_Z,
+        };
+        let cp = coss(self.cam_orbit_pitch);
+        let sp = sins(self.cam_orbit_pitch);
+        let eye = Vec3f::new(
+            dist * cp * sins(self.cam_orbit_yaw),
+            GODDARD_CAM_Y + dist * sp,
+            dist * cp * coss(self.cam_orbit_yaw),
+        );
+        let view = Mat4::look_at(eye, Vec3f::new(0.0, GODDARD_CAM_Y, 0.0), 0);
         let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 128.0, 16_384.0, 1.0);
         (view, proj)
     }
@@ -168,14 +204,47 @@ impl GoddardHeadState {
     ) -> Option<SoundEffect> {
         let mut released_sfx = None;
 
-        // 1. Actualizar posición 2D del cursor de guante blanco (táctil directo o stick N64).
+        // 0. Controles de cámara de Goddard (`CAR-14`, `CAR-13`): `B` alterna 3 niveles de zoom
+        //    y los botones `C` orbitan alrededor de `(0, 200, 0)`.
+        if input.just_pressed(buttons::B) {
+            self.zoom_level = (self.zoom_level + 1) % 3;
+            released_sfx = Some(SoundEffect::PauseOpen);
+        }
+        if input.held(buttons::C_LEFT) {
+            self.cam_orbit_yaw =
+                (i32::from(self.cam_orbit_yaw) - 0x0280).clamp(-0x3000, 0x3000) as i16;
+        }
+        if input.held(buttons::C_RIGHT) {
+            self.cam_orbit_yaw =
+                (i32::from(self.cam_orbit_yaw) + 0x0280).clamp(-0x3000, 0x3000) as i16;
+        }
+        if input.held(buttons::C_UP) {
+            self.cam_orbit_pitch =
+                (i32::from(self.cam_orbit_pitch) + 0x0200).clamp(-0x2400, 0x2400) as i16;
+        }
+        if input.held(buttons::C_DOWN) {
+            self.cam_orbit_pitch =
+                (i32::from(self.cam_orbit_pitch) - 0x0200).clamp(-0x2400, 0x2400) as i16;
+        }
+
+        // 1. Actualizar posición 2D del cursor de guante blanco y temporizador de ocultación (`300f`, `CAR-19`).
+        let mut cursor_active = false;
         if let Some((tx, ty)) = touch_240x160 {
             self.cursor_x = f32::from(tx).clamp(8.0, 232.0);
             self.cursor_y = f32::from(ty).clamp(8.0, 152.0);
+            cursor_active = true;
         } else {
             let (ax, ay, _) = input.analog();
+            if ax.abs() > 4.0 || ay.abs() > 4.0 || input.held(buttons::A) {
+                cursor_active = true;
+            }
             self.cursor_x = (self.cursor_x + ax * 0.065).clamp(8.0, 232.0);
             self.cursor_y = (self.cursor_y - ay * 0.065).clamp(8.0, 152.0);
+        }
+        if cursor_active {
+            self.cursor_idle_frames = 0;
+        } else {
+            self.cursor_idle_frames = self.cursor_idle_frames.saturating_add(1).min(301);
         }
 
         // 2. Cabeceo/giro autónomo suave (`anim_mario_intro` / mareo *Game Over*).
@@ -216,12 +285,12 @@ impl GoddardHeadState {
             return None;
         };
 
-        let (view, proj) = Self::camera_matrices();
+        let (view, proj) = self.active_camera_matrices();
         let mvp = self.head_world_matrix().mul(&view).mul(&proj);
         let vp = Viewport::centrado(240.0, 160.0);
 
-        // 3. Captura y arrastre elástico de las 19 articulaciones (`joints.c:grabbable_joint_update_func`).
-        let want_grab = touch_240x160.is_some() || input.held(buttons::A | buttons::B);
+        // 3. Captura con `A` (o toque directo, `CAR-06`), grupos acoplados y resorte `drag_picked_object` (`CAR-07`).
+        let want_grab = touch_240x160.is_some() || input.held(buttons::A);
         let joint_count = joints.len().min(MAX_GODDARD_JOINTS);
 
         if want_grab && !self.grabbing {
@@ -237,18 +306,22 @@ impl GoddardHeadState {
                     let dx = sx - self.cursor_x;
                     let dy = sy - self.cursor_y;
                     let d2 = dx * dx + dy * dy;
-                    let max_r = (f32::from(jdef.grab_radius) * 0.22).max(24.0);
+                    let max_r = (f32::from(jdef.grab_radius) * 0.24).max(24.0);
                     if d2 <= max_r * max_r && best.is_none_or(|(_, b2)| d2 < b2) {
                         best = Some((ji as u8, d2));
                     }
                 }
             }
             self.picked_joint = best.map(|(idx, _)| idx);
+            if self.picked_joint.is_some() {
+                released_sfx = Some(SoundEffect::MenuMove);
+            }
         } else if !want_grab {
             self.picked_joint = None;
         }
         self.grabbing = want_grab;
 
+        let mut coupled_mask = [false; MAX_GODDARD_JOINTS];
         if let Some(pidx) = self.picked_joint {
             let ji = pidx as usize;
             if let Some(jdef) = joints.get(ji) {
@@ -258,21 +331,56 @@ impl GoddardHeadState {
                     f32::from(jdef.init_pos[2]),
                 );
                 if let Some((sx0, sy0)) = project_point(&mvp, &vp, init_p) {
-                    // Escala píxel->unidades de cabeza (~9.2 u/px a `Z = 1680, FOV = 45°`).
-                    let target_dx = ((self.cursor_x - sx0) * 9.2).clamp(-360.0, 360.0);
-                    let target_dy = (-(self.cursor_y - sy0) * 9.2).clamp(-360.0, 360.0);
-                    let target_dz = ((target_dx.abs() + target_dy.abs()) * 0.22).clamp(0.0, 140.0);
-                    self.joint_offsets[ji].x += (target_dx - self.joint_offsets[ji].x) * 0.55;
-                    self.joint_offsets[ji].y += (target_dy - self.joint_offsets[ji].y) * 0.55;
-                    self.joint_offsets[ji].z += (target_dz - self.joint_offsets[ji].z) * 0.45;
+                    let px_scale = match self.zoom_level {
+                        1 => 7.6,
+                        2 => 13.2,
+                        _ => 10.4,
+                    };
+                    let target_dx = ((self.cursor_x - sx0) * px_scale).clamp(-380.0, 380.0);
+                    let target_dy = (-(self.cursor_y - sy0) * px_scale).clamp(-380.0, 380.0);
+                    let target_dz = ((target_dx.abs() + target_dy.abs()) * 0.24).clamp(0.0, 160.0);
+                    // Resorte `drag_picked_object` con retroceso elástico suave y arrastre acoplado
+                    // de facciones vecinas (`CAR-07`).
+                    self.joint_offsets[ji].x += (target_dx - self.joint_offsets[ji].x) * 0.48;
+                    self.joint_offsets[ji].y += (target_dy - self.joint_offsets[ji].y) * 0.48;
+                    self.joint_offsets[ji].z += (target_dz - self.joint_offsets[ji].z) * 0.40;
+                    let picked_off = self.joint_offsets[ji];
+                    let picked_kind = jdef.kind;
+                    for (oi, odef) in joints.iter().take(joint_count).enumerate() {
+                        if oi == ji {
+                            continue;
+                        }
+                        let dist_j = {
+                            let dx = f32::from(odef.init_pos[0] - jdef.init_pos[0]);
+                            let dy = f32::from(odef.init_pos[1] - jdef.init_pos[1]);
+                            let dz = f32::from(odef.init_pos[2] - jdef.init_pos[2]);
+                            libm::sqrtf(dx * dx + dy * dy + dz * dz)
+                        };
+                        let coupled = (odef.kind == picked_kind && dist_j < 180.0)
+                            || (matches!(
+                                (picked_kind, odef.kind),
+                                (0, 8) | (8, 0) | (5, 7) | (7, 5)
+                            ) && dist_j < 240.0);
+                        if coupled {
+                            coupled_mask[oi] = true;
+                            self.joint_offsets[oi].x +=
+                                (picked_off.x * 0.34 - self.joint_offsets[oi].x) * 0.30;
+                            self.joint_offsets[oi].y +=
+                                (picked_off.y * 0.34 - self.joint_offsets[oi].y) * 0.30;
+                            self.joint_offsets[oi].z +=
+                                (picked_off.z * 0.25 - self.joint_offsets[oi].z) * 0.25;
+                            self.joint_was_picked[oi] = true;
+                        }
+                    }
                 }
             }
         }
 
         let freeze_r = input.held(buttons::R);
-        for ji in 0..joint_count {
+        let mut emitted_boing = false;
+        for (ji, &is_coupled) in coupled_mask.iter().enumerate().take(joint_count) {
             let off = self.joint_offsets[ji];
-            if self.picked_joint == Some(ji as u8) {
+            if self.picked_joint == Some(ji as u8) || is_coupled {
                 self.joint_vels[ji] = Vec3f::new(off.x * -0.25, off.y * -0.25, off.z * -0.25);
                 self.joint_was_picked[ji] = true;
             } else if freeze_r {
@@ -294,7 +402,10 @@ impl GoddardHeadState {
                 self.joint_offsets[ji] = next;
                 if self.joint_was_picked[ji] {
                     self.joint_was_picked[ji] = false;
-                    released_sfx = Some(SoundEffect::GoddardBoing);
+                    if !emitted_boing {
+                        emitted_boing = true;
+                        released_sfx = Some(SoundEffect::GoddardBoing);
+                    }
                 }
             }
         }
@@ -447,16 +558,19 @@ impl GoddardHeadState {
             });
         }
 
-        // Cursor 3D de guante blanco (`dl_menu_idle_hand` / `dl_menu_grabbing_hand`) en `Z = 760`.
-        if let Some(archive) = archive {
-            emit_goddard_hand(archive, list, self.cursor_x, self.cursor_y, self.grabbing);
+        // Cursor 3D de guante blanco (`dl_menu_idle_hand` / `dl_menu_grabbing_hand`), oculto tras
+        // `300` cuadros de inactividad (`CAR-19`).
+        if self.cursor_idle_frames < 300 {
+            if let Some(archive) = archive {
+                emit_goddard_hand(archive, list, self.cursor_x, self.cursor_y, self.grabbing);
+            }
         }
 
         if show_press_start {
             emit_press_start_2d(&mut list.hud_2d, self.frame);
         }
 
-        Self::camera_matrices()
+        self.active_camera_matrices()
     }
 }
 
@@ -473,12 +587,13 @@ fn emit_goddard_hand(
         menu_models::IDLE_HAND
     };
     if let Some(parts) = archive.model_exact(MENU_MODEL_LEVEL, hand_model) {
-        let wx = (cursor_x - 120.0) * 4.4;
-        let wy = (80.0 - cursor_y) * 4.4 + 58.0;
+        // Alineado a cámara `(0, 200, 2000) -> (0, 200, 0)` con el guante en `Z = 1000` (`CAR-19`).
+        let wx = (cursor_x - 120.0) * 5.18 - 14.0;
+        let wy = GODDARD_CAM_Y + (80.0 - cursor_y) * 5.18 - 18.0;
         let mut m = Mat4::IDENTITY.scale_vec3f(Vec3f::new(3.2, 3.2, 3.2));
         m.0[3][0] = wx;
         m.0[3][1] = wy;
-        m.0[3][2] = 760.0;
+        m.0[3][2] = 1_000.0;
         for part in parts {
             list.push(DrawCmd {
                 transform: m.0,

@@ -4,7 +4,7 @@
 [![Target Platform](https://img.shields.io/badge/Platform-ESP32--S3--N16R8%20%2F%20ES3C35P-blue?logo=espressif)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![esp-hal](https://img.shields.io/badge/esp--hal-1.1.1%20(no__std)-blue?logo=espressif)](https://github.com/esp-rs/esp-hal)
 [![Performance](https://img.shields.io/badge/Hardware%20FPS-24.6--30.3%20FPS%20TE--Locked%20(240%20MHz%20Dual--Core)-brightgreen)](#22-measured-esp32-s3-frame-telemetry--cycle-breakdown)
-[![CI / Tests](https://img.shields.io/badge/Tests-1%2C068%20Passing%20%7C%208%2F8%20Golden%20Traces-brightgreen)](#44-running-on-desktop--executing-the-test-suite)
+[![CI / Tests](https://img.shields.io/badge/Tests-1%2C069%20Passing%20%7C%208%2F8%20Golden%20Traces-brightgreen)](#44-running-on-desktop--executing-the-test-suite)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 [![Donate](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal)](https://www.paypal.com/donate/?hosted_button_id=2VLA8BWT967LU)
 
@@ -99,8 +99,8 @@ The entire math library (`rm64-math`) and game simulation core (`rm64-core`) enf
 | **Discrete Reference Target** | **`ESP32-S3-WROOM-1U-N16R8`** | External `480×320` `ST7796S` 8-bit i8080 `LCD_CAM` display, `2× 74HC165` shift registers, `ADC1` stick, `MAX98357A` I2S |
 | **SoC & Cores** | Dual-core **Xtensa LX7** @ `240 MHz` | **Core 0 (`ProCpu`)**: input, N64 physics, skeletons, `PreparaDibujo`, geometry projection, LPT tile stealing<br>**Core 1 (`AppCpu`)**: opaque bin radix sort, LPT tile stealing, `ST77922` QSPI GDMA streaming, `24 kHz` stereo `VADPCM` audio |
 | **Internal SRAM (`512 KB`)** | `dram_seg` + `dram2_seg` + `.rwtext` IRAM | `SoftwareRenderer` (`131,056 B` = `128.0 KiB`), 12-tile `TILE_COLORS` (`76.8 KB`), dual `TileBuffer`s (`TILE_PRO`/`TILE_APP`), dual `4 KB` `TMEM` caches, `52.5 KB` `.rwtext` IRAM kernels, `25.6 KB` QSPI ping-pong DMA, `4.5 KB` (`4,608 B`) I2S DMA, Core 0/1 stacks, `64 KB` 8-way `DCache` (`64 B` line) |
-| **External PSRAM (`8 MB`)** | Octal SPI DDR (`PsramConfig::default()`) | `7,839 / 8,192 KiB` static arena (`0x3CAD0000`): `2,304 KiB` RGB565 texture mirror (`1,010` defs), `2,783 KiB` 3D geometry & skyboxes, `2,283 KiB` `VADPCM` sample bank, `193 KiB` skeleton/animation bank (`178` skels / `433` clips; `anim_values` via Flash XIP), `Simulacion`, `ConsolaN64`, `AudioEngine` |
-| **SPI NOR Flash (`16 MB`)** | Quad SPI XIP (`0x3C000000` DROM / `0x42000000` IROM) | `savegame` wear-leveled journal + WAL scratch sector (`0x009000`, `28 KB`) + `factory` firmware & zero-copy `BlobHeader v4` archive (`11.52 / 16.71 MB`, `68.93%`) |
+| **External PSRAM (`8 MB`)** | Octal SPI DDR (`PsramConfig::default()`) | `7,840 / 8,192 KiB` static arena (`0x3CAD0000`): `2,304 KiB` RGB565 texture mirror (`1,010` defs), `2,783 KiB` 3D geometry & skyboxes, `2,283 KiB` `VADPCM` sample bank, `193 KiB` skeleton/animation bank (`178` skels / `433` clips; `anim_values` via Flash XIP), `Simulacion`, `ConsolaN64`, `AudioEngine` |
+| **SPI NOR Flash (`16 MB`)** | Quad SPI XIP (`0x3C000000` DROM / `0x42000000` IROM) | `savegame` wear-leveled journal + WAL scratch sector (`0x009000`, `28 KB`) + `factory` firmware & zero-copy `BlobHeader v4` archive (`11.55 / 16.71 MB`, `69.11%`) |
 | **Display Bus** | `ST77922` `40 MHz` Quad-SPI (`SPI2` + `DMA_CH0`) | `RAMWR 0x2C` / `RAMWRC 0x3C` 4-line QSPI transfers with zero-extra-RAM 2× upscale + 90° portrait rotation (`St7796sDma` i8080 also supported) |
 | **Touch & Input** | `ST7123` (`I2C0 0x55`) + `USB_SERIAL_JTAG` / `UART0` | Single-burst 14-byte multi-touch poll (`30 Hz` active / `15 Hz` idle, 3-frame I2C error hold & button latching), floating `±80` virtual stick, live Goddard 3D face pinching, serial keyboard, or discrete `input::Mando` (`74HC165`/`ADC1`) translation |
 | **Audio Subsystem** | `ES8311` (`I2C0 0x18`) + `SC8002B` PA + `I2S0` (`DMA_CH1`) | `24 kHz` 16-bit stereo Philips I2S circular GDMA (`3 × 1,536 B` descriptors) streaming 15-voice N64 order-2 `VADPCM` instruments, prioritized Mario/Peach voices + 4 simultaneous world SFX slots, and 16-channel `.m64` sequences |
@@ -148,11 +148,11 @@ Every subsystem listed below is implemented in tree, covered by **`1,000+` autom
   - **3D SM64 Splash Logo (`93` frames)** with extruded 3D mesh, copyright plaque, and *"It's-a me, Mario!"* `VADPCM` voice clip.
   - **Interactive 3D Elastic Goddard Mario Head** (`808` vertices, `1,213` triangles, `19` spring-mass facial joints, `592` vertex weights) supporting live capacitive touch pinching/stretching of Mario's nose, ears, cheeks, chin, cap, and jaw (`REGULAR_FACE` title mode + *Game Over* `DIZZY_FACE` spiral flip), `R`-button freeze, blinking, and **7 authentic US attract-mode gameplay demos** (`1,678` recorded input frames spawning at exact `MARIO_POS(area, yaw, x, y, z)` `ACT_IDLE` coordinates from `levels/*/script.c` with per-area `GEO_CAMERA` presets).
   - **3D `File Select` & `Star Select` Rooms**: 10 3D beveled stone/wood buttons (`MARIO A..D`, `SCORE`, `COPY`, `ERASE`, `SOUND: Stereo / Mono / Headset`), 3D animated Glove Cursor, and the white 3D spinning `MODEL_STAR` / `MODEL_TRANSPARENT_STAR` Act Selector (`COURSE 1..15`, `STAR 1..6`).
-  - **Opening & Ending Cutscenes**: Voiced Princess Peach letter on parchment with pink signature (`DIALOG_020`), `sIntroStartToPipe` + `gIntroLakituStartToPipe` cubic B-spline Lakitu & `bhvCloud` flyby over Peach's Castle, vertical green warp-pipe emergence, single-jump landing + Lakitu tutorial (`DIALOG_033`), Bowser 3 Grand Star ending transition, 20-stop US `sCreditsSequence` world camera tour, `ending/cake.png` `"THE END"` screen, and 120-Star Castle Roof cannon + Yoshi (`100` lives & sparkly triple jump).
+  - **Opening & Ending Cutscenes**: Voiced Princess Peach letter on parchment with pink signature (`DIALOG_020`), `sIntroStartToPipe` + `gIntroLakituStartToPipe` cubic B-spline Lakitu & `bhvCloud` flyby over Peach's Castle, vertical green warp-pipe emergence, single-jump landing + Lakitu tutorial (`DIALOG_033`), Bowser 3 500-frame Jumbo Star flight (`JUMBO_STAR_KEYFRAMES`), voiced Princess Peach rescue in front of the stained-glass window with 2 Toads & courtyard birds, 20-stop US `sCreditsSequence` world camera tour with active background simulation, `EndWaving` courtyard farewell, `ending/cake.png` `"THE END"` screen, and 120-Star Castle Roof cannon + Yoshi (`100` lives & sparkly triple jump).
 - **Deterministic N64 Physics, Real-Time 433-Clip Skeleton & 120-Star World**:
   - **Deterministic N64-derived Mario physics & 264-action state machine** (covering stationary landing-velocity retention, running/braking/turn-around, 3-stage `mario_update_punch_sequence` + `-48 u` wall recoil, `0.1×` `ACT_CRAWLING` with jump/punch cancels, crouch/butt/stomach slides via `INPUT_ABOVE_SLIDE` & persistent `slide_yaw`, variable-height single/double/triple/long/side/backflip jumps with `double_jump_timer` & cap-aware fall damage, mid-air dive/kick/ground-pound with full `ACT_GROUND_POUND_LAND` sit recovery, 1-frame `ACT_AIR_HIT_WALL`, wall-normal wall-kicks, ledge grab/climb-up/climb-down, `HANGABLE` wire-net ceiling hanging, `SURFACE_BURNING` lava boost, `SURFACE_*_QUICKSAND` sinking/currents, horizontal/vertical wind, `CCM`/`SL` cold-water & `HMC` poison-gas health drain, Wing-Cap flight, Koopa shell riding, twirling, object/pole/cannon actions, cutscenes, and full `mario_actions_submerged.c` chained/unchained breaststrokes, `common_idle_step` stick yaw/pitch, surface swim bobbing & `water_head_pitch`, floor-slope pitch alignment, shallow-water shore exit, drowning, full-clip `ACT_WATER_PUNCH` underwater object/shell grab, per-triangle `COL_TRI_SPECIAL` `SURFACE_FLOWING_WATER` currents `[28, 12, 8, 4]`, and the 4 N64 `WHIRLPOOL` / jet-stream attractors), locked against engine regressions via **8 deterministic golden traces** (`idle`, `walk`, `jumps`, `edge`, `slide`, `wallkick`, `water`, `enemies`).
   - **Real-time hierarchical skeletal animation** across **178 per-level `SkeletonModel` trees (`3,595` bone nodes)** and **433 deduplicated N64 animation clips** (`209` Mario `0x00..=0xD0` slots + `224` enemy/boss/NPC clips), including authentic N64 `anim_and_audio_for_walk` (`START_TIPTOE` -> `TIPTOE` -> `WALKING` -> `RUNNING` with Q16.16 speed-proportional `anim_accel`), `mario_misc.c` torso lean (`geo_mario_tilt_torso` & `oMarioWalkingPitch`), head tracking, eye blinking, hand/cap switching (Wing, Metal chrome specular, Vanish translucent), 3D circular floor drop shadow (`MODEL_MARIO_SHADOW`), and synchronized terrain footstep SFX.
-  - **All 45 Level Areas, `10,765` Dynamic Platform Collision Triangles & 120-Star `QuestTracker`**: `2,787` declared world spawns (`2,830` active area instances across the 45 areas including deterministic child expansions, `100%` linked to compiled behavior scripts, `96.5%` driven by active runtime behavior executors — including `special_bowser`, `special_mine`, all `16` Course Paintings with 77-frame immersion & white fade, `INSTANT_WARP` seamless Castle corridor transitions, `24` `bhvFadingWarp` teleporters, and all `108` static `LOAD_COLLISION_DATA` + `21` C-table dynamic solid platform/switch behaviors such as `bhvTiltingBowserLavaPlatform` Bowser 2 arena at `20,000 u` range, `bhvFallingBowserPlatform` Bowser 3 wedges, 9-part `bhvWfBreakableWall` / `bhvTumblingBridge`, 14-piece `bhvLLLBowserPuzzle`, 4-platform `bhvFerrisWheelAxle`, 2-platform `bhvCheckerboardElevatorGroup`, `bhvPlatformOnTrack`, `bhvActivatedBackAndForthPlatform`, `bhvBitFSSinkingCagePlatform` + `bhvDDDMovingPole`, `bhvSeesawPlatform`, `bhvRotatingPlatform`, `bhvOctagonalPlatformRotating`, `bhvSlidingPlatform2`, `bhvAnimatesOnFloorSwitchPress`, `bhvCapSwitch`, `bhvFloorSwitch*`, `bhvOpenableGrill`, `bhvPyramidTop`, `bhvBowsersSub`, `bhvDDDWarp`, and `bhvTTC*` clockwork), `room.inc.c` portal culling (`0 / 45` areas overflow `MAX_VISIBLE_TRIS = 1,650`), timed *Koopa the Quick* & *Racing Penguin* trajectory races, `PSS < 21.0 s` slide timer, *Tuxie* penguin delivery, snowman head assembly, Chain Chomp gate, *Whomp's Fortress* breakable wall & *Hoot*, *Jolly Roger Bay* *Unagi* & 4 ordered articulated 3D treasure chests (`0x65` base + `-90°` hinged `0x66` lid + perspective-scaled beveled `bhvOrangeNumber` `1..4`), *Dire, Dire Docks* Manta/jet-stream rings & `SAVE_FLAG_DDD_MOVED_BACK` sub/chest puzzle, *Big Boo's Haunt* 3 distinct Big Boos (`GhostHunt` + rising `bhvBooStaircase`, `MerryGoRound`, `Balcony`) + 3 ordered `bhvBookSwitch` library books + *Mr. I* spin, *Hazy Maze Cave* circling *Dorrie* + multi-stop elevators, *Shifting Sand Land* swooping *Klepto* + hopping *Grindel* + 4 pyramid pillars + 2-hand *Eyerok*, *Wet-Dry World* pushable metal boxes + live water-level crystals, *Tall, Tall Mountain* Mario-driven rolling log & *Ukiki* falling cage, *Tiny-Huge Island* Huge↔Tiny pipes + 5 Huge Fire Piranha Plants + island-top drain + 4-part articulated *Wiggler*, *Tick Tock Clock* 4 entry-hand speeds, *Rainbow Ride* magic carpets & 31 donut platforms, 2-pillar Castle moat drain (`bhvMoatGrills`), `C-Up` 10-Star *Tower of the Wing Cap* look-up warp, 70-Star Endless Stairs, and grounded bosses (*King Bob-omb*, *Whomp King*, *Big Boo*, *Big/Chill Bully* + 3 *LLL* minions, *Wiggler*, *Eyerok*, *Bowser 1/2/3* physical key drops & Jumbo Star ending).
+  - **All 45 Level Areas, `10,805` Dynamic Platform Collision Triangles & 120-Star `QuestTracker`**: `2,824` declared world spawns (`2,834` active area instances across the 45 areas including deterministic child expansions, `100%` linked to compiled behavior scripts, `100.0%` driven by active runtime behavior executors with `0` unexecuted objects — including `special_bowser`, `special_mine`, all `16` Course Paintings with 77-frame immersion & white fade, `INSTANT_WARP` seamless Castle corridor transitions, `24` `bhvFadingWarp` teleporters, and all `108` static `LOAD_COLLISION_DATA` + `21` C-table dynamic solid platform/switch behaviors such as `bhvTiltingBowserLavaPlatform` Bowser 2 arena at `20,000 u` range, `bhvFallingBowserPlatform` Bowser 3 wedges, 9-part `bhvWfBreakableWall` / `bhvTumblingBridge`, 14-piece `bhvLLLBowserPuzzle`, 4-platform `bhvFerrisWheelAxle`, 2-platform `bhvCheckerboardElevatorGroup`, `bhvPlatformOnTrack`, `bhvActivatedBackAndForthPlatform`, `bhvControllablePlatform` + 4 directional `bhvControllablePlatformSub` buttons, `bhvBitFSSinkingCagePlatform` + `bhvDDDMovingPole`, `bhvSeesawPlatform`, `bhvRotatingPlatform`, `bhvOctagonalPlatformRotating`, `bhvSlidingPlatform2`, `bhvAnimatesOnFloorSwitchPress`, `bhvCapSwitch`, `bhvFloorSwitch*`, `bhvOpenableGrill`, `bhvPyramidTop`, `bhvBowsersSub`, `bhvDDDWarp`, and `bhvTTC*` clockwork), `room.inc.c` portal culling (`0 / 45` areas overflow `MAX_VISIBLE_TRIS = 1,650`), timed *Koopa the Quick* & *Racing Penguin* trajectory races, `PSS < 21.0 s` slide timer, *Tuxie* penguin delivery, snowman head assembly, Chain Chomp gate, *Whomp's Fortress* breakable wall & *Hoot*, *Jolly Roger Bay* *Unagi* & 4 ordered articulated 3D treasure chests (`0x65` base + `-90°` hinged `0x66` lid + perspective-scaled beveled `bhvOrangeNumber` `1..4`), *Dire, Dire Docks* Manta/jet-stream rings & `SAVE_FLAG_DDD_MOVED_BACK` sub/chest puzzle, *Big Boo's Haunt* 3 distinct Big Boos (`GhostHunt` + rising `bhvBooStaircase`, `MerryGoRound`, `Balcony`) + 3 ordered `bhvBookSwitch` library books + *Mr. I* spin, *Hazy Maze Cave* circling *Dorrie* + multi-stop elevators, *Shifting Sand Land* swooping *Klepto* + hopping *Grindel* + 4 pyramid pillars + 2-hand *Eyerok*, *Wet-Dry World* pushable metal boxes + live water-level crystals, *Tall, Tall Mountain* Mario-driven rolling log & *Ukiki* falling cage, *Tiny-Huge Island* Huge↔Tiny pipes + 5 Huge Fire Piranha Plants + island-top drain + 4-part articulated *Wiggler*, *Tick Tock Clock* 4 entry-hand speeds, *Rainbow Ride* magic carpets & 31 donut platforms, 2-pillar Castle moat drain (`bhvMoatGrills`), `C-Up` 10-Star *Tower of the Wing Cap* look-up warp, 70-Star Endless Stairs, and grounded bosses (*King Bob-omb*, *Whomp King*, *Big Boo*, *Big/Chill Bully* + 3 *LLL* minions, *Wiggler*, *Eyerok*, *Bowser 1/2/3* physical key drops & Jumbo Star ending).
 - **30 FPS Dual-Core `.rwtext` IRAM Software Rasterizer, Authentic `RGBA16` ROM HUD & Full Peripheral Stack**:
   - Overlapped dual-core 12-tile LPT pipeline with `.rwtext` IRAM zero-`callx8` geometry and 9 branchless `loopnez` POT texture/SWAR-water scanline kernels, `4 KB` per-core internal SRAM `TMEM` caches, panoramic `128×128` camera-tracking skyboxes, 3D rippling Castle paintings, UV-scrolling water/waterfalls/lava, 3D world-projected specular underwater bubbles (`bubble.rgba16`), per-tile stencil iris transitions, authentic US ROM `RGBA16` single-row top HUD (`main_hud_lut` sprites/digits, animated `POWER` medallion + 8-wedge dial, and `main_hud_camera_lut` Lakitu cameraman badge), continuous `24 kHz` stereo `VADPCM` + `.m64` music/voice synthesis on Core 1, and CRC-verified 4-slot wear-leveled NOR Flash persistence (`0x009000`).
 
@@ -199,7 +199,7 @@ Audio I2S0 + ES8311 (0x18, 24 kHz estereo): codec=OK | PA GPIO1 activo
 Tactil ST77922/ST7123 (I2C0 0x55, SDA=38, SCL=39, RST=48): OK
 Banco de audio VADPCM espejado en PSRAM Octal: 2283 KiB
 Banco de esqueletos y animaciones espejado en PSRAM Octal: 193 KiB (anim_values: Flash XIP directo)
-Uso total PSRAM Octal: 7839 KiB de 8192 KiB
+Uso total PSRAM Octal: 7840 KiB de 8192 KiB
 Poniendo en marcha tuberia Dual-Core (Fase 2A)...
 Core 1 (AppCpu / Rasterizador) iniciado correctamente.
 ```
@@ -218,7 +218,7 @@ Entry point: `crates/rm64-platform-esp/src/bin/rm64_esp32.rs` (`#[main] fn main(
 4. **8 MB Octal PSRAM Bring-Up & Deterministic R/W Self-Test:** Initializes `Psram::new(peripherals.PSRAM, PsramConfig::default())` (`8,192 KiB` mapped dynamically after Flash MMU pages at `0x3CAD0000`) and executes a 256-word volatile write/readback test (`0xA55A_5AA5 ^ (i * 0x9E37_79B9)`) before trusting external RAM.
 5. **Cold-Boot `TP_RST` Release & `ST77922` 40 MHz Quad-SPI GDMA Init:** Pulses `GPIO48` (`TP_RST`) LOW (`10 ms`) -> HIGH so `ST7123` releases `SDA` (`GPIO38`), keeps `BL` (`GPIO41`) LOW, configures `SPI2` (`40 MHz` QSPI + `DMA_CH0` over `25.6 KB` ping-pong `.dram2_uninit` buffers), sends `SWRESET 0x01`, clears the entire `320×480` GRAM to black, and enables `BL`.
 6. **Zero-Copy `BlobHeader v4` Parse & Hot-Data PSRAM Mirroring:** Parses `AssetArchive` from `.rodata` XIP Flash (`9,893,360 B`, magic `"RM64BLOB"`) and mirrors hot random-access tables into the 8-bit Octal DDR PSRAM arena (`PsramArena`, zero `alloc`): RGB565 textures (`2,304 KiB`), 3D vertices/indices/meshes/lights/`vertex_tex` + `10` skyboxes (`2,783 KiB`), `VADPCM` audio bank (`2,283 KiB`), and `178` skeletons + `433` animation clips (`193 KiB`; `anim_values` read zero-copy from XIP Flash).
-7. **PSRAM State Allocation:** Allocates `Simulacion`, `ConsolaN64`, `AudioEngine`, and `PreparaDibujo` inside `PsramArena` (`7,839 / 8,192 KiB` total), keeping Core 0 `.stack` completely free of large game structs (`GoddardState` deform scratch included).
+7. **PSRAM State Allocation:** Allocates `Simulacion`, `ConsolaN64`, `AudioEngine`, and `PreparaDibujo` inside `PsramArena` (`7,840 / 8,192 KiB` total), keeping Core 0 `.stack` completely free of large game structs (`GoddardState` deform scratch included).
 8. **Shared `I2C0` (`400 kHz`) Audio & Capacitive Touch Bring-Up:** Starts `I2S0` circular GDMA (`DMA_CH1`, `4,608 B` = `3 × 1,536 B` descriptors, `24 kHz` stereo on `GPIO 17/18/21/15`), configures `ES8311` (`0x18`), unmutes `SC8002B` (`GPIO1` LOW), and probes `ST7123` multi-touch (`0x55`).
 9. **Hardware Canary-Safe Stack Watermark Painting:** Paints unused Core 0 `.stack` words immediately above `__stack_chk_guard` (preserving the 4-byte hardware-watched stack canary and leaving a safe `MARGEN_PILA_CORE0` frame below `a1/SP`) and all `8,192 B` of `APP_CORE_STACK` with `0xC0DE_BEEF`.
 10. **`AppCpu` (Core 1) Launch:** Starts `app_core_main` on Core 1 via `CpuControl::start_app_core`.
@@ -280,25 +280,25 @@ Random per-pixel Z-buffer and RGB565 read-modify-write traffic over an external 
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ 512 KB INTERNAL SRAM (1-cycle access; zero MSPI bus contention)                  │
 ├──────────────────────────────────────────────────────────────────────────────────┤
-│ • `.rwtext` IRAM (`0x40378000`, `52,496 B` code / `53,520 B` load segment):      │
+│ • `.rwtext` IRAM (`0x40378000`, `52,824 B` code / `53,848 B` load segment):      │
 │     `draw_mesh_coloreada`, `rasterize_con_texturas_tmem`, 9 branchless Xtensa    │
 │     `loopnez` POT/water kernels, `blit_tex_hud_iram`, `pintar_tramo_plano`,      │
 │     `ordena_bins_opacos`, `clear_skybox`, `expande_mitad_retrato_320x480`        │
-│ • `dram_seg` (`0x3FC95110`, `262,644 B` `.data`/`.bss` + `25,588 B` `.stack`):   │
+│ • `dram_seg` (`0x3FC95258`, `262,732 B` `.data`/`.bss` + `25,172 B` `.stack`):   │
 │     - `RENDER: SoftwareRenderer` (`131,056 B`: `1,650` `ScreenTriangle`s × `40 B`│
 │       + `1,650` `TriUv`s × `12 B` + `12 × 1,152` `TileBinning` + `TileBuffer`)   │
 │     - `TILE_COLORS: [[u16; 3200]; 12]` (`76.8 KB` finished RGB565 tile store)    │
 │     - `TILE_PRO` + `TILE_APP` (`2 × 12.8 KB` private RGB565 + 16-bit Z tiles)    │
 │     - `TMEM_PRO` + `TMEM_APP` (`2 × 4 KB` 2-way associative SRAM texel caches)   │
 │     - `APP_CORE_STACK` (`8,192 B`, `4,448 B` peak = `54%`, `3,744 B` free)       │
-│     - Core 0 `.stack` (`25,524 B` usable, `17,708 B` peak = `69%`, `7,816 B` free)│
+│     - Core 0 `.stack` (`25,108 B` usable, `17,356 B` peak = `69%`, `7,752 B` free)│
 │ • `.dram2_uninit` (`0x3FCDB700`, `72,484 B`):                                    │
 │     - `LISTA: DrawList` (`37.6 KB`, `512` `DrawCmd`s + `Hud2DList`)              │
 │     - `DMA_BUFFER_ALINEADO` (`25,600 B`: two `80×80` RGB565 QSPI DMA half-tiles) │
 │     - `AUDIO_DMA_BUFFER` (`4,608 B` circular `I2S0` stereo PCM ring, `3×1536 B`) │
 │     - `SECTOR_TEMPORAL` (`4,096 B` word-aligned `FlashSave` scratch sector)      │
 ├──────────────────────────────────────────────────────────────────────────────────┤
-│ 8 MB OCTAL PSRAM (`0x3CAD0000`, `7,839 / 8,192 KiB` static bump arena)           │
+│ 8 MB OCTAL PSRAM (`0x3CAD0000`, `7,840 / 8,192 KiB` static bump arena)           │
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ • `2,304 KiB` RGB565 Texture Atlas mirror (`1,010` `TextureDef`s)                │
 │ • `2,783 KiB` 3D Geometry (`110,697` verts, indices, meshes, lights) & Skyboxes  │
@@ -372,7 +372,7 @@ Memory-safety contract across cores (`Ordering::Acquire` / `Ordering::Release`):
 
 - **N64 `s16` Angle & Soft-Float Discipline (`rm64-math`):**
   - Angles are `i16`/`u16` (`0x0000 = 0°`, `0x4000 = 90°`, `0x8000 = 180°`), evaluated through N64 trigonometric LUTs (`gSineTable` / `gCosineTable` `4,096` entries, `gArctanTable` `0x401` = `1,025` octant entries) extracted at build time from `RM64_DECOMP`.
-- **Spatial Collision Grid & `10,765` Dynamic Object Surfaces (`rm64-core::collision`):**
+- **Spatial Collision Grid & `10,805` Dynamic Object Surfaces (`rm64-core::collision`):**
   - Partitions static area triangles and live `load_object_collision_model` actor surfaces (`colision_dinamica`: all `108` static `LOAD_COLLISION_DATA` behaviors plus all `21` C-table dynamic solid platform/switch behaviors — rotating wooden/octagonal platforms, seesaws, 9-part tumbling bridges, 4-platform Ferris wheels, 2-platform checkerboard elevators, track & activated back-and-forth elevators, sliding platforms, cap & purple floor switches, openable grills, *Whomp*s, *Dorrie*, Castle doors, *Bowser 2* tilting arena at `20,000 u` range, and *Bowser 3* falling wedges — with per-behavior `oCollisionDistance` and non-uniform 3D `GameObject::scale`) into `find_floor`, `find_ceil`, and `find_wall_collisions` cells (`0` dropped surfaces across all 45 areas), dragging and rotating Mario seamlessly via `plataforma::arrastra_a_mario`.
 - **Decoupled Physics & Real-Time Skeletal Animation Clock (`rm64-core::mario`, `rm64-core::skeleton`):**
   - `MarioState` separates `anim: AnimState` (mutated strictly by duration-gated N64 physics actions so all 8 golden traces remain bit-exact) from `visual_anim: AnimState` (advancing Q16.16 `anim_accel` locomotion cycles `START_TIPTOE 0xCA` -> `TIPTOE 0x92` -> `WALKING 0x48` -> `RUNNING 0x72`, `IDLE_HEAD_LEFT/RIGHT/CENTER`, jumps, landings, slides, swimming, and climbing every frame).
@@ -408,7 +408,7 @@ Memory-safety contract across cores (`Ordering::Acquire` / `Ordering::Release`):
 │   `script_func_global_*` banks, `LevelId::Intro`, `LevelId::Menu`,            │
 │   `MODEL_MARIO_SHADOW`, `MODEL_RR_FLYING_CARPET`, `16` 3D Course Paintings,   │
 │   `39` UV-scrolling water DLs)                                                │
-│ • World Spawns (`2,787` `SPECIAL_OBJECT` + `MACRO_OBJECT` + `OBJECT` w/ 32-bit│
+│ • World Spawns (`2,824` `SPECIAL_OBJECT` + `MACRO_OBJECT` + `OBJECT` w/ 32-bit│
 │   `bhv_params`, `pitch`/`roll`, child bridge/Ferris/grill expansions &        │
 │   `act_mask`, `100%` linked to `533` compiled behaviors w/ `oCollisionDistance`)│
 │ • Textures (`1,010` MIO0-decoded RGB565 `TextureDef`s including 56 canonical  │
@@ -510,20 +510,20 @@ RM64_DECOMP=../sm64 cargo run --release -p asset-extract -- --rom "../Super Mari
 Run the complete automated verification suite on your host machine (`x86_64` or `aarch64`):
 
 ```bash
-# Format, Clippy (-D warnings across all workspace targets), and full 1,068-test suite
+# Format, Clippy (-D warnings across all workspace targets), and full 1,069-test suite
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Audit 45-area triangle/bin/command budgets and 2,787-spawn (2,830-instance) behavior & collision coverage
+# Audit 45-area triangle/bin/command budgets and 2,824-spawn (2,834-instance) 100% behavior & collision coverage
 cargo run --release -p rm64-platform-std --bin medir-dibujo
 cargo run --release -p rm64-platform-std --bin medir-mundo
 ```
 
-Launch the interactive `480×320` desktop runner (`ver`, powered by the exact same `no_std` `ConsolaN64` + `SoftwareRenderer` + `32 kHz` stereo `AudioEngine` running on the ESP32-S3):
+Launch the interactive `480×320` desktop runner (`ver`, powered by the exact same `no_std` `ConsolaN64` + `SoftwareRenderer` + 4-slot `DiskFlash` NOR save journal logic running on the ESP32-S3; desktop `ver` is video/input/save-only without host PCM audio output):
 
 ```bash
-# Full console boot flow (Splash -> Goddard 3D Head -> 3D File Select -> Intro -> Gameplay)
+# Full console boot flow (Splash -> Goddard 3D Head -> 3D File Select -> Intro -> Gameplay, saves in target/rm64_save_[a..d].sav)
 cargo run --release -p rm64-platform-std --features ventana --bin ver
 
 # Jump straight into a specific level & area (e.g. Level 9 = Bob-omb Battlefield, Level 16 = Castle Grounds)
@@ -532,15 +532,15 @@ cargo run --release -p rm64-platform-std --features ventana --bin ver -- --nivel
 
 | Desktop Control (`ver`) | Mapped N64 Input |
 | :--- | :--- |
-| **`W` / `A` / `S` / `D`** or **Arrow Keys** | Analog Stick (`±80`) |
+| **`W` / `A` / `S` / `D`** or **Arrow Keys** | Analog Stick (`±80`; hold **`Shift`** for `±40` walk / tiptoe) |
 | **`Space`** or **`Z`** | **`A`** Button (Jump / Confirm / Swim) |
-| **`X`** | **`B`** Button (Punch / Dive / Throw / Cancel) |
+| **`X`** | **`B`** Button (Punch / Dive / Throw / Cancel / Goddard Zoom) |
 | **`C`** | **`Z`** Trigger (Crouch / Ground Pound / Long Jump) |
-| **`Enter`** | **`START`** (Skip Title / Pause & 20-Course Warp Menu) |
+| **`Enter`** | **`START`** (Skip Title / Pause & 25-Destination Warp Menu) |
 | **`R`** | **`R`** Trigger (Camera Mode / Freeze Goddard Face) |
-| **`I` / `K` / `J` / `L`** | **`C-Up` / `C-Down` / `C-Left` / `C-Right`** Lakitu Camera |
+| **`I` / `K` / `J` / `L`** | **`C-Up` / `C-Down` / `C-Left` / `C-Right`** Lakitu & Goddard Orbit Camera |
 | **Left Mouse Click & Drag** | Capacitive Touch Emulation (Pinch & stretch Goddard's 3D face / tap 3D menu buttons) |
-| **`Esc`** | Close window |
+| **`Esc`** | Flush pending `DiskFlash` save & close window |
 
 ---
 
@@ -570,7 +570,7 @@ espflash monitor --port COM10
 | **Touchscreen — Left Half (Drag)** | Floating virtual analog stick (`-80..=80` proportional to drag radius) |
 | **Touchscreen — Bottom-Right (`Z` / `B` / `A` zones)** | Crouch / Ground Pound (`Z`), Punch / Dive (`B`), Jump / Swim (`A`) |
 | **Touchscreen — Mid-Right (`C-Left` / `C-Up` / `C-Down` / `C-Right`)** | Orbit / Zoom Lakitu Camera, First-Person Look, & navigate Course Select |
-| **Touchscreen — Top-Right (`R`) & Top Bar (`START`)** | **`R`** Camera Mode / Freeze Goddard Face; **`START`** Pause & 20-Course Direct Warp Selector |
+| **Touchscreen — Top-Right (`R`) & Top Bar (`START`)** | **`R`** Camera Mode / Freeze Goddard Face; **`START`** Pause & 25-Destination Direct Warp Selector |
 | **Touchscreen — Direct 3D Tap / Drag** | Pinch & stretch **Goddard's 3D Mario Face** or tap **3D `File Select` / `Star Select`** buttons |
 | **USB-C Serial / `UART0` (`WASD`, `Space`/`J`, `K`, `L`, `P`, `R`, `TFGH`)** | Live simultaneous keyboard control over `USB_SERIAL_JTAG` or `UART0` |
 
@@ -616,9 +616,9 @@ Run from `crates/rm64-platform-esp` with the `esp 1.95.0.0` toolchain active:
 
 | Binary | CLI Invocation & Purpose |
 | :--- | :--- |
-| **`ver`** | `cargo run --release -p rm64-platform-std --features ventana --bin ver -- [--assets target/assets.bin] [--nivel <id>] [--area <1..8>]`<br>Interactive `480×320` desktop window running `ConsolaN64` + `SoftwareRenderer` at 30 Hz. |
+| **`ver`** | `cargo run --release -p rm64-platform-std --features ventana --bin ver -- [--assets target/assets.bin] [--save target/rm64_save] [--nivel <id>] [--area <1..8>]`<br>Interactive `480×320` desktop window running `ConsolaN64` + `SoftwareRenderer` + 4-slot `DiskFlash` persistence at 30 Hz. |
 | **`medir-dibujo`** | `cargo run --release -p rm64-platform-std --bin medir-dibujo`<br>Loads all 45 level areas from `target/assets.bin`, renders representative camera sweeps, and verifies `0` dropped `DrawCmd`s (`<= 512`), `0` dropped triangles (`<= 1,650`), and `0` bin overflows (`<= 1,152`). |
-| **`medir-mundo`** | `cargo run --release -p rm64-platform-std --bin medir-mundo`<br>Audits all `2,787` world spawns (`2,830` active area instances) across 45 areas, reporting static & `10,765` dynamic collision surface counts, pool occupancy (`0` lost surfaces), compiled behavior linkage (`100%`), and active runtime behavior coverage (`96.5%`). |
+| **`medir-mundo`** | `cargo run --release -p rm64-platform-std --bin medir-mundo`<br>Audits all `2,824` world spawns (`2,834` active area instances) across 45 areas, reporting static & `10,805` dynamic collision surface counts, pool occupancy (`0` lost surfaces), compiled behavior linkage (`100%`), and active runtime behavior coverage (`100.0%`, `0` unexecuted objects). |
 | **`trace-gen`** | `cargo run --release -p rm64-platform-std --bin trace-gen -- <input.inp> <output.csv>`<br>Executes a deterministic `.inp` sequence through `rm64-core` and emits a golden-trace CSV/binary dump. |
 | **`bench-render`** | `cargo run --release -p rm64-platform-std --bin bench-render`<br>Host reference counterpart to `bench_placa` (`muro_denso` pixel/overdraw stats and `1_999_700_285` checksum). |
 | **`bench-colision`** | `cargo run --release -p rm64-platform-std --bin bench-colision`<br>Benchmarks `SpatialCollisionGrid` `find_floor` / `find_wall_collisions` / `find_ceil` query density across extracted SM64 areas (`benches/colision.csv`). |
@@ -725,7 +725,7 @@ rm64-esp32/
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | *(Bootloader & Table)* | System | — | `0x0000_0000` | `36 KB` (`0x9000`) | ESP-IDF 2nd-stage bootloader (`0x0`) + MD5 partition table (`0x8000`) |
 | **`savegame`** | `data` | `undefined` | `0x0000_9000` | `28 KB` (`0x7000`) | 7 NOR sectors (`7 × 4 KB`) for 4 wear-leveled `MARIO A..D` 64-byte save journals + atomic WAL scratch sector `6` |
-| **`factory`** | `app` | `factory` | `0x0001_0000` | `15.94 MB` (`0xFF0000`) | Firmware `.text`/`.rwtext`/`.data` + embedded `BlobHeader v4` (`11,519,184 / 16,711,680 B` = **`68.93%`**) |
+| **`factory`** | `app` | `factory` | `0x0001_0000` | `15.94 MB` (`0xFF0000`) | Firmware `.text`/`.rwtext`/`.data` + embedded `BlobHeader v4` (`11,549,904 / 16,711,680 B` = **`69.11%`**) |
 
 ---
 
@@ -733,12 +733,12 @@ rm64-esp32/
 
 | Address Range | Bus / Segment | Size Loaded | Contents in `rm64_esp32` |
 | :--- | :--- | :---: | :--- |
-| `0x3C00_0020 .. 0x3CA3_D700` | DROM (Flash XIP via 64 KB 8-way DCache) | `10,737,376 B` | `.rodata` (`BlobHeader v4` XIP archive + static behavior/collision/LUT tables) |
-| `0x3CAD_0000 .. 0x3D2D_0000` | External Octal PSRAM (via 64 KB 8-way DCache) | `7,839 KiB` / `8,192 KiB` | Mirrored RGB565 textures (`2,304 KiB`), 3D geometry & skyboxes (`2,783 KiB`), `VADPCM` audio (`2,283 KiB`), skeletons/anims (`193 KiB`), `Simulacion`, `ConsolaN64` |
-| `0x3FC9_5110 .. 0x3FCD_B700` | Internal SRAM `dram_seg` | `262,644 B` + `25,588 B` stack | `SoftwareRenderer` (`131,056 B`), `TILE_COLORS` (12 tiles), `TILE_PRO`/`TILE_APP`, `TMEM_PRO`/`TMEM_APP`, `APP_CORE_STACK` (`4,448 B` peak), Core 0 `.stack` (`17,708 B` true peak) |
+| `0x3C00_0020 .. 0x3CA3_DC9C` | DROM (Flash XIP via 64 KB 8-way DCache) | `10,738,812 B` | `.rodata` (`BlobHeader v4` XIP archive + static behavior/collision/LUT tables) |
+| `0x3CAD_0000 .. 0x3D2D_0000` | External Octal PSRAM (via 64 KB 8-way DCache) | `7,840 KiB` / `8,192 KiB` | Mirrored RGB565 textures (`2,304 KiB`), 3D geometry & skyboxes (`2,783 KiB`), `VADPCM` audio (`2,283 KiB`), skeletons/anims (`193 KiB`), `Simulacion`, `ConsolaN64` |
+| `0x3FC9_5258 .. 0x3FCD_B700` | Internal SRAM `dram_seg` | `262,732 B` + `25,172 B` stack | `SoftwareRenderer` (`131,056 B`), `TILE_COLORS` (12 tiles), `TILE_PRO`/`TILE_APP`, `TMEM_PRO`/`TMEM_APP`, `APP_CORE_STACK` (`4,448 B` peak), Core 0 `.stack` (`17,356 B` true peak) |
 | `0x3FCD_B700 .. 0x3FCE_D224` | Internal SRAM `.dram2_uninit` | `72,484 B` | `LISTA: DrawList`, `25.6 KB` QSPI ping-pong GDMA buffer, `4.5 KB` (`4,608 B`) `I2S0` GDMA ring, `4 KB` `FlashSave` sector |
-| `0x4037_8000 .. 0x4038_5110` | Internal SRAM `.rwtext` (IRAM) | `52,496 B` (`53,520 B` seg) | Zero-wait-state 3D projection, 8-band radix sort, Q16.16 scanline setup, 9 Xtensa `loopnez` POT/water kernels, `RGBA16` HUD blitter, MSPI flush |
-| `0x42A4_0020 .. 0x42AC_688C` | IROM (Flash XIP via 32 KB ICache) | `551,020 B` | Cold/once-per-frame `.text` (menus, dialog formatting, boot init, 120-Star quest state machines) |
+| `0x4037_8000 .. 0x4038_5258` | Internal SRAM `.rwtext` (IRAM) | `52,824 B` (`53,848 B` seg) | Zero-wait-state 3D projection, 8-band radix sort, Q16.16 scanline setup, 9 Xtensa `loopnez` POT/water kernels, `RGBA16` HUD blitter, MSPI flush |
+| `0x42A4_0020 .. 0x42AC_D949` | IROM (Flash XIP via 32 KB ICache) | `579,881 B` | Cold/once-per-frame `.text` (menus, dialog formatting, boot init, 120-Star quest state machines) |
 
 ---
 
@@ -785,7 +785,7 @@ Every optimization in RM64 was gated on before/after `CCOUNT` cycle measurements
 | **ADR-011 / 012** | Fixed Index Pools & Zero Heap `alloc` | Eliminates heap fragmentation, allocator jitter, and OOM panics across the frame loop. |
 | **ADR-013** | Bare-Metal without FreeRTOS or `esp-wifi` | Reclaims `> 100 KB` of internal SRAM for tile buffers, `TMEM`, and `.rwtext` IRAM kernels with zero RTOS context-switch jitter. |
 | **ADR-014** | `s16` Binary Angles & Integer `±80` Stick | Preserves exact N64 fixed-circle angle wrap-around and stick acceleration curves. |
-| **ADR-015 / 023** | Static Compiled Behavior Table | Compiles `533` N64 behavior scripts into static Rust descriptors + runtime loop executors (`96.5%` active world coverage + `10,765` dynamic solid platform collision tris). |
+| **ADR-015 / 023** | Static Compiled Behavior Table | Compiles `533` N64 behavior scripts into static Rust descriptors + runtime loop executors (`100.0%` active world coverage + `10,805` dynamic solid platform collision tris). |
 | **ADR-017** | Overlapped Dual-Core Lock-Free Pipeline | Overlaps Core 0 simulation/geometry with Core 1 bin radix sort, dynamic 12-tile LPT work-stealing, QSPI GDMA, and `24 kHz` audio. |
 | **ADR-018** | Native `esp-hal 1.1.1` | Uses modern `esp-hal` 1.x `SpiDma`, `LcdCam`, `I2s`, `Psram`, and `CpuControl` APIs directly in `no_std` Rust. |
 | **ADR-020** | `libm::sqrtf` (`force-soft-floats`) Only | Guarantees cross-architecture IEEE-754 square-root bit-exactness (`0x02be27d46f06d1dd`). |

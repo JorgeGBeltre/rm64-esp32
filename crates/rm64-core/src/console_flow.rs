@@ -426,9 +426,14 @@ impl ConsolaN64 {
                         if (sim.mario.action & crate::mario::actions::ACT_GROUP_MASK)
                             != crate::mario::actions::ACT_GROUP_SUBMERGED
                         {
-                            sim.mario.set_action(crate::mario::actions::ACT_IDLE);
+                            if sim.mario.pos.y > sim.mario.floor_height + 4.0 {
+                                sim.mario.set_action(crate::mario::actions::ACT_FREEFALL);
+                            } else {
+                                sim.mario.set_action(crate::mario::actions::ACT_IDLE);
+                            }
                         }
                         sim.camera.snap_for_area(level, start_area, &sim.mario);
+                        sim.camera.configure_for_demo(level, &sim.mario);
                         FrameDrawListBuilder::build_full(
                             archive,
                             sim.level.level as u8,
@@ -714,6 +719,8 @@ impl ConsolaN64 {
                 if ev.victoria_estrella_gigante {
                     let end_ev = self.ending.start();
                     if let Some((lvl, area)) = end_ev.load_area {
+                        sim.level.curr_act = end_ev.load_act.max(1);
+                        sim.level.painting_entry_y = 1_500.0;
                         sim.entrar_en_area(lvl, area, archive);
                         sim.quests.reset_for_area(lvl, area, save_session.file());
                         sim.colocar_a_mario(lvl, area, 0x04);
@@ -781,8 +788,26 @@ impl ConsolaN64 {
             ConsoleMode::Ending => {
                 let end_ev = self.ending.step(input, tap_480x320.is_some());
                 if let Some((lvl, area)) = end_ev.load_area {
+                    sim.level.curr_act = end_ev.load_act.max(1);
+                    sim.level.painting_entry_y = 1_500.0;
                     sim.entrar_en_area(lvl, area, archive);
                     sim.quests.reset_for_area(lvl, area, save_session.file());
+                } else if !matches!(
+                    self.ending.stage,
+                    EndingStage::Inactive | EndingStage::EndingCake
+                ) {
+                    // `INT-06`: mantener viva la simulación de objetos del mundo durante el vuelo,
+                    // rescate, las 20 paradas de créditos y `EndWaving`.
+                    let anchor = self.ending.simulation_anchor();
+                    sim.objects
+                        .cargar_colisiones(&mut sim.colision_dinamica, anchor);
+                    let grid = sim
+                        .level_surfaces
+                        .grid()
+                        .con_dinamica(&sim.colision_dinamica);
+                    sim.objects
+                        .step_with_env(&grid, anchor, None, Some(&sim.level), &mut sim.rng);
+                    sim.frame = sim.frame.wrapping_add(1);
                 }
                 if end_ev.music.is_some() {
                     out.music = end_ev.music;

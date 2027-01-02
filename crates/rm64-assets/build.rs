@@ -150,6 +150,7 @@ fn main() {
             &core::array::from_fn(|_| Vec::new()),
             &core::array::from_fn(|_| Vec::new()),
             &core::array::from_fn(|_| Vec::new()),
+            &core::array::from_fn(|_| Vec::new()),
         );
         emitir_colisiones(&[]);
         emitir_avisos(&[], &[], &[], &[], &ExtrasScript::default());
@@ -191,7 +192,8 @@ fn main() {
         );
     }
 
-    let (track_paths, unagi_paths, race_paths) = extraer_trayectorias(Path::new(&decomp));
+    let (track_paths, unagi_paths, race_paths, bowling_ball_paths) =
+        extraer_trayectorias(Path::new(&decomp));
     emitir_comportamientos(
         &scripts,
         saltados,
@@ -199,6 +201,7 @@ fn main() {
         &track_paths,
         &unagi_paths,
         &race_paths,
+        &bowling_ball_paths,
     );
 
     let dir_niveles = PathBuf::from(&decomp).join("levels");
@@ -898,7 +901,12 @@ type WaypointList = Vec<(i16, i16, i16, i16)>;
 
 fn extraer_trayectorias(
     decomp: &Path,
-) -> ([WaypointList; 9], [WaypointList; 2], [WaypointList; 3]) {
+) -> (
+    [WaypointList; 9],
+    [WaypointList; 2],
+    [WaypointList; 3],
+    [WaypointList; 5],
+) {
     const TRACK_SYMS: [(&str, &str); 9] = [
         (
             "levels/rr/areas/1/trajectory.inc.c",
@@ -961,6 +969,28 @@ fn extraer_trayectorias(
             "ccm_seg7_trajectory_penguin_race",
         ),
     ];
+    const BOWLING_BALL_SYMS: [(&str, &str); 5] = [
+        (
+            "levels/bob/areas/1/trajectory.inc.c",
+            "bob_seg7_metal_ball_path0",
+        ),
+        (
+            "levels/ttm/areas/1/trajectory.inc.c",
+            "ttm_seg7_trajectory_070170A0",
+        ),
+        (
+            "levels/bob/areas/1/trajectory.inc.c",
+            "bob_seg7_metal_ball_path1",
+        ),
+        (
+            "src/game/behaviors/bowling_ball.inc.c",
+            "sTHIHugeMetalBallTraj",
+        ),
+        (
+            "src/game/behaviors/bowling_ball.inc.c",
+            "sTHITinyMetalBallTraj",
+        ),
+    ];
 
     let track = core::array::from_fn(|i| {
         let (rel, sym) = TRACK_SYMS[i];
@@ -974,14 +1004,18 @@ fn extraer_trayectorias(
         let (rel, sym) = RACE_SYMS[i];
         parsear_trayectoria(&decomp.join(rel), sym)
     });
-    (track, unagi, races)
+    let bowling = core::array::from_fn(|i| {
+        let (rel, sym) = BOWLING_BALL_SYMS[i];
+        parsear_trayectoria(&decomp.join(rel), sym)
+    });
+    (track, unagi, races, bowling)
 }
 
 fn parsear_trayectoria(path: &Path, sym: &str) -> WaypointList {
     let Ok(texto) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let aguja = format!("const Trajectory {sym}[]");
+    let aguja = format!("Trajectory {sym}[]");
     let Some(pos) = texto.find(&aguja) else {
         return Vec::new();
     };
@@ -1038,6 +1072,7 @@ fn emitir_comportamientos(
     track_paths: &[WaypointList; 9],
     unagi_paths: &[WaypointList; 2],
     race_paths: &[WaypointList; 3],
+    bowling_ball_paths: &[WaypointList; 5],
 ) {
     // El índice de cada malla por nombre. Los comportamientos guardan la POSICIÓN, no el
     // nombre: buscar por cadena en el motor costaría una comparación por objeto y por frame,
@@ -1133,7 +1168,13 @@ fn emitir_comportamientos(
     );
 
     emitir_tabla_de_colisiones(&mut src, colisiones);
-    emitir_tablas_de_trayectorias(&mut src, track_paths, unagi_paths, race_paths);
+    emitir_tablas_de_trayectorias(
+        &mut src,
+        track_paths,
+        unagi_paths,
+        race_paths,
+        bowling_ball_paths,
+    );
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("behaviors.rs");
     fs::write(&out, src).expect("no se pudo escribir la tabla de comportamientos");
@@ -1144,6 +1185,7 @@ fn emitir_tablas_de_trayectorias(
     track_paths: &[WaypointList; 9],
     unagi_paths: &[WaypointList; 2],
     race_paths: &[WaypointList; 3],
+    bowling_ball_paths: &[WaypointList; 5],
 ) {
     let _ = writeln!(
         src,
@@ -1187,6 +1229,23 @@ fn emitir_tablas_de_trayectorias(
     );
     let _ = writeln!(src, "pub static RACE_PATHS: [&[WaypointRow]; 3] = [");
     for wp in race_paths {
+        let items: Vec<String> = wp
+            .iter()
+            .map(|&(id, x, y, z)| format!("({id},{x},{y},{z})"))
+            .collect();
+        let _ = writeln!(src, "    &[{}],", items.join(","));
+    }
+    src.push_str("];\n");
+
+    let _ = writeln!(
+        src,
+        "/// Las 5 trayectorias `bowling_ball_set_waypoints` (`bowling_ball.inc.c:48-70`)."
+    );
+    let _ = writeln!(
+        src,
+        "pub static BOWLING_BALL_PATHS: [&[WaypointRow]; 5] = ["
+    );
+    for wp in bowling_ball_paths {
         let items: Vec<String> = wp
             .iter()
             .map(|&(id, x, y, z)| format!("({id},{x},{y},{z})"))

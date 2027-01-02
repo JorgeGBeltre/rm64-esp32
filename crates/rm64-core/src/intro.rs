@@ -156,6 +156,8 @@ pub struct IntroController {
     pub next_demo_idx: u8,
     /// Si ya sonó el saludo inicial `"Hello!"` (las visitas siguientes dicen `"Press Start to play!"`).
     pub first_greeting_done: bool,
+    /// Si había dedo apoyado sobre la pantalla en el cuadro previo (evita que arrastrar la cara dispare `START`, `CAR-01`).
+    pub touch_was_down: bool,
 }
 
 impl Default for IntroController {
@@ -172,6 +174,7 @@ impl IntroController {
             phase: BootScreenPhase::SplashLogo { frame: 0 },
             next_demo_idx: 0,
             first_greeting_done: false,
+            touch_was_down: false,
         }
     }
 
@@ -274,21 +277,38 @@ impl IntroController {
                     }
                 }
 
-                // Tocar la banda superior (`yl < 52`) o el rótulo inferior `"PRESS START"` equivale a `START`.
+                // `CAR-01` & `CAR-15`: solo un toque recién iniciado (`just_touched`) fuera de un
+                // pellizco activo (`!goddard.grabbing`) sobre `"PRESS START"` o la barra superior
+                // equivale a `START`; arrastrar una oreja/nariz por toda la pantalla nunca sale a
+                // `FileSelect`, y mientras haya dedo en pantalla se enmascaran los botones virtuales.
+                let is_down = !raw_touch_480x320.is_empty();
+                let just_touched = is_down && !self.touch_was_down;
+                self.touch_was_down = is_down;
+
                 let mut touch_face_240x160: Option<(u8, u8)> = None;
                 let mut touch_start = false;
                 for &(xl, yl) in raw_touch_480x320 {
                     let x = (xl / 2).min(239) as u8;
                     let y = (yl / 2).min(159) as u8;
-                    if y < 24 || (y >= 118 && x <= 90) || (y >= 134 && (64..=176).contains(&x)) {
+                    let in_start_zone =
+                        (y < 20 && (80..=160).contains(&x)) || (y >= 118 && x <= 90);
+                    if just_touched && !goddard.grabbing && in_start_zone {
                         touch_start = true;
                     } else if touch_face_240x160.is_none() {
                         touch_face_240x160 = Some((x, y));
                     }
                 }
 
-                if let Some(boing) = goddard.step(archive, input, touch_face_240x160) {
-                    sfx = Some(boing);
+                let eff_input = if is_down {
+                    ControllerState::NEUTRAL
+                } else {
+                    *input
+                };
+
+                if let Some(boing) = goddard.step(archive, &eff_input, touch_face_240x160) {
+                    if sfx.is_none_or(|cur| boing.priority() >= cur.priority()) {
+                        sfx = Some(boing);
+                    }
                 }
 
                 if *fade_out_timer > 0 {
@@ -299,7 +319,7 @@ impl IntroController {
                     return (IntroOutcome::Stay, Some(track), sfx);
                 }
 
-                if f >= 16 && (input.just_pressed(buttons::START) || touch_start) {
+                if f >= 16 && (eff_input.just_pressed(buttons::START) || touch_start) {
                     *fade_out_timer = 16;
                     return (IntroOutcome::Stay, Some(track), Some(SoundEffect::Star));
                 }
