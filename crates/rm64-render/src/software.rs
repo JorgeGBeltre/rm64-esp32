@@ -1317,13 +1317,15 @@ impl SoftwareRenderer {
             sombra_decal,
             cromo_metal,
             translucido_alpha,
+            opacidad_cmd,
         } = mat;
 
-        if indices.len() < 3 || verts.is_empty() {
+        if indices.len() < 3 || verts.is_empty() || opacidad_cmd == Some(0) {
             return;
         }
 
-        let capa_ef = if translucido_alpha && !layer.needs_blending() {
+        let pide_mezcla_cmd = translucido_alpha || opacidad_cmd.is_some_and(|a| a < 255);
+        let capa_ef = if pide_mezcla_cmd && !layer.needs_blending() {
             rm64_assets::Layer::Transparent
         } else {
             layer
@@ -1466,7 +1468,7 @@ impl SoftwareRenderer {
                 continue;
             }
 
-            let (color, alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
+            let (color, mut alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
                 lights_slice,
                 lights_count,
                 modelo,
@@ -1484,6 +1486,11 @@ impl SoftwareRenderer {
                 translucido_alpha,
                 &mut cache_luz,
             );
+            if let Some(op) = opacidad_cmd {
+                if op < 255 {
+                    alpha = ((u16::from(alpha) * u16::from(op) + 255) >> 8) as u8;
+                }
+            }
 
             let uv = if tri_usa_uv {
                 let crudas = [
@@ -1536,7 +1543,7 @@ impl SoftwareRenderer {
                 let Some(va) = verts.get(i0 as usize) else {
                     continue;
                 };
-                let (color, alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
+                let (color, mut alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
                     lights_slice,
                     lights_count,
                     modelo,
@@ -1554,6 +1561,11 @@ impl SoftwareRenderer {
                     translucido_alpha,
                     &mut cache_luz,
                 );
+                if let Some(op) = opacidad_cmd {
+                    if op < 255 {
+                        alpha = ((u16::from(alpha) * u16::from(op) + 255) >> 8) as u8;
+                    }
+                }
                 self.draw_mesh_recortada_tex(
                     mvp, verts, tri, color, alpha, capa_ef, doble_cara, tri_usa_uv, tex_id,
                     uv_offset,
@@ -2044,6 +2056,7 @@ impl SoftwareRenderer {
                         sombra_decal: false,
                         cromo_metal: false,
                         translucido_alpha: false,
+                        opacidad_cmd: cmd.material.opacity_override(),
                     },
                     &mut vcache_gens,
                     &mut vcache_data,
@@ -2138,6 +2151,10 @@ impl SoftwareRenderer {
             let sombra_decal = cmd.flags & rm64_assets::draw_flags::SHADOW_DECAL != 0;
             let cromo_metal = cmd.flags & rm64_assets::draw_flags::CHROME_METAL != 0;
             let translucido_alpha = cmd.flags & rm64_assets::draw_flags::TRANSLUCENT_ALPHA != 0;
+            let opacidad_cmd = cmd.material.opacity_override();
+            if opacidad_cmd == Some(0) {
+                continue;
+            }
             let mat = Material {
                 normales,
                 doble_cara,
@@ -2148,6 +2165,7 @@ impl SoftwareRenderer {
                 sombra_decal,
                 cromo_metal,
                 translucido_alpha,
+                opacidad_cmd,
             };
 
             self.draw_mesh_coloreada(
@@ -2249,6 +2267,7 @@ impl SoftwareRenderer {
                         sombra_decal: false,
                         cromo_metal: false,
                         translucido_alpha: false,
+                        opacidad_cmd: cmd.material.opacity_override(),
                     },
                     &mut vcache_gens,
                     &mut vcache_data,
@@ -2331,6 +2350,10 @@ impl SoftwareRenderer {
             let sombra_decal = cmd.flags & rm64_assets::draw_flags::SHADOW_DECAL != 0;
             let cromo_metal = cmd.flags & rm64_assets::draw_flags::CHROME_METAL != 0;
             let translucido_alpha = cmd.flags & rm64_assets::draw_flags::TRANSLUCENT_ALPHA != 0;
+            let opacidad_cmd = cmd.material.opacity_override();
+            if opacidad_cmd == Some(0) {
+                continue;
+            }
             let mat = Material {
                 normales,
                 doble_cara,
@@ -2341,6 +2364,7 @@ impl SoftwareRenderer {
                 sombra_decal,
                 cromo_metal,
                 translucido_alpha,
+                opacidad_cmd,
             };
 
             self.draw_mesh_coloreada(
@@ -2650,6 +2674,8 @@ struct Material {
     cromo_metal: bool,
     /// Mezcla translúcida al 50 % (`Vanish Cap Mario`, fantasmas `Boo` y fundidos).
     translucido_alpha: bool,
+    /// Opacidad explícita `0..=255` codificada en [`rm64_assets::MaterialRef`] (`0 B` SRAM).
+    opacidad_cmd: Option<u8>,
 }
 
 /// Matriz ortográfica `dl_proj_mtx_fullscreen` (`0..320` en X, `0..240` en Y hacia arriba).
@@ -2691,7 +2717,9 @@ fn calcula_orden_de_dibujo(
         orden_out[i] = i as u16;
 
         let capa = cmd.layer;
-        let banda: u64 = if raster::capa_mezcla(capa as u8) {
+        let fundido_cmd = cmd.material.opacity_override().is_some_and(|a| a < 255)
+            || (cmd.flags & rm64_assets::draw_flags::TRANSLUCENT_ALPHA != 0);
+        let banda: u64 = if fundido_cmd || raster::capa_mezcla(capa as u8) {
             2
         } else if matches!(
             capa,

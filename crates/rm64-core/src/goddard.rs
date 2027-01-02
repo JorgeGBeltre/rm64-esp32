@@ -13,7 +13,7 @@ use rm64_math::screen::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rm64_math::{coss, sins, Mat4, Vec3f, Vec3s, Viewport};
 
 use crate::audio::SoundEffect;
-use crate::menu::escribir_texto;
+use crate::intro::emit_press_start_2d;
 use crate::{buttons, ControllerState};
 
 /// Capacidad estática de vértices deformados de Goddard (`808` reales en `assets.bin`).
@@ -452,8 +452,8 @@ impl GoddardHeadState {
             emit_goddard_hand(archive, list, self.cursor_x, self.cursor_y, self.grabbing);
         }
 
-        if show_press_start && (self.frame / 18).is_multiple_of(2) {
-            escribir_texto(&mut list.hud_2d, 71, 140, b"PRESS START");
+        if show_press_start {
+            emit_press_start_2d(&mut list.hud_2d, self.frame);
         }
 
         Self::camera_matrices()

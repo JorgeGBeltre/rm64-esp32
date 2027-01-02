@@ -19,10 +19,13 @@ use rm64_math::{atan2s, coss, sins, Mat4, Vec3f, Vec3s};
 
 use crate::audio::{MusicTrack, SoundEffect};
 use crate::level::LevelId;
+use crate::mario::animation::ids as mario_anims;
+use crate::mario::MarioState;
 use crate::menu::{escribir_texto, escribir_texto_compacto};
+use crate::skeleton::{self, AnimOverrides, MarioVisualParams};
 use crate::{buttons, ControllerState};
 
-/// Entrada de la gira oficial de créditos `sCreditsSequence` (`src/game/level_update.c:131-154`).
+/// Entrada de la gira oficial de créditos `sCreditsSequence` (`src/game/level_update.c:44-154`).
 #[derive(Clone, Copy, Debug)]
 pub struct CreditsStop {
     /// Nivel visitado por la cámara.
@@ -33,173 +36,200 @@ pub struct CreditsStop {
     pub yaw_byte: i8,
     /// Posición de Mario / foco principal `[x, y, z]`.
     pub pos: [i16; 3],
-    /// Cargo en los títulos de crédito.
-    pub role: &'static [u8],
-    /// Nombre acreditado en mayúsculas.
-    pub name: &'static [u8],
+    /// Bloque oficial US `credits01..credits20` (`lines[0][0]` codifica el formato `'1'..='5'`).
+    pub lines: &'static [&'static [u8]],
 }
 
-/// Las 20 paradas oficiales de `sCreditsSequence` con sus coordenadas exactas de `level_update.c:131-154`.
+/// Las 20 paradas oficiales US de `sCreditsSequence` (`src/game/level_update.c:44-154`, `INT-05`).
 pub const CREDITS_TOUR: [CreditsStop; 20] = [
     CreditsStop {
         level: LevelId::Bob,
         area: 1,
         yaw_byte: 117,
         pos: [713, 3918, -3889],
-        role: b"GAME DIRECTOR",
-        name: b"SHIGERU MIYAMOTO",
+        lines: &[b"1GAME DIRECTOR", b"SHIGERU MIYAMOTO"],
     },
     CreditsStop {
         level: LevelId::Wf,
         area: 1,
         yaw_byte: 46,
         pos: [347, 5376, 326],
-        role: b"ASSISTANT DIRECTORS",
-        name: b"YOSHIAKI KOIZUMI",
+        lines: &[
+            b"2ASSISTANT DIRECTORS",
+            b"YOSHIAKI KOIZUMI",
+            b"TAKASHI TEZUKA",
+        ],
     },
     CreditsStop {
         level: LevelId::Jrb,
         area: 1,
         yaw_byte: 22,
         pos: [3800, -4840, 2727],
-        role: b"ASSISTANT DIRECTORS",
-        name: b"TAKASHI TEZUKA",
+        lines: &[
+            b"2SYSTEM PROGRAMMERS",
+            b"YASUNARI NISHIDA",
+            b"YOSHINORI TANIMOTO",
+        ],
     },
     CreditsStop {
         level: LevelId::Ccm,
         area: 2,
         yaw_byte: 25,
         pos: [-5464, 6656, -6575],
-        role: b"SYSTEM PROGRAMMERS",
-        name: b"YASUNARI NISHIDA",
+        lines: &[
+            b"3PROGRAMMERS",
+            b"HAJIME YAJIMA",
+            b"DAIKI IWAMOTO",
+            b"TOSHIO IWAWAKI",
+        ],
     },
     CreditsStop {
         level: LevelId::Bbh,
         area: 1,
         yaw_byte: 60,
         pos: [257, 1922, 2580],
-        role: b"SYSTEM PROGRAMMERS",
-        name: b"YOSHINORI TANIMOTO",
+        lines: &[
+            b"4CAMERA PROGRAMMER",
+            b"MARIO FACE PROGRAMMER",
+            b"TAKUMI KAWAGOE",
+            b"GILES GODDARD",
+        ],
     },
     CreditsStop {
         level: LevelId::Hmc,
         area: 1,
         yaw_byte: 123,
         pos: [-6469, 1616, -6054],
-        role: b"OBJECT PROGRAMMERS",
-        name: b"HAJIME YAJIMA",
+        lines: &[b"2COURSE DIRECTORS", b"YOICHI YAMADA", b"YASUHISA YAMAMURA"],
     },
     CreditsStop {
         level: LevelId::Thi,
         area: 3,
         yaw_byte: -32,
         pos: [508, 1024, 1942],
-        role: b"OBJECT PROGRAMMERS",
-        name: b"DAIKI IWAMOTO",
+        lines: &[b"2COURSE DESIGNERS", b"KENTA USUI", b"NAOKI MORI"],
     },
     CreditsStop {
         level: LevelId::Lll,
         area: 2,
         yaw_byte: 124,
         pos: [-73, 82, -1467],
-        role: b"OBJECT PROGRAMMERS",
-        name: b"TOSHIO IWAWAKI",
+        lines: &[
+            b"3COURSE DESIGNERS",
+            b"YOSHIKI HARUHANA",
+            b"MAKOTO MIYANAGA",
+            b"KATSUHIKO KANNO",
+        ],
     },
     CreditsStop {
         level: LevelId::Ssl,
         area: 1,
         yaw_byte: 98,
         pos: [-5906, 1024, -2576],
-        role: b"CAMERA PROGRAMMER",
-        name: b"TAKUMI KAWAGOE",
+        lines: &[b"1SOUND COMPOSER", b"KOJI KONDO"],
     },
     CreditsStop {
         level: LevelId::Ddd,
         area: 1,
         yaw_byte: 47,
         pos: [-4884, -4607, -272],
-        role: b"MARIO FACE PROGRAMMER",
-        name: b"GILES GODDARD",
+        lines: &[
+            b"4SOUND EFFECTS",
+            b"SOUND PROGRAMMER",
+            b"YOJI INAGAKI",
+            b"HIDEAKI SHIMIZU",
+        ],
     },
     CreditsStop {
         level: LevelId::Sl,
         area: 1,
         yaw_byte: -34,
         pos: [1925, 3328, 563],
-        role: b"COURSE DIRECTORS",
-        name: b"YOICHI YAMADA",
+        lines: &[b"23-D ANIMATORS", b"YOSHIAKI KOIZUMI", b"SATORU TAKIZAWA"],
     },
     CreditsStop {
         level: LevelId::Wdw,
         area: 1,
         yaw_byte: 105,
         pos: [-537, 1850, 1818],
-        role: b"COURSE DIRECTORS",
-        name: b"YASUHISA YAMAMURA",
+        lines: &[b"1ADDITIONAL GRAPHICS", b"MASANAO ARIMOTO"],
     },
     CreditsStop {
         level: LevelId::Ttm,
         area: 1,
         yaw_byte: -33,
         pos: [2613, 313, 1074],
-        role: b"3D ANIMATORS",
-        name: b" SATORU TAKIZAWA",
+        lines: &[
+            b"3TECHNICAL SUPPORT",
+            b"TAKAO SAWANO",
+            b"HIROHITO YOSHIMOTO",
+            b"HIROTO YADA",
+        ],
     },
     CreditsStop {
         level: LevelId::Thi,
         area: 1,
         yaw_byte: 54,
         pos: [-2609, 512, 856],
-        role: b"CG ILLUSTRATOR",
-        name: b"SHIGEKI YOSHIDA",
+        lines: &[b"1TECHNICAL SUPPORT", b"SGI N64 PROJECT STAFF"],
     },
     CreditsStop {
         level: LevelId::Ttc,
         area: 1,
         yaw_byte: -72,
         pos: [-1304, -71, -967],
-        role: b"SOUND COMPOSER",
-        name: b"KOJI KONDO",
+        lines: &[b"2PROGRESS MANAGEMENT", b"KIMIYOSHI FUKUI", b"KEIZO KATO"],
     },
     CreditsStop {
         level: LevelId::Rr,
         area: 1,
         yaw_byte: 64,
         pos: [1565, 1024, -148],
-        role: b"SOUND EFFECTS",
-        name: b"YOJI INAGAKI",
+        lines: &[
+            b"5SCREEN TEXT WRITER",
+            b"TRANSLATION",
+            b"LESLIE SWAN",
+            b"MINA AKINO",
+            b"HIRO YAMADA",
+        ],
     },
     CreditsStop {
         level: LevelId::Sa,
         area: 1,
         yaw_byte: 24,
         pos: [-1050, -1330, -1559],
-        role: b"SOUND PROGRAMMER",
-        name: b"HIDEAKI SHIMIZU",
+        lines: &[
+            b"4MARIO VOICE",
+            b"PEACH VOICE",
+            b"CHARLES MARTINET",
+            b"LESLIE SWAN",
+        ],
     },
     CreditsStop {
         level: LevelId::Cotmc,
         area: 1,
         yaw_byte: -16,
         pos: [-254, 415, -6045],
-        role: b"VOICE",
-        name: b"CHARLES MARTINET",
+        lines: &[
+            b"3SPECIAL THANKS TO",
+            b"EAD STAFF",
+            b"ALL NINTENDO PERSONNEL",
+            b"MARIO CLUB STAFF",
+        ],
     },
     CreditsStop {
         level: LevelId::Ddd,
         area: 2,
         yaw_byte: -64,
         pos: [3948, 1185, -104],
-        role: b"VOICE",
-        name: b"LESLIE SWAN",
+        lines: &[b"1PRODUCER", b"SHIGERU MIYAMOTO"],
     },
     CreditsStop {
         level: LevelId::Ccm,
         area: 1,
         yaw_byte: 31,
         pos: [3169, -4607, 5240],
-        role: b"EXECUTIVE PRODUCER",
-        name: b"HIROSHI YAMAUCHI",
+        lines: &[b"1EXECUTIVE PRODUCER", b"HIROSHI YAMAUCHI"],
     },
 ];
 
@@ -316,11 +346,15 @@ impl EndingSequenceState {
                 }
             }
             EndingStage::EndingCake => {
-                if self.timer == 24 {
+                // `level_ending_entry` (`levels/ending/script.c:28-35`, `INT-18`):
+                // `SLEEP(60)` en negro + `TRANSITION(FADE_FROM_COLOR, 75)` + `SLEEP(120)` -> voz en `f180`.
+                if self.timer == 180 {
                     ev.sfx = Some(SoundEffect::MarioThankYouPlaying);
                 }
                 self.timer = self.timer.saturating_add(1);
-                if self.timer > 90
+                // Decisión ergonómica en placa: tras escuchar la despedida (`f > 185`), `START`, `A`
+                // o un toque devuelven al título sin obligar a cortar alimentación.
+                if self.timer > 185
                     && (input.just_pressed(buttons::START | buttons::A) || has_touch_tap)
                 {
                     self.stage = EndingStage::Inactive;
@@ -338,6 +372,7 @@ impl EndingSequenceState {
     pub fn decorate_draw_list(
         &self,
         archive: Option<&AssetArchive<'_>>,
+        anim_ov: AnimOverrides<'_>,
         list: &mut DrawList,
     ) -> (Mat4, Mat4) {
         let proj = Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 24_000.0, 1.0);
@@ -359,21 +394,39 @@ impl EndingSequenceState {
                 let cam_focus = Vec3f::new(0.0, 1_120.0, 1_950.0);
 
                 if let Some(archive) = archive {
-                    push_ending_actor(
+                    if skeleton::try_push_cutscene_actor_ov(
                         archive,
-                        list,
+                        anim_ov,
                         LevelId::CastleGrounds as u8,
-                        0xDE, // MODEL_PEACH
+                        0xDE,
+                        4,
+                        (self.timer % 60) as i16,
                         peach_pos,
+                        Vec3s::ZERO,
+                        1.0,
                         0,
-                    );
-                    push_ending_actor(
-                        archive,
+                        0,
+                        255,
                         list,
-                        MODEL_LEVEL_GLOBAL,
-                        0x01, // MODEL_MARIO
+                    )
+                    .is_none()
+                    {
+                        push_ending_actor(
+                            archive,
+                            list,
+                            LevelId::CastleGrounds as u8,
+                            0xDE, // MODEL_PEACH
+                            peach_pos,
+                            0,
+                        );
+                    }
+                    push_ending_mario(
+                        archive,
+                        anim_ov,
                         mario_pos,
                         -0x8000,
+                        u32::from(self.timer),
+                        list,
                     );
                 }
                 if self.timer < 18 {
@@ -410,13 +463,13 @@ impl EndingSequenceState {
                 );
                 if let Some(archive) = archive {
                     let mario_yaw = atan2s(cam_pos.z - focus.z, cam_pos.x - focus.x);
-                    push_ending_actor(
+                    push_ending_mario(
                         archive,
-                        list,
-                        MODEL_LEVEL_GLOBAL,
-                        0x01,
+                        anim_ov,
                         Vec3f::new(focus.x, focus.y - 110.0, focus.z),
                         mario_yaw,
+                        u32::from(self.timer),
+                        list,
                     );
                 }
                 if self.timer < 12 {
@@ -430,26 +483,86 @@ impl EndingSequenceState {
                         alpha: ((self.timer - 93) as u8).saturating_mul(20),
                     };
                 }
-                escribir_texto_compacto(&mut list.hud_2d, 16, 124, stop.role);
-                escribir_texto_compacto(&mut list.hud_2d, 24, 138, stop.name);
+                emit_credits_lines_2d(&mut list.hud_2d, stop.lines);
                 (Mat4::look_at(cam_pos, focus, 0), proj)
             }
             EndingStage::EndingCake => {
                 list.clear();
                 list.backdrop = BackdropMode::EndingCake;
-                if self.timer < 24 {
+                if self.timer < 60 {
                     list.transition = ScreenTransition::FadeColor {
                         rgb565: 0x0000,
-                        alpha: 255_u8.saturating_sub((self.timer as u8) * 10),
+                        alpha: 255,
+                    };
+                } else if self.timer < 135 {
+                    let rem = u32::from(135 - self.timer);
+                    list.transition = ScreenTransition::FadeColor {
+                        rgb565: 0x0000,
+                        alpha: ((rem * 255) / 75).min(255) as u8,
                     };
                 }
-                escribir_texto(&mut list.hud_2d, 88, 18, b"THE END");
-                if self.timer > 90 && (self.timer / 20).is_multiple_of(2) {
-                    escribir_texto_compacto(&mut list.hud_2d, 64, 144, b"PRESS START");
+                // `cake.png` ya incluye el rótulo caligráfico `"The End"` (`INT-18`); solo
+                // dibujamos texto de respaldo cuando se ejecuta en modo sintético sin ROM.
+                if archive.and_then(AssetArchive::ending_cake_rgb565).is_none() {
+                    escribir_texto(&mut list.hud_2d, 88, 72, b"THE END");
                 }
                 (Mat4::IDENTITY, proj)
             }
         }
+    }
+}
+
+fn emit_credits_lines_2d(hud: &mut rm64_assets::Hud2DList, lines: &[&[u8]]) {
+    let Some((&first, _)) = lines.split_first() else {
+        return;
+    };
+    let fmt = first.first().copied().unwrap_or(b'1');
+    let role_count = match fmt {
+        b'4' | b'5' | b'6' => 2_usize,
+        b'7' => 3_usize,
+        _ => 1_usize,
+    };
+    let base_y = (152_i16 - (lines.len() as i16) * 10).max(96);
+    for (idx, &raw) in lines.iter().enumerate() {
+        let text = if idx == 0 && matches!(fmt, b'1'..=b'7') {
+            &raw[1..]
+        } else {
+            raw
+        };
+        let x = if idx < role_count { 14 } else { 22 };
+        let y = base_y + (idx as i16) * 10;
+        escribir_texto_compacto(hud, x, y, text);
+    }
+}
+
+fn push_ending_mario(
+    archive: &AssetArchive<'_>,
+    anim_ov: AnimOverrides<'_>,
+    pos: Vec3f,
+    yaw: i16,
+    frame: u32,
+    list: &mut DrawList,
+) {
+    let mut m = MarioState::new(pos);
+    m.face_angle.0 = rm64_math::Angle(yaw);
+    m.floor_height = pos.y;
+    let anim_f = (frame % 40) as i16;
+    m.anim.id = Some(mario_anims::FIRST_PERSON);
+    m.anim.frame = anim_f;
+    m.visual_anim.id = Some(mario_anims::FIRST_PERSON);
+    m.visual_anim.frame = anim_f;
+    if skeleton::try_push_mario_realtime_ov(
+        archive,
+        anim_ov,
+        &m,
+        MarioVisualParams::default(),
+        frame,
+        0,
+        list,
+    )
+    .is_none()
+    {
+        push_ending_actor(archive, list, MODEL_LEVEL_GLOBAL, 0x01, pos, yaw);
     }
 }
 
@@ -537,7 +650,101 @@ mod tests {
         assert!(reached_cake, "debe llegar a la pantalla final cake.png");
 
         let mut dl = DrawList::new();
-        let _ = end.decorate_draw_list(None, &mut dl);
+        let _ = end.decorate_draw_list(None, AnimOverrides::const_none(), &mut dl);
         assert_eq!(dl.backdrop, BackdropMode::EndingCake);
+    }
+
+    #[test]
+    fn creditos_us_coinciden_con_los_20_bloques_de_level_update_c_y_voz_pastel_en_f180() {
+        const EXPECTED_US: [&[&[u8]]; 20] = [
+            &[b"1GAME DIRECTOR", b"SHIGERU MIYAMOTO"],
+            &[
+                b"2ASSISTANT DIRECTORS",
+                b"YOSHIAKI KOIZUMI",
+                b"TAKASHI TEZUKA",
+            ],
+            &[
+                b"2SYSTEM PROGRAMMERS",
+                b"YASUNARI NISHIDA",
+                b"YOSHINORI TANIMOTO",
+            ],
+            &[
+                b"3PROGRAMMERS",
+                b"HAJIME YAJIMA",
+                b"DAIKI IWAMOTO",
+                b"TOSHIO IWAWAKI",
+            ],
+            &[
+                b"4CAMERA PROGRAMMER",
+                b"MARIO FACE PROGRAMMER",
+                b"TAKUMI KAWAGOE",
+                b"GILES GODDARD",
+            ],
+            &[b"2COURSE DIRECTORS", b"YOICHI YAMADA", b"YASUHISA YAMAMURA"],
+            &[b"2COURSE DESIGNERS", b"KENTA USUI", b"NAOKI MORI"],
+            &[
+                b"3COURSE DESIGNERS",
+                b"YOSHIKI HARUHANA",
+                b"MAKOTO MIYANAGA",
+                b"KATSUHIKO KANNO",
+            ],
+            &[b"1SOUND COMPOSER", b"KOJI KONDO"],
+            &[
+                b"4SOUND EFFECTS",
+                b"SOUND PROGRAMMER",
+                b"YOJI INAGAKI",
+                b"HIDEAKI SHIMIZU",
+            ],
+            &[b"23-D ANIMATORS", b"YOSHIAKI KOIZUMI", b"SATORU TAKIZAWA"],
+            &[b"1ADDITIONAL GRAPHICS", b"MASANAO ARIMOTO"],
+            &[
+                b"3TECHNICAL SUPPORT",
+                b"TAKAO SAWANO",
+                b"HIROHITO YOSHIMOTO",
+                b"HIROTO YADA",
+            ],
+            &[b"1TECHNICAL SUPPORT", b"SGI N64 PROJECT STAFF"],
+            &[b"2PROGRESS MANAGEMENT", b"KIMIYOSHI FUKUI", b"KEIZO KATO"],
+            &[
+                b"5SCREEN TEXT WRITER",
+                b"TRANSLATION",
+                b"LESLIE SWAN",
+                b"MINA AKINO",
+                b"HIRO YAMADA",
+            ],
+            &[
+                b"4MARIO VOICE",
+                b"PEACH VOICE",
+                b"CHARLES MARTINET",
+                b"LESLIE SWAN",
+            ],
+            &[
+                b"3SPECIAL THANKS TO",
+                b"EAD STAFF",
+                b"ALL NINTENDO PERSONNEL",
+                b"MARIO CLUB STAFF",
+            ],
+            &[b"1PRODUCER", b"SHIGERU MIYAMOTO"],
+            &[b"1EXECUTIVE PRODUCER", b"HIROSHI YAMAUCHI"],
+        ];
+        for (i, stop) in CREDITS_TOUR.iter().enumerate() {
+            assert_eq!(
+                stop.lines, EXPECTED_US[i],
+                "parada de créditos #{i} no coincide"
+            );
+        }
+
+        let mut end = EndingSequenceState {
+            stage: EndingStage::EndingCake,
+            timer: 0,
+        };
+        let mut thank_you_frame = None;
+        for f in 0..220 {
+            let ev = end.step(&ControllerState::NEUTRAL, false);
+            if ev.sfx == Some(SoundEffect::MarioThankYouPlaying) {
+                thank_you_frame = Some(f);
+            }
+        }
+        assert_eq!(thank_you_frame, Some(180));
     }
 }

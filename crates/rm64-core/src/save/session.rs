@@ -35,6 +35,9 @@ use super::{SaveFile, SAVE_FLAG_FILE_EXISTS};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SaveSession {
     file: SaveFile,
+    /// Última imagen confirmada en almacenamiento (`gSaveBuffer` guardado), usada por
+    /// [`Self::reload_saved`] al producirse un *Game Over* (`save_file_reload`, `INT-23`).
+    saved_backup: SaveFile,
     /// Si lo que hay en memoria difiere de lo guardado.
     ///
     /// Equivalente a `gSaveFileModified`. Empieza en falso también para una partida nueva: una
@@ -52,8 +55,10 @@ impl SaveSession {
     /// Una partida nueva, sin nada que volcar.
     #[must_use]
     pub fn new() -> Self {
+        let empty = SaveFile::new();
         Self {
-            file: SaveFile::new(),
+            file: empty,
+            saved_backup: empty,
             dirty: false,
         }
     }
@@ -64,7 +69,11 @@ impl SaveSession {
     /// volcado inmediato no debe escribir nada.
     #[must_use]
     pub const fn from_loaded(file: SaveFile) -> Self {
-        Self { file, dirty: false }
+        Self {
+            file,
+            saved_backup: file,
+            dirty: false,
+        }
     }
 
     /// Carga la partida del almacenamiento, o empieza una nueva si no había.
@@ -189,8 +198,16 @@ impl SaveSession {
         }
 
         let informe = store::save(store, &self.file)?;
+        self.saved_backup = self.file;
         self.dirty = false;
         Ok(Some(informe))
+    }
+
+    /// Descarta los cambios en memoria aún no volcados (`WARP_OP_GAME_OVER` -> `save_file_reload`,
+    /// `src/game/save_file.c:341-351`, `INT-23`), restaurando la última partida guardada.
+    pub fn reload_saved(&mut self) {
+        self.file = self.saved_backup;
+        self.dirty = false;
     }
 }
 
@@ -333,5 +350,23 @@ mod tests {
         }
 
         assert!(flash.escrituras() > 1, "cada cambio real ocupa su sitio");
+    }
+
+    /// **Tras `Game Over`, `reload_saved` descarta el progreso no guardado (`INT-23`).**
+    #[test]
+    fn reload_saved_descarta_cambios_sin_volcar_tras_game_over() {
+        let mut flash = FlashFalsa::new();
+        let mut sesion = SaveSession::new();
+        sesion.collect_star(0, 0);
+        sesion.flush(&mut flash).expect("guarda estrella 1");
+        let guardada = *sesion.file();
+
+        assert!(sesion.record_coin_score(0, 54));
+        assert!(sesion.is_dirty());
+        assert_ne!(*sesion.file(), guardada);
+
+        sesion.reload_saved();
+        assert!(!sesion.is_dirty());
+        assert_eq!(*sesion.file(), guardada);
     }
 }

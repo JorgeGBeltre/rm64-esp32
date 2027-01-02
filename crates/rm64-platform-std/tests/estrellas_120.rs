@@ -160,9 +160,9 @@ fn flujo_completo_encendido_splash_goddard_file_select_intro_cutscene_y_gameplay
         "una ranura nueva debe lanzar la cinemática de Peach, Lakitu y la tubería"
     );
 
-    // 5. Avanzar en la carta de Peach (verificando música/voz) y saltar o completar hacia Gameplay.
+    // 5. Avanzar en la carta de Peach (verificando música en f65 y voz en f83) y entregar hacia Gameplay.
     let mut oyo_carta_peach = false;
-    for _ in 0..40 {
+    for _ in 0..90 {
         let out = consola.step_and_build(
             &mut r.sim,
             &mut r.save,
@@ -178,10 +178,11 @@ fn flujo_completo_encendido_splash_goddard_file_select_intro_cutscene_y_gameplay
     }
     assert!(
         oyo_carta_peach,
-        "debe reproducir la voz de la carta de Peach"
+        "debe reproducir la voz de la carta de Peach en f83"
     );
 
-    // Saltar el resto de la cinemática con START -> marca `SAVE_FLAG_FILE_EXISTS` y entra a CastleGrounds.
+    // Saltar el resto de la cinemática con START -> marca `SAVE_FLAG_FILE_EXISTS` en RAM (sin
+    // bloquear Flash NOR ni recolocar en `0x04`) y entra directamente en `ACT_IDLE` en `z = 4354`.
     let out_skip = consola.step_and_build(
         &mut r.sim,
         &mut r.save,
@@ -192,12 +193,14 @@ fn flujo_completo_encendido_splash_goddard_file_select_intro_cutscene_y_gameplay
         &mut r.draw_list,
     );
     assert_eq!(consola.mode, ConsoleMode::Gameplay);
-    assert_eq!(out_skip.save_op, ConsoleSaveOp::FlushActiveSlot);
+    assert_eq!(out_skip.save_op, ConsoleSaveOp::None);
     assert!(
         r.save.file().exists(),
         "terminar la cinemática debe encender SAVE_FLAG_FILE_EXISTS"
     );
     assert_eq!(r.sim.level.level, LevelId::CastleGrounds);
+    assert_eq!(r.sim.mario.action, rm64_core::mario::actions::ACT_IDLE);
+    assert!((r.sim.mario.pos.z - 4_354.0).abs() < 1.0);
 }
 
 #[test]
@@ -330,7 +333,7 @@ fn gira_final_rescate_peach_20_cursos_creditos_y_pastel_the_end() {
         if out.sfx == Some(SoundEffect::MarioThankYouPlaying) {
             vio_thank_you = true;
         }
-        if consola.ending.stage == EndingStage::EndingCake && consola.ending.timer > 30 {
+        if consola.ending.stage == EndingStage::EndingCake && consola.ending.timer > 185 {
             break;
         }
     }

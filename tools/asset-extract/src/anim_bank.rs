@@ -280,7 +280,9 @@ impl SkelTreeBuilder<'_> {
                     let fn_trim = fn_name.trim();
                     pending_switch_fn = Some(match fn_trim {
                         "geo_switch_mario_cap_on_off" => skel_flags::SWITCH_MARIO_CAP,
-                        "geo_switch_mario_eyes" => skel_flags::SWITCH_MARIO_EYES,
+                        "geo_switch_mario_eyes" | "geo_switch_peach_eyes" => {
+                            skel_flags::SWITCH_MARIO_EYES
+                        }
                         "geo_switch_mario_hand" => {
                             if layout_name.contains("left_hand") {
                                 skel_flags::SWITCH_MARIO_LEFT_HAND
