@@ -518,7 +518,7 @@ fn emit_credits_lines_2d(hud: &mut rm64_assets::Hud2DList, lines: &[&[u8]]) {
     };
     let fmt = first.first().copied().unwrap_or(b'1');
     let role_count = match fmt {
-        b'4' | b'5' | b'6' => 2_usize,
+        b'4'..=b'6' => 2_usize,
         b'7' => 3_usize,
         _ => 1_usize,
     };
