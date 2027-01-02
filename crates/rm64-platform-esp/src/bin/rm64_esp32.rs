@@ -9,7 +9,7 @@
 
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
-use core::sync::atomic::{compiler_fence, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
@@ -175,21 +175,49 @@ static mut AUDIO_HW_C1: Option<rm64_platform_esp::audio_es8311::AudioEs8311> = N
 /// Puntero a `AudioEngine` en PSRAM Octal propiedad exclusiva de Core 1 tras `start_app_core`.
 static AUDIO_ENGINE_PTR: AtomicPtr<rm64_core::audio::AudioEngine> =
     AtomicPtr::new(core::ptr::null_mut());
-/// Buzón SPSC de órdenes de audio enviadas por Core 0 a Core 1 (`Release`/`Acquire` sobre `AUDIO_CMD_PENDING`).
-static mut AUDIO_MAILBOX: (
-    Option<rm64_core::audio::SoundMode>,
-    Option<rm64_core::audio::MusicTrack>,
-    Option<rm64_core::audio::SoundEffect>,
-    bool,
-    Option<bool>,
-) = (None, None, None, false, None);
-static AUDIO_CMD_PENDING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+/// Orden individual en la cola SPSC sin bloqueos de Core 0 -> Core 1 (`FIR-15` / `SFX-01`).
+#[derive(Clone, Copy)]
+enum AudioCmd {
+    Nop,
+    ResetRedCoins,
+    SetMuffle(bool),
+    SetSoundMode(rm64_core::audio::SoundMode),
+    PlayMusic(rm64_core::audio::MusicTrack),
+    PlaySfx(rm64_core::audio::SoundEffect),
+}
+
+const AUDIO_RING_CAP: usize = 16;
+
+/// Cola circular SPSC lock-free de 16 ranuras para órdenes de audio de Core 0 a Core 1 (`FIR-15`):
+/// evita sobrescrituras cuando coinciden cambio de pista y hasta 5 efectos de sonido en el mismo
+/// fotograma y jamás bloquea el bucle de simulación de Core 0 si Core 1 tarda en drenar.
+static mut AUDIO_CMD_RING: [AudioCmd; AUDIO_RING_CAP] = [AudioCmd::Nop; AUDIO_RING_CAP];
+static AUDIO_CMD_HEAD: AtomicU8 = AtomicU8::new(0);
+static AUDIO_CMD_TAIL: AtomicU8 = AtomicU8::new(0);
+static AUDIO_CMD_DROPPED: AtomicU32 = AtomicU32::new(0);
 static AUDIO_PAUSE_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static AUDIO_PAUSED_ACK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static AUDIO_PUSHED_CHUNKS: AtomicU32 = AtomicU32::new(0);
 static AUDIO_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
+
+/// Encola sin espera una orden de audio desde Core 0 hacia Core 1; si el anillo de 16 ranuras está
+/// lleno, descarta la orden incrementando `AUDIO_CMD_DROPPED` sin frenar el frame (`FIR-15`).
+#[inline]
+fn push_audio_cmd(cmd: AudioCmd) {
+    let head = AUDIO_CMD_HEAD.load(Ordering::Relaxed);
+    let tail = AUDIO_CMD_TAIL.load(Ordering::Acquire);
+    if head.wrapping_sub(tail) >= AUDIO_RING_CAP as u8 {
+        AUDIO_CMD_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: SPSC — únicamente Core 0 escribe en `AUDIO_CMD_RING[head % 16]` tras verificar
+    // mediante `AUDIO_CMD_TAIL` (`Acquire`) que la ranura está libre.
+    unsafe {
+        (*core::ptr::addr_of_mut!(AUDIO_CMD_RING))[(head as usize) & (AUDIO_RING_CAP - 1)] = cmd;
+    }
+    AUDIO_CMD_HEAD.store(head.wrapping_add(1), Ordering::Release);
+}
 
 /// Ciclos de rasterizado de tiles robados por Core 0 durante el último frame.
 static CORE0_SOLO_RASTER: AtomicU32 = AtomicU32::new(0);
@@ -301,6 +329,7 @@ unsafe fn inicializa_el_juego(
     addr_of_mut!((*p).red_coins).write(0);
     addr_of_mut!((*p).hundred_coin_spawned).write(false);
     addr_of_mut!((*p).cannon_aim).write(None);
+    addr_of_mut!((*p).pending_painting_warp).write(None);
     addr_of_mut!((*p).just_teleported).write(false);
     addr_of_mut!((*p).endless_stairs_music_active).write(false);
     addr_of_mut!((*p).active_special_music).write(None);
@@ -348,8 +377,9 @@ static mut AUDIO_DMA_DESCRIPTORES: [esp_hal::dma::DmaDescriptor;
     rm64_platform_esp::audio_es8311::AUDIO_DESCRIPTORS] =
     [esp_hal::dma::DmaDescriptor::EMPTY; rm64_platform_esp::audio_es8311::AUDIO_DESCRIPTORS];
 
-/// Búfer circular PCM estéreo de `4 096 B` (`42,7 ms` a `24 kHz`) en `.dram2_uninit` (`0 B` de
-/// `dram_seg` / pila de Core 0). `AudioEs8311::init` lo pone a cero antes de arrancar `I2S0`.
+/// Búfer circular PCM estéreo de `4 608 B` (`48,0 ms` a `24 kHz`, `3` descriptores exactos de
+/// `1 536 B`, `FIR-25`) en `.dram2_uninit` (`0 B` de `dram_seg` / pila de Core 0). `AudioEs8311::init`
+/// lo pone a cero antes de arrancar `I2S0`.
 #[unsafe(link_section = ".dram2_uninit")]
 static mut AUDIO_DMA_BUFFER: rm64_platform_esp::audio_es8311::AudioDmaBuffer =
     rm64_platform_esp::audio_es8311::AudioDmaBuffer(
@@ -696,29 +726,29 @@ fn pump_audio_c1() {
         return;
     }
     // SAFETY: tras `start_app_core`, únicamente Core 1 accede a `AUDIO_HW_C1` y `AUDIO_ENGINE_PTR`;
-    // `AUDIO_MAILBOX` se lee bajo `AUDIO_CMD_PENDING` (`Acquire`) y se libera con `Release`.
+    // `AUDIO_CMD_RING` se drena en orden FIFO bajo `AUDIO_CMD_HEAD` (`Acquire`) y libera ranuras
+    // publicando `AUDIO_CMD_TAIL` (`Release`).
     unsafe {
         let eng = &mut *eng_ptr;
-        if AUDIO_CMD_PENDING.load(Ordering::Acquire) {
-            let (m_opt, tr_opt, sfx_opt, reset_rc, muffle_opt) =
-                *core::ptr::addr_of!(AUDIO_MAILBOX);
-            *core::ptr::addr_of_mut!(AUDIO_MAILBOX) = (None, None, None, false, None);
-            AUDIO_CMD_PENDING.store(false, Ordering::Release);
-            if reset_rc {
-                eng.reset_red_coin_pitch();
+        let mut tail = AUDIO_CMD_TAIL.load(Ordering::Relaxed);
+        let head = AUDIO_CMD_HEAD.load(Ordering::Acquire);
+        if tail != head {
+            while tail != head {
+                let cmd =
+                    (*core::ptr::addr_of!(AUDIO_CMD_RING))[(tail as usize) & (AUDIO_RING_CAP - 1)];
+                tail = tail.wrapping_add(1);
+                match cmd {
+                    AudioCmd::Nop => {}
+                    AudioCmd::ResetRedCoins => eng.reset_red_coin_pitch(),
+                    AudioCmd::SetMuffle(muffle) => {
+                        eng.set_channel_mute_mask(if muffle { 0x01C0 } else { 0 });
+                    }
+                    AudioCmd::SetSoundMode(mode) => eng.set_sound_mode(mode),
+                    AudioCmd::PlayMusic(track) => eng.play_music(track),
+                    AudioCmd::PlaySfx(sfx) => eng.play_sfx(sfx),
+                }
             }
-            if let Some(muffle) = muffle_opt {
-                eng.set_channel_mute_mask(if muffle { 0x01C0 } else { 0 });
-            }
-            if let Some(mode) = m_opt {
-                eng.set_sound_mode(mode);
-            }
-            if let Some(track) = tr_opt {
-                eng.play_music(track);
-            }
-            if let Some(sfx) = sfx_opt {
-                eng.play_sfx(sfx);
-            }
+            AUDIO_CMD_TAIL.store(tail, Ordering::Release);
         }
         if let Some(hw) = (*core::ptr::addr_of_mut!(AUDIO_HW_C1)).as_mut() {
             if was_paused {
@@ -908,6 +938,11 @@ fn app_core_main() {
 
                 CORE1_ETAPA.store(5, Ordering::Relaxed);
                 while half_sent_mask != ALL_HALVES_MASK {
+                    // `FIR-25` / `SIN-28`: en escenas ligeras como `Star Select` (`~1 ms` de raster),
+                    // este bucle de drenaje QSPI dura `~15 ms` (`24 × 0,64 ms`); bombear `I2S0` en
+                    // cada iteración aprovecha la transferencia GDMA del panel y evita los 10
+                    // underruns cada 30 fotogramas observados en hardware.
+                    pump_audio_c1();
                     let ready = TILE_READY_MASK.load(Ordering::Acquire);
                     let Some((t_dma, mitad)) =
                         siguiente_mitad_lista(ready, half_sent_mask, pref_row)
@@ -1048,9 +1083,16 @@ impl core::fmt::Write for ConsolaSerie<'_> {
 
 #[main]
 fn main() -> ! {
-    // 1. Inicialización del chip a la frecuencia máxima (240 MHz) (ADR-018)
+    // 1. Inicialización del chip a la frecuencia máxima (240 MHz) (ADR-018) y perro guardián RTC
+    //    hardware (`Rwdt`, `8 s`, `FIR-04` / `FIR-10`) para recuperación autónoma ante bloqueos.
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    let mut rtc = esp_hal::rtc_cntl::Rtc::new(peripherals.LPWR);
+    rtc.rwdt.set_timeout(
+        esp_hal::rtc_cntl::RwdtStage::Stage0,
+        esp_hal::time::Duration::from_secs(8),
+    );
+    rtc.rwdt.enable();
 
     // 2. Consola dual: UART0 (GPIO43/GPIO44 a 921 600 baudios) + USB_SERIAL_JTAG nativo (`COM10`).
     let uart0 = Uart::new(
@@ -1628,6 +1670,7 @@ fn main() -> ! {
     // Rearmar y pre-llenar `AUDIO_HW_C1` justo después de los espejos PSRAM (~55 ms) y antes de
     // lanzar Core 1 para que el anillo circular `I2S0` entre al bucle de juego al 100 %.
     pump_audio_c1();
+    rtc.rwdt.feed();
 
     let _ = writeln!(
         uart0,
@@ -1636,16 +1679,16 @@ fn main() -> ! {
         psram_len / 1024
     );
 
-    // Controles táctiles y serie impresos al arrancar.
+    // Controles táctiles y serie impresos al arrancar (`FIR-14`, `FIR-26`: ASCII puro para todo monitor).
     let _ = writeln!(
         uart0,
         "\r\nControles activos (Tactil capacitivo multitactil + Consola USB/UART):\r\n\
-         \x20 [Tactil] Mitad izq.: stick analogico flotante | Banda sup.: START (Pausa / 20 Cursos)\r\n\
-         \x20 [Tactil] Der. abajo: Z / B / A (Salto)        | Der. media: Camara C-Izq / C-Arr / C-Der\r\n\
-         \x20 [Serie]  WASD stick | ESPACIO/J A | K B | L Z | P Start | TFGH Camara C\r\n"
+         \x20 [Tactil] Mitad izq.: stick analogico flotante | Banda sup.: START (izq.) / R Camara (der.)\r\n\
+         \x20 [Tactil] Der. abajo: Z / B / A (Salto)        | Der. media: Camara C-Izq / C-Arr / C-Abj / C-Der\r\n\
+         \x20 [Serie]  WASD stick | ESPACIO/J A | K B | L Z | P Start | R Camara | TFGH Camara C\r\n"
     );
 
-    let _ = writeln!(uart0, "Poniendo en marcha tubería Dual-Core (Fase 2A)...");
+    let _ = writeln!(uart0, "Poniendo en marcha tuberia Dual-Core (Fase 2A)...");
 
     // 4. Puesta en marcha del segundo núcleo (Core 1 / AppCpu) para el rasterizador (ADR-017)
     // **Teñir también la pila del núcleo 0**, que es de donde hay que sacar la memoria si
@@ -1828,39 +1871,23 @@ fn main() -> ! {
 
             let muffle_changed = out.underwater_muffle != prev_underwater_muffle;
             prev_underwater_muffle = out.underwater_muffle;
-            if out.sound_mode.is_some()
-                || out.music.is_some()
-                || out.sfx.is_some()
-                || out.reset_red_coins_audio
-                || muffle_changed
-            {
-                let t_aud = profiler::ccount();
-                while AUDIO_CMD_PENDING.load(Ordering::Acquire) {
-                    if profiler::cycles_since(t_aud) > 240_000 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-                // SAFETY: `AUDIO_CMD_PENDING == false` adquirido garantiza acceso exclusivo SPSC.
-                unsafe {
-                    let cur = &mut *core::ptr::addr_of_mut!(AUDIO_MAILBOX);
-                    if let Some(m) = out.sound_mode {
-                        cur.0 = Some(m);
-                    }
-                    if let Some(tr) = out.music {
-                        cur.1 = Some(tr);
-                    }
-                    if let Some(s) = out.sfx {
-                        cur.2 = Some(s);
-                    }
-                    if out.reset_red_coins_audio {
-                        cur.3 = true;
-                    }
-                    if muffle_changed {
-                        cur.4 = Some(out.underwater_muffle);
-                    }
-                }
-                AUDIO_CMD_PENDING.store(true, Ordering::Release);
+            if out.reset_red_coins_audio {
+                push_audio_cmd(AudioCmd::ResetRedCoins);
+            }
+            if muffle_changed {
+                push_audio_cmd(AudioCmd::SetMuffle(out.underwater_muffle));
+            }
+            if let Some(m) = out.sound_mode {
+                push_audio_cmd(AudioCmd::SetSoundMode(m));
+            }
+            if let Some(tr) = out.music {
+                push_audio_cmd(AudioCmd::PlayMusic(tr));
+            }
+            if let Some(s) = out.sfx {
+                push_audio_cmd(AudioCmd::PlaySfx(s));
+            }
+            for s in out.extra_sfx.into_iter().flatten() {
+                push_audio_cmd(AudioCmd::PlaySfx(s));
             }
             out
         };
@@ -1872,7 +1899,13 @@ fn main() -> ! {
             let t_wait_bins = profiler::ccount();
             while BINS_LISTOS.load(Ordering::Acquire) != marca_vuelo {
                 if profiler::cycles_since(t_wait_bins) > CICLOS_ESPERA_BARRERA {
-                    break;
+                    let e = CORE1_ETAPA.load(Ordering::Relaxed);
+                    let _ = writeln!(
+                        uart0,
+                        "\r\nBARRERA BINS AGOTADA en el frame {marca_vuelo}: Core 1 en etapa {e} ({}) -> reiniciando",
+                        etapa(e)
+                    );
+                    reinicio_seguro_tras_fallo();
                 }
                 core::hint::spin_loop();
             }
@@ -1939,14 +1972,14 @@ fn main() -> ! {
                     );
                     let _ = writeln!(
                         uart0,
-                        "  FRAME_LISTO={} BINS_LISTOS={} RASTER_HECHO={} FRAME_HECHO={} | pila del nucleo 1: {} B de {APP_CORE_STACK_SIZE}",
+                        "  FRAME_LISTO={} BINS_LISTOS={} RASTER_HECHO={} FRAME_HECHO={} | pila del nucleo 1: {} B de {APP_CORE_STACK_SIZE} -> reiniciando",
                         FRAME_LISTO.load(Ordering::Relaxed),
                         BINS_LISTOS.load(Ordering::Relaxed),
                         RASTER_HECHO.load(Ordering::Relaxed),
                         FRAME_HECHO.load(Ordering::Relaxed),
                         pila_app_usada()
                     );
-                    break;
+                    reinicio_seguro_tras_fallo();
                 }
                 core::hint::spin_loop();
             }
@@ -2009,13 +2042,14 @@ fn main() -> ! {
                         let e = CORE1_ETAPA.load(Ordering::Relaxed);
                         let _ = writeln!(
                             uart0,
-                            "\r\nBARRERA GDMA AGOTADA en el frame {marca_vuelo}: Core 1 en etapa {e} ({})",
+                            "\r\nBARRERA GDMA AGOTADA en el frame {marca_vuelo}: Core 1 en etapa {e} ({}) -> reiniciando",
                             etapa(e)
                         );
-                        break;
+                        reinicio_seguro_tras_fallo();
                     }
                     core::hint::spin_loop();
                 }
+                rtc.rwdt.feed();
 
                 let t_pacer0 = profiler::ccount();
                 while (pacer_deadline.wrapping_sub(profiler::ccount()) as i32) > 0 {
@@ -2514,8 +2548,16 @@ fn panic(info: &PanicInfo) -> ! {
     // el núcleo y el sitio ya impresos, lo peor que puede pasar es perder el mensaje, no el
     // diagnóstico.
     let _ = writeln!(Uart0, "{}", info.message());
+    reinicio_seguro_tras_fallo()
+}
 
-    loop {
+/// Concede `~20 ms` (`4 800 000` ciclos a `240 MHz`) para vaciar `UART0` / `USB_SERIAL_JTAG` y
+/// ejecuta un reinicio limpio del SoC (`FIR-04` / `FIR-10`), impidiendo tanto que Core 0 mute
+/// `RENDER` en carrera tras una barrera agotada como que un pánico deje la placa colgada sin WDT.
+fn reinicio_seguro_tras_fallo() -> ! {
+    let t0 = profiler::ccount();
+    while profiler::cycles_since(t0) < 4_800_000 {
         core::hint::spin_loop();
     }
+    esp_hal::system::software_reset()
 }

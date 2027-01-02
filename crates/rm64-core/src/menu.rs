@@ -1940,6 +1940,54 @@ mod tests {
         }
         assert_eq!(act.step_input(&mem.siguiente(0, 0, buttons::C_RIGHT)), None);
         assert_eq!(act.selected_act, 3); // Salta la 3 y pasa a la 4
+        assert_eq!(act.step_input(&mem.siguiente(0, 0, 0)), None);
         assert_eq!(act.step_input(&mem.siguiente(0, 0, buttons::A)), Some(2));
+    }
+
+    #[test]
+    fn act_select_toque_directo_acierta_las_27_posiciones_de_1_a_6_estrellas_visibles() {
+        // `FIR-02`: recorrer 1..=6 estrellas visibles (`1+2+3+4+5+6 = 21` centros con todas
+        // desbloqueadas + los 6 casos de primera estrella pendiente = 27 combinaciones) tocando
+        // dos veces el centro exacto dibujado `120 + x_world * 120 / 718`.
+        let mut aciertos = 0_u32;
+        for vis in 1..=6_u8 {
+            // Para tener `vis` estrellas visibles y todas elegibles: `vis - 1` primeras obtenidas
+            // (o las 6 obtenidas cuando `vis == 6` con `0x3F`, y además con `0x1F` = 5 obtenidas).
+            let flags = if vis == 6 {
+                0x1F
+            } else {
+                (1_u8 << (vis - 1)) - 1
+            };
+            for idx in 0..vis {
+                let mut act = ActSelectMenu::const_new();
+                act.open_with_coins(1, flags, 0);
+                assert_eq!(act.visible_stars, vis);
+                let x_world = (i32::from(vis) - 1) * -75 + i32::from(idx) * 152;
+                let sx = (120 + (x_world * 120) / 718) as u8;
+                let r1 = act.tap_240x160(sx, 58);
+                let chosen = match r1 {
+                    Some(a) => a,
+                    None => act
+                        .tap_240x160(sx, 58)
+                        .expect("segundo toque confirma estrella seleccionada"),
+                };
+                assert_eq!(chosen, idx + 1, "falló vis={vis} idx={idx} sx={sx}");
+                aciertos += 1;
+            }
+        }
+        // Y con las 6 estrellas ya conseguidas (`0x3F`), las 6 más (`21 + 6 = 27` de 27).
+        for idx in 0..6_u8 {
+            let mut act = ActSelectMenu::const_new();
+            act.open_with_coins(1, 0x3F, 100);
+            let x_world = 5 * -75 + i32::from(idx) * 152;
+            let sx = (120 + (x_world * 120) / 718) as u8;
+            let chosen = act
+                .tap_240x160(sx, 58)
+                .or_else(|| act.tap_240x160(sx, 58))
+                .expect("confirmación con 6 estrellas obtenidas");
+            assert_eq!(chosen, idx + 1);
+            aciertos += 1;
+        }
+        assert_eq!(aciertos, 27);
     }
 }

@@ -35,18 +35,26 @@ pub const ES8311_I2C_ADDR: u8 = 0x18;
 /// Frecuencia de muestreo PCM estéreo (`24 000 Hz`, `MCLK = 6,144 MHz`).
 pub const AUDIO_SAMPLE_RATE_HZ: u32 = 24_000;
 
-/// Tamaño del búfer circular de `I2S0` en `.dram2_uninit` (`1 024` muestras estéreo = `42,7 ms`).
-pub const AUDIO_DMA_BYTES: usize = 4096;
+/// Tamaño del búfer circular de `I2S0` en `.dram2_uninit` (`1 152` muestras estéreo = `48,0 ms`).
+///
+/// Se elige `4 608 B` (`9 × 512 B`, divisible exactamente entre `3` descriptores GDMA de `1 536 B`
+/// = `384` muestras estéreo enteras = `16,0 ms` cada uno) para que `TxCircularState::push` en
+/// `esp-hal 1.1.1` avance `write_descr_ptr` en bloqueo exacto `1:1` con `write_offset` (`FIR-25`).
+pub const AUDIO_DMA_BYTES: usize = 4608;
 
-/// Descriptores GDMA exactos para el búfer circular (`ceil(4 096 / 4 092) + 1 = 3`, `SIN-27` / `REN-14`).
+/// Descriptores GDMA exactos para el búfer circular (`3 × 1 536 B = 4 608 B`, `SIN-27` / `FIR-25`).
 pub const AUDIO_DESCRIPTORS: usize = 3;
 
-/// Muestras `i16` intercaladas (`128` pares L/R = `512 B` = `5,33 ms`) sintetizadas por lote.
+/// Muestras `i16` intercaladas (`128` pares L/R = `512 B` = `5,33 ms`) contabilizadas por lote.
 const CHUNK_I16_LEN: usize = 256;
-/// Bytes por lote empujado al anillo DMA (`256 × 2 B = 512 B`).
+/// Bytes por sub-lote (`256 × 2 B = 512 B`).
 const CHUNK_BYTES: usize = CHUNK_I16_LEN * 2;
-/// Máximo de lotes sintetizados en una sola llamada a [`AudioEs8311::pump`].
-const MAX_CHUNKS_PER_PUMP: usize = 8;
+/// Sub-lotes de `512 B` que componen exactamente un descriptor GDMA (`3 × 512 B = 1 536 B`).
+const CHUNKS_PER_DESCRIPTOR: usize = 3;
+/// Tamaño exacto de cada descriptor circular en `esp-hal 1.1.1` (`4 608 / 3 = 1 536 B`).
+const DESCRIPTOR_BYTES: usize = CHUNK_BYTES * CHUNKS_PER_DESCRIPTOR;
+/// Máximo de descriptores completos (`3 × 1 536 B = 4 608 B`) empujados en una llamada a [`AudioEs8311::pump`].
+const MAX_DESCRIPTORS_PER_PUMP: usize = 3;
 
 /// Búfer circular de `I2S0` alineado a palabra de 32 bits para GDMA.
 #[repr(C, align(4))]
@@ -249,17 +257,18 @@ impl AudioEs8311 {
         self.restart_dma_internal(false);
     }
 
-    /// Rellena sin bloquear el espacio libre del anillo circular de `I2S0` sintetizando música
-    /// polifónica y efectos de sonido de *Super Mario 64*, recuperándose automáticamente si el
-    /// anillo sufrió un *underrun* (`DmaError::Late`).
+    /// Rellena sin bloquear los descriptores libres (`1 536 B` = `3` lotes de `512 B`) del anillo
+    /// circular de `I2S0` manteniendo `write_descr_ptr` sincronizado `1:1` con `write_offset`
+    /// (`FIR-25` / `SIN-28`), y se recupera automáticamente si ocurrió `DmaError::Late`.
+    #[inline(never)]
     pub fn pump(&mut self, engine: &mut AudioEngine) {
         if self.transfer.is_none() {
             self.restart_dma_after_underrun();
         }
         let mut samples = [0_i16; CHUNK_I16_LEN];
-        let mut bytes = [0_u8; CHUNK_BYTES];
+        let mut descr_bytes = [0_u8; DESCRIPTOR_BYTES];
 
-        for _ in 0..MAX_CHUNKS_PER_PUMP {
+        for _ in 0..MAX_DESCRIPTORS_PER_PUMP {
             let avail_res = match self.transfer.as_mut() {
                 Some(tr) => tr.available(),
                 None => break,
@@ -274,32 +283,37 @@ impl AudioEs8311 {
                     }
                 }
             };
-            if avail < CHUNK_BYTES {
+            if avail < DESCRIPTOR_BYTES {
                 break;
             }
 
-            engine.fill_interleaved_i16(&mut samples);
-            for (i, &s) in samples.iter().enumerate() {
-                let le = s.to_le_bytes();
-                bytes[i * 2] = le[0];
-                bytes[i * 2 + 1] = le[1];
+            for sub in 0..CHUNKS_PER_DESCRIPTOR {
+                engine.fill_interleaved_i16(&mut samples);
+                let base = sub * CHUNK_BYTES;
+                for (i, &s) in samples.iter().enumerate() {
+                    let le = s.to_le_bytes();
+                    descr_bytes[base + i * 2] = le[0];
+                    descr_bytes[base + i * 2 + 1] = le[1];
+                }
             }
 
             let mut pushed = self
                 .transfer
                 .as_mut()
-                .is_some_and(|tr| tr.push(&bytes).is_ok());
+                .is_some_and(|tr| tr.push(&descr_bytes).is_ok());
             if !pushed {
                 self.restart_dma_after_underrun();
                 pushed = self
                     .transfer
                     .as_mut()
-                    .is_some_and(|tr| tr.push(&bytes).is_ok());
+                    .is_some_and(|tr| tr.push(&descr_bytes).is_ok());
             }
             if !pushed {
                 break;
             }
-            self.pushed_chunks = self.pushed_chunks.wrapping_add(1);
+            self.pushed_chunks = self
+                .pushed_chunks
+                .wrapping_add(CHUNKS_PER_DESCRIPTOR as u32);
         }
     }
 }

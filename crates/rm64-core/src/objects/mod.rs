@@ -1866,6 +1866,69 @@ pub struct WorldInteractOutcome {
 }
 
 impl ObjectPool {
+    /// Comprueba si Mario está en tierra firme y al alcance de un cartel o NPC que responde al
+    /// botón `B`, de modo que `paso_interactivo` reserve `B` para abrir el diálogo en lugar de
+    /// iniciar `ACT_PUNCHING`.
+    #[must_use]
+    pub fn hay_interlocutor_con_b(
+        &self,
+        mario: &crate::mario::MarioState,
+        level: crate::level::LevelId,
+        save: &crate::save::SaveFile,
+        race_active: bool,
+    ) -> bool {
+        if (mario.action & crate::mario::actions::ACT_FLAG_AIR) != 0
+            || (mario.action & crate::mario::actions::ACT_FLAG_INTANGIBLE) != 0
+            || (mario.action & crate::mario::actions::ACT_FLAG_ATTACKING) != 0
+            || (mario.action & crate::mario::actions::ACT_FLAG_DIVING) != 0
+            || mario.held.is_some()
+        {
+            return false;
+        }
+        for o in &self.objects {
+            if !o.active {
+                continue;
+            }
+            let Some((bhv_name, _)) = rm64_assets::behaviors::BEHAVIORS.get(o.bhv as usize) else {
+                continue;
+            };
+            let d = o.pos - mario.pos;
+            let dist_xz_sq = d.x * d.x + d.z * d.z;
+            let dy_abs = d.y.abs();
+            let hit = match *bhv_name {
+                "bhvMessagePanel"
+                | "bhvSignOnWall"
+                | "bhvBobombBuddy"
+                | "bhvBobombBuddyOpensCannon"
+                | "bhvToadMessage" => dist_xz_sq < 170.0 * 170.0 && dy_abs < 160.0,
+                "bhvYoshi" => {
+                    save.total_stars() >= 120 && dist_xz_sq < 185.0 * 185.0 && dy_abs < 170.0
+                }
+                "bhvRacingPenguin" => {
+                    !race_active
+                        && dist_xz_sq < 400.0 * 400.0
+                        && dy_abs < 400.0
+                        && mario.pos.y >= o.pos.y
+                }
+                "bhvKoopa" => {
+                    !race_active
+                        && matches!(
+                            level,
+                            crate::level::LevelId::Bob | crate::level::LevelId::Thi
+                        )
+                        && matches!(o.bparam2(), 2 | 3)
+                        && dist_xz_sq < 220.0 * 220.0
+                        && dy_abs < 180.0
+                }
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Ejecuta las interacciones completas de mundo para las 120 estrellas:
     /// monedas amarillas/rojas/azules, 1-UP, corazones, estrellas, bloques `!`, interruptores de
     /// gorra, cañones, carteles/Toads/MIPS y combates contra todos los jefes (King Bob-omb, Whomp
@@ -1992,7 +2055,12 @@ impl ObjectPool {
                                     spawn_no_exit_star_at =
                                         Some((drop_pos + Vec3f::new(0.0, 120.0, 0.0), secret_slot));
                                     out.sfx = Some(crate::audio::SoundEffect::Star);
-                                    out.opened_dialog = Some(84);
+                                    out.opened_dialog =
+                                        Some(if (self.objects[h_idx].bparam2() & 1) == 0 {
+                                            84
+                                        } else {
+                                            162
+                                        });
                                 }
                             }
                         }
@@ -2003,18 +2071,34 @@ impl ObjectPool {
                             };
                             sc.timer = 0;
                             if release_mode == 2 {
-                                sc.sub_timer += 1;
-                                out.sfx = Some(crate::audio::SoundEffect::MarioYahoo);
-                                if sc.sub_timer >= 3 {
-                                    let slot = self.objects[h_idx].bparam1();
-                                    let spos = Vec3f::new(2_000.0, 4_500.0, -4_500.0);
-                                    self.objects[h_idx].active = false;
-                                    self.active_count = self.active_count.saturating_sub(1);
-                                    spawn_star_at = Some((spos, slot));
-                                    out.opened_dialog = Some(116);
-                                    out.sfx = Some(crate::audio::SoundEffect::MarioHereWeGo);
-                                } else {
+                                let home = self.objects[h_idx].home;
+                                let hdx = drop_pos.x - home.x;
+                                let hdz = drop_pos.z - home.z;
+                                // `king_bobomb.inc.c:56, 232`: lanzado fuera de la cima regresa de un
+                                // salto, reprende a Mario (`DIALOG_128`) y no cuenta como impacto válido.
+                                if drop_pos.y < home.y - 120.0
+                                    || hdx * hdx + hdz * hdz > 1_020.0 * 1_020.0
+                                {
+                                    self.objects[h_idx].pos = home;
+                                    self.objects[h_idx].vel = Vec3f::ZERO;
+                                    self.objects[h_idx].forward_vel = 0.0;
+                                    out.opened_dialog = Some(128);
+                                    out.sfx = Some(crate::audio::SoundEffect::MarioMammaMia);
                                     self.objects[h_idx].state = ObjectState::Script(sc);
+                                } else {
+                                    sc.sub_timer += 1;
+                                    out.sfx = Some(crate::audio::SoundEffect::MarioYahoo);
+                                    if sc.sub_timer >= 3 {
+                                        let slot = self.objects[h_idx].bparam1();
+                                        let spos = Vec3f::new(2_000.0, 4_500.0, -4_500.0);
+                                        self.objects[h_idx].active = false;
+                                        self.active_count = self.active_count.saturating_sub(1);
+                                        spawn_star_at = Some((spos, slot));
+                                        out.opened_dialog = Some(116);
+                                        out.sfx = Some(crate::audio::SoundEffect::MarioHereWeGo);
+                                    } else {
+                                        self.objects[h_idx].state = ObjectState::Script(sc);
+                                    }
                                 }
                             } else {
                                 self.objects[h_idx].state = ObjectState::Script(sc);
@@ -2162,25 +2246,39 @@ impl ObjectPool {
                 }
                 continue;
             }
-            if !mario_tangible
-                && !matches!(
+            let en_dialogo = matches!(
+                mario.action,
+                crate::mario::full_actions::catalog::ACT_READING_NPC_DIALOG
+                    | crate::mario::full_actions::catalog::ACT_READING_SIGN
+                    | crate::mario::full_actions::catalog::ACT_WAITING_FOR_DIALOG
+            );
+            let habla_en_dialogo = en_dialogo
+                && matches!(
                     bhv_name,
-                    "bhvSmallBully"
-                        | "bhvSmallChillBully"
-                        | "bhvGhostHuntBigBoo"
-                        | "bhvMerryGoRoundBigBoo"
-                        | "bhvBalconyBigBoo"
-                        | "bhvKingBobomb"
-                        | "bhvWhompKingBoss"
-                        | "bhvBigBully"
-                        | "bhvBigBullyWithMinions"
-                        | "bhvBigChillBully"
-                        | "bhvWigglerHead"
-                        | "bhvEyerokBoss"
-                        | "bhvEyerokHand"
-                        | "bhvBowser"
-                )
-            {
+                    "bhvMessagePanel"
+                        | "bhvSignOnWall"
+                        | "bhvBobombBuddy"
+                        | "bhvBobombBuddyOpensCannon"
+                        | "bhvToadMessage"
+                );
+            let procesa_sin_mario_tangible = matches!(
+                bhv_name,
+                "bhvSmallBully"
+                    | "bhvSmallChillBully"
+                    | "bhvGhostHuntBigBoo"
+                    | "bhvMerryGoRoundBigBoo"
+                    | "bhvBalconyBigBoo"
+                    | "bhvKingBobomb"
+                    | "bhvWhompKingBoss"
+                    | "bhvBigBully"
+                    | "bhvBigBullyWithMinions"
+                    | "bhvBigChillBully"
+                    | "bhvWigglerHead"
+                    | "bhvEyerokBoss"
+                    | "bhvEyerokHand"
+                    | "bhvBowser"
+            );
+            if !(mario_tangible || habla_en_dialogo || procesa_sin_mario_tangible) {
                 continue;
             }
             if bhv_name == "bhvHidden1UpTrigger" && dist_xz_sq < 150.0 * 150.0 && dy_abs < 200.0 {
@@ -2622,7 +2720,7 @@ impl ObjectPool {
                 o.face_angle.y = o.move_yaw;
             }
 
-            // 6. Carteles, Bob-omb Buddies, Toads (3 estrellas secretas) y MIPS (2 estrellas secretas).
+            // 6. Carteles, Bob-omb Buddies y Toads (3 estrellas secretas).
             if matches!(
                 bhv_name,
                 "bhvMessagePanel"
@@ -2630,14 +2728,21 @@ impl ObjectPool {
                     | "bhvBobombBuddy"
                     | "bhvBobombBuddyOpensCannon"
                     | "bhvToadMessage"
-                    | "bhvYoshi"
             ) && dist_xz_sq < 170.0 * 170.0
                 && dy_abs < 160.0
                 && input.just_pressed(crate::buttons::B)
             {
-                let dlg = if bhv_name == "bhvYoshi" {
-                    161
-                } else if bhv_name == "bhvBobombBuddyOpensCannon" {
+                let es_cartel = matches!(bhv_name, "bhvMessagePanel" | "bhvSignOnWall");
+                let yaw_hacia_obj = rm64_math::atan2s(d.z, d.x);
+                mario.face_angle.0 = rm64_math::Angle(yaw_hacia_obj);
+                mario.forward_vel = 0.0;
+                mario.vel = Vec3f::ZERO;
+                if !es_cartel {
+                    let yaw_hacia_mario = yaw_hacia_obj.wrapping_add(-0x8000_i32 as i16);
+                    self.objects[idx].face_angle.y = yaw_hacia_mario;
+                    self.objects[idx].move_yaw = yaw_hacia_mario;
+                }
+                let dlg = if bhv_name == "bhvBobombBuddyOpensCannon" {
                     for o in &mut self.objects {
                         if !o.active {
                             continue;
@@ -2706,6 +2811,12 @@ impl ObjectPool {
                     };
                     u16::from(p).min(169)
                 };
+                mario.dialog_id = dlg as i16;
+                mario.set_action(if es_cartel {
+                    crate::mario::full_actions::catalog::ACT_READING_SIGN
+                } else {
+                    crate::mario::full_actions::catalog::ACT_READING_NPC_DIALOG
+                });
                 if let Some((spos, slot)) = spawn_no_exit_star_at.take() {
                     self.spawn_no_exit_star(spos, slot);
                 }
@@ -2974,15 +3085,17 @@ impl ObjectPool {
                 && mario_tangible
                 && dist_xz_sq < 245.0 * 245.0
                 && dy_abs < 240.0
-                && (atacando || pisoton)
             {
                 let mut sc = match self.objects[idx].state {
                     ObjectState::Script(s) => s,
                     _ => ejecutores::EstadoScript::default(),
                 };
-                if sc.timer > 18 {
+                let ojo_abierto = self.objects[idx].anim_state != 0 || metal_invuln;
+                if ojo_abierto && (atacando || pisoton) && sc.timer > 18 {
                     sc.timer = 0;
                     sc.sub_timer += 1;
+                    sc.anim_state = 116; // Cierra el ojo y repliega tras recibir daño (`eyerok.inc.c`).
+                    self.objects[idx].anim_state = 0;
                     out.sfx = Some(crate::audio::SoundEffect::MarioYahoo);
                     if sc.sub_timer >= 3 {
                         self.objects[idx].active = false;
@@ -3016,6 +3129,19 @@ impl ObjectPool {
                         }
                     } else {
                         self.objects[idx].state = ObjectState::Script(sc);
+                    }
+                    continue;
+                } else if !ojo_abierto
+                    && (28..45).contains(&sc.anim_state)
+                    && dist_xz_sq < 185.0 * 185.0
+                    && mario.invinc_timer == 0
+                    && !metal_invuln
+                {
+                    if mario
+                        .take_damage_and_knock_back(self.objects[idx].pos, 2, false)
+                        .is_some()
+                    {
+                        out.sfx = Some(crate::audio::SoundEffect::MarioOof);
                     }
                     continue;
                 }
@@ -3099,7 +3225,30 @@ impl ObjectPool {
                     let push_yaw = mario.face_angle.0 .0;
                     self.objects[idx].pos.x += rm64_math::sins(push_yaw) * 320.0;
                     self.objects[idx].pos.z += rm64_math::coss(push_yaw) * 320.0;
+                    let mut bsc = match self.objects[idx].state {
+                        ObjectState::Script(s) => s,
+                        _ => ejecutores::EstadoScript::default(),
+                    };
+                    bsc.action = 2;
+                    bsc.prev_action = 2;
+                    bsc.timer = 0;
+                    self.objects[idx].state = ObjectState::Script(bsc);
                     out.sfx = Some(crate::audio::SoundEffect::MarioYahoo);
+                    continue;
+                } else if mario_tangible
+                    && !metal_invuln
+                    && dist_xz_sq < 115.0 * 115.0
+                    && dy_abs < 130.0
+                {
+                    // `INTERACT_BULLY` (`interaction.c:553-595`): empujón mutuo sin pérdida de vida.
+                    let away_yaw = rm64_math::atan2s(-d.z, -d.x);
+                    mario.pos.x += rm64_math::sins(away_yaw) * 24.0;
+                    mario.pos.z += rm64_math::coss(away_yaw) * 24.0;
+                    mario.forward_vel = -18.0;
+                    let opp = away_yaw.wrapping_add(-0x8000_i32 as i16);
+                    self.objects[idx].pos.x += rm64_math::sins(opp) * 36.0;
+                    self.objects[idx].pos.z += rm64_math::coss(opp) * 36.0;
+                    out.sfx = Some(crate::audio::SoundEffect::MarioOof);
                     continue;
                 }
             }
@@ -3250,10 +3399,27 @@ impl ObjectPool {
                 }
 
                 if bhv_name == "bhvKingBobomb" {
-                    if sc.action == 0 && dist_xz_sq < 500.0 * 500.0 && dy_abs < 280.0 {
-                        sc.action = 1;
-                    }
-                    if sc.action != 0 && dist_xz_sq < 1_600.0 * 1_600.0 {
+                    // `king_bobomb.inc.c:23-140`: espera en `home` hasta que Mario pisa la cima
+                    // (`DIALOG_017`), persigue a `3.0 u/frame`, y si Mario choca de frente sin estar
+                    // a su espalda lo agarra y lanza hacia adelante (`ACT_THROWN_FORWARD`).
+                    if sc.action == 0 {
+                        if (mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0
+                            && dist_xz_sq < 500.0 * 500.0
+                            && dy_abs < 140.0
+                        {
+                            sc.action = 1;
+                            sc.timer = 0;
+                            let yaw_to_king = rm64_math::atan2s(d.z, d.x);
+                            mario.face_angle.0 = rm64_math::Angle(yaw_to_king);
+                            mario.forward_vel = 0.0;
+                            mario.vel = Vec3f::ZERO;
+                            mario.dialog_id = 17;
+                            mario.set_action(
+                                crate::mario::full_actions::catalog::ACT_READING_NPC_DIALOG,
+                            );
+                            out.opened_dialog = Some(17);
+                        }
+                    } else if dist_xz_sq < 1_600.0 * 1_600.0 {
                         let yaw_to_mario = rm64_math::atan2s(-d.z, -d.x);
                         let next_yaw =
                             approach_yaw(self.objects[idx].face_angle.y, yaw_to_mario, 0x100);
@@ -3269,8 +3435,289 @@ impl ObjectPool {
                                 self.objects[idx].pos.z = nz;
                             }
                         }
+                        let frontal = yaw_to_mario
+                            .wrapping_sub(self.objects[idx].face_angle.y)
+                            .unsigned_abs()
+                            <= 0x3000;
+                        if frontal
+                            && mario_tangible
+                            && !metal_invuln
+                            && mario.held.is_none()
+                            && dist_xz_sq < 120.0 * 120.0
+                            && dy_abs < 130.0
+                            && sc.timer > 40
+                        {
+                            sc.timer = 0;
+                            let kyaw = self.objects[idx].face_angle.y;
+                            mario.face_angle.0 = rm64_math::Angle(kyaw);
+                            mario.forward_vel = 32.0;
+                            mario.vel.y = 42.0;
+                            mario.pos.y += 25.0;
+                            mario.set_action(
+                                crate::mario::full_actions::catalog::ACT_THROWN_FORWARD,
+                            );
+                            out.sfx = Some(crate::audio::SoundEffect::MarioOof);
+                        }
                     }
                     sc.timer = sc.timer.saturating_add(1);
+                    self.objects[idx].state = ObjectState::Script(sc);
+                    continue;
+                }
+
+                if bhv_name == "bhvWhompKingBoss" {
+                    // `whomp.inc.c:20-200`: presentación `DIALOG_114` al acercarse, persecución,
+                    // salto y planchazo boca abajo (`face_angle.x = 0x4000`, ventana vulnerable al
+                    // salto bomba sobre la espalda) y derrota con `DIALOG_115` tras 3 impactos.
+                    self.objects[idx].scale = [2.0, 2.0, 2.0];
+                    let yaw_to_mario = rm64_math::atan2s(-d.z, -d.x);
+                    match sc.action {
+                        0 => {
+                            if (mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0
+                                && dist_xz_sq < 560.0 * 560.0
+                                && dy_abs < 200.0
+                            {
+                                sc.action = 1;
+                                sc.timer = 0;
+                                mario.face_angle.0 = rm64_math::Angle(rm64_math::atan2s(d.z, d.x));
+                                mario.forward_vel = 0.0;
+                                mario.vel = Vec3f::ZERO;
+                                mario.dialog_id = 114;
+                                mario.set_action(
+                                    crate::mario::full_actions::catalog::ACT_READING_NPC_DIALOG,
+                                );
+                                out.opened_dialog = Some(114);
+                            }
+                        }
+                        1 => {
+                            self.objects[idx].face_angle.x = 0;
+                            let next_yaw =
+                                approach_yaw(self.objects[idx].face_angle.y, yaw_to_mario, 0x200);
+                            self.objects[idx].face_angle.y = next_yaw;
+                            self.objects[idx].move_yaw = next_yaw;
+                            let aligned = yaw_to_mario.wrapping_sub(next_yaw).unsigned_abs();
+                            let spd = if aligned < 0x2000 && dist_xz_sq < 1_400.0 * 1_400.0 {
+                                8.0
+                            } else {
+                                3.0
+                            };
+                            if dist_xz_sq > 190.0 * 190.0 {
+                                let nx = self.objects[idx].pos.x + rm64_math::sins(next_yaw) * spd;
+                                let nz = self.objects[idx].pos.z + rm64_math::coss(next_yaw) * spd;
+                                let hdx = nx - self.objects[idx].home.x;
+                                let hdz = nz - self.objects[idx].home.z;
+                                if hdx * hdx + hdz * hdz <= 820.0 * 820.0 {
+                                    self.objects[idx].pos.x = nx;
+                                    self.objects[idx].pos.z = nz;
+                                }
+                            }
+                            if sc.timer > 30 && dist_xz_sq < 320.0 * 320.0 && aligned < 0x2800 {
+                                sc.action = 2;
+                                sc.timer = 0;
+                            } else if metal_invuln
+                                && dist_xz_sq < 230.0 * 230.0
+                                && dy_abs < 240.0
+                                && sc.timer > 25
+                            {
+                                sc.action = 2;
+                                sc.timer = 30;
+                                self.objects[idx].face_angle.x = 0x4000;
+                            }
+                        }
+                        _ => {
+                            if sc.timer < 10 {
+                                self.objects[idx].pos.y =
+                                    self.objects[idx].home.y + f32::from(sc.timer) * 4.0;
+                            } else if sc.timer < 26 {
+                                let p = ((sc.timer - 10) * 0x0400).min(0x4000) as i16;
+                                self.objects[idx].face_angle.x = p;
+                                self.objects[idx].pos.y =
+                                    (self.objects[idx].pos.y - 3.0).max(self.objects[idx].home.y);
+                                if sc.timer == 25 {
+                                    self.objects[idx].face_angle.x = 0x4000;
+                                    self.objects[idx].pos.y = self.objects[idx].home.y;
+                                    if mario_tangible
+                                        && !metal_invuln
+                                        && (mario.action & crate::mario::actions::ACT_FLAG_AIR) == 0
+                                        && dist_xz_sq < 185.0 * 185.0
+                                        && dy_abs < 140.0
+                                        && mario
+                                            .take_damage_and_knock_back(
+                                                self.objects[idx].pos,
+                                                3,
+                                                false,
+                                            )
+                                            .is_some()
+                                    {
+                                        out.sfx = Some(crate::audio::SoundEffect::MarioOof);
+                                    }
+                                }
+                            } else {
+                                self.objects[idx].face_angle.x = 0x4000;
+                                self.objects[idx].pos.y = self.objects[idx].home.y;
+                                let gp = mario.action == crate::mario::actions::ACT_GROUND_POUND
+                                    || mario.action
+                                        == crate::mario::full_actions::catalog::ACT_GROUND_POUND_LAND
+                                    || metal_invuln;
+                                if mario_tangible
+                                    && gp
+                                    && dist_xz_sq < 250.0 * 250.0
+                                    && dy_abs < 240.0
+                                {
+                                    sc.sub_timer += 1;
+                                    mario.vel.y = 32.0;
+                                    out.sfx = Some(crate::audio::SoundEffect::MarioYahoo);
+                                    if sc.sub_timer >= 3 {
+                                        let slot = self.objects[idx].bparam1();
+                                        self.objects[idx].active = false;
+                                        self.active_count = self.active_count.saturating_sub(1);
+                                        spawn_star_at =
+                                            Some((Vec3f::new(180.0, 3_880.0, 340.0), slot));
+                                        out.opened_dialog = Some(115);
+                                        out.sfx = Some(crate::audio::SoundEffect::MarioHereWeGo);
+                                        continue;
+                                    }
+                                    self.objects[idx].face_angle.x = 0;
+                                    sc.action = 1;
+                                    sc.timer = 0;
+                                } else if sc.timer >= 105 {
+                                    self.objects[idx].face_angle.x = 0;
+                                    sc.action = 1;
+                                    sc.timer = 0;
+                                }
+                            }
+                        }
+                    }
+                    sc.timer = sc.timer.saturating_add(1);
+                    self.objects[idx].state = ObjectState::Script(sc);
+                    continue;
+                }
+
+                if bhv_name == "bhvWigglerHead" {
+                    // `wiggler.inc.c:133-380`: diálogo inicial `150`, aceleración progresiva tras
+                    // cada pisotón (`151`, `152`), encogimiento final (`168`) y arrastre encadenado
+                    // de sus 3 segmentos `bhvWigglerBody`.
+                    if sc.action == 0 && dist_xz_sq < 850.0 * 850.0 && dy_abs < 360.0 {
+                        sc.action = 1;
+                        sc.timer = 0;
+                        out.opened_dialog = Some(150);
+                    }
+                    let yaw_to_mario = rm64_math::atan2s(-d.z, -d.x);
+                    let turn = if sc.sub_timer == 0 { 0x160 } else { 0x2E0 };
+                    let target_yaw = if sc.sub_timer == 0 {
+                        self.objects[idx].face_angle.y.wrapping_add(0x0120)
+                    } else {
+                        yaw_to_mario
+                    };
+                    let next_yaw = approach_yaw(self.objects[idx].face_angle.y, target_yaw, turn);
+                    self.objects[idx].face_angle.y = next_yaw;
+                    self.objects[idx].move_yaw = next_yaw;
+                    let spd = match sc.sub_timer {
+                        0 => 8.0_f32,
+                        1 => 14.0,
+                        _ => 20.0,
+                    };
+                    let nx = self.objects[idx].pos.x + rm64_math::sins(next_yaw) * spd;
+                    let nz = self.objects[idx].pos.z + rm64_math::coss(next_yaw) * spd;
+                    let hdx = nx - self.objects[idx].home.x;
+                    let hdz = nz - self.objects[idx].home.z;
+                    if hdx * hdx + hdz * hdz <= 860.0 * 860.0 {
+                        self.objects[idx].pos.x = nx;
+                        self.objects[idx].pos.z = nz;
+                        if let Some(g) = grid {
+                            if let Some(f) =
+                                g.find_floor(Vec3f::new(nx, self.objects[idx].pos.y + 100.0, nz))
+                            {
+                                self.objects[idx].pos.y = f.height;
+                            }
+                        }
+                    } else {
+                        self.objects[idx].face_angle.y = next_yaw.wrapping_add(-0x8000_i32 as i16);
+                        self.objects[idx].move_yaw = self.objects[idx].face_angle.y;
+                    }
+                    sc.timer = sc.timer.saturating_add(1);
+
+                    let mut prev_pos = self.objects[idx].pos;
+                    let mut prev_yaw = self.objects[idx].face_angle.y;
+                    let seg_len = 35.0 * self.objects[idx].scale[0];
+                    for seg_order in 1..=3_u8 {
+                        for body in self.objects.iter_mut().take(MAX_OBJECTS) {
+                            if body.active
+                                && body.bparam2() == seg_order
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(body.bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvWigglerBody")
+                            {
+                                let bd = body.pos - prev_pos;
+                                let dyaw = i32::from(
+                                    rm64_math::atan2s(-bd.z, -bd.x).wrapping_sub(prev_yaw),
+                                )
+                                .clamp(-0x2000, 0x2000)
+                                    as i16;
+                                let byaw = prev_yaw.wrapping_add(dyaw);
+                                let bx = prev_pos.x - seg_len * rm64_math::sins(byaw);
+                                let bz = prev_pos.z - seg_len * rm64_math::coss(byaw);
+                                let mut by = prev_pos.y;
+                                if let Some(g) = grid {
+                                    if let Some(f) = g.find_floor(Vec3f::new(bx, by + 100.0, bz)) {
+                                        by = f.height;
+                                    }
+                                }
+                                body.pos = Vec3f::new(bx, by, bz);
+                                body.face_angle.y = byaw;
+                                body.move_yaw = byaw;
+                                prev_pos = body.pos;
+                                prev_yaw = byaw;
+                                break;
+                            }
+                        }
+                    }
+
+                    let pisoton_arriba = pisoton
+                        || mario.action == crate::mario::actions::ACT_GROUND_POUND
+                        || mario.action
+                            == crate::mario::full_actions::catalog::ACT_GROUND_POUND_LAND
+                        || metal_invuln;
+                    if mario_tangible
+                        && dist_xz_sq < 230.0 * 230.0
+                        && dy_abs < 240.0
+                        && sc.timer > 25
+                    {
+                        if pisoton_arriba {
+                            sc.timer = 0;
+                            sc.sub_timer += 1;
+                            mario.vel.y = 38.0;
+                            out.sfx = Some(crate::audio::SoundEffect::MarioYahoo);
+                            match sc.sub_timer {
+                                1 => out.opened_dialog = Some(151),
+                                2 => out.opened_dialog = Some(152),
+                                _ => {
+                                    let slot = self.objects[idx].bparam1();
+                                    self.objects[idx].scale = [1.0, 1.0, 1.0];
+                                    for bo in &mut self.objects {
+                                        if bo.active
+                                            && rm64_assets::behaviors::BEHAVIORS
+                                                .get(bo.bhv as usize)
+                                                .is_some_and(|(nm, _)| *nm == "bhvWigglerBody")
+                                        {
+                                            bo.scale = [1.0, 1.0, 1.0];
+                                        }
+                                    }
+                                    self.objects[idx].active = false;
+                                    self.active_count = self.active_count.saturating_sub(1);
+                                    spawn_star_at = Some((Vec3f::new(0.0, 2_048.0, 0.0), slot));
+                                    out.opened_dialog = Some(168);
+                                    out.sfx = Some(crate::audio::SoundEffect::MarioHereWeGo);
+                                    continue;
+                                }
+                            }
+                        } else if !metal_invuln
+                            && mario
+                                .take_damage_and_knock_back(self.objects[idx].pos, 3, false)
+                                .is_some()
+                        {
+                            out.sfx = Some(crate::audio::SoundEffect::MarioOof);
+                        }
+                    }
                     self.objects[idx].state = ObjectState::Script(sc);
                     continue;
                 }
@@ -3333,6 +3780,8 @@ impl ObjectPool {
                         atacando || pisoton
                     };
                     if golpe_jefe {
+                        sc.action = 2;
+                        sc.prev_action = 2;
                         sc.timer = 0;
                         sc.sub_timer += 1;
                         let push_yaw = mario.face_angle.0 .0;
@@ -3368,15 +3817,28 @@ impl ObjectPool {
                             continue;
                         }
                     } else if !metal_invuln
-                        && bhv_name != "bhvBigBully"
-                        && bhv_name != "bhvBigBullyWithMinions"
-                        && bhv_name != "bhvBigChillBully"
                         && mario
                             .take_damage_and_knock_back(self.objects[idx].pos, 2, false)
                             .is_some()
                     {
                         out.sfx = Some(crate::audio::SoundEffect::MarioOof);
                     }
+                } else if mario_tangible
+                    && !metal_invuln
+                    && matches!(
+                        bhv_name,
+                        "bhvBigBully" | "bhvBigBullyWithMinions" | "bhvBigChillBully"
+                    )
+                    && dist_xz_sq < 165.0 * 165.0
+                    && dy_abs < 180.0
+                    && !atacando
+                    && !pisoton
+                {
+                    let away_yaw = rm64_math::atan2s(-d.z, -d.x);
+                    mario.pos.x += rm64_math::sins(away_yaw) * 28.0;
+                    mario.pos.z += rm64_math::coss(away_yaw) * 28.0;
+                    mario.forward_vel = -22.0;
+                    out.sfx = Some(crate::audio::SoundEffect::MarioOof);
                 }
                 self.objects[idx].state = ObjectState::Script(sc);
                 continue;

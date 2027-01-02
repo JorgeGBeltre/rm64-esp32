@@ -45,6 +45,36 @@ pub trait SaveStorage {
     ///
     /// Lo que devuelva el hardware.
     fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Self::Error>;
+
+    /// Guarda una copia atómica del nuevo registro en un sector de respaldo antes de borrar el
+    /// sector principal (`FIR-09`). Si se corta la corriente en mitad de `erase_sector()` o de
+    /// `write(0, ...)`, [`Self::recover_from_backup`] permite restaurarlo al arrancar.
+    ///
+    /// # Errors
+    ///
+    /// Lo que devuelva el hardware.
+    fn backup_before_erase(&mut self, _record: &[u8; RECORD_SIZE]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Recupera el registro respaldado por [`Self::backup_before_erase`] si quedó una transacción
+    /// `EraseFirst` a medias.
+    ///
+    /// # Errors
+    ///
+    /// Lo que devuelva el hardware.
+    fn recover_from_backup(&mut self) -> Result<Option<[u8; RECORD_SIZE]>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Invalida el respaldo tras completar `write(0, ...)` en el sector principal.
+    ///
+    /// # Errors
+    ///
+    /// Lo que devuelva el hardware.
+    fn clear_backup(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// Qué pasó al guardar.
@@ -74,6 +104,18 @@ pub enum SaveReport {
 pub fn load<S: SaveStorage>(store: &mut S) -> Result<Option<SaveFile>, S::Error> {
     let mut sector = [journal::ERASED; SECTOR_SIZE];
     store.read_sector(&mut sector)?;
+    if let Some(backup_rec) = store.recover_from_backup()? {
+        if journal::verify(&backup_rec) {
+            let seq_bak = journal::seq_of(&backup_rec);
+            if journal::latest_seq(&sector).is_none_or(|s| journal::mas_reciente(seq_bak, s)) {
+                store.erase_sector()?;
+                store.write(0, &backup_rec)?;
+                let _ = store.clear_backup();
+                sector.fill(journal::ERASED);
+                sector[..RECORD_SIZE].copy_from_slice(&backup_rec);
+            }
+        }
+    }
     Ok(journal::find_latest(&sector))
 }
 
@@ -104,8 +146,10 @@ pub fn save<S: SaveStorage>(store: &mut S, file: &SaveFile) -> Result<SaveReport
             })
         }
         WritePlan::EraseFirst => {
+            store.backup_before_erase(&bytes)?;
             store.erase_sector()?;
             store.write(0, &bytes)?;
+            let _ = store.clear_backup();
             Ok(SaveReport::Rewrote)
         }
     }
@@ -118,7 +162,18 @@ pub fn save<S: SaveStorage>(store: &mut S, file: &SaveFile) -> Result<SaveReport
 /// atrás dejaría pasar código que en la placa no funciona.
 #[cfg(test)]
 pub(crate) mod prueba {
-    use super::{journal, SaveStorage, SECTOR_SIZE};
+    use super::{journal, SaveStorage, RECORD_SIZE, SECTOR_SIZE};
+
+    /// En qué paso exacto del guardado simular un corte de corriente (`FIR-09`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum CorteFlash {
+        /// Falla en `backup_before_erase` antes de tocar el sector principal.
+        Respaldo,
+        /// Falla a mitad de `erase_sector` (borra solo medio sector principal).
+        Borrado,
+        /// Falla a mitad de `write` tras escribir `n` bytes.
+        Escritura(usize),
+    }
 
     /// Una flash de mentira que cumple las dos promesas de la de verdad.
     ///
@@ -126,21 +181,23 @@ pub(crate) mod prueba {
     /// pasar código que en la placa no funcionaría.
     pub(crate) struct FlashFalsa {
         sector: [u8; SECTOR_SIZE],
+        respaldo: Option<[u8; RECORD_SIZE]>,
         /// Cuántas veces se ha borrado. Es lo que se quiere mantener bajo.
         borrados: u32,
         /// Cuántas veces se ha escrito un registro.
         escrituras: u32,
-        /// Si la próxima escritura debe cortarse a la mitad.
-        cortar_en: Option<usize>,
+        /// Si la próxima operación debe cortarse a la mitad.
+        corte: Option<CorteFlash>,
     }
 
     impl FlashFalsa {
         pub(crate) fn new() -> Self {
             Self {
                 sector: [journal::ERASED; SECTOR_SIZE],
+                respaldo: None,
                 borrados: 0,
                 escrituras: 0,
-                cortar_en: None,
+                corte: None,
             }
         }
 
@@ -156,7 +213,12 @@ pub(crate) mod prueba {
 
         /// Corta la próxima escritura tras `n` bytes, como un corte de corriente.
         pub(crate) const fn cortar_en(&mut self, n: usize) {
-            self.cortar_en = Some(n);
+            self.corte = Some(CorteFlash::Escritura(n));
+        }
+
+        /// Programa un corte de corriente en un paso concreto del guardado.
+        pub(crate) const fn programar_corte(&mut self, corte: CorteFlash) {
+            self.corte = Some(corte);
         }
     }
 
@@ -169,6 +231,13 @@ pub(crate) mod prueba {
         }
 
         fn erase_sector(&mut self) -> Result<(), ()> {
+            if matches!(self.corte, Some(CorteFlash::Borrado)) {
+                self.corte = None;
+                // Un borrado interrumpido deja medio sector a unos y el resto con registros viejos.
+                self.sector[..SECTOR_SIZE / 2].fill(journal::ERASED);
+                self.borrados += 1;
+                return Err(());
+            }
             self.sector = [journal::ERASED; SECTOR_SIZE];
             self.borrados += 1;
             Ok(())
@@ -176,7 +245,13 @@ pub(crate) mod prueba {
 
         fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ()> {
             self.escrituras += 1;
-            let hasta = self.cortar_en.take().unwrap_or(bytes.len());
+            let hasta = match self.corte {
+                Some(CorteFlash::Escritura(n)) => {
+                    self.corte = None;
+                    n
+                }
+                _ => bytes.len(),
+            };
             for (i, &b) in bytes.iter().take(hasta).enumerate() {
                 // La flash solo baja bits.
                 self.sector[offset + i] &= b;
@@ -184,6 +259,24 @@ pub(crate) mod prueba {
             if hasta < bytes.len() {
                 return Err(());
             }
+            Ok(())
+        }
+
+        fn backup_before_erase(&mut self, record: &[u8; RECORD_SIZE]) -> Result<(), ()> {
+            if matches!(self.corte, Some(CorteFlash::Respaldo)) {
+                self.corte = None;
+                return Err(());
+            }
+            self.respaldo = Some(*record);
+            Ok(())
+        }
+
+        fn recover_from_backup(&mut self) -> Result<Option<[u8; RECORD_SIZE]>, ()> {
+            Ok(self.respaldo)
+        }
+
+        fn clear_backup(&mut self) -> Result<(), ()> {
+            self.respaldo = None;
             Ok(())
         }
     }
@@ -304,5 +397,44 @@ mod tests {
             SaveReport::Appended { slot: 1 }
         );
         assert_eq!(flash.borrados(), 1, "y no vuelve a borrar");
+    }
+
+    /// **Un corte de corriente en cualquier punto del guardado 65 conserva la partida 64 o la 65 (`FIR-09`).**
+    #[test]
+    fn corte_en_cada_paso_del_guardado_65_conserva_partida_64_o_65() {
+        use super::prueba::CorteFlash;
+
+        for (corte, esperado_monedas) in [
+            (CorteFlash::Respaldo, 63_u8),
+            (CorteFlash::Borrado, 99_u8),
+            (CorteFlash::Escritura(18), 99_u8),
+        ] {
+            let mut flash = FlashFalsa::new();
+            let mut p64 = SaveFile::new();
+            for i in 0..journal::RECORDS_PER_SECTOR {
+                p64.course_coin_scores[0] = i as u8;
+                save(&mut flash, &p64).expect("llena el sector");
+            }
+
+            let mut p65 = p64;
+            p65.course_coin_scores[0] = 99;
+            flash.programar_corte(corte);
+            assert!(save(&mut flash, &p65).is_err(), "se cortó en {corte:?}");
+
+            let recuperada = load(&mut flash)
+                .expect("carga tras corte")
+                .expect("jamás pierde ambas partidas");
+            assert_eq!(
+                recuperada.course_coin_scores[0], esperado_monedas,
+                "tras {corte:?}"
+            );
+
+            // Y el cuaderno sigue operativo para el guardado siguiente sin reiniciarse a generación 0.
+            let mut p66 = recuperada;
+            p66.course_coin_scores[0] = 105;
+            save(&mut flash, &p66).expect("guarda p66");
+            let final_cargada = load(&mut flash).expect("lee p66").expect("existe p66");
+            assert_eq!(final_cargada.course_coin_scores[0], 105);
+        }
     }
 }

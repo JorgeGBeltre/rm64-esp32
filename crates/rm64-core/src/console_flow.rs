@@ -88,8 +88,10 @@ pub struct ConsoleStepOutput {
     pub proj: Mat4,
     /// Cambio opcional de pista musical `.m64`.
     pub music: Option<MusicTrack>,
-    /// Efecto de sonido o clip de voz `VADPCM` disparado en este fotograma.
+    /// Efecto de sonido o clip de voz `VADPCM` primario (el de mayor prioridad) de este fotograma.
     pub sfx: Option<SoundEffect>,
+    /// Hasta 4 efectos de sonido adicionales disparados simultáneamente en el mismo fotograma (`SFX-01`).
+    pub extra_sfx: [Option<SoundEffect>; 4],
     /// Nuevo modo de mezcla de salida de audio (`Stereo`, `Mono`, `Headset`).
     pub sound_mode: Option<SoundMode>,
     /// Si acaba de cambiar de área (reinicia la escala ascendente de monedas rojas en `AudioEngine`).
@@ -98,6 +100,41 @@ pub struct ConsoleStepOutput {
     pub underwater_muffle: bool,
     /// Petición de persistencia para `FlashSave` / disco.
     pub save_op: ConsoleSaveOp,
+}
+
+impl ConsoleStepOutput {
+    /// Añade un efecto de sonido al fotograma preservando en `self.sfx` el de mayor prioridad.
+    pub fn push_sfx(&mut self, nuevo: SoundEffect) {
+        let Some(actual) = self.sfx else {
+            self.sfx = Some(nuevo);
+            return;
+        };
+        if actual == nuevo || self.extra_sfx.contains(&Some(nuevo)) {
+            return;
+        }
+        let desplazar = if nuevo.priority() > actual.priority() {
+            self.sfx = Some(nuevo);
+            actual
+        } else {
+            nuevo
+        };
+        if let Some(slot) = self.extra_sfx.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(desplazar);
+        } else {
+            let mut min_i = 0;
+            let mut min_p = self.extra_sfx[0].map_or(0, SoundEffect::priority);
+            for (i, s) in self.extra_sfx.iter().enumerate().skip(1) {
+                let p = s.map_or(0, SoundEffect::priority);
+                if p < min_p {
+                    min_p = p;
+                    min_i = i;
+                }
+            }
+            if desplazar.priority() >= min_p {
+                self.extra_sfx[min_i] = Some(desplazar);
+            }
+        }
+    }
 }
 
 /// Estado completo sin asignaciones dinámicas del flujo de consola de *Super Mario 64*.
@@ -131,6 +168,8 @@ pub struct ConsolaN64 {
     pub transition_timer: u8,
     /// Variante de iris activa (`1` = estrella, `2` = silueta de Bowser).
     pub transition_kind: u8,
+    /// Fotogramas restantes de visibilidad de las etiquetas 2D del mando táctil (`FIR-06`).
+    pub touch_overlay_timer: u8,
     /// Espejo opcional en PSRAM Octal del banco de esqueletos y animaciones (`BlobHeader v4`).
     pub anim_overrides: crate::skeleton::AnimOverrides<'static>,
 }
@@ -159,6 +198,7 @@ impl ConsolaN64 {
             active_slot: 0,
             transition_timer: 0,
             transition_kind: 0,
+            touch_overlay_timer: 0,
             anim_overrides: crate::skeleton::AnimOverrides::const_none(),
         }
     }
@@ -240,11 +280,17 @@ impl ConsolaN64 {
     ) -> ConsoleStepOutput {
         let default_proj =
             Mat4::perspective(45.0, SCREEN_WIDTH / SCREEN_HEIGHT, 100.0, 20_000.0, 1.0);
+        if !raw_touch_480x320.is_empty() {
+            self.touch_overlay_timer = 150;
+        } else {
+            self.touch_overlay_timer = self.touch_overlay_timer.saturating_sub(1);
+        }
         let mut out = ConsoleStepOutput {
             view: Mat4::IDENTITY,
             proj: default_proj,
             music: None,
             sfx: None,
+            extra_sfx: [None; 4],
             sound_mode: None,
             reset_red_coins_audio: false,
             underwater_muffle: false,
@@ -573,7 +619,10 @@ impl ConsolaN64 {
                     out.music = Some(m);
                 }
                 if let Some(s) = ev.sfx {
-                    out.sfx = Some(s);
+                    out.push_sfx(s);
+                }
+                for s in ev.extra_sfx.into_iter().flatten() {
+                    out.push_sfx(s);
                 }
 
                 if ev.volver_a_titulo {
@@ -624,7 +673,19 @@ impl ConsolaN64 {
                     out.proj = p;
                 } else {
                     self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
-                    if self.transition_timer > 0 {
+                    if let Some((_, _, _, rem)) = sim.pending_painting_warp {
+                        // `play_transition_after_delay(WARP_TRANSITION_FADE_INTO_COLOR, 30, 255, 255, 255, 45)`
+                        // (`level_update.c:673`): tras 45 cuadros de ondulación en `ACT_DISAPPEARED`,
+                        // funde a blanco (`0xFFFF`) durante los últimos 30 cuadros antes del cambio de nivel.
+                        if rem <= 30 {
+                            let alpha = (((u16::from(30_u8.saturating_sub(rem)) + 1) * 255) / 30)
+                                .min(255) as u8;
+                            list.transition = ScreenTransition::FadeColor {
+                                rgb565: 0xFFFF,
+                                alpha,
+                            };
+                        }
+                    } else if self.transition_timer > 0 {
                         let elapsed = 18_u8.saturating_sub(self.transition_timer);
                         let radius_px = (u16::from(elapsed) * 11 + 14).min(210) as u8;
                         list.transition = if self.transition_kind == 2 {
@@ -801,6 +862,13 @@ impl ConsolaN64 {
             .emit_2d_elements_with_var(archive, sim.mario.dialog_var, &mut list.hud_2d);
         if let Some(ref cc) = self.course_complete {
             cc.emit_2d_elements(&mut list.hud_2d);
+        }
+        if self.touch_overlay_timer > 0
+            && !self.pause_menu.paused
+            && self.course_complete.is_none()
+            && !sim.dialog_box.active
+        {
+            crate::touch::emit_touch_overlay_2d(&mut list.hud_2d, None);
         }
         self.pause_menu.emit_2d_elements(&mut list.hud_2d);
     }

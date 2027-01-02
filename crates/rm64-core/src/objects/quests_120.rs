@@ -319,13 +319,18 @@ impl QuestTracker {
             self.race_active = true;
         }
 
-        // Avance del cronómetro oficial `TIME 0'00"00` y del contador oculto de `CCM` Área 2 (`#11`).
+        // Avance del cronómetro oficial `TIME 0'00"00` y del contador oculto de `CCM` Área 2 (`#11`, `HUD-26`).
         if self.race_active {
             if let Some(t) = self.stopwatch_frames {
                 self.stopwatch_frames = Some(t.saturating_add(1));
             }
             if level == LevelId::Ccm && area == 2 {
                 self.ccm_race_frames = self.ccm_race_frames.saturating_add(1);
+            }
+            if matches!(level, LevelId::Bob | LevelId::Thi)
+                && mario.action == act_cat::ACT_SHOT_FROM_CANNON
+            {
+                self.race_cheated = true;
             }
         }
 
@@ -705,43 +710,103 @@ impl QuestTracker {
                     if matches!(level, LevelId::Bob | LevelId::Thi)
                         && matches!(pool.objects[idx].bparam2(), 2 | 3) =>
                 {
+                    let mut sc = script_of(&pool.objects[idx]);
                     if !self.race_active
+                        && sc.action == 0
                         && dist_xz_sq < 220.0 * 220.0
                         && dy_abs < 180.0
                         && input.just_pressed(buttons::B | buttons::A)
                     {
                         self.race_active = true;
+                        self.race_cheated = false;
                         self.stopwatch_frames = Some(0);
+                        sc.action = 2;
+                        sc.prev_action = 2;
+                        sc.anim_state = 0;
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                        let dlg = if level == LevelId::Bob { 5 } else { 9 };
+                        mario.face_angle.0 = rm64_math::Angle(atan2s(d.z, d.x));
+                        mario.forward_vel = 0.0;
+                        mario.vel = Vec3f::ZERO;
+                        mario.dialog_id = dlg as i16;
+                        mario.set_action(act_cat::ACT_READING_NPC_DIALOG);
                         out.music_override = Some(MusicTrack::RaceTheme);
-                        out.opened_dialog = Some(if level == LevelId::Bob { 5 } else { 9 });
+                        out.opened_dialog = Some(dlg);
                     }
                 }
                 "bhvKoopaRaceEndpoint" => {
                     if self.race_active && dist_xz_sq < 260.0 * 260.0 && dy_abs < 240.0 {
                         self.race_active = false;
+                        let koopa_arrived = pool.objects.iter().any(|o| {
+                            o.active
+                                && matches!(o.bparam2(), 2 | 3)
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(o.bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvKoopa")
+                                && matches!(o.state, ObjectState::Script(s) if s.action >= 3)
+                        });
                         let limit = if level == LevelId::Bob { 2_700 } else { 1_350 };
-                        if self.stopwatch_frames.unwrap_or(0) <= limit {
+                        out.music_override = Some(MusicTrack::for_area(level, area));
+                        if self.race_cheated {
+                            out.opened_dialog = Some(6);
+                        } else if !koopa_arrived && self.stopwatch_frames.unwrap_or(0) <= limit {
                             let slot = if level == LevelId::Bob { 1 } else { 2 };
                             spawn_star = Some((obj_pos + Vec3f::new(0.0, 180.0, 0.0), slot));
+                            out.opened_dialog = Some(if level == LevelId::Bob { 7 } else { 31 });
                             out.sfx = Some(SoundEffect::Star);
+                        } else {
+                            out.opened_dialog = Some(41);
                         }
                     }
                 }
 
-                // 10. Carrera y entrega de pingüinos en Cool, Cool Mountain (`CCM` #2 y #3).
-                // Solo hay carrera si el pingüino existe (actos 2 a 6) y Mario habla con él.
+                // 10. Carrera y entrega de pingüinos en Cool, Cool Mountain (`CCM` #2 y #3, `HUD-26`).
+                // Solo hay carrera si el pingüino existe (actos 2 a 6), sin mostrar cronómetro HUD (`stopwatch_frames = None`).
                 "bhvRacingPenguin" => {
-                    if !self.race_active
-                        && dist_xz_sq < 400.0 * 400.0
-                        && dy_abs < 400.0
-                        && mario.pos.y >= obj_pos.y
-                        && input.just_pressed(buttons::B)
-                    {
+                    let mut sc = script_of(&pool.objects[idx]);
+                    let en_suelo_cerca = (mario.action & actions::ACT_FLAG_AIR) == 0
+                        && dist_xz_sq < 360.0 * 360.0
+                        && dy_abs < 360.0
+                        && mario.pos.y >= obj_pos.y;
+                    let pide_carrera = !self.race_active
+                        && sc.action == 0
+                        && ((en_suelo_cerca && frame > 15)
+                            || (dist_xz_sq < 400.0 * 400.0
+                                && dy_abs < 400.0
+                                && mario.pos.y >= obj_pos.y
+                                && input.just_pressed(buttons::B)));
+                    if pide_carrera {
                         self.race_active = true;
                         self.race_cheated = false;
-                        self.stopwatch_frames = Some(0);
+                        self.stopwatch_frames = None;
+                        self.ccm_race_frames = 0;
+                        sc.action = 2;
+                        sc.prev_action = 2;
+                        sc.anim_state = 0;
+                        sc.sub_timer = 0;
+                        pool.objects[idx].state = ObjectState::Script(sc);
+                        let dlg = if save.total_stars() >= 120 || pool.objects[idx].bparam2() == 1 {
+                            164
+                        } else {
+                            55
+                        };
+                        mario.face_angle.0 = rm64_math::Angle(atan2s(d.z, d.x));
+                        mario.forward_vel = 0.0;
+                        mario.vel = Vec3f::ZERO;
+                        mario.dialog_id = dlg as i16;
+                        mario.set_action(act_cat::ACT_READING_NPC_DIALOG);
                         out.music_override = Some(MusicTrack::RaceTheme);
-                        out.opened_dialog = Some(55);
+                        out.opened_dialog = Some(dlg);
+                    } else if self.race_active {
+                        if (mario.action & actions::ACT_FLAG_AIR) != 0 {
+                            sc.sub_timer = sc.sub_timer.saturating_add(1);
+                            if sc.sub_timer > 60 {
+                                self.race_cheated = true;
+                            }
+                        } else {
+                            sc.sub_timer = 0;
+                        }
+                        pool.objects[idx].state = ObjectState::Script(sc);
                     }
                 }
                 "bhvPenguinRaceShortcutCheck" => {
@@ -752,14 +817,17 @@ impl QuestTracker {
                 "bhvPenguinRaceFinishLine" => {
                     if self.race_active && dist_xz_sq < 360.0 * 360.0 && dy_abs < 260.0 {
                         self.race_active = false;
-                        let elapsed = if self.stopwatch_frames.is_some() {
-                            self.stopwatch_frames.unwrap_or(0)
-                        } else {
-                            self.ccm_race_frames
-                        };
+                        let penguin_arrived = pool.objects.iter().any(|o| {
+                            o.active
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(o.bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvRacingPenguin")
+                                && matches!(o.state, ObjectState::Script(s) if s.action >= 3)
+                        });
+                        out.music_override = Some(MusicTrack::for_area(level, area));
                         if self.race_cheated {
                             out.opened_dialog = Some(132);
-                        } else if elapsed <= 1_650 {
+                        } else if !penguin_arrived && self.ccm_race_frames <= 1_650 {
                             // `racing_penguin.inc.c:62`
                             spawn_star = Some((Vec3f::new(-7_339.0, -5_700.0, -6_774.0), 2));
                             out.opened_dialog = Some(56);
@@ -1336,16 +1404,79 @@ impl QuestTracker {
                     }
                 }
 
-                // 18. Ukiki el mono (`TTM` #2 jaula de estrella y ladrón de gorra) + Heave-Ho / Chuckya.
+                // 18. Ukiki el mono (`TTM` #2 jaula de estrella y ladrón de gorra), puzle de Bowser en `LLL` y Heave-Ho / Chuckya.
+                "bhvLLLBowserPuzzle" => {
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if sc.action < 2 && dist_xz_sq < 1_000.0 * 1_000.0 {
+                        let completed = pool.objects.iter().any(|o| {
+                            o.active
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(o.bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvLLLBowserPuzzlePiece")
+                                && matches!(o.state, ObjectState::Script(s) if (s.sub_timer & 3) == 3)
+                        });
+                        if completed {
+                            sc.action = 2;
+                            pool.objects[idx].state = ObjectState::Script(sc);
+                            pool.objects[idx].suelta_botin(&mut pool.cola, 5);
+                            out.sfx = Some(SoundEffect::Coin);
+                        }
+                    }
+                }
                 "bhvUkiki" => {
-                    if dist_xz_sq < 150.0 * 150.0 && dy_abs < 150.0 {
-                        if pool.objects[idx].behavior_param == 0 {
-                            // Ukiki de la jaula corre a liberar la estrella #2 de TTM.
-                            pool.objects[idx].active = false;
-                            pool.active_count = pool.active_count.saturating_sub(1);
-                            spawn_star = Some((obj_pos + Vec3f::new(0.0, 200.0, 0.0), 1));
-                            out.sfx = Some(SoundEffect::Star);
-                        } else if !mario.cap_on_head && input.just_pressed(buttons::B) {
+                    let mut sc = script_of(&pool.objects[idx]);
+                    if pool.objects[idx].behavior_param == 0 {
+                        if sc.action == 2 {
+                            // Ukiki liberado corre hacia `bhvUkikiCage` (`ukiki.inc.c` + `ukiki_cage.inc.c`).
+                            let mut cage_target = None;
+                            for (ci, co) in pool.objects.iter().enumerate() {
+                                if co.active
+                                    && rm64_assets::behaviors::BEHAVIORS
+                                        .get(co.bhv as usize)
+                                        .is_some_and(|(nm, _)| *nm == "bhvUkikiCage")
+                                {
+                                    cage_target = Some((ci, co.pos));
+                                    break;
+                                }
+                            }
+                            if let Some((ci, cpos)) = cage_target {
+                                let cd = cpos - obj_pos;
+                                let cdist = libm::sqrtf(cd.x * cd.x + cd.z * cd.z);
+                                if cdist <= 160.0 {
+                                    pool.objects[idx].active = false;
+                                    pool.active_count = pool.active_count.saturating_sub(1);
+                                    let mut csc = script_of(&pool.objects[ci]);
+                                    if csc.action == 0 {
+                                        csc.action = 1;
+                                        csc.prev_action = 1;
+                                        csc.timer = 0;
+                                        pool.objects[ci].state = ObjectState::Script(csc);
+                                    }
+                                } else {
+                                    let cyaw = atan2s(cd.z, cd.x);
+                                    pool.objects[idx].move_yaw = cyaw;
+                                    pool.objects[idx].face_angle.y = cyaw;
+                                    pool.objects[idx].pos.x += sins(cyaw) * 18.0;
+                                    pool.objects[idx].pos.z += coss(cyaw) * 18.0;
+                                    pool.objects[idx].pos.y +=
+                                        (cpos.y - pool.objects[idx].pos.y).clamp(-16.0, 16.0);
+                                }
+                            } else {
+                                pool.objects[idx].active = false;
+                                pool.active_count = pool.active_count.saturating_sub(1);
+                                spawn_star = Some((Vec3f::new(2_500.0, -1_200.0, 1_300.0), 1));
+                                out.sfx = Some(SoundEffect::Star);
+                            }
+                        } else if dist_xz_sq < 150.0 * 150.0 && dy_abs < 150.0 {
+                            sc.action = 2;
+                            sc.prev_action = 2;
+                            sc.timer = 0;
+                            pool.objects[idx].state = ObjectState::Script(sc);
+                            out.opened_dialog = Some(80);
+                            out.sfx = Some(SoundEffect::MarioYahoo);
+                        }
+                    } else if dist_xz_sq < 150.0 * 150.0 && dy_abs < 150.0 {
+                        if !mario.cap_on_head && input.just_pressed(buttons::B) {
                             mario.cap_on_head = true;
                             out.clear_save_flags |= SAVE_FLAG_CAP_ON_UKIKI;
                             out.sfx = Some(SoundEffect::PowerUp);
@@ -1354,6 +1485,16 @@ impl QuestTracker {
                             out.set_save_flags |= SAVE_FLAG_CAP_ON_UKIKI;
                             out.sfx = Some(SoundEffect::MarioOof);
                         }
+                    }
+                }
+                "bhvUkikiCage" => {
+                    let sc = script_of(&pool.objects[idx]);
+                    if sc.action == 3 {
+                        pool.objects[idx].active = false;
+                        pool.active_count = pool.active_count.saturating_sub(1);
+                        // `ukiki_cage.inc.c:39`: `spawn_default_star(2500.0f, -1200.0f, 1300.0f)`.
+                        spawn_star = Some((Vec3f::new(2_500.0, -1_200.0, 1_300.0), 1));
+                        out.sfx = Some(SoundEffect::Star);
                     }
                 }
                 "bhvHeaveHo" => {
@@ -1647,6 +1788,14 @@ impl QuestTracker {
                             && dy_abs < 170.0
                             && input.just_pressed(buttons::B | buttons::A)
                         {
+                            let yaw_to_yoshi = atan2s(d.z, d.x);
+                            mario.face_angle.0 = rm64_math::Angle(yaw_to_yoshi);
+                            mario.forward_vel = 0.0;
+                            mario.vel = Vec3f::ZERO;
+                            mario.dialog_id = 161;
+                            mario.set_action(act_cat::ACT_READING_NPC_DIALOG);
+                            pool.objects[idx].face_angle.y =
+                                yaw_to_yoshi.wrapping_add(-0x8000_i32 as i16);
                             mario.num_lives = 100;
                             mario.special_triple_jump = true;
                             out.opened_dialog = Some(161);

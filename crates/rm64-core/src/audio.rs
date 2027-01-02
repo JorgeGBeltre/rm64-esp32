@@ -121,6 +121,49 @@ pub enum SoundEffect {
     PeachEndingLine(u8),
 }
 
+impl SoundEffect {
+    /// Prioridad determinista (`0..=100`) para arbitraje sin corte de efectos críticos (`SFX-01`).
+    #[must_use]
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Star
+            | Self::OneUp
+            | Self::PowerUp
+            | Self::MarioGameOver
+            | Self::MarioThankYouPlaying
+            | Self::PeachDearMario
+            | Self::PeachEndingLine(_) => 100,
+            Self::RedCoin
+            | Self::CannonFire
+            | Self::BowserRoar
+            | Self::DoorOpen
+            | Self::DoorClose
+            | Self::PauseOpen
+            | Self::MenuConfirm
+            | Self::MenuBuzz => 80,
+            Self::Coin
+            | Self::MarioYahoo
+            | Self::MarioItsAMe
+            | Self::MarioHereWeGo
+            | Self::MarioLetsAGo
+            | Self::MarioSoLongBowser
+            | Self::MarioOof
+            | Self::MarioMammaMia
+            | Self::MarioDamage
+            | Self::MarioHello
+            | Self::MarioPressStart
+            | Self::MarioOkeyDokey
+            | Self::GoddardBoing => 65,
+            Self::MarioJump
+            | Self::MarioLand
+            | Self::MenuMove
+            | Self::MarioTired
+            | Self::MarioDreaming => 45,
+            Self::MarioStep => 15,
+        }
+    }
+}
+
 /// Temas musicales de fondo por nivel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MusicTrack {
@@ -309,11 +352,30 @@ const SEQ_TICK_HZ: u32 = 240;
 /// Denominador interno `240 Hz * 60 s = 14 400` para acumular `tempo = bpm * 48`.
 const TEMPO_INTERNAL_TO_EXTERNAL: u32 = SEQ_TICK_HZ * 60;
 
-/// Voces hardware `VADPCM` totales (`0..10` música `.m64`, `10..12` reservadas a voz de Mario y SFX).
-const MAX_VADPCM_VOICES: usize = 12;
+/// Voces hardware `VADPCM` totales (`0..10` música `.m64`, `10` voz de Mario, `11..15` 4 ranuras SFX con prioridad, `SFX-01`).
+const MAX_VADPCM_VOICES: usize = 15;
 const MUSIC_VOICE_COUNT: usize = 10;
 const VOICE_SLOT_MARIO: usize = 10;
-const VOICE_SLOT_SFX: usize = 11;
+const SFX_VOICE_START: usize = 11;
+const SFX_VOICE_COUNT: usize = 4;
+const PROCEDURAL_SFX_SLOTS: usize = 5;
+
+#[derive(Clone, Copy)]
+struct ProceduralSfxSlot {
+    sfx: Option<SoundEffect>,
+    sample: u32,
+    osc: u32,
+    prio: u8,
+}
+
+impl ProceduralSfxSlot {
+    const INACTIVO: Self = Self {
+        sfx: None,
+        sample: 0,
+        osc: 0,
+        prio: 0,
+    };
+}
 
 const MAX_SEQ_CHANNELS: usize = 16;
 const LAYERS_PER_CHANNEL: usize = 4;
@@ -1886,18 +1948,19 @@ pub struct AudioEngine {
     audio_insts_override: Option<&'static [VadpcmInstrument]>,
     /// Espejo opcional en PSRAM Octal de las tramas crudas `audio_tbl` (`2.16 MiB`).
     audio_tbl_override: Option<&'static [u8]>,
-    /// Voces `VADPCM` activas (`10` música + `2` voz/SFX de primer plano).
+    /// Voces `VADPCM` activas (`10` música + `1` voz de Mario + `4` ranuras SFX con prioridad).
     voices: [VadpcmVoice; MAX_VADPCM_VOICES],
+    /// Prioridad del clip activo en `VOICE_SLOT_MARIO` y en cada una de las 4 ranuras `SFX_VOICE_START..`.
+    mario_voice_prio: u8,
+    sfx_voice_prios: [u8; SFX_VOICE_COUNT],
     /// Secuenciador `.m64` multipista.
     seq: M64Sequencer,
     /// Rotación `0..3` de gritos de salto de Mario (*"Hoo!" / "Wah!" / "Yah!"*).
     jump_voice_cycle: u8,
     /// Contador `0..8` de tono ascendente para monedas rojas.
     red_coin_pitch: u8,
-    /// SFX procedural de respaldo cuando no hay ROM cargada.
-    active_sfx: Option<SoundEffect>,
-    sfx_sample: u32,
-    sfx_osc: u32,
+    /// 5 ranuras procedurales concurrentes de respaldo cuando no hay ROM cargada (`SFX-01`).
+    proc_sfx: [ProceduralSfxSlot; PROCEDURAL_SFX_SLOTS],
     /// Tema musical de fondo activo.
     pub current_track: MusicTrack,
     /// Modo de mezcla estéreo/mono/auriculares seleccionado en `File Select`.
@@ -1935,18 +1998,31 @@ impl AudioEngine {
             audio_insts_override: None,
             audio_tbl_override: None,
             voices: [VadpcmVoice::INACTIVA; MAX_VADPCM_VOICES],
+            mario_voice_prio: 0,
+            sfx_voice_prios: [0; SFX_VOICE_COUNT],
             seq: M64Sequencer::INACTIVO,
             jump_voice_cycle: 0,
             red_coin_pitch: 0,
-            active_sfx: None,
-            sfx_sample: 0,
-            sfx_osc: 0,
+            proc_sfx: [ProceduralSfxSlot::INACTIVO; PROCEDURAL_SFX_SLOTS],
             current_track: MusicTrack::None,
             sound_mode: SoundMode::Stereo,
             track_step_sample: 0,
             track_note_idx: 0,
             lead_osc: 0,
             bass_osc: 0,
+        }
+    }
+
+    /// Número de voces de efectos/voz en primer plano actualmente sonando (`0..=5`).
+    #[must_use]
+    pub fn active_foreground_sfx_count(&self) -> usize {
+        if self.has_n64_rom_audio() {
+            self.voices[VOICE_SLOT_MARIO..]
+                .iter()
+                .filter(|v| v.active)
+                .count()
+        } else {
+            self.proc_sfx.iter().filter(|s| s.sfx.is_some()).count()
         }
     }
 
@@ -2056,14 +2132,78 @@ impl AudioEngine {
         }
     }
 
+    fn enqueue_procedural_sfx(&mut self, sfx: SoundEffect) {
+        let prio = sfx.priority();
+        if let Some(slot) = self.proc_sfx.iter_mut().find(|s| s.sfx.is_none()) {
+            *slot = ProceduralSfxSlot {
+                sfx: Some(sfx),
+                sample: 0,
+                osc: 0,
+                prio,
+            };
+            return;
+        }
+        let mut best_idx = 0_usize;
+        let mut best_key = (self.proc_sfx[0].prio, u32::MAX - self.proc_sfx[0].sample);
+        for (i, slot) in self.proc_sfx.iter().enumerate().skip(1) {
+            let key = (slot.prio, u32::MAX - slot.sample);
+            if key < best_key {
+                best_key = key;
+                best_idx = i;
+            }
+        }
+        if prio >= self.proc_sfx[best_idx].prio {
+            self.proc_sfx[best_idx] = ProceduralSfxSlot {
+                sfx: Some(sfx),
+                sample: 0,
+                osc: 0,
+                prio,
+            };
+        }
+    }
+
+    fn alloc_world_sfx_voice(&mut self, prio: u8) -> Option<usize> {
+        for i in 0..SFX_VOICE_COUNT {
+            if !self.voices[SFX_VOICE_START + i].active {
+                self.sfx_voice_prios[i] = prio;
+                return Some(SFX_VOICE_START + i);
+            }
+        }
+        for i in 0..SFX_VOICE_COUNT {
+            if self.voices[SFX_VOICE_START + i].releasing {
+                self.sfx_voice_prios[i] = prio;
+                return Some(SFX_VOICE_START + i);
+            }
+        }
+        let mut best_i = 0_usize;
+        let mut best_key = (
+            self.sfx_voice_prios[0],
+            u32::MAX - self.voices[SFX_VOICE_START].age,
+        );
+        for i in 1..SFX_VOICE_COUNT {
+            let key = (
+                self.sfx_voice_prios[i],
+                u32::MAX - self.voices[SFX_VOICE_START + i].age,
+            );
+            if key < best_key {
+                best_key = key;
+                best_i = i;
+            }
+        }
+        if prio >= self.sfx_voice_prios[best_i] {
+            self.sfx_voice_prios[best_i] = prio;
+            Some(SFX_VOICE_START + best_i)
+        } else {
+            None
+        }
+    }
+
     /// Dispara una voz de Mario o un efecto de sonido centrado (`vol = 26 000, pan = 64`).
     pub fn play_sfx(&mut self, sfx: SoundEffect) {
         if self.try_play_vadpcm_sfx_spatial(sfx, 26_000, 64) {
             return;
         }
-        self.active_sfx = Some(sfx);
-        self.sfx_sample = 0;
-        self.sfx_osc = 0;
+        self.enqueue_procedural_sfx(sfx);
     }
 
     /// Dispara un efecto de sonido 3D atenuado por distancia y panoramizado respecto a la cámara Lakitu.
@@ -2087,9 +2227,7 @@ impl AudioEngine {
         if self.try_play_vadpcm_sfx_spatial(sfx, vol, pan) {
             return;
         }
-        self.active_sfx = Some(sfx);
-        self.sfx_sample = 0;
-        self.sfx_osc = 0;
+        self.enqueue_procedural_sfx(sfx);
     }
 
     fn try_play_vadpcm_sfx_spatial(&mut self, sfx: SoundEffect, vol_q15: i32, pan: u8) -> bool {
@@ -2097,56 +2235,71 @@ impl AudioEngine {
             return false;
         };
 
-        // `(slot_voz, bank_id, inst_id, pitch_mult)` verificado sobre `08_mario.json`,
+        let prio = sfx.priority();
+        // `(es_voz_mario, bank_id, inst_id, pitch_mult)` verificado sobre `08_mario.json`,
         // `0A_mario_peach.json`, `01_terrain.json`, `05..09.json`.
-        let (slot, bank_id, inst_id, pitch_mul): (usize, u8, u8, f32) = match sfx {
+        let (is_mario_voice, bank_id, inst_id, pitch_mul): (bool, u8, u8, f32) = match sfx {
             SoundEffect::MarioJump => {
                 let c = self.jump_voice_cycle % 3;
                 self.jump_voice_cycle = self.jump_voice_cycle.wrapping_add(1);
                 // `08_mario`: 0 = Hoo, 1 = Wah, 2 = Yah.
-                (VOICE_SLOT_MARIO, 0x08, c, 1.0)
+                (true, 0x08, c, 1.0)
             }
-            SoundEffect::MarioYahoo => (VOICE_SLOT_MARIO, 0x08, 4, 1.0),
-            SoundEffect::MarioItsAMe => (VOICE_SLOT_MARIO, 0x0A, 8, 1.0),
-            SoundEffect::MarioHereWeGo => (VOICE_SLOT_MARIO, 0x08, 12, 1.0),
-            SoundEffect::MarioLetsAGo => (VOICE_SLOT_MARIO, 0x08, 26, 1.0),
-            SoundEffect::MarioSoLongBowser => (VOICE_SLOT_MARIO, 0x08, 22, 1.0),
-            SoundEffect::MarioOof => (VOICE_SLOT_MARIO, 0x08, 11, 1.0),
-            SoundEffect::MarioMammaMia => (VOICE_SLOT_MARIO, 0x0A, 11, 1.0),
-            SoundEffect::MarioDamage => (VOICE_SLOT_MARIO, 0x08, 10, 1.0),
+            SoundEffect::MarioYahoo => (true, 0x08, 4, 1.0),
+            SoundEffect::MarioItsAMe => (true, 0x0A, 8, 1.0),
+            SoundEffect::MarioHereWeGo => (true, 0x08, 12, 1.0),
+            SoundEffect::MarioLetsAGo => (true, 0x08, 26, 1.0),
+            SoundEffect::MarioSoLongBowser => (true, 0x08, 22, 1.0),
+            SoundEffect::MarioOof => (true, 0x08, 11, 1.0),
+            SoundEffect::MarioMammaMia => (true, 0x0A, 11, 1.0),
+            SoundEffect::MarioDamage => (true, 0x08, 10, 1.0),
             SoundEffect::Star => {
                 // `MENU_STAR_SOUND` (`04:14`, campanilla limpia sin bucle, `SFX-12`).
-                (VOICE_SLOT_SFX, 0x04, 14, 1.0)
+                (false, 0x04, 14, 1.0)
             }
-            SoundEffect::MarioStep => (VOICE_SLOT_SFX, 0x01, 0, 1.0),
-            SoundEffect::MarioLand => (VOICE_SLOT_SFX, 0x01, 1, 1.0),
-            SoundEffect::Coin => (VOICE_SLOT_SFX, 0x09, 3, 2.0),
+            SoundEffect::MarioStep => (false, 0x01, 0, 1.0),
+            SoundEffect::MarioLand => (false, 0x01, 1, 1.0),
+            SoundEffect::Coin => (false, 0x09, 3, 2.0),
             SoundEffect::RedCoin => {
                 let semitones = self.red_coin_pitch.min(7);
                 self.red_coin_pitch = (self.red_coin_pitch + 1).min(8);
                 let mul = NOTE_FREQUENCIES[(39 + semitones) as usize];
-                (VOICE_SLOT_SFX, 0x09, 3, 2.0 * mul)
+                (false, 0x09, 3, 2.0 * mul)
             }
-            SoundEffect::OneUp => (VOICE_SLOT_MARIO, 0x08, 25, 1.0), // *"Yippee!"*
-            SoundEffect::PowerUp => (VOICE_SLOT_MARIO, 0x08, 24, 1.0), // *"Waha!"*
-            SoundEffect::BowserRoar => (VOICE_SLOT_SFX, 0x06, 2, 0.9),
-            SoundEffect::CannonFire => (VOICE_SLOT_SFX, 0x05, 2, 0.9),
-            SoundEffect::DoorOpen => (VOICE_SLOT_SFX, 0x05, 4, 1.0),
-            SoundEffect::DoorClose => (VOICE_SLOT_SFX, 0x05, 5, 1.0),
-            SoundEffect::PauseOpen => (VOICE_SLOT_SFX, 0x09, 5, 1.0),
-            SoundEffect::MenuMove => (VOICE_SLOT_SFX, 0x09, 0, 1.15),
-            SoundEffect::MenuConfirm => (VOICE_SLOT_SFX, 0x06, 11, 1.0),
-            SoundEffect::MenuBuzz => (VOICE_SLOT_SFX, 0x09, 4, 1.0),
-            SoundEffect::MarioHello => (VOICE_SLOT_MARIO, 0x08, 18, 1.0),
-            SoundEffect::MarioPressStart => (VOICE_SLOT_MARIO, 0x08, 19, 1.0),
-            SoundEffect::MarioGameOver => (VOICE_SLOT_MARIO, 0x08, 17, 1.0),
-            SoundEffect::GoddardBoing => (VOICE_SLOT_MARIO, 0x08, 20, 1.0),
-            SoundEffect::MarioOkeyDokey => (VOICE_SLOT_MARIO, 0x0A, 12, 1.0),
-            SoundEffect::MarioTired => (VOICE_SLOT_MARIO, 0x08, 23, 1.0),
-            SoundEffect::MarioDreaming => (VOICE_SLOT_MARIO, 0x08, 21, 1.0),
-            SoundEffect::MarioThankYouPlaying => (VOICE_SLOT_MARIO, 0x0A, 14, 1.0),
-            SoundEffect::PeachDearMario => (VOICE_SLOT_MARIO, 0x0A, 15, 1.0),
-            SoundEffect::PeachEndingLine(idx) => (VOICE_SLOT_MARIO, 0x0A, 16 + (idx.min(7)), 1.0),
+            SoundEffect::OneUp => (true, 0x08, 25, 1.0), // *"Yippee!"*
+            SoundEffect::PowerUp => (true, 0x08, 24, 1.0), // *"Waha!"*
+            SoundEffect::BowserRoar => (false, 0x06, 2, 0.9),
+            SoundEffect::CannonFire => (false, 0x05, 2, 0.9),
+            SoundEffect::DoorOpen => (false, 0x05, 4, 1.0),
+            SoundEffect::DoorClose => (false, 0x05, 5, 1.0),
+            SoundEffect::PauseOpen => (false, 0x09, 5, 1.0),
+            SoundEffect::MenuMove => (false, 0x09, 0, 1.15),
+            SoundEffect::MenuConfirm => (false, 0x06, 11, 1.0),
+            SoundEffect::MenuBuzz => (false, 0x09, 4, 1.0),
+            SoundEffect::MarioHello => (true, 0x08, 18, 1.0),
+            SoundEffect::MarioPressStart => (true, 0x08, 19, 1.0),
+            SoundEffect::MarioGameOver => (true, 0x08, 17, 1.0),
+            SoundEffect::GoddardBoing => (true, 0x08, 20, 1.0),
+            SoundEffect::MarioOkeyDokey => (true, 0x0A, 12, 1.0),
+            SoundEffect::MarioTired => (true, 0x08, 23, 1.0),
+            SoundEffect::MarioDreaming => (true, 0x08, 21, 1.0),
+            SoundEffect::MarioThankYouPlaying => (true, 0x0A, 14, 1.0),
+            SoundEffect::PeachDearMario => (true, 0x0A, 15, 1.0),
+            SoundEffect::PeachEndingLine(idx) => (true, 0x0A, 16 + (idx.min(7)), 1.0),
+        };
+
+        let slot = if is_mario_voice {
+            let mv = &self.voices[VOICE_SLOT_MARIO];
+            if mv.active && !mv.releasing && prio < self.mario_voice_prio {
+                return true;
+            }
+            self.mario_voice_prio = prio;
+            VOICE_SLOT_MARIO
+        } else {
+            let Some(s) = self.alloc_world_sfx_voice(prio) else {
+                return true;
+            };
+            s
         };
 
         let Some((inst_idx, inst)) = find_vadpcm_zone(insts, bank_id, inst_id, 39) else {
@@ -2200,8 +2353,8 @@ impl AudioEngine {
         }
 
         let musica = self.sample_music_procedural(sr);
-        let sfx = self.sample_sfx_procedural(sr);
-        let mix = (i32::from(musica) + i32::from(sfx)).clamp(-28_000, 28_000) as i16;
+        let sfx = self.sample_all_sfx_procedural(sr);
+        let mix = (i32::from(musica) + sfx).clamp(-28_000, 28_000) as i16;
         AudioSample {
             left: mix,
             right: mix,
@@ -2236,11 +2389,9 @@ impl AudioEngine {
             }
         }
 
-        if self.active_sfx.is_some() {
-            let p = i32::from(self.sample_sfx_procedural(sr));
-            mix_l += p;
-            mix_r += p;
-        }
+        let p = self.sample_all_sfx_procedural(sr);
+        mix_l += p;
+        mix_r += p;
 
         let (out_l, out_r) = match self.sound_mode {
             SoundMode::Stereo => (mix_l, mix_r),
@@ -2322,12 +2473,22 @@ impl AudioEngine {
         out.clamp(-12_000, 12_000) as i16
     }
 
-    fn sample_sfx_procedural(&mut self, sr: u32) -> i16 {
-        let Some(sfx) = self.active_sfx else {
+    fn sample_all_sfx_procedural(&mut self, sr: u32) -> i32 {
+        let mut sum = 0_i32;
+        for slot in &mut self.proc_sfx {
+            if slot.sfx.is_some() {
+                sum += i32::from(Self::sample_one_sfx_procedural(slot, sr));
+            }
+        }
+        sum
+    }
+
+    fn sample_one_sfx_procedural(slot: &mut ProceduralSfxSlot, sr: u32) -> i16 {
+        let Some(sfx) = slot.sfx else {
             return 0;
         };
 
-        let t_ms = (self.sfx_sample.saturating_mul(1_000)) / sr;
+        let t_ms = (slot.sample.saturating_mul(1_000)) / sr;
         let (freq_hz, max_ms, amp): (u32, u32, i32) = match sfx {
             SoundEffect::MarioJump | SoundEffect::MarioYahoo => (320 + t_ms * 3, 160, 4_800),
             SoundEffect::MarioStep => (115_u32.saturating_sub(t_ms), 38, 1_600),
@@ -2367,23 +2528,19 @@ impl AudioEngine {
             | SoundEffect::MarioTired
             | SoundEffect::MarioDreaming => (420_u32.saturating_sub(t_ms * 2).max(110), 200, 5_500),
             SoundEffect::BowserRoar | SoundEffect::CannonFire => {
-                (95 + ((self.sfx_sample * 17) & 31), 360, 5_500)
+                (95 + ((slot.sample * 17) & 31), 360, 5_500)
             }
         };
 
-        self.sfx_sample += 1;
+        slot.sample += 1;
         if t_ms >= max_ms {
-            self.active_sfx = None;
+            *slot = ProceduralSfxSlot::INACTIVO;
             return 0;
         }
 
         let inc = ((u64::from(freq_hz.max(40)) << 16) / u64::from(sr)) as u32;
-        self.sfx_osc = self.sfx_osc.wrapping_add(inc);
-        let sq = if (self.sfx_osc & 0x8000) == 0 {
-            amp
-        } else {
-            -amp
-        };
+        slot.osc = slot.osc.wrapping_add(inc);
+        let sq = if (slot.osc & 0x8000) == 0 { amp } else { -amp };
         let env = (max_ms - t_ms) as i32;
         ((sq * env) / (max_ms as i32)) as i16
     }
@@ -2467,5 +2624,24 @@ mod tests {
         assert_eq!(out[1], 148);
         assert_eq!(out[15], 148);
         assert_eq!(hist, [148, 148]);
+    }
+
+    #[test]
+    fn cinco_efectos_en_un_mismo_cuadro_suenan_simultaneamente_y_respetan_prioridad() {
+        let mut audio = AudioEngine::with_sample_rate(24_000);
+        audio.play_sfx(SoundEffect::MarioHereWeGo);
+        audio.play_sfx(SoundEffect::Star);
+        audio.play_sfx(SoundEffect::RedCoin);
+        audio.play_sfx(SoundEffect::DoorClose);
+        audio.play_sfx(SoundEffect::Coin);
+        assert_eq!(audio.active_foreground_sfx_count(), 5);
+
+        // Un paso de Mario (prioridad 15) nunca corta efectos activos de mayor prioridad.
+        audio.play_sfx(SoundEffect::MarioStep);
+        assert_eq!(audio.active_foreground_sfx_count(), 5);
+        assert!(audio
+            .proc_sfx
+            .iter()
+            .all(|s| s.sfx != Some(SoundEffect::MarioStep)));
     }
 }
