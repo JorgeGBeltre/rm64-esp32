@@ -125,10 +125,30 @@ const _: () = assert!(
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Pod, Zeroable)]
 pub struct MeshRef(pub u16);
 
-/// Índice de un material dentro del blob.
+/// Índice de un material dentro del blob (o sobrecarga de opacidad `0x8000 | alpha` por comando).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Pod, Zeroable)]
 pub struct MaterialRef(pub u16);
+
+impl MaterialRef {
+    /// Codifica una opacidad explícita `0..=255` sin aumentar el tamaño de [`DrawCmd`] (`0 B` SRAM).
+    #[inline]
+    #[must_use]
+    pub const fn with_opacity(alpha: u8) -> Self {
+        Self(0x8000 | (alpha as u16))
+    }
+
+    /// Devuelve `Some(alpha)` si la orden lleva una opacidad explícita (`0..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn opacity_override(self) -> Option<u8> {
+        if (self.0 & 0x8000) != 0 {
+            Some((self.0 & 0x00FF) as u8)
+        } else {
+            None
+        }
+    }
+}
 
 /// Banderas de [`MeshHeader::flags`].
 pub mod mesh_flags {
@@ -1944,8 +1964,50 @@ pub mod hud_tex {
     pub const CHAR_M: u8 = 34;
     /// Letra `E` biselada de `TIME` (`16×16` RGBA16).
     pub const CHAR_E: u8 = 35;
-    /// Número total de sprites HUD/efectos precargados al inicio de `tex_defs`.
-    pub const COUNT: usize = 36;
+    /// Letra `A` biselada de `main_hud_lut` (`bin/segment2.c:53-160`, `INT-26`).
+    pub const CHAR_A: u8 = 36;
+    /// Letra `B` biselada de `main_hud_lut`.
+    pub const CHAR_B: u8 = 37;
+    /// Letra `C` biselada de `main_hud_lut`.
+    pub const CHAR_C: u8 = 38;
+    /// Letra `D` biselada de `main_hud_lut`.
+    pub const CHAR_D: u8 = 39;
+    /// Letra `F` biselada de `main_hud_lut`.
+    pub const CHAR_F: u8 = 40;
+    /// Letra `G` biselada de `main_hud_lut`.
+    pub const CHAR_G: u8 = 41;
+    /// Letra `H` biselada de `main_hud_lut`.
+    pub const CHAR_H: u8 = 42;
+    /// Letra `K` biselada de `main_hud_lut`.
+    pub const CHAR_K: u8 = 43;
+    /// Letra `L` biselada de `main_hud_lut`.
+    pub const CHAR_L: u8 = 44;
+    /// Letra `N` biselada de `main_hud_lut`.
+    pub const CHAR_N: u8 = 45;
+    /// Letra `O` biselada de `main_hud_lut`.
+    pub const CHAR_O: u8 = 46;
+    /// Letra `P` biselada de `main_hud_lut`.
+    pub const CHAR_P: u8 = 47;
+    /// Letra `R` biselada de `main_hud_lut`.
+    pub const CHAR_R: u8 = 48;
+    /// Letra `S` biselada de `main_hud_lut`.
+    pub const CHAR_S: u8 = 49;
+    /// Letra `U` biselada de `main_hud_lut`.
+    pub const CHAR_U: u8 = 50;
+    /// Letra `W` biselada de `main_hud_lut`.
+    pub const CHAR_W: u8 = 51;
+    /// Letra `Y` biselada de `main_hud_lut`.
+    pub const CHAR_Y: u8 = 52;
+    /// Mitad izquierda `32×64` del pergamino de la carta de Peach (`levels/castle_grounds/3.rgba16.png`, `INT-27`).
+    pub const PEACH_LETTER_LEFT: u8 = 53;
+    /// Mitad derecha `32×64` del pergamino de la carta de Peach (`levels/castle_grounds/4.rgba16.png`, `INT-27`).
+    pub const PEACH_LETTER_RIGHT: u8 = 54;
+    /// Firma caligráfica `64×32` IA8 de Peach (`levels/castle_grounds/5.ia8.png`, `INT-27`).
+    pub const PEACH_LETTER_SIG: u8 = 55;
+    /// Número base de sprites HUD legacy (`0..36`).
+    pub const BASE_COUNT: usize = 36;
+    /// Número total de sprites HUD/carta precargados al inicio de `tex_defs`.
+    pub const COUNT: usize = 56;
 
     /// Rutas exactas de `assets.json` en el orden canónico `0..COUNT`.
     pub const PATHS: [&str; COUNT] = [
@@ -1985,12 +2047,32 @@ pub mod hud_tex {
         "textures/segment2/segment2.02400.rgba16.png",
         "textures/segment2/segment2.02C00.rgba16.png",
         "textures/segment2/segment2.01C00.rgba16.png",
+        "textures/segment2/segment2.01400.rgba16.png",
+        "textures/segment2/segment2.01600.rgba16.png",
+        "textures/segment2/segment2.01800.rgba16.png",
+        "textures/segment2/segment2.01A00.rgba16.png",
+        "textures/segment2/segment2.01E00.rgba16.png",
+        "textures/segment2/segment2.02000.rgba16.png",
+        "textures/segment2/segment2.02200.rgba16.png",
+        "textures/segment2/segment2.02800.rgba16.png",
+        "textures/segment2/segment2.02A00.rgba16.png",
+        "textures/segment2/segment2.02E00.rgba16.png",
+        "textures/segment2/segment2.03000.rgba16.png",
+        "textures/segment2/segment2.03200.rgba16.png",
+        "textures/segment2/segment2.03600.rgba16.png",
+        "textures/segment2/segment2.03800.rgba16.png",
+        "textures/segment2/segment2.03C00.rgba16.png",
+        "textures/segment2/segment2.04000.rgba16.png",
+        "textures/segment2/segment2.04400.rgba16.png",
+        "levels/castle_grounds/3.rgba16.png",
+        "levels/castle_grounds/4.rgba16.png",
+        "levels/castle_grounds/5.ia8.png",
     ];
 
-    /// Verifica en `O(1)` si `tex_defs` comienza con el banco canónico de 36 sprites HUD de la ROM.
+    /// Verifica en `O(1)` si `tex_defs` comienza con el banco canónico de sprites HUD de la ROM.
     #[must_use]
     pub const fn has_rom_hud(tex_defs: &[TextureDef]) -> bool {
-        tex_defs.len() >= COUNT
+        tex_defs.len() >= BASE_COUNT
             && tex_defs[0].width == 16
             && tex_defs[0].height == 16
             && tex_defs[CAM_ARROW_UP as usize].width == 8
@@ -2001,6 +2083,18 @@ pub mod hud_tex {
             && tex_defs[POWER_RIGHT as usize].height == 64
             && tex_defs[EFFECT_BUBBLE as usize].width == 32
             && tex_defs[EFFECT_BUBBLE as usize].height == 32
+    }
+
+    /// Verifica en `O(1)` si `tex_defs` incluye el alfabeto completo `main_hud_lut` y la carta de Peach.
+    #[must_use]
+    pub const fn has_extended_hud(tex_defs: &[TextureDef]) -> bool {
+        has_rom_hud(tex_defs)
+            && tex_defs.len() >= COUNT
+            && tex_defs[CHAR_A as usize].width == 16
+            && tex_defs[PEACH_LETTER_LEFT as usize].width == 32
+            && tex_defs[PEACH_LETTER_LEFT as usize].height == 64
+            && tex_defs[PEACH_LETTER_SIG as usize].width == 64
+            && tex_defs[PEACH_LETTER_SIG as usize].height == 32
     }
 }
 
@@ -2057,6 +2151,12 @@ pub enum DrawElement2D {
         w: u8,
         /// Alto en píxeles (`1..=160`; bit `0x80` selecciona estilo claro tipo pergamino Act Select).
         h: u8,
+    },
+    /// Pergamino de la carta de Peach (`castle_grounds_seg7_dl_0700EA58`) y firma rosa
+    /// (`castle_grounds_seg7_us_dl_0700F2E8`) con fundido alfa `0..=255` (`INT-27`).
+    PeachLetter {
+        /// Nivel de opacidad `0..=255` (`gCutsceneMsgFade` escalado).
+        fade: u8,
     },
 }
 

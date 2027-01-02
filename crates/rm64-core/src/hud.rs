@@ -430,6 +430,7 @@ mod tests {
                     assert!((0..=230).contains(&x), "x fuera de margen: {x}");
                     assert!((0..=150).contains(&y), "y fuera de margen: {y}");
                 }
+                DrawElement2D::PeachLetter { .. } => {}
             }
         }
     }

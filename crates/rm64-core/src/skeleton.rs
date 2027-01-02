@@ -239,6 +239,7 @@ pub fn try_push_mario_realtime_ov(
         obj_scale: 1.0,
         force_billboard: false,
         extra_flags,
+        opacity: 255,
         room: u16::from(current_room),
     };
 
@@ -406,7 +407,122 @@ pub fn try_push_actor_realtime_ov(
         obj_scale,
         force_billboard: obj.es_billboard(),
         extra_flags,
+        opacity: 255,
         room: u16::from(current_room),
+    };
+
+    Some(evaluate_skeleton_into_drawlist(
+        skel,
+        nodes,
+        clip,
+        indices,
+        values,
+        anim_frame,
+        &world_root,
+        &hooks,
+        list,
+    ))
+}
+
+/// Evalúa un actor cinemático (`Peach`, `Lakitu`, `Birds`) en su pose/fotograma exactos con
+/// selectores de ojos/estado y opacidad gradual `0..=255` (`INT-11`, `0 B` SRAM).
+#[allow(clippy::too_many_arguments)]
+pub fn try_push_cutscene_actor_ov(
+    archive: &AssetArchive<'_>,
+    ov: AnimOverrides<'_>,
+    nivel: u8,
+    model_id: u8,
+    clip_idx: u16,
+    anim_frame: i16,
+    pos: Vec3f,
+    rot: Vec3s,
+    scale: f32,
+    actor_case: u8,
+    eye_case: u8,
+    opacity: u8,
+    list: &mut DrawList,
+) -> Option<usize> {
+    if opacity == 0 {
+        return Some(0);
+    }
+    let tiene_estatico_nivel = archive.model_exact(nivel, model_id).is_some();
+    let skel = if let Some(skels) = ov.skeletons {
+        let mut exact = None;
+        let mut global_hit = None;
+        for s in skels {
+            if s.model == model_id {
+                if s.level == nivel {
+                    exact = Some(s);
+                    break;
+                }
+                if !tiene_estatico_nivel && s.level == MODEL_LEVEL_GLOBAL {
+                    global_hit = Some(s);
+                }
+            }
+        }
+        exact.or(global_hit)
+    } else {
+        archive.skeleton_model(nivel, model_id).or_else(|| {
+            (!tiene_estatico_nivel)
+                .then(|| archive.skeleton_model(MODEL_LEVEL_GLOBAL, model_id))
+                .flatten()
+        })
+    }?;
+    if skel.anim_count == 0 {
+        return None;
+    }
+    let nodes = if let Some(all_n) = ov.skel_nodes {
+        let s = skel.node_start as usize;
+        all_n.get(s..s.saturating_add(skel.node_count as usize))
+    } else {
+        archive.skeleton_nodes(skel)
+    }?;
+    if nodes.is_empty() || nodes.len() > MAX_SKEL_NODES {
+        return None;
+    }
+
+    let eff_clip = clip_idx % skel.anim_count;
+    let clip = if let Some(clips) = ov.anim_clips {
+        let base = skel.anim_start as usize;
+        clips
+            .get(base + (eff_clip as usize))
+            .filter(|c| c.loop_end > 0 && c.bone_count > 0)
+            .or_else(|| {
+                clips
+                    .get(base)
+                    .filter(|c| c.loop_end > 0 && c.bone_count > 0)
+            })
+    } else {
+        archive
+            .actor_anim_clip(skel, eff_clip)
+            .filter(|c| c.bone_count > 0)
+            .or_else(|| archive.actor_anim_clip(skel, 0))
+    }?;
+
+    let indices = ov.anim_indices.or_else(|| archive.anim_indices())?;
+    let values = ov.anim_values.or_else(|| archive.anim_values())?;
+
+    let mut world_root = Mat4::rotate_zxy_and_translate(pos, rot);
+    if (scale - 1.0).abs() > 1e-4 {
+        world_root = world_root.scale_vec3f(Vec3f::new(scale, scale, scale));
+    }
+
+    let hooks = EvalHooks {
+        is_mario: false,
+        wing_cap_active: false,
+        cap_case: 0,
+        eye_case,
+        left_hand_case: 0,
+        right_hand_case: 0,
+        actor_case,
+        torso_rot: Vec3s::ZERO,
+        head_rot: Vec3s::ZERO,
+        wing_rot_x: 0,
+        obj_scale: scale,
+        force_billboard: false,
+        extra_flags: 0,
+        opacity,
+        room: 0,
     };
 
     Some(evaluate_skeleton_into_drawlist(
@@ -436,6 +552,7 @@ struct EvalHooks {
     obj_scale: f32,
     force_billboard: bool,
     extra_flags: u8,
+    opacity: u8,
     room: u16,
 }
 
@@ -714,10 +831,15 @@ fn evaluate_skeleton_cap<const CAP: usize>(
             if (node.flags & skel_flags::NODE_SHADOW_DECAL) != 0 {
                 flags |= draw_flags::SHADOW_DECAL;
             }
+            let material = if hooks.opacity < 255 {
+                MaterialRef::with_opacity(hooks.opacity)
+            } else {
+                MaterialRef(0)
+            };
             list.push(DrawCmd {
                 transform: world.0,
                 mesh: MeshRef(node.mesh),
-                material: MaterialRef(0),
+                material,
                 room: hooks.room,
                 layer: skel_layer(node.layer),
                 flags,
@@ -1156,6 +1278,7 @@ mod tests {
             obj_scale: 1.0,
             force_billboard: false,
             extra_flags: 0,
+            opacity: 255,
             room: 1,
         };
         let mut list = DrawList::new();

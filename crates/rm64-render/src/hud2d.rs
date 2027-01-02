@@ -244,8 +244,25 @@ pub fn composite_tile_with_atlas(
                 char_code,
                 scale,
             } => {
+                if (scale & 0x80) != 0 {
+                    let ink_alpha = ((scale & 0x7F) as u16) * 4;
+                    pinta_glifo_tinta(
+                        tile,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        i32::from(x),
+                        i32::from(y),
+                        char_code,
+                        ink_alpha.min(255) as u8,
+                    );
+                    continue;
+                }
                 if scale >= 1 {
-                    if let (Some(atl), Some(slot)) = (rom_hud, hud_slot_de_caracter(char_code)) {
+                    if let (Some(atl), Some(slot)) =
+                        (rom_hud, hud_slot_de_caracter(char_code, tex_defs.len()))
+                    {
                         let lado = 11 * i32::from(scale);
                         pinta_tex_hud(
                             tile,
@@ -309,13 +326,17 @@ pub fn composite_tile_with_atlas(
             DrawElement2D::Panel { x, y, w, h } => {
                 pinta_panel(tile, tx0, ty0, tx1, ty1, i32::from(x), i32::from(y), w, h);
             }
+            DrawElement2D::PeachLetter { fade } => {
+                pinta_carta_peach(tile, tx0, ty0, tx1, ty1, fade, rom_hud, tex_defs);
+            }
         }
     }
 }
 
-/// Traduce un carácter del HUD principal a su ranura `RGBA16` en `main_hud_lut`.
+/// Traduce un carácter del HUD principal a su ranura `RGBA16` en `main_hud_lut` (`INT-26`).
 #[inline]
-const fn hud_slot_de_caracter(ch: u8) -> Option<u8> {
+const fn hud_slot_de_caracter(ch: u8, tex_count: usize) -> Option<u8> {
+    let ext = tex_count >= hud_tex::COUNT;
     match ch {
         0..=9 => Some(hud_tex::CHAR_0 + ch),
         b'0'..=b'9' => Some(hud_tex::CHAR_0 + (ch - b'0')),
@@ -326,7 +347,303 @@ const fn hud_slot_de_caracter(ch: u8) -> Option<u8> {
         b'I' | b'i' => Some(hud_tex::CHAR_I),
         b'M' | b'm' => Some(hud_tex::CHAR_M),
         b'E' | b'e' => Some(hud_tex::CHAR_E),
+        b'A' | b'a' if ext => Some(hud_tex::CHAR_A),
+        b'B' | b'b' if ext => Some(hud_tex::CHAR_B),
+        b'C' | b'c' if ext => Some(hud_tex::CHAR_C),
+        b'D' | b'd' if ext => Some(hud_tex::CHAR_D),
+        b'F' | b'f' if ext => Some(hud_tex::CHAR_F),
+        b'G' | b'g' if ext => Some(hud_tex::CHAR_G),
+        b'H' | b'h' if ext => Some(hud_tex::CHAR_H),
+        b'K' | b'k' if ext => Some(hud_tex::CHAR_K),
+        b'L' | b'l' if ext => Some(hud_tex::CHAR_L),
+        b'N' | b'n' if ext => Some(hud_tex::CHAR_N),
+        b'O' | b'o' if ext => Some(hud_tex::CHAR_O),
+        b'P' | b'p' if ext => Some(hud_tex::CHAR_P),
+        b'R' | b'r' if ext => Some(hud_tex::CHAR_R),
+        b'S' | b's' if ext => Some(hud_tex::CHAR_S),
+        b'U' | b'u' if ext => Some(hud_tex::CHAR_U),
+        b'W' | b'w' if ext => Some(hud_tex::CHAR_W),
+        b'Y' | b'y' if ext => Some(hud_tex::CHAR_Y),
         _ => None,
+    }
+}
+
+/// Mezcla `src` sobre `dst` en RGB565 con factor `alpha` (`0..=255`).
+#[inline(always)]
+fn blend_rgb565(dst: u16, src: u16, alpha: u8) -> u16 {
+    if alpha >= 252 {
+        return src;
+    }
+    if alpha == 0 {
+        return dst;
+    }
+    let a = u32::from(alpha);
+    let ia = 256 - a;
+    let sr = (u32::from(src) >> 11) & 0x1F;
+    let sg = (u32::from(src) >> 5) & 0x3F;
+    let sb = u32::from(src) & 0x1F;
+    let dr = (u32::from(dst) >> 11) & 0x1F;
+    let dg = (u32::from(dst) >> 5) & 0x3F;
+    let db = u32::from(dst) & 0x1F;
+    let r = ((sr * a + dr * ia) >> 8) & 0x1F;
+    let g = ((sg * a + dg * ia) >> 8) & 0x3F;
+    let b = ((sb * a + db * ia) >> 8) & 0x1F;
+    ((r << 11) | (g << 5) | b) as u16
+}
+
+/// Pinta el pergamino (`3.rgba16` + `4.rgba16`, `castle_grounds_seg7_dl_0700EA58`) y la firma rosa
+/// (`5.ia8` teñida con `(200, 80, 120)`, `castle_grounds_seg7_us_dl_0700F2E8`) con fundido (`INT-27`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pinta_carta_peach(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    fade: u8,
+    rom_hud: Option<&TextureAtlas<'_>>,
+    tex_defs: &[TextureDef],
+) {
+    if fade == 0 {
+        return;
+    }
+    // En `ingame_menu.c:2338` + `castle_grounds/areas/1/{12,13}/model.inc.c` (`320×240`, `4:3`),
+    // el pergamino queda a la izquierda del perfil de Peach (`x >= 119` en `240×160` `3:2`).
+    // Encuadramos el pergamino en `[11..119, 24..134]` y la firma rosa en `[72..116, 109..130]`.
+    if let Some(atl) = rom_hud.filter(|_| hud_tex::has_extended_hud(tex_defs)) {
+        pinta_tex_hud_blend(
+            tile,
+            tx0,
+            ty0,
+            tx1,
+            ty1,
+            11,
+            24,
+            54,
+            110,
+            atl,
+            &tex_defs[hud_tex::PEACH_LETTER_LEFT as usize],
+            fade,
+            None,
+        );
+        pinta_tex_hud_blend(
+            tile,
+            tx0,
+            ty0,
+            tx1,
+            ty1,
+            65,
+            24,
+            54,
+            110,
+            atl,
+            &tex_defs[hud_tex::PEACH_LETTER_RIGHT as usize],
+            fade,
+            None,
+        );
+        // `gDPSetEnvColor(200, 80, 120, gCutsceneMsgFade)` sobre `5.ia8` (`RGB565 = 0xCA90`).
+        pinta_tex_hud_blend(
+            tile,
+            tx0,
+            ty0,
+            tx1,
+            ty1,
+            72,
+            109,
+            44,
+            21,
+            atl,
+            &tex_defs[hud_tex::PEACH_LETTER_SIG as usize],
+            fade,
+            Some((200, 80, 120)),
+        );
+    } else {
+        // Respaldo limpio sin ROM: pergamino crema `0xF759` con marco `0xD5B0` y firma rosa `0xCA90`.
+        let x0 = 11.max(tx0);
+        let x1 = 119.min(tx1);
+        let y0 = 24.max(ty0);
+        let y1 = 134.min(ty1);
+        for py in y0..y1 {
+            let fila = ((py - ty0) as usize) * TILE_WIDTH;
+            let borde_y = py == 24 || py == 133;
+            for px in x0..x1 {
+                let c = if borde_y || px == 11 || px == 118 {
+                    0xD5B0
+                } else {
+                    0xF759
+                };
+                let dst = &mut tile.color[fila + (px - tx0) as usize];
+                *dst = blend_rgb565(*dst, c, fade);
+            }
+        }
+        for (i, &ch) in b"Peach".iter().enumerate() {
+            pinta_glifo_color(
+                tile,
+                tx0,
+                ty0,
+                tx1,
+                ty1,
+                78 + (i as i32) * 7,
+                114,
+                ch,
+                0xCA90,
+                fade,
+            );
+        }
+    }
+}
+
+/// Escala y mezcla con alfa `fade` una textura del atlas, aplicando opcionalmente tinte RGB (`IA8`).
+#[allow(clippy::too_many_arguments)]
+fn pinta_tex_hud_blend(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    dx0: i32,
+    dy0: i32,
+    dw: i32,
+    dh: i32,
+    atlas: &TextureAtlas<'_>,
+    def: &TextureDef,
+    fade: u8,
+    tint_rgb: Option<(u8, u8, u8)>,
+) {
+    if dw <= 0 || dh <= 0 || def.width == 0 || def.height == 0 || fade == 0 {
+        return;
+    }
+    let dx1 = dx0 + dw;
+    let dy1 = dy0 + dh;
+    if dx1 <= tx0 || dx0 >= tx1 || dy1 <= ty0 || dy0 >= ty1 {
+        return;
+    }
+    let Some(texels) = atlas.texels(def) else {
+        return;
+    };
+    let sw = usize::from(def.width);
+    let sh = usize::from(def.height);
+    let x_ini = dx0.max(tx0);
+    let x_fin = dx1.min(tx1);
+    let y_ini = dy0.max(ty0);
+    let y_fin = dy1.min(ty1);
+    let step_u_q16 = ((sw as i32) << 16) / dw;
+    let step_v_q16 = ((sh as i32) << 16) / dh;
+    let u0_q16 = (x_ini - dx0) * step_u_q16 + (step_u_q16 >> 1);
+    let mut v_q16 = (y_ini - dy0) * step_v_q16 + (step_v_q16 >> 1);
+    let max_u = sw.saturating_sub(1);
+    let max_v = sh.saturating_sub(1);
+
+    for py in y_ini..y_fin {
+        let v = ((v_q16.max(0) >> 16) as usize).min(max_v);
+        v_q16 += step_v_q16;
+        let Some(src_row) = texels.get(v * sw..(v + 1) * sw) else {
+            continue;
+        };
+        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        let mut u_q16 = u0_q16;
+        for px in x_ini..x_fin {
+            let u = ((u_q16.max(0) >> 16) as usize).min(max_u);
+            u_q16 += step_u_q16;
+            let raw = src_row[u];
+            if raw == TRANSPARENT_TEXEL {
+                continue;
+            }
+            let src_col = if let Some((tr, tg, tb)) = tint_rgb {
+                // `IA8` decodificado en escala de grises: extraer intensidad `0..31` y modular tinte rosa.
+                let lum = ((u32::from(raw) >> 11) & 0x1F).max(12);
+                let r = ((u32::from(tr) * lum) / (31 * 8)).min(31);
+                let g = ((u32::from(tg) * lum) / (31 * 4)).min(63);
+                let b = ((u32::from(tb) * lum) / (31 * 8)).min(31);
+                ((r << 11) | (g << 5) | b) as u16
+            } else {
+                raw
+            };
+            let dst = &mut tile.color[fila_tile + (px - tx0) as usize];
+            *dst = blend_rgb565(*dst, src_col, fade);
+        }
+    }
+}
+
+/// Pinta un carácter compacto `5×8` en tinta oscura `(20, 20, 20)` (`0x1082`) para que las 6 líneas
+/// de `DIALOG_020` entren en el pergamino N64 `[11..119]` de `240×160` sin tapar a Peach (`INT-27`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pinta_glifo_tinta(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    gx: i32,
+    gy: i32,
+    char_code: u8,
+    alpha: u8,
+) {
+    if alpha == 0 || gx + 5 <= tx0 || gx >= tx1 || gy + 8 <= ty0 || gy >= ty1 {
+        return;
+    }
+    let Some(filas) = glifo_8x8(char_code) else {
+        return;
+    };
+    let x_ini = gx.max(tx0);
+    let x_fin = (gx + 5).min(tx1);
+    let y_ini = gy.max(ty0);
+    let y_fin = (gy + 8).min(ty1);
+    const COLS_8: [(u8, u8); 5] = [(0, 1), (2, 2), (3, 4), (5, 5), (6, 7)];
+    for py in y_ini..y_fin {
+        let mascara = filas[((py - gy) as usize) & 7];
+        if mascara == 0 {
+            continue;
+        }
+        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        for px in x_ini..x_fin {
+            let (c0, c1) = COLS_8[(px - gx) as usize];
+            if (mascara & ((0x80 >> c0) | (0x80 >> c1))) != 0 {
+                let dst = &mut tile.color[fila_tile + (px - tx0) as usize];
+                *dst = blend_rgb565(*dst, 0x1082, alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pinta_glifo_color(
+    tile: &mut TileBuffer,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+    gx: i32,
+    gy: i32,
+    char_code: u8,
+    color: u16,
+    alpha: u8,
+) {
+    if alpha == 0 || gx + 8 <= tx0 || gx >= tx1 || gy + 8 <= ty0 || gy >= ty1 {
+        return;
+    }
+    let Some(filas) = glifo_8x8(char_code) else {
+        return;
+    };
+    let x_ini = gx.max(tx0);
+    let x_fin = (gx + 8).min(tx1);
+    let y_ini = gy.max(ty0);
+    let y_fin = (gy + 8).min(ty1);
+    for py in y_ini..y_fin {
+        let mascara = filas[((py - gy) as usize) & 7];
+        if mascara == 0 {
+            continue;
+        }
+        let fila_tile = ((py - ty0) as usize) * TILE_WIDTH;
+        for px in x_ini..x_fin {
+            let col = ((px - gx) as u8) & 7;
+            if (mascara & (0x80 >> col)) != 0 {
+                let dst = &mut tile.color[fila_tile + (px - tx0) as usize];
+                *dst = blend_rgb565(*dst, color, alpha);
+            }
+        }
     }
 }
 

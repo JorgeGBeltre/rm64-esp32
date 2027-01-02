@@ -14,8 +14,8 @@
 #![allow(clippy::float_arithmetic)]
 
 use rm64_assets::{
-    draw_flags, intro_models, AssetArchive, BackdropMode, DrawCmd, DrawList, Layer, MaterialRef,
-    MeshRef, ScreenTransition, INTRO_MODEL_LEVEL,
+    draw_flags, intro_models, AssetArchive, BackdropMode, DrawCmd, DrawList, Hud2DList, Layer,
+    MaterialRef, MeshRef, ScreenTransition, INTRO_MODEL_LEVEL,
 };
 use rm64_math::screen::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use rm64_math::{Mat4, Vec3f};
@@ -26,6 +26,15 @@ use crate::level::LevelId;
 use crate::menu::escribir_texto;
 use crate::{buttons, ControllerState, Memoria};
 
+/// Emite `"PRESS"` y `"START"` en dos líneas centradas en `x = 45` (`240×160`, equivalente a
+/// `print_text_centered(60, 38, "PRESS")` / `(60, 20, "START")` en `320×240`, `area.c:108-135`),
+/// visibles `20` de cada `32` fotogramas (`INT-17`).
+pub fn emit_press_start_2d(hud: &mut Hud2DList, timer: u32) {
+    if (timer & 31) < 20 {
+        escribir_texto(hud, 22, 124, b"PRESS");
+        escribir_texto(hud, 22, 136, b"START");
+    }
+}
 /// Fotogramas de inactividad antes de lanzar la siguiente demo (`title_screen.c:41`).
 pub const PRESS_START_DEMO_TIMER: u16 = 800;
 
@@ -166,6 +175,11 @@ impl IntroController {
         }
     }
 
+    /// Reinicia el splash 3D `"SUPER MARIO 64"` (usado al concluir la 7.ª demo `PSS`, `INT-08`).
+    pub fn enter_splash_logo(&mut self) {
+        self.phase = BootScreenPhase::SplashLogo { frame: 0 };
+    }
+
     /// Entra en la pantalla de título con la cabeza 3D alegre de Mario (`REGULAR_FACE`).
     pub fn enter_title_head(&mut self, goddard: &mut GoddardHeadState) {
         goddard.reset(GoddardFaceMode::Regular);
@@ -266,7 +280,7 @@ impl IntroController {
                 for &(xl, yl) in raw_touch_480x320 {
                     let x = (xl / 2).min(239) as u8;
                     let y = (yl / 2).min(159) as u8;
-                    if y < 24 || (y >= 134 && (64..=176).contains(&x)) {
+                    if y < 24 || (y >= 118 && x <= 90) || (y >= 134 && (64..=176).contains(&x)) {
                         touch_start = true;
                     } else if touch_face_240x160.is_none() {
                         touch_face_240x160 = Some((x, y));
@@ -360,9 +374,9 @@ impl IntroController {
             return None;
         };
 
-        if *elapsed_frames > 10
-            && (player_input.just_pressed(buttons::START | buttons::A | buttons::B) || has_touch)
-        {
+        // `play_mode_normal` (`level_update.c:962-971`, `INT-08`): durante una demo solo `START`
+        // (o un toque en pantalla táctil) interrumpe la secuencia; `A` y `B` se ignoran.
+        if *elapsed_frames > 10 && (player_input.just_pressed(buttons::START) || has_touch) {
             return None;
         }
 
@@ -380,8 +394,12 @@ impl IntroController {
         *remaining_ticks = remaining_ticks.saturating_sub(1);
         *elapsed_frames = elapsed_frames.saturating_add(1);
 
-        // `run_demo_inputs` (`game_init.c:529`): los 4 bits altos del byte `buttonMask` de la demo
-        // corresponden a `A (0x80)`, `B (0x40)`, `Z (0x20)`, `START (0x10)`.
+        // `run_demo_inputs` (`game_init.c:506`, `INT-08`):
+        // `((buttonMask & 0xF0) << 8) + (buttonMask & 0x0F)` -> `A/B/Z/START` en el nibble alto
+        // y `U_CBUTTONS (0x08)`, `D_CBUTTONS (0x04)`, `L_CBUTTONS (0x02)`, `R_CBUTTONS (0x01)` en el bajo.
+        if cur.buttons & 0x10 != 0 {
+            return None;
+        }
         let mut mask = 0_u16;
         if cur.buttons & 0x80 != 0 {
             mask |= buttons::A;
@@ -391,6 +409,18 @@ impl IntroController {
         }
         if cur.buttons & 0x20 != 0 {
             mask |= buttons::Z;
+        }
+        if cur.buttons & 0x08 != 0 {
+            mask |= buttons::C_UP;
+        }
+        if cur.buttons & 0x04 != 0 {
+            mask |= buttons::C_DOWN;
+        }
+        if cur.buttons & 0x02 != 0 {
+            mask |= buttons::C_LEFT;
+        }
+        if cur.buttons & 0x01 != 0 {
+            mask |= buttons::C_RIGHT;
         }
         Some(btn_mem.siguiente(cur.stick_x, cur.stick_y, mask))
     }
@@ -406,12 +436,21 @@ impl IntroController {
             BootScreenPhase::SplashLogo { frame } => Self::build_splash_logo(archive, frame, list),
             BootScreenPhase::MarioHead {
                 frame,
+                idle_frames,
                 fade_out_timer,
                 backdrop_cells,
                 ..
             } => {
+                let demo_fade_rem = PRESS_START_DEMO_TIMER.saturating_sub(idle_frames);
                 let transition = if fade_out_timer > 0 {
                     let alpha = (((16 - fade_out_timer) as u16) * 255 / 16).min(255) as u8;
+                    ScreenTransition::FadeColor {
+                        rgb565: 0xFFFF,
+                        alpha,
+                    }
+                } else if demo_fade_rem < 16 {
+                    // `script_intro_L4` (`levels/intro/script.c:146-152`, `INT-08`): fundido blanco de 16 cuadros hacia la demo.
+                    let alpha = (((16 - demo_fade_rem) * 255) / 16).min(255) as u8;
                     ScreenTransition::FadeColor {
                         rgb565: 0xFFFF,
                         alpha,
@@ -439,8 +478,18 @@ impl IntroController {
                 )
             }
             BootScreenPhase::DemoPlayback { elapsed_frames, .. } => {
-                if (elapsed_frames / 20).is_multiple_of(2) {
-                    escribir_texto(&mut list.hud_2d, 71, 140, b"PRESS START");
+                emit_press_start_2d(&mut list.hud_2d, u32::from(elapsed_frames));
+                if elapsed_frames < 16 {
+                    // `init_level` (`level_update.c:1197`, `INT-08`): apertura `FADE_FROM_STAR` blanca de 16 cuadros.
+                    let r = ((u32::from(elapsed_frames) * 210) / 16).min(210) as u8;
+                    let ang = ((16 - elapsed_frames) as i16) * 1_600;
+                    list.transition = ScreenTransition::StarIris {
+                        rgb565: 0xFFFF,
+                        radius_px: r,
+                        angle_s16: ang,
+                        cx: 120,
+                        cy: 80,
+                    };
                 }
                 GoddardHeadState::camera_matrices()
             }
@@ -492,29 +541,29 @@ impl IntroController {
                 }
             }
 
-            // `geo_intro_tm_copyright` (`intro_geo.c:118`): aparece a partir del fotograma 19.
+            // `geo_intro_tm_copyright` (`intro_geo.c:97-131`, `INT-15`): aparece desde el cuadro 19
+            // con rampa gradual `+26/cuadro` (`26, 52, 78, ..., 255`).
             if (19..91).contains(&f) {
                 if let Some(parts) = archive.model_exact(INTRO_MODEL_LEVEL, intro_models::COPYRIGHT)
                 {
-                    let translucent = f < 28;
-                    let flags = draw_flags::ORTHO_320X240
-                        | if translucent {
-                            draw_flags::TRANSLUCENT_ALPHA
-                        } else {
-                            0
-                        };
+                    let alpha = ((f - 18) * 26).min(255) as u8;
+                    let material = if alpha < 255 {
+                        MaterialRef::with_opacity(alpha)
+                    } else {
+                        MaterialRef(0)
+                    };
                     for part in parts {
                         list.push(DrawCmd {
                             transform: Mat4::IDENTITY.0,
                             mesh: MeshRef(part.mesh),
-                            material: MaterialRef(0),
+                            material,
                             room: 0,
-                            layer: if translucent {
+                            layer: if alpha < 255 {
                                 Layer::Transparent
                             } else {
                                 Layer::Alpha
                             },
-                            flags,
+                            flags: draw_flags::ORTHO_320X240,
                         });
                     }
                 }

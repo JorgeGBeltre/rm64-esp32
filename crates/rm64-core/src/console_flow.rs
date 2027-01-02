@@ -8,8 +8,9 @@
 //! 2. **Sala 3D `File Select` (`FileSelect3D`)**: Botones biselados 3D `MARIO A..D`, `SCORE`,
 //!    `COPY`, `ERASE`, `SOUND (Stereo/Mono/Headset)` y cursor de guante blanco 3D.
 //! 3. **Cinemática de Apertura (`IntroCutscene`)** para archivos nuevos (`!exists()`): Carta
-//!    hablada de la Princesa Peach (`DIALOG_020`) -> Sobrevuelo B-spline de Lakitu + bandadas de
-//!    pájaros por `CastleGrounds` -> Aparición de Mario por la tubería verde + saludo + `DIALOG_033`.
+//!    hablada de la Princesa Peach (`DIALOG_020` sobre pergamino con firma rosa) -> Sobrevuelo
+//!    B-spline de Lakitu + su nube `bhvCloud` por `CastleGrounds` -> Aparición vertical de la
+//!    tubería verde + salto de Mario + `DIALOG_033` y entrega continua a `ACT_IDLE`.
 //! 4. **Juego Completo (`Gameplay`)**: Sala blanca 3D `Star Select` (`STAR 1..6` + estrella de 100
 //!    monedas), evaluación esquelética en tiempo real de las 526 animaciones + `mario_misc.c`,
 //!    ondulación 3D de cuadros, clima ambiental, HUD animado (`POWER`, cronómetro, insignia de
@@ -299,23 +300,54 @@ impl ConsolaN64 {
 
         match self.mode {
             ConsoleMode::FrontScreen => {
-                if matches!(self.intro.phase, BootScreenPhase::DemoPlayback { .. }) {
+                if let BootScreenPhase::DemoPlayback { demo_idx, .. } = self.intro.phase {
+                    let interrupted =
+                        input.just_pressed(buttons::START) || !raw_touch_480x320.is_empty();
                     if let Some(demo_in) =
                         self.intro
                             .poll_demo_frame(archive, input, !raw_touch_480x320.is_empty())
                     {
-                        sim.camera.sync_submerged_mode(&sim.mario);
-                        sim.paso(&demo_in, &SaveFile::const_new());
-                        if let Some(r) = sim
-                            .mario
-                            .floor
-                            .and_then(|s| sim.level_surfaces.surface_room(s))
-                            .filter(|&r| r > 0)
-                        {
-                            sim.level.current_room = r;
-                        }
-                        FrameDrawListBuilder::build_full(
+                        // `INT-22`: ejecutar la simulación interactiva completa con una sesión de
+                        // prueba efímera para reproducir saltos, pasos, voces y monedas sin alterar
+                        // la música del título ni las partidas guardadas.
+                        let prev_demo_level = sim.level.level;
+                        let mut demo_save = SaveSession::new();
+                        let mut demo_pause = PauseMenu::const_new();
+                        let mut demo_cc = None;
+                        let mut demo_dlg_timer = 0_u16;
+                        let ev = sim.paso_interactivo(
+                            &demo_in,
+                            &mut demo_save,
+                            &mut demo_pause,
+                            &mut demo_cc,
+                            &mut demo_dlg_timer,
                             archive,
+                        );
+                        // `initiate_delayed_warp` (`level_update.c:828-833`): cualquier warp de
+                        // salida/muerte durante una demo (`gCurrDemoInput != NULL`) termina la demo
+                        // y regresa a la cabeza de Mario (`warp_special(-2)`).
+                        if sim.level.level != prev_demo_level || ev.game_over {
+                            sim.act_select.active = false;
+                            self.intro.enter_title_head(&mut self.goddard);
+                            out.music = Some(MusicTrack::TitleTheme);
+                            let (v, p) =
+                                self.intro
+                                    .build_front_draw_list(archive, &self.goddard, list);
+                            out.view = v;
+                            out.proj = p;
+                            return out;
+                        }
+                        if let Some(s) = ev.sfx {
+                            out.push_sfx(s);
+                        }
+                        for s in ev.extra_sfx.into_iter().flatten() {
+                            out.push_sfx(s);
+                        }
+                        let view = sim.camera.view_matrix();
+                        let water_deltas = sim.level.water_box_deltas();
+                        FrameDrawListBuilder::build_full_with_view_and_water_boxes(
+                            archive,
+                            self.anim_overrides,
                             sim.level.level as u8,
                             sim.level.area_index,
                             sim.level.current_room,
@@ -323,29 +355,32 @@ impl ConsolaN64 {
                             &sim.mario,
                             Some(&sim.cap_state),
                             &sim.objects,
+                            Some(&view),
+                            &water_deltas,
+                            false,
                             list,
                         );
                         let _ = self
                             .intro
                             .build_front_draw_list(archive, &self.goddard, list);
-                        out.view = sim.camera.view_matrix();
+                        out.view = view;
                         out.proj = default_proj;
                         return out;
                     }
-                    // La demo terminó o el jugador la interrumpió con START / toque.
-                    if input.just_pressed(buttons::START) || tap_480x320.is_some() {
-                        self.open_file_select();
-                        out.music = Some(MusicTrack::FileSelect);
-                        out.sfx = Some(SoundEffect::Star);
-                        let (v, p) =
-                            self.file_select
-                                .emit_3d_scene(archive, &self.slot_files, list);
-                        out.view = v;
-                        out.proj = p;
-                        return out;
+                    // `INT-08` (`level_update.c:828-833, 962-971`, `levels/scripts.c:122-138`):
+                    // interrumpir con `START` / toque regresa siempre a la cabeza 3D de Mario
+                    // (con su apertura `StarIris` de 20 cuadros); cuando la 7.ª demo (`PSS`) acaba
+                    // por sí sola, reinicia el logo 3D `"SUPER MARIO 64"`.
+                    let n_demos = archive
+                        .and_then(AssetArchive::demos)
+                        .map_or(7, <[rm64_assets::DemoDescriptor]>::len);
+                    if !interrupted && usize::from(demo_idx) + 1 >= n_demos {
+                        self.intro.enter_splash_logo();
+                        out.music = Some(MusicTrack::None);
+                    } else {
+                        self.intro.enter_title_head(&mut self.goddard);
+                        out.music = Some(MusicTrack::TitleTheme);
                     }
-                    self.intro.enter_title_head(&mut self.goddard);
-                    out.music = Some(MusicTrack::TitleTheme);
                 }
 
                 let (outcome, music, sfx) = self.intro.step_front_screen(
@@ -498,9 +533,9 @@ impl ConsolaN64 {
                                 self.intro_cutscene.start();
                                 self.mode = ConsoleMode::IntroCutscene;
                                 out.music = Some(MusicTrack::None);
-                                Self::build_intro_cutscene_scene(
-                                    &self.intro_cutscene,
+                                self.build_intro_cutscene_scene(
                                     sim,
+                                    save_session,
                                     archive,
                                     list,
                                     &mut out,
@@ -508,13 +543,29 @@ impl ConsolaN64 {
                                 return out;
                             }
 
+                            // `init_level` (`level_update.c:1184-1198`, `INT-25`): una partida ya
+                            // existente arranca en `ACT_IDLE` sobre `(-1328, 260, 4664)` con
+                            // `FADE_FROM_STAR` blanca de 16 cuadros, sin `SPAWN_SPIN` ni `LetsAGo`.
+                            sim.mario.set_action(crate::mario::actions::ACT_IDLE);
+                            sim.mario.vel = Vec3f::ZERO;
+                            sim.mario.forward_vel = 0.0;
+                            sim.mario.floor_height = sim.mario.pos.y;
+                            sim.camera
+                                .snap_for_area(LevelId::CastleGrounds, 1, &sim.mario);
+
                             self.mode = ConsoleMode::Gameplay;
-                            self.transition_timer = 18;
-                            self.transition_kind = 1;
+                            self.transition_timer = 16;
+                            self.transition_kind = 3;
                             out.reset_red_coins_audio = true;
                             out.music = Some(MusicTrack::for_area(LevelId::CastleGrounds, 1));
-                            out.sfx = Some(SoundEffect::MarioLetsAGo);
                             self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
+                            list.transition = ScreenTransition::StarIris {
+                                rgb565: 0xFFFF,
+                                radius_px: 14,
+                                angle_s16: 0,
+                                cx: 120,
+                                cy: 80,
+                            };
                             return out;
                         }
                     }
@@ -533,24 +584,28 @@ impl ConsolaN64 {
                 out.sfx = sfx;
 
                 if finished {
+                    // `save_file.c` + `intro_cutscene_set_mario_to_idle` (`INT-10`):
+                    // encender `SAVE_FLAG_FILE_EXISTS` en RAM sin escribir en Flash NOR (evita
+                    // pausar el audio I2S de Core 1 al cerrar la intro), conservar la posición
+                    // exacta `(-1328, 260, 4354)` en `ACT_IDLE` sin `colocar_a_mario(..., 0x04)`
+                    // y entregar suavemente la cámara a Lakitu (`CAM_FLAG_SMOOTH_MOVEMENT`).
                     save_session.apply_flags(SAVE_FLAG_FILE_EXISTS, 0);
                     self.slot_files[self.active_slot as usize] = *save_session.file();
-                    out.save_op = ConsoleSaveOp::FlushActiveSlot;
+                    self.intro_cutscene.sync_sim_mario(&mut sim.mario);
                     sim.mario.visible = true;
-                    sim.colocar_a_mario(LevelId::CastleGrounds, 1, 0x04);
-                    sim.camera
-                        .snap_for_area(LevelId::CastleGrounds, 1, &sim.mario);
+                    sim.mario.set_action(crate::mario::actions::ACT_IDLE);
+                    sim.camera.handoff_from_cutscene(
+                        LevelId::CastleGrounds,
+                        1,
+                        &sim.mario,
+                        self.intro_cutscene.cam_pos,
+                        self.intro_cutscene.cam_focus,
+                    );
                     self.mode = ConsoleMode::Gameplay;
                     out.music = Some(MusicTrack::for_area(LevelId::CastleGrounds, 1));
                     self.build_gameplay_scene(sim, save_session, archive, list, &mut out);
                 } else {
-                    Self::build_intro_cutscene_scene(
-                        &self.intro_cutscene,
-                        sim,
-                        archive,
-                        list,
-                        &mut out,
-                    );
+                    self.build_intro_cutscene_scene(sim, save_session, archive, list, &mut out);
                 }
             }
 
@@ -640,10 +695,14 @@ impl ConsolaN64 {
                 }
 
                 if ev.game_over {
+                    // `WARP_OP_GAME_OVER` (`level_update.c:836-839`, `INT-23`, `INT-24`):
+                    // restaurar la última partida guardada en memoria (`save_file_reload`) y dejar
+                    // que `intro.rs` emita `MarioGameOver` una única vez al entrar en `DIZZY_FACE`.
+                    save_session.reload_saved();
+                    self.slot_files[self.active_slot as usize] = *save_session.file();
                     self.intro.enter_game_over(&mut self.goddard);
                     self.mode = ConsoleMode::FrontScreen;
                     out.music = Some(MusicTrack::GameOver);
-                    out.sfx = Some(SoundEffect::MarioGameOver);
                     let (v, p) = self
                         .intro
                         .build_front_draw_list(archive, &self.goddard, list);
@@ -662,7 +721,7 @@ impl ConsolaN64 {
                     self.mode = ConsoleMode::Ending;
                     out.music = end_ev.music;
                     out.sfx = end_ev.sfx;
-                    Self::build_ending_scene(&self.ending, sim, archive, list, &mut out);
+                    self.build_ending_scene(sim, archive, list, &mut out);
                     return out;
                 }
 
@@ -686,8 +745,13 @@ impl ConsolaN64 {
                             };
                         }
                     } else if self.transition_timer > 0 {
-                        let elapsed = 18_u8.saturating_sub(self.transition_timer);
-                        let radius_px = (u16::from(elapsed) * 11 + 14).min(210) as u8;
+                        let total = if self.transition_kind == 3 {
+                            16_u8
+                        } else {
+                            18_u8
+                        };
+                        let elapsed = total.saturating_sub(self.transition_timer);
+                        let radius_px = (u16::from(elapsed) * 12 + 14).min(210) as u8;
                         list.transition = if self.transition_kind == 2 {
                             ScreenTransition::BowserIris {
                                 rgb565: 0x0000,
@@ -698,7 +762,11 @@ impl ConsolaN64 {
                             }
                         } else {
                             ScreenTransition::StarIris {
-                                rgb565: 0x0000,
+                                rgb565: if self.transition_kind == 3 {
+                                    0xFFFF
+                                } else {
+                                    0x0000
+                                },
                                 radius_px,
                                 angle_s16: (i16::from(elapsed) * 0x0500),
                                 cx: 120,
@@ -732,7 +800,7 @@ impl ConsolaN64 {
                     out.view = v;
                     out.proj = p;
                 } else {
-                    Self::build_ending_scene(&self.ending, sim, archive, list, &mut out);
+                    self.build_ending_scene(sim, archive, list, &mut out);
                 }
             }
         }
@@ -741,56 +809,97 @@ impl ConsolaN64 {
     }
 
     fn build_intro_cutscene_scene(
-        cutscene: &IntroCutsceneState,
+        &self,
         sim: &mut Simulacion,
+        save_session: &SaveSession,
         archive: Option<&AssetArchive<'_>>,
         list: &mut DrawList,
         out: &mut ConsoleStepOutput,
     ) {
-        let prev_vis = sim.mario.visible;
-        sim.mario.visible = false;
-        FrameDrawListBuilder::build_full(
+        let (v, p) = self.intro_cutscene.camera_matrices();
+        let mut cam_anchor = sim.mario.clone();
+        cam_anchor.pos = self.intro_cutscene.cam_pos;
+        cam_anchor.visible = false;
+
+        // Ocultar temporalmente cualquier `bhvCameraLakitu` (`0x66`) estático del puente durante
+        // el sobrevuelo de apertura para que no duplique al `bhvBeginningLakitu` de la escena.
+        let mut hidden_lakitus = [u16::MAX; 4];
+        let mut hidden_len = 0_usize;
+        for idx in 0..(crate::objects::MAX_OBJECTS as u16) {
+            if let Some(obj) = sim.objects.get(crate::objects::ObjectId(idx)) {
+                if obj.model == 0x66 && hidden_len < hidden_lakitus.len() {
+                    hidden_lakitus[hidden_len] = idx;
+                    hidden_len += 1;
+                }
+            }
+        }
+        for &idx in &hidden_lakitus[..hidden_len] {
+            if let Some(obj) = sim.objects.get_mut(crate::objects::ObjectId(idx)) {
+                obj.model = 0;
+            }
+        }
+
+        let water_deltas = sim.level.water_box_deltas();
+        FrameDrawListBuilder::build_full_with_view_and_water_boxes(
             archive,
+            self.anim_overrides,
             LevelId::CastleGrounds as u8,
             1,
             0,
-            u32::from(cutscene.timer),
-            &sim.mario,
+            self.intro_cutscene.global_timer,
+            &cam_anchor,
             None,
             &sim.objects,
+            Some(&v),
+            &water_deltas,
+            false,
             list,
         );
-        sim.mario.visible = prev_vis;
-        cutscene.append_cutscene_actors(archive, list);
-        let (v, p) = cutscene.camera_matrices();
+
+        for &idx in &hidden_lakitus[..hidden_len] {
+            if let Some(obj) = sim.objects.get_mut(crate::objects::ObjectId(idx)) {
+                obj.model = 0x66;
+            }
+        }
+
+        self.intro_cutscene
+            .append_cutscene_actors(archive, self.anim_overrides, &sim.mario, list);
+        if self.intro_cutscene.hud_visible {
+            let hud = HudState::from_mario_y_partida(&sim.mario, save_session.file());
+            hud.emit_2d_elements(&mut list.hud_2d);
+        }
         out.view = v;
         out.proj = p;
     }
 
     fn build_ending_scene(
-        ending: &EndingSequenceState,
+        &self,
         sim: &mut Simulacion,
         archive: Option<&AssetArchive<'_>>,
         list: &mut DrawList,
         out: &mut ConsoleStepOutput,
     ) {
-        if !matches!(ending.stage, EndingStage::EndingCake) {
+        if !matches!(self.ending.stage, EndingStage::EndingCake) {
             let prev_vis = sim.mario.visible;
             sim.mario.visible = false;
-            FrameDrawListBuilder::build_full(
+            FrameDrawListBuilder::build_full_with_view_and_overrides(
                 archive,
+                self.anim_overrides,
                 sim.level.level as u8,
                 sim.level.area_index,
                 0,
-                u32::from(ending.timer),
+                u32::from(self.ending.timer),
                 &sim.mario,
                 None,
                 &sim.objects,
+                None,
                 list,
             );
             sim.mario.visible = prev_vis;
         }
-        let (v, p) = ending.decorate_draw_list(archive, list);
+        let (v, p) = self
+            .ending
+            .decorate_draw_list(archive, self.anim_overrides, list);
         out.view = v;
         out.proj = p;
     }

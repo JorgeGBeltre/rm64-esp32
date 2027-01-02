@@ -107,8 +107,16 @@ pub enum SoundEffect {
     MarioGameOver,
     /// Rebote elástico al soltar la cara 3D de Mario (*boing*, `08_mario` inst 20)
     GoddardBoing,
-    /// *"Okey-dokey!"* (Mario al iniciar aventura / salir de tubería, `0A_mario_peach` inst 12)
+    /// *"Okey-dokey!"* (Mario al iniciar aventura, `0A_mario_peach` inst 12)
     MarioOkeyDokey,
+    /// *"Haha!"* (Mario al aterrizar frente a la tubería inicial, `08_mario` inst 3)
+    MarioHaha,
+    /// Tubería verde emergiendo del suelo (`SOUND_MENU_EXIT_PIPE`, `09` inst 2)
+    PipeExit,
+    /// Tubería verde hundiéndose en el suelo (`SOUND_MENU_ENTER_PIPE`, `09` inst 2)
+    PipeEnter,
+    /// Silbido rápido de vuelo de Lakitu en la apertura (`SOUND_ACTION_FLYING_FAST`, `03` inst 6)
+    FlyingFast,
     /// *"I'm-a tired..."* / ronquido (`08_mario` inst 23)
     MarioTired,
     /// *"Ah, spaghetti... ah, ravioli..."* (`08_mario` inst 21)
@@ -140,9 +148,13 @@ impl SoundEffect {
             | Self::DoorClose
             | Self::PauseOpen
             | Self::MenuConfirm
-            | Self::MenuBuzz => 80,
+            | Self::MenuBuzz
+            | Self::PipeExit
+            | Self::PipeEnter => 80,
             Self::Coin
             | Self::MarioYahoo
+            | Self::MarioHaha
+            | Self::FlyingFast
             | Self::MarioItsAMe
             | Self::MarioHereWeGo
             | Self::MarioLetsAGo
@@ -2281,6 +2293,10 @@ impl AudioEngine {
             SoundEffect::MarioGameOver => (true, 0x08, 17, 1.0),
             SoundEffect::GoddardBoing => (true, 0x08, 20, 1.0),
             SoundEffect::MarioOkeyDokey => (true, 0x0A, 12, 1.0),
+            SoundEffect::MarioHaha => (true, 0x08, 3, 1.0),
+            SoundEffect::PipeExit => (false, 0x09, 2, 1.35),
+            SoundEffect::PipeEnter => (false, 0x09, 2, 0.85),
+            SoundEffect::FlyingFast => (false, 0x03, 6, 1.15),
             SoundEffect::MarioTired => (true, 0x08, 23, 1.0),
             SoundEffect::MarioDreaming => (true, 0x08, 21, 1.0),
             SoundEffect::MarioThankYouPlaying => (true, 0x0A, 14, 1.0),
@@ -2490,7 +2506,9 @@ impl AudioEngine {
 
         let t_ms = (slot.sample.saturating_mul(1_000)) / sr;
         let (freq_hz, max_ms, amp): (u32, u32, i32) = match sfx {
-            SoundEffect::MarioJump | SoundEffect::MarioYahoo => (320 + t_ms * 3, 160, 4_800),
+            SoundEffect::MarioJump | SoundEffect::MarioYahoo | SoundEffect::MarioHaha => {
+                (320 + t_ms * 3, 160, 4_800)
+            }
             SoundEffect::MarioStep => (115_u32.saturating_sub(t_ms), 38, 1_600),
             SoundEffect::MarioLand | SoundEffect::DoorOpen | SoundEffect::DoorClose => {
                 (150_u32.saturating_sub(t_ms), 65, 3_000)
@@ -2520,7 +2538,10 @@ impl AudioEngine {
                 let notas = [659_u32, 784, 1_319, 1_047, 1_175, 1_568];
                 (notas[((t_ms / 75) as usize).min(5)], 450, 5_800)
             }
-            SoundEffect::PowerUp => (440 + (t_ms % 90) * 6, 270, 5_000),
+            SoundEffect::PowerUp | SoundEffect::PipeExit => (440 + (t_ms % 90) * 6, 270, 5_000),
+            SoundEffect::PipeEnter | SoundEffect::FlyingFast => {
+                (680_u32.saturating_sub(t_ms * 2).max(160), 240, 4_600)
+            }
             SoundEffect::MarioDamage
             | SoundEffect::MarioOof
             | SoundEffect::MarioMammaMia

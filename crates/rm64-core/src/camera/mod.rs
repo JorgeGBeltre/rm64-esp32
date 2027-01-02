@@ -292,6 +292,32 @@ impl Camera {
         self.update(mario.pos, mario.face_angle.0);
     }
 
+    /// Entrega continua desde una cámara cinemática (`CAM_FLAG_SMOOTH_MOVEMENT`, `camera.c:9624`),
+    /// manteniendo `from_pos` y `from_focus` en el cuadro de salida para evitar cortes secos.
+    pub fn handoff_from_cutscene(
+        &mut self,
+        level: crate::level::LevelId,
+        area: u8,
+        mario: &crate::mario::MarioState,
+        from_pos: Vec3f,
+        from_focus: Vec3f,
+    ) {
+        self.snap_for_area(level, area, mario);
+        self.pos = from_pos;
+        self.focus = from_focus;
+        let dx = from_pos.x - mario.pos.x;
+        let dz = from_pos.z - mario.pos.z;
+        let xz_dist = libm::sqrtf(dx * dx + dz * dz).max(120.0);
+        let yaw = atan2s(dz, dx);
+        self.yaw = Angle(yaw);
+        self.visual_cam_yaw = yaw;
+        self.visual_dist = xz_dist;
+        self.visual_pos_y = from_pos.y;
+        self.wall_clamp_dist = xz_dist.max(self.distance);
+        self.smooth_follow = true;
+        self.initialized = true;
+    }
+
     /// Registra la velocidad y actividad de stick de Mario previas a [`Self::update`].
     pub fn set_mario_motion(&mut self, forward_vel: f32, stick_nonzero: bool) {
         self.mario_forward_vel = forward_vel;
