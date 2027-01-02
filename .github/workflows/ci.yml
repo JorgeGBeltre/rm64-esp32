@@ -33,8 +33,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Clonar la referencia
-        run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
+      - name: Clonar la referencia (commit fijado PRU-15)
+        run: |
+          git init reference/decomp
+          git -C reference/decomp remote add origin https://github.com/n64decomp/sm64.git
+          git -C reference/decomp fetch --depth 1 origin 9921382a68bb0c865e5e45eb594d9c64db59b1af
+          git -C reference/decomp checkout --detach FETCH_HEAD
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -157,7 +161,12 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
-      - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
+      - name: Clonar la referencia (commit fijado PRU-15)
+        run: |
+          git init reference/decomp
+          git -C reference/decomp remote add origin https://github.com/n64decomp/sm64.git
+          git -C reference/decomp fetch --depth 1 origin 9921382a68bb0c865e5e45eb594d9c64db59b1af
+          git -C reference/decomp checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -192,7 +201,12 @@ jobs:
       RM64_DECOMP: /project/reference/decomp
     steps:
       - uses: actions/checkout@v4
-      - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
+      - name: Clonar la referencia (commit fijado PRU-15)
+        run: |
+          git init reference/decomp
+          git -C reference/decomp remote add origin https://github.com/n64decomp/sm64.git
+          git -C reference/decomp fetch --depth 1 origin 9921382a68bb0c865e5e45eb594d9c64db59b1af
+          git -C reference/decomp checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -227,7 +241,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - run: git clone --depth 1 https://github.com/n64decomp/sm64 reference/decomp
+      - name: Clonar la referencia (commit fijado PRU-15)
+        run: |
+          git init reference/decomp
+          git -C reference/decomp remote add origin https://github.com/n64decomp/sm64.git
+          git -C reference/decomp fetch --depth 1 origin 9921382a68bb0c865e5e45eb594d9c64db59b1af
+          git -C reference/decomp checkout --detach FETCH_HEAD
 
       - name: Instalar el toolchain Xtensa
         # Fijado a `1.95.0.0` mientras `esp-hal` esté en `1.1.1`: `esp-hal 1.1.1`

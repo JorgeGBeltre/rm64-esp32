@@ -310,14 +310,16 @@ fn gira_final_rescate_peach_20_cursos_creditos_y_pastel_the_end() {
     let mut mem = ControllerState::memoria();
 
     let ev0 = consola.ending.start();
-    assert_eq!(ev0.music, Some(MusicTrack::EndingCutscene));
+    assert_eq!(ev0.load_area, Some((LevelId::Bowser3, 1)));
+    assert_eq!(consola.ending.stage, EndingStage::JumboStarFlight);
     consola.mode = ConsoleMode::Ending;
-    r.sim
-        .entrar_en_area(LevelId::CastleGrounds, 1, r.assets.as_ref());
+    r.sim.entrar_en_area(LevelId::Bowser3, 1, r.assets.as_ref());
 
+    let mut vio_rescate = false;
     let mut vio_creditos = false;
+    let mut vio_despedida = false;
     let mut vio_thank_you = false;
-    for _ in 0..3_200 {
+    for _ in 0..7_200 {
         let out = consola.step_and_build(
             &mut r.sim,
             &mut r.save,
@@ -327,6 +329,12 @@ fn gira_final_rescate_peach_20_cursos_creditos_y_pastel_the_end() {
             None,
             &mut r.draw_list,
         );
+        if consola.ending.stage == EndingStage::PeachRescue {
+            vio_rescate = true;
+        }
+        if consola.ending.stage == EndingStage::EndWaving {
+            vio_despedida = true;
+        }
         if out.music == Some(MusicTrack::CreditsTheme) {
             vio_creditos = true;
         }
@@ -338,10 +346,12 @@ fn gira_final_rescate_peach_20_cursos_creditos_y_pastel_the_end() {
         }
     }
 
+    assert!(vio_rescate, "debe pasar por PeachRescue frente al Castillo");
     assert!(
         vio_creditos,
         "debe activar la música de créditos durante la gira de 20 niveles"
     );
+    assert!(vio_despedida, "debe pasar por EndWaving antes del pastel");
     assert!(
         vio_thank_you,
         "debe reproducir 'Thank you so much a-for-to playing my game!' en cake.png"
@@ -1954,6 +1964,362 @@ fn auditoria_41_sistemas_castillo_estrellas_gorras_plataformas_y_musica() {
         assert!(
             bob_ktq && thi_ktq && any_ring,
             "Koopa the Quick (01020000/02030000) y los anillos bhvCoinFormation deben tener sus parámetros exactos"
+        );
+    }
+}
+
+#[test]
+fn revision_40_13_estrellas_goddard_final_y_7_demos() {
+    use rm64_core::camera::CameraMode;
+    use rm64_core::ending::EndingStage;
+    use rm64_core::mario::actions;
+    use rm64_core::objects::{ObjectId, ObjectState};
+
+    let mut r = runner_opcional();
+    let Some(_) = r.assets.as_ref() else {
+        return;
+    };
+
+    // 1. Goddard: `B` alterna 3 niveles de zoom, `C` orbita, `300f` auto-oculta el guante y
+    //    arrastrar sobre `"PRESS START"` nunca sale accidentalmente a `FileSelect3D`.
+    {
+        let mut consola = Box::new(ConsolaN64::const_new());
+        let mut mem = ControllerState::memoria();
+        consola.intro.enter_title_head(&mut consola.goddard);
+        for _ in 0..20 {
+            let _ = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        assert_eq!(consola.goddard.zoom_level, 0);
+        let _ = consola.step_and_build(
+            &mut r.sim,
+            &mut r.save,
+            r.assets.as_ref(),
+            &mem.siguiente(0, 0, buttons::B | buttons::C_RIGHT),
+            &[],
+            None,
+            &mut r.draw_list,
+        );
+        assert_eq!(consola.goddard.zoom_level, 1);
+        assert!(consola.goddard.cam_orbit_yaw > 0);
+        // Pellizcar nariz en `(240, 160)` y arrastrar hasta la esquina `"PRESS START"` `(40, 280)`
+        let _ = consola.step_and_build(
+            &mut r.sim,
+            &mut r.save,
+            r.assets.as_ref(),
+            &mem.siguiente(0, 0, 0),
+            &[(240, 160)],
+            None,
+            &mut r.draw_list,
+        );
+        for _ in 0..10 {
+            let _ = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, buttons::START),
+                &[(40, 280)],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        assert_eq!(
+            consola.mode,
+            ConsoleMode::FrontScreen,
+            "arrastrar la cara de Mario nunca debe abrir FileSelect ni disparar START"
+        );
+        for _ in 0..305 {
+            let _ = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        assert!(consola.goddard.cursor_idle_frames >= 300);
+    }
+
+    // 2. Final completo: `JumboStarFlight` -> `PeachRescue` -> `CreditsTour` (con simulación activa)
+    //    -> `EndWaving` -> `EndingCake`.
+    {
+        let mut consola = Box::new(ConsolaN64::const_new());
+        let mut mem = ControllerState::memoria();
+        let ev0 = consola.ending.start();
+        consola.mode = ConsoleMode::Ending;
+        if let Some((lvl, area)) = ev0.load_area {
+            r.sim.entrar_en_area(lvl, area, r.assets.as_ref());
+        }
+        assert_eq!(consola.ending.stage, EndingStage::JumboStarFlight);
+        for _ in 0..35 {
+            let _ = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        // Saltar vuelo con START -> `PeachRescue`
+        let _ = consola.step_and_build(
+            &mut r.sim,
+            &mut r.save,
+            r.assets.as_ref(),
+            &mem.siguiente(0, 0, buttons::START),
+            &[],
+            None,
+            &mut r.draw_list,
+        );
+        assert_eq!(consola.ending.stage, EndingStage::PeachRescue);
+    }
+
+    // 3. `SL 1`: Pingüino caminante camina erráticamente hacia `x <= 320` y regresa a `1700`.
+    {
+        let mut c = Box::new(ConsolaN64::const_new());
+        let mut mem = ControllerState::memoria();
+        r.sim.level.curr_act = 1;
+        c.jump_to_gameplay(&mut r.sim, &r.save, LevelId::Sl, 1, 0x0A, r.assets.as_ref());
+        let pid = (0..512_u16)
+            .map(ObjectId)
+            .find(|&id| {
+                r.sim.objects.get(id).is_some_and(|o| {
+                    o.active && o.nombre_comportamiento() == Some("bhvSLWalkingPenguin")
+                })
+            })
+            .expect("bhvSLWalkingPenguin en SL 1");
+        let mut min_x = f32::MAX;
+        let mut max_after_turn = f32::MIN;
+        let mut turned = false;
+        for _ in 0..800 {
+            let _ = c.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+            let px = r.sim.objects.get(pid).unwrap().pos.x;
+            min_x = min_x.min(px);
+            if px <= 310.0 {
+                turned = true;
+            }
+            if turned {
+                max_after_turn = max_after_turn.max(px);
+            }
+        }
+        assert!(
+            turned && min_x <= 310.0 && max_after_turn >= 1_680.0,
+            "SL Walking Penguin debe ir hasta x<=310 y volver a >=1680: min_x={min_x}, max_ret={max_after_turn}"
+        );
+    }
+
+    // 4. `SSL 3`: `bhvHorizontalGrindel` realiza salto parabólico (`vy > 40`) sobre su propio techo dinámico.
+    {
+        let mut c = Box::new(ConsolaN64::const_new());
+        let mut mem = ControllerState::memoria();
+        r.sim.level.curr_act = 3;
+        c.jump_to_gameplay(
+            &mut r.sim,
+            &r.save,
+            LevelId::Ssl,
+            2,
+            0x0A,
+            r.assets.as_ref(),
+        );
+        let gid = (0..512_u16)
+            .map(ObjectId)
+            .find(|&id| {
+                r.sim.objects.get(id).is_some_and(|o| {
+                    o.active && o.nombre_comportamiento() == Some("bhvHorizontalGrindel")
+                })
+            })
+            .expect("bhvHorizontalGrindel en SSL Area 2");
+        let base_y = r.sim.objects.get(gid).unwrap().pos.y;
+        let mut max_dy = 0.0_f32;
+        for _ in 0..180 {
+            let _ = c.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+            let py = r.sim.objects.get(gid).unwrap().pos.y;
+            max_dy = max_dy.max(py - base_y);
+        }
+        assert!(
+            max_dy > 150.0,
+            "bhvHorizontalGrindel debe elevarse en parábola (>150 u), obtuvo max_dy={max_dy}"
+        );
+    }
+
+    // 5. `WF 1`: `bhvWhompKingBoss` congela su timer mientras `DIALOG_114` está abierto y activa `BossFight`.
+    {
+        let mut c = Box::new(ConsolaN64::const_new());
+        let mut mem = ControllerState::memoria();
+        r.sim.level.curr_act = 1;
+        c.jump_to_gameplay(&mut r.sim, &r.save, LevelId::Wf, 1, 0x0A, r.assets.as_ref());
+        let wid = (0..512_u16)
+            .map(ObjectId)
+            .find(|&id| {
+                r.sim.objects.get(id).is_some_and(|o| {
+                    o.active && o.nombre_comportamiento() == Some("bhvWhompKingBoss")
+                })
+            })
+            .expect("bhvWhompKingBoss en WF Acto 1");
+        let wpos = r.sim.objects.get(wid).unwrap().pos;
+        r.sim.mario.pos = wpos + Vec3f::new(0.0, 20.0, 320.0);
+        r.sim.mario.set_action(actions::ACT_IDLE);
+        for _ in 0..25 {
+            let _ = c.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        assert!(
+            r.sim.dialog_box.active,
+            "acercarse a Whomp King debe abrir DIALOG_114"
+        );
+        let ObjectState::Script(sc) = r.sim.objects.get(wid).unwrap().state else {
+            panic!("WhompKing debe usar ObjectState::Script");
+        };
+        assert!(
+            sc.timer <= 1,
+            "Whomp King no debe avanzar timer ni estamparse durante DIALOG_114: timer={}",
+            sc.timer
+        );
+        // Cerrar diálogo y verificar persecución + `CameraMode::BossFight`
+        for f in 0..60 {
+            let b = if f % 6 == 0 && r.sim.dialog_box.active {
+                buttons::A
+            } else {
+                0
+            };
+            let _ = c.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, b),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+        }
+        assert!(
+            matches!(r.sim.camera.mode, CameraMode::BossFight { .. }),
+            "WF 1 debe activar CameraMode::BossFight durante el combate contra Whomp King"
+        );
+    }
+
+    // 6. `HMC 1` & `HMC 2`: Dorrie respeta la sala activa y `bhvControllablePlatform` genera 4 botones `0x37`.
+    {
+        let mut c = Box::new(ConsolaN64::const_new());
+        c.jump_to_gameplay(
+            &mut r.sim,
+            &r.save,
+            LevelId::Hmc,
+            1,
+            0x0A,
+            r.assets.as_ref(),
+        );
+        let subs = (0..512_u16)
+            .map(ObjectId)
+            .filter(|&id| {
+                r.sim.objects.get(id).is_some_and(|o| {
+                    o.active && o.nombre_comportamiento() == Some("bhvControllablePlatformSub")
+                })
+            })
+            .count();
+        assert_eq!(
+            subs, 4,
+            "bhvControllablePlatform debe instanciar 4 botones hijos"
+        );
+    }
+
+    // 7. Medición y verificación de las 7 demos oficiales (`0..6`).
+    {
+        let mut consola = Box::new(ConsolaN64::const_new());
+        let mut mem = ControllerState::memoria();
+        let mut cur_demo: Option<u8> = None;
+        let mut demo_frames = 0_u32;
+        let mut last_pos = Vec3f::ZERO;
+        let mut resultados = [(0_u32, Vec3f::ZERO, 0_i16); 7];
+        let mut seen = 0_usize;
+        for _ in 0..11_500 {
+            let _ = consola.step_and_build(
+                &mut r.sim,
+                &mut r.save,
+                r.assets.as_ref(),
+                &mem.siguiente(0, 0, 0),
+                &[],
+                None,
+                &mut r.draw_list,
+            );
+            if let BootScreenPhase::DemoPlayback { demo_idx, .. } = consola.intro.phase {
+                if cur_demo != Some(demo_idx) {
+                    cur_demo = Some(demo_idx);
+                    demo_frames = 0;
+                }
+                demo_frames += 1;
+                last_pos = r.sim.mario.pos;
+            } else if let Some(d) = cur_demo.take() {
+                resultados[d as usize] = (demo_frames, last_pos, r.sim.mario.health);
+                seen += 1;
+                if seen == 7 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, 7);
+        assert!(
+            resultados[0].0 >= 690 && resultados[0].2 > 0x100,
+            "Demo 0 (Bowser1) debe completar su grabación vivo: {:?}",
+            resultados[0]
+        );
+        assert!(
+            resultados[1].0 >= 600 && resultados[1].2 == 0x880,
+            "Demo 1 (WF) debe terminar en la plataforma superior: {:?}",
+            resultados[1]
+        );
+        assert!(
+            resultados[3].0 >= 825 && resultados[3].2 == 0x880,
+            "Demo 3 (BBH) debe completar sus 830+ cuadros: {:?}",
+            resultados[3]
+        );
+        assert!(
+            resultados[4].0 >= 735 && resultados[4].2 == 0x61b,
+            "Demo 4 (JRB) debe terminar con hp exacto 0x61b: {:?}",
+            resultados[4]
+        );
+        assert!(
+            resultados[5].0 >= 1_040 && resultados[5].2 == 0x880,
+            "Demo 5 (HMC) debe sobrevivir sus 1048 cuadros sin caer al foso: {:?}",
+            resultados[5]
+        );
+        assert!(
+            resultados[6].0 >= 740 && resultados[6].1.y < -4_100.0 && resultados[6].2 == 0x880,
+            "Demo 6 (PSS) debe llegar hasta la meta inferior del tobogán: {:?}",
+            resultados[6]
         );
     }
 }

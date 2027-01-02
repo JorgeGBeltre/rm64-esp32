@@ -222,9 +222,9 @@ fn la_deuda_de_comportamientos_no_crece() {
         }
     });
 
-    assert!(
-        sin_ejecutor <= 105,
-        "la deuda bajó a <= 105 objetos decorativos sin ejecutor y ahora es de {sin_ejecutor}"
+    assert_eq!(
+        sin_ejecutor, 0,
+        "todos los objetos del mundo deben tener ejecutor activo, quedan {sin_ejecutor}"
     );
 }
 

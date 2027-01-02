@@ -311,7 +311,7 @@ impl HostRunner {
                             | "bhvGoombaTripletSpawner"
                             | "bhvBigBullyWithMinions"
                             | "bhvWigglerHead" => 3,
-                            "bhvPyramidTop" => 4,
+                            "bhvPyramidTop" | "bhvControllablePlatform" => 4,
                             "bhvLLLBowserPuzzle" => 14,
                             _ => 0,
                         },

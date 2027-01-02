@@ -1318,6 +1318,7 @@ impl SoftwareRenderer {
             cromo_metal,
             translucido_alpha,
             opacidad_cmd,
+            promediar_gouraud,
         } = mat;
 
         if indices.len() < 3 || verts.is_empty() || opacidad_cmd == Some(0) {
@@ -1468,7 +1469,7 @@ impl SoftwareRenderer {
                 continue;
             }
 
-            let (color, mut alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
+            let (mut color, mut alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
                 lights_slice,
                 lights_count,
                 modelo,
@@ -1486,6 +1487,15 @@ impl SoftwareRenderer {
                 translucido_alpha,
                 &mut cache_luz,
             );
+            if promediar_gouraud {
+                let r = ((u16::from(va.color[0]) + u16::from(vb.color[0]) + u16::from(vc.color[0]))
+                    / 3) as u8;
+                let g = ((u16::from(va.color[1]) + u16::from(vb.color[1]) + u16::from(vc.color[1]))
+                    / 3) as u8;
+                let b = ((u16::from(va.color[2]) + u16::from(vb.color[2]) + u16::from(vc.color[2]))
+                    / 3) as u8;
+                color = rgb565([r, g, b, 255]);
+            }
             if let Some(op) = opacidad_cmd {
                 if op < 255 {
                     alpha = ((u16::from(alpha) * u16::from(op) + 255) >> 8) as u8;
@@ -1539,11 +1549,15 @@ impl SoftwareRenderer {
                 let Some(tri) = tris.get(tri_ord) else {
                     continue;
                 };
-                let i0 = tri[0];
-                let Some(va) = verts.get(i0 as usize) else {
+                let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+                let (Some(va), Some(vb), Some(vc)) = (
+                    verts.get(i0 as usize),
+                    verts.get(i1 as usize),
+                    verts.get(i2 as usize),
+                ) else {
                     continue;
                 };
-                let (color, mut alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
+                let (mut color, mut alpha, tri_usa_uv, tex_id) = Self::material_triangulo(
                     lights_slice,
                     lights_count,
                     modelo,
@@ -1561,6 +1575,18 @@ impl SoftwareRenderer {
                     translucido_alpha,
                     &mut cache_luz,
                 );
+                if promediar_gouraud {
+                    let r =
+                        ((u16::from(va.color[0]) + u16::from(vb.color[0]) + u16::from(vc.color[0]))
+                            / 3) as u8;
+                    let g =
+                        ((u16::from(va.color[1]) + u16::from(vb.color[1]) + u16::from(vc.color[1]))
+                            / 3) as u8;
+                    let b =
+                        ((u16::from(va.color[2]) + u16::from(vb.color[2]) + u16::from(vc.color[2]))
+                            / 3) as u8;
+                    color = rgb565([r, g, b, 255]);
+                }
                 if let Some(op) = opacidad_cmd {
                     if op < 255 {
                         alpha = ((u16::from(alpha) * u16::from(op) + 255) >> 8) as u8;
@@ -2057,6 +2083,7 @@ impl SoftwareRenderer {
                         cromo_metal: false,
                         translucido_alpha: false,
                         opacidad_cmd: cmd.material.opacity_override(),
+                        promediar_gouraud: true,
                     },
                     &mut vcache_gens,
                     &mut vcache_data,
@@ -2166,6 +2193,7 @@ impl SoftwareRenderer {
                 cromo_metal,
                 translucido_alpha,
                 opacidad_cmd,
+                promediar_gouraud: false,
             };
 
             self.draw_mesh_coloreada(
@@ -2268,6 +2296,7 @@ impl SoftwareRenderer {
                         cromo_metal: false,
                         translucido_alpha: false,
                         opacidad_cmd: cmd.material.opacity_override(),
+                        promediar_gouraud: true,
                     },
                     &mut vcache_gens,
                     &mut vcache_data,
@@ -2365,6 +2394,7 @@ impl SoftwareRenderer {
                 cromo_metal,
                 translucido_alpha,
                 opacidad_cmd,
+                promediar_gouraud: false,
             };
 
             self.draw_mesh_coloreada(
@@ -2676,6 +2706,8 @@ struct Material {
     translucido_alpha: bool,
     /// Opacidad explícita `0..=255` codificada en [`rm64_assets::MaterialRef`] (`0 B` SRAM).
     opacidad_cmd: Option<u8>,
+    /// Promedia `(va + vb + vc) / 3` en `DYNAMIC_GODDARD_MESH` para eliminar escalones planos (`INT-21`).
+    promediar_gouraud: bool,
 }
 
 /// Matriz ortográfica `dl_proj_mtx_fullscreen` (`0..320` en X, `0..240` en Y hacia arriba).

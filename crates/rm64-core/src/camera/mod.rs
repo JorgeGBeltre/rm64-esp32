@@ -292,6 +292,44 @@ impl Camera {
         self.update(mario.pos, mario.face_angle.0);
     }
 
+    /// Ajusta el arranque de Lakitu para las 7 demos oficiales (`camera.c:3328, 3341`, `INT-07`):
+    /// - En `Bowser1` con `gCurrDemoInput != NULL` no se ejecuta `CUTSCENE_ENTER_BOWSER_ARENA`, por
+    ///   lo que `sModeOffsetYaw = 0` (`cam.yaw = 0x2000 = +8192`).
+    /// - En modos `LakituRadial` (`BBH`, `HMC`) y `Slide` (`PSS`), `reset_camera` sitúa a Lakitu a
+    ///   `400 u` tras Mario para que se aleje progresivamente hacia `700..800 u`.
+    pub fn configure_for_demo(
+        &mut self,
+        level: crate::level::LevelId,
+        mario: &crate::mario::MarioState,
+    ) {
+        if level == crate::level::LevelId::Bowser1 {
+            self.boss_offset_yaw = 0;
+            self.initialized = false;
+            self.update(mario.pos, mario.face_angle.0);
+        } else if matches!(self.mode, CameraMode::LakituRadial | CameraMode::Slide) {
+            let behind_yaw = mario.face_angle.0 .0.wrapping_add(HALF_TURN);
+            self.visual_cam_yaw = behind_yaw;
+            self.visual_dist = 400.0;
+            let focus_y = mario.pos.y
+                + if matches!(self.mode, CameraMode::Slide) {
+                    50.0
+                } else {
+                    120.0
+                };
+            let init_y = focus_y + 125.0 + self.free_roam_extra_y;
+            self.focus = Vec3f::new(mario.pos.x, focus_y, mario.pos.z);
+            self.pos = Vec3f::new(
+                self.focus.x + 400.0 * sins(behind_yaw),
+                init_y,
+                self.focus.z + 400.0 * coss(behind_yaw),
+            );
+            self.visual_pos_y = init_y;
+            self.visual_pitch = 0x0C00;
+            self.yaw = Angle(behind_yaw);
+            self.initialized = true;
+        }
+    }
+
     /// Entrega continua desde una cámara cinemática (`CAM_FLAG_SMOOTH_MOVEMENT`, `camera.c:9624`),
     /// manteniendo `from_pos` y `from_focus` en el cuadro de salida para evitar cortes secos.
     pub fn handoff_from_cutscene(
@@ -595,7 +633,8 @@ impl Camera {
                 let goal_dist = if en_sala_bbh {
                     self.distance.min(460.0)
                 } else {
-                    self.distance + zoom_d
+                    // `update_default_camera` (`camera.c:2236`): `zoomDist - 100.f` (`700.0 u`).
+                    (self.distance - 100.0).max(400.0) + zoom_d
                 };
                 let goal_y = if en_sala_bbh {
                     self.focus.y + 95.0
@@ -656,7 +695,7 @@ impl Camera {
                 }
 
                 let (cam_yaw, dist, pos_y, _) =
-                    self.step_smooth(tether_yaw, 0x1000, 1, goal_dist, goal_y, 0);
+                    self.step_smooth(tether_yaw, 0x0C00, 1, goal_dist, goal_y, 0);
                 self.pos = Vec3f::new(
                     self.focus.x + dist * sins(cam_yaw),
                     pos_y,
@@ -677,7 +716,7 @@ impl Camera {
                 } else {
                     self.visual_cam_yaw
                 };
-                if self.smooth_follow && self.initialized {
+                if self.smooth_follow && self.initialized && self.wall_hold_frames == 0 {
                     let prev_yaw = atan2s(self.pos.z - mario_pos.z, self.pos.x - mario_pos.x);
                     let yaw_offset =
                         i32::from(prev_yaw.wrapping_sub(base_yaw)).clamp(-0x2AAA, 0x2AAA) as i16;
@@ -689,9 +728,11 @@ impl Camera {
                             rot_speed,
                             rot_speed,
                         )
-                        .clamp(-0x2AAA, 0x2AAA)
+                        .clamp(-0x5554, 0x5554)
                             as i16;
                     }
+                } else if self.wall_hold_frames > 0 {
+                    self.wall_hold_frames -= 1;
                 }
                 let goal_cam_yaw = base_yaw
                     .wrapping_add(self.mode_offset_yaw)
@@ -800,29 +841,67 @@ impl Camera {
                 self.yaw = Angle(look_yaw).wrapping_add(Angle(HALF_TURN));
             }
             CameraMode::Slide => {
-                // `update_slide_camera` (`camera.c:1950-1990`): foco `+50`, distancia `800`,
-                // elevación `0x1555` (`~30°`) y giro suave a `0x80`/frame para no desviar a Mario
-                // fuera del tobogán de la princesa (`PSS`).
+                // `update_slide_camera` (`camera.c:1950-1995`, `INT-07`): recalcula cada cuadro el
+                // ángulo geométrico `vec3f_get_dist_and_angle(c->focus, c->pos)` y acerca `camYaw`
+                // a `mario.faceAngle + 180°` a `0x80`/cuadro y `camPitch` a `0x1555` a `0x100`/cuadro,
+                // situando la lente a `800 u` por cuerda esférica para seguir curvas de 90° (`PSS`).
                 self.focus = mario_pos + Vec3f::new(0.0, 50.0, 0.0);
                 let goal_cam_yaw = mario_face_yaw
                     .0
                     .wrapping_add(self.manual_yaw)
                     .wrapping_add(HALF_TURN);
+                if !self.smooth_follow {
+                    self.pos = Vec3f::new(
+                        self.focus.x + 500.0 * sins(goal_cam_yaw),
+                        mario_pos.y + 230.0,
+                        self.focus.z + 500.0 * coss(goal_cam_yaw),
+                    );
+                    self.yaw = Angle(goal_cam_yaw);
+                    return;
+                }
                 let goal_dist = 800.0;
-                let horiz_goal = goal_dist * coss(0x1555);
-                let goal_y = self.focus.y + goal_dist * sins(0x1555);
-                let (cam_yaw, dist, pos_y) = if self.smooth_follow {
-                    let (cy, d, py, _) =
-                        self.step_smooth(goal_cam_yaw, 0x0080, 1, horiz_goal, goal_y, 0);
-                    (cy, d, py)
+                let goal_pitch: i16 = 0x1555;
+                if !self.initialized {
+                    let cp = coss(goal_pitch);
+                    let sp = sins(goal_pitch);
+                    self.visual_cam_yaw = goal_cam_yaw;
+                    self.visual_pitch = goal_pitch;
+                    self.visual_dist = goal_dist * cp;
+                    self.pos = Vec3f::new(
+                        self.focus.x + goal_dist * cp * sins(goal_cam_yaw),
+                        self.focus.y + goal_dist * sp,
+                        self.focus.z + goal_dist * cp * coss(goal_cam_yaw),
+                    );
+                    self.visual_pos_y = self.pos.y;
+                    self.yaw = Angle(goal_cam_yaw);
+                    self.initialized = true;
+                    return;
+                }
+                let dx = self.pos.x - self.focus.x;
+                let dy = self.pos.y - self.focus.y;
+                let dz = self.pos.z - self.focus.z;
+                let horiz = libm::sqrtf(dx * dx + dz * dz);
+                let mut cam_yaw = if horiz > 1.0 {
+                    atan2s(dz, dx)
                 } else {
-                    (goal_cam_yaw, 500.0, mario_pos.y + 230.0)
+                    self.visual_cam_yaw
                 };
+                let mut cam_pitch = atan2s(horiz.max(1.0), dy);
+                let ydiff = i32::from(goal_cam_yaw.wrapping_sub(cam_yaw)).clamp(-0x0080, 0x0080);
+                cam_yaw = cam_yaw.wrapping_add(ydiff as i16);
+                let pdiff = i32::from(goal_pitch.wrapping_sub(cam_pitch)).clamp(-0x0100, 0x0100);
+                cam_pitch = cam_pitch.wrapping_add(pdiff as i16);
+                let cp = coss(cam_pitch);
+                let sp = sins(cam_pitch);
+                self.visual_cam_yaw = cam_yaw;
+                self.visual_pitch = cam_pitch;
+                self.visual_dist = goal_dist * cp;
                 self.pos = Vec3f::new(
-                    self.focus.x + dist * sins(cam_yaw),
-                    pos_y,
-                    self.focus.z + dist * coss(cam_yaw),
+                    self.focus.x + goal_dist * cp * sins(cam_yaw),
+                    self.focus.y + goal_dist * sp,
+                    self.focus.z + goal_dist * cp * coss(cam_yaw),
                 );
+                self.visual_pos_y = self.pos.y;
                 self.yaw = Angle(cam_yaw);
             }
             CameraMode::BossFight { boss_pos } => {
@@ -953,12 +1032,63 @@ impl Camera {
 
         self.update(mario_pos, mario_face_yaw);
 
-        // `CAM-08` (`camera.c:925`, `surface_load.c:413`): los modos radiales y de 8 direcciones
-        // no acortan la distancia por paredes ni por vacío perimetral.
+        // `CAM-08` (`camera.c:925, 1001-1080`, `surface_load.c:413`): los modos radiales y de
+        // 8 direcciones no acortan `dist` por paredes, pero `AreaRadial` sí gira `sModeOffsetYaw`
+        // hasta `±105°` (`±0x4AAA`, acotado a `±0x5554`) alrededor de laderas que tapan a Mario (`CCM`).
+        if let CameraMode::AreaRadial { center_x, center_z } = self.mode {
+            if self.smooth_follow {
+                let ray = self.pos - self.focus;
+                let horiz_len = libm::sqrtf(ray.x * ray.x + ray.z * ray.z);
+                let probe_blocked = |a: i16| -> bool {
+                    let mx = self.focus.x + horiz_len * 0.55 * sins(a);
+                    let mz = self.focus.z + horiz_len * 0.55 * coss(a);
+                    let my = self.focus.y + ray.y * 0.55;
+                    let ex = self.focus.x + horiz_len * 0.9 * sins(a);
+                    let ez = self.focus.z + horiz_len * 0.9 * coss(a);
+                    let ey = self.focus.y + ray.y * 0.9;
+                    grid.find_camera_wall_collisions(Vec3f::new(mx, my, mz), 0.0, 110.0)
+                        .num_collisions
+                        > 0
+                        || grid
+                            .find_camera_wall_collisions(Vec3f::new(ex, ey, ez), 0.0, 110.0)
+                            .num_collisions
+                            > 0
+                        || grid
+                            .find_camera_floor(Vec3f::new(mx, my + 240.0, mz))
+                            .is_some_and(|f| {
+                                f.surface_type != SurfaceType::DEATH_PLANE && f.height > my + 80.0
+                            })
+                };
+                if horiz_len > 200.0 && probe_blocked(self.yaw.0) {
+                    let base_yaw = atan2s(mario_pos.z - center_z, mario_pos.x - center_x);
+                    let mut chosen: Option<i16> = None;
+                    for step_a in [
+                        0x1400_i16, -0x1400, 0x2800, -0x2800, 0x3C00, -0x3C00, 0x4AAA, -0x4AAA,
+                    ] {
+                        let cand_yaw = self.yaw.0.wrapping_add(step_a);
+                        let rel = cand_yaw.wrapping_sub(base_yaw);
+                        if (-0x4AAA..=0x4AAA).contains(&rel) && !probe_blocked(cand_yaw) {
+                            chosen = Some(rel);
+                            break;
+                        }
+                    }
+                    if let Some(avoid_off) = chosen {
+                        let delta_off = ((i32::from(avoid_off) - i32::from(self.mode_offset_yaw))
+                            / 8)
+                        .clamp(-0x0400, 0x0400);
+                        self.mode_offset_yaw = (i32::from(self.mode_offset_yaw) + delta_off)
+                            .clamp(-0x5554, 0x5554)
+                            as i16;
+                        self.wall_hold_frames = 12;
+                    }
+                }
+            }
+            self.subir_sobre_el_suelo(mario_pos, grid);
+            return;
+        }
         if matches!(
             self.mode,
-            CameraMode::AreaRadial { .. }
-                | CameraMode::Radial8Dir
+            CameraMode::Radial8Dir
                 | CameraMode::OutwardRadial { .. }
                 | CameraMode::BossFight { .. }
         ) {

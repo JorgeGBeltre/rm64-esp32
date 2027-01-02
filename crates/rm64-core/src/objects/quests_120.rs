@@ -375,7 +375,14 @@ impl QuestTracker {
                 if let Some(("bhvSLWalkingPenguin", _)) =
                     rm64_assets::behaviors::BEHAVIORS.get(o.bhv as usize)
                 {
-                    if (o.pos - mario.pos).length_squared() < 260.0 * 260.0 {
+                    // `sl_walking_penguin.inc.c:111-116`: punto de apantallamiento del viento
+                    // desplazado `60 u` en `0xDBB0` (`-0x2450`) y `100 u` perpendicular en `0x1BB0`.
+                    let wx = o.pos.x + sins(-0x2450) * 60.0 + sins(0x1BB0) * 100.0;
+                    let wz = o.pos.z + coss(-0x2450) * 60.0 + coss(0x1BB0) * 100.0;
+                    let wpos = Vec3f::new(wx, o.pos.y, wz);
+                    if (wpos - mario.pos).length_squared() < 260.0 * 260.0
+                        || (o.pos - mario.pos).length_squared() < 220.0 * 220.0
+                    {
                         shielded_by_penguin = true;
                         break;
                     }
@@ -1318,37 +1325,38 @@ impl QuestTracker {
 
                 // 15. Dorrie (`bhvDorrie` en `HMC`) y ascensor direccional (`bhvControllablePlatform`).
                 "bhvDorrie" => {
-                    if dist_xz_sq < 380.0 * 380.0 && mario.pos.y >= obj_pos.y + 120.0 {
-                        // Mario guía a Dorrie con la dirección hacia la que mira.
-                        pool.objects[idx].face_angle.y = mario.face_angle.0 .0;
-                        pool.objects[idx].move_yaw = mario.face_angle.0 .0;
-                        pool.objects[idx].pos.x += sins(mario.face_angle.0 .0) * 5.5;
-                        pool.objects[idx].pos.z += coss(mario.face_angle.0 .0) * 5.5;
-                        if ground_pound {
-                            pool.objects[idx].face_angle.x = 0x1800;
+                    let rel_y = mario.pos.y - obj_pos.y;
+                    if dist_xz_sq < 420.0 * 420.0 && (-40.0..=520.0).contains(&rel_y) {
+                        let mut sc = script_of(&pool.objects[idx]);
+                        sc.move_pitch = mario.face_angle.0 .0;
+                        let fwd_dist = -d.x * sins(pool.objects[idx].move_yaw)
+                            - d.z * coss(pool.objects[idx].move_yaw);
+                        if ground_pound && fwd_dist < 320.0 && sc.action != 2 {
+                            sc.action = 2;
+                            sc.prev_action = 2;
+                            sc.timer = 0;
+                            out.sfx = Some(SoundEffect::DoorOpen);
                         }
+                        pool.objects[idx].state = ObjectState::Script(sc);
                     }
                 }
-                "bhvControllablePlatform" => {
-                    if dist_xz_sq < 320.0 * 320.0 && dy_abs < 140.0 {
-                        let step_x = if d.x < -80.0 {
-                            4.5
-                        } else if d.x > 80.0 {
-                            -4.5
-                        } else {
-                            0.0
-                        };
-                        let step_z = if d.z < -80.0 {
-                            4.5
-                        } else if d.z > 80.0 {
-                            -4.5
-                        } else {
-                            0.0
-                        };
-                        pool.objects[idx].pos.x += step_x;
-                        pool.objects[idx].pos.z += step_z;
-                        mario.pos.x += step_x;
-                        mario.pos.z += step_z;
+                "bhvControllablePlatformSub" => {
+                    let en_suelo = (mario.action & actions::ACT_FLAG_AIR) == 0;
+                    let rel_y = mario.pos.y - obj_pos.y;
+                    if en_suelo && dist_xz_sq < 95.0 * 95.0 && (-25.0..=80.0).contains(&rel_y) {
+                        let p_idx = (pool.objects[idx].bhv_params & 0xFFFF) as usize;
+                        let bp = pool.objects[idx].bparam2();
+                        if p_idx < MAX_OBJECTS
+                            && pool.objects[p_idx].active
+                            && (1..=4).contains(&bp)
+                        {
+                            let mut p_sc = script_of(&pool.objects[p_idx]);
+                            if p_sc.action != bp && p_sc.action != 5 {
+                                p_sc.action = bp;
+                                pool.objects[p_idx].state = ObjectState::Script(p_sc);
+                                out.sfx = Some(SoundEffect::DoorOpen);
+                            }
+                        }
                     }
                 }
 
@@ -1695,6 +1703,17 @@ impl QuestTracker {
                             mario.pos + Vec3f::new(0.0, 140.0, 0.0),
                         ));
                         out.sfx = Some(SoundEffect::RedCoin);
+                        for hs in &mut pool.objects {
+                            if hs.active
+                                && rm64_assets::behaviors::BEHAVIORS
+                                    .get(hs.bhv as usize)
+                                    .is_some_and(|(nm, _)| *nm == "bhvHiddenStar")
+                            {
+                                let mut hsc = script_of(hs);
+                                hsc.sub_timer = i16::from(self.thi_secrets_mask);
+                                hs.state = ObjectState::Script(hsc);
+                            }
+                        }
                         if self.thi_secrets_mask == 5 {
                             let mut anchor = None;
                             for hs in &pool.objects {

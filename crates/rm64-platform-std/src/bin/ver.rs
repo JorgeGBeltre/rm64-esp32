@@ -1,7 +1,7 @@
-//! Abre una ventana y enseña el juego.
+//! Abre una ventana interactiva `480×320` y ejecuta `ConsolaN64` + `SoftwareRenderer` a 30 Hz.
 //!
 //! ```text
-//! cargo run -p rm64-platform-std --features ventana --bin ver -- [--assets <ruta>] [--nivel <n>] [--area <n>]
+//! cargo run -p rm64-platform-std --features ventana --bin ver -- [--assets <ruta>] [--save <base>] [--nivel <n>] [--area <n>]
 //! ```
 //!
 //! # Para qué sirve y para qué no
@@ -24,14 +24,17 @@
 use std::process::ExitCode;
 
 use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
-use rm64_core::console_flow::ConsolaN64;
+use rm64_core::console_flow::{ConsolaN64, ConsoleSaveOp};
+use rm64_core::save::store::{load as load_sector, save as save_sector, SaveStorage as _};
+use rm64_core::save::{SaveFile, SaveSession};
 use rm64_core::{buttons, ControllerState};
-use rm64_platform_std::{HostRunner, Pantalla};
+use rm64_platform_std::{DiskFlash, HostRunner, Pantalla};
 use rm64_render::Renderer as _;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let ruta_assets = valor(&args, "--assets").unwrap_or_else(|| "target/assets.bin".to_string());
+    let ruta_save = valor(&args, "--save").unwrap_or_else(|| "target/rm64_save".to_string());
     let nivel = valor(&args, "--nivel").and_then(|v| v.parse::<u8>().ok());
     let area = valor(&args, "--area")
         .and_then(|v| v.parse::<u8>().ok())
@@ -54,6 +57,33 @@ fn main() -> ExitCode {
     }
 
     let mut consola = Box::new(ConsolaN64::const_new());
+    let base_save = ruta_save
+        .strip_suffix(".sav")
+        .or_else(|| ruta_save.strip_suffix(".bin"))
+        .unwrap_or(&ruta_save);
+    let mut flash_slots = [
+        DiskFlash::new(format!("{base_save}_a.sav")),
+        DiskFlash::new(format!("{base_save}_b.sav")),
+        DiskFlash::new(format!("{base_save}_c.sav")),
+        DiskFlash::new(format!("{base_save}_d.sav")),
+    ];
+    let mut boot_files = [SaveFile::const_new(); 4];
+    for (dst, fl) in boot_files.iter_mut().zip(flash_slots.iter_mut()) {
+        if let Ok(Some(f)) = load_sector(fl) {
+            *dst = f;
+        }
+    }
+    consola.sync_boot_slots(boot_files, 0);
+    if boot_files[0].exists() {
+        runner.save = SaveSession::from_loaded(boot_files[0]);
+    }
+    println!(
+        "guardado DiskFlash: {base_save}_[a..d].sav | MARIO A..D estrellas: [{}, {}, {}, {}]",
+        boot_files[0].total_stars(),
+        boot_files[1].total_stars(),
+        boot_files[2].total_stars(),
+        boot_files[3].total_stars()
+    );
 
     if let Some(n) = nivel {
         let Some(id) = rm64_core::level::LevelId::from_u8(n) else {
@@ -137,6 +167,12 @@ fn main() -> ExitCode {
             tap,
             &mut runner.draw_list,
         );
+        aplicar_operacion_guardado(
+            step_out.save_op,
+            &consola,
+            &mut runner.save,
+            &mut flash_slots,
+        );
 
         if let Some(solid) = runner
             .sim
@@ -181,6 +217,10 @@ fn main() -> ExitCode {
         }
     }
 
+    // Si quedó un guardado diferido en RAM (p. ej. al terminar `IntroCutscene`), volcarlo al salir.
+    let idx_activo = usize::from(consola.active_slot & 3);
+    let _ = runner.save.flush(&mut flash_slots[idx_activo]);
+
     // Lo último que se vio, por si la ventana se cerró sola.
     let s = runner.renderer.stats();
     println!(
@@ -191,26 +231,67 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn aplicar_operacion_guardado(
+    op: ConsoleSaveOp,
+    consola: &ConsolaN64,
+    save_session: &mut SaveSession,
+    flash_slots: &mut [DiskFlash; 4],
+) {
+    match op {
+        ConsoleSaveOp::None | ConsoleSaveOp::SelectAndLoadSlot(_) => {}
+        ConsoleSaveOp::FlushActiveSlot => {
+            let idx = usize::from(consola.active_slot & 3);
+            if let Err(e) = save_session.flush(&mut flash_slots[idx]) {
+                eprintln!("aviso: fallo al guardar ranura {idx}: {e}");
+            }
+        }
+        ConsoleSaveOp::CopySlot { src, dst } => {
+            let s_idx = usize::from(src & 3);
+            let d_idx = usize::from(dst & 3);
+            let datos = consola.slot_files[s_idx];
+            let _ = flash_slots[d_idx].erase_sector();
+            if let Err(e) = save_sector(&mut flash_slots[d_idx], &datos) {
+                eprintln!("aviso: fallo al copiar ranura {s_idx} -> {d_idx}: {e}");
+            } else if (consola.active_slot & 3) == (dst & 3) {
+                *save_session = SaveSession::from_loaded(datos);
+            }
+        }
+        ConsoleSaveOp::EraseSlot(slot) => {
+            let idx = usize::from(slot & 3);
+            if let Err(e) = flash_slots[idx].erase_sector() {
+                eprintln!("aviso: fallo al borrar ranura {idx}: {e}");
+            } else if (consola.active_slot & 3) == (slot & 3) {
+                *save_session = SaveSession::new();
+            }
+        }
+    }
+}
+
 /// El estado del mando a partir del teclado.
 ///
-/// El stick de la N64 llega a 80 en cada eje; las flechas dan el extremo, que es lo único que
-/// se puede expresar con teclas.
+/// El stick de la N64 llega a `±80` en cada eje; mantener `Shift` reduce la amplitud a `±40`
+/// para caminar o ir de puntillas (`FIR-13`).
 fn lee_teclado(v: &Window, mem: &mut rm64_core::Memoria) -> ControllerState {
+    let mag: i8 = if v.is_key_down(Key::LeftShift) || v.is_key_down(Key::RightShift) {
+        40
+    } else {
+        80
+    };
     let mut sx = 0_i8;
     let mut sy = 0_i8;
     let mut btn = 0_u16;
 
     if v.is_key_down(Key::Left) || v.is_key_down(Key::A) {
-        sx = -80;
+        sx = -mag;
     }
     if v.is_key_down(Key::Right) || v.is_key_down(Key::D) {
-        sx = 80;
+        sx = mag;
     }
     if v.is_key_down(Key::Down) || v.is_key_down(Key::S) {
-        sy = -80;
+        sy = -mag;
     }
     if v.is_key_down(Key::Up) || v.is_key_down(Key::W) {
-        sy = 80;
+        sy = mag;
     }
 
     if v.is_key_down(Key::Z) || v.is_key_down(Key::Space) {
