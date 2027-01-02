@@ -17,6 +17,8 @@
 //!     (`52 <= yl < 195`, dividida en `C_LEFT` `250..330`, `C_UP` `330..405, y < 124`,
 //!     `C_DOWN` `330..405, y >= 124`, `C_RIGHT` `405..480`).
 
+use rm64_assets::{DrawElement2D, Hud2DList};
+
 use crate::{buttons, ControllerState, Memoria};
 
 /// Radio en píxeles de `480×320` que produce la deflexión máxima `±80` del stick N64.
@@ -26,6 +28,8 @@ const STICK_CAPTURE_DIST_SQ: i32 = 150 * 150;
 /// Paso máximo al cuadrado (`65 px`) en un fotograma al cruzar desde el stick hacia zonas de botones (`x >= 220 || y < 52`),
 /// evitando que levantar el pulgar del stick y pulsar un botón a la vez robe ese botón como arrastre del stick.
 const STICK_BORDER_CROSS_DIST_SQ: i32 = 65 * 65;
+/// Distancia máxima al cuadrado (`160 px`) para mantener fijo el botón asignado a un dedo mientras se arrastra (`FIR-03`).
+const BUTTON_LATCH_DIST_SQ: i32 = 160 * 160;
 
 /// Estado del mando virtual multitáctil N64.
 #[derive(Clone, Copy, Debug, Default)]
@@ -36,6 +40,8 @@ pub struct TouchGamepad {
     stick_last: Option<(i32, i32)>,
     /// Última coordenada `(xl, yl)` del dedo que pulsaba un botón para que levantar el stick jamás lo robe (`#32` `FIR-23`).
     btn_last: Option<(i32, i32)>,
+    /// Botón fijado al apoyar el dedo derecho, conservado aunque se deslice por encima de otro (`FIR-03`).
+    btn_latched_mask: u16,
     /// Memoria de botones para derivar `buttons_pressed` por flanco.
     memoria: Memoria,
 }
@@ -48,7 +54,48 @@ impl TouchGamepad {
             stick_anchor: None,
             stick_last: None,
             btn_last: None,
+            btn_latched_mask: 0,
             memoria: ControllerState::memoria(),
+        }
+    }
+
+    /// Centro activo `(xl, yl)` en `480×320` del stick flotante cuando el pulgar está apoyado.
+    #[inline]
+    #[must_use]
+    pub const fn stick_anchor(&self) -> Option<(i32, i32)> {
+        self.stick_anchor
+    }
+
+    #[inline]
+    const fn classify_button_zone(x: i32, y: i32) -> u16 {
+        if y < 52 {
+            if x >= 410 {
+                buttons::R
+            } else {
+                buttons::START
+            }
+        } else if x < 220 {
+            0
+        } else if y >= 195 {
+            if x >= 390 {
+                buttons::A
+            } else if x >= 305 {
+                buttons::B
+            } else {
+                buttons::Z
+            }
+        } else if x >= 405 {
+            buttons::C_RIGHT
+        } else if x >= 330 {
+            if y < 124 {
+                buttons::C_UP
+            } else {
+                buttons::C_DOWN
+            }
+        } else if x >= 250 {
+            buttons::C_LEFT
+        } else {
+            0
         }
     }
 
@@ -103,52 +150,60 @@ impl TouchGamepad {
         }
 
         // 2. Si no había captura activa, un nuevo contacto en la mitad izquierda (`x < 220, y >= 52`)
-        //    inicia el ancla del stick; todos los demás contactos evalúan botones (`FIR-07`).
+        //    inicia el ancla del stick; los contactos de botón fijan su función al apoyarse y la
+        //    mantienen hasta levantarse (`FIR-03`: deslizar de Z a A no pulsa B).
         let mut next_btn_last: Option<(i32, i32)> = None;
+        let mut next_btn_mask: u16 = 0;
+        let mut latched_idx: Option<usize> = None;
+
+        if let Some((bx, by)) = self.btn_last {
+            if self.btn_latched_mask != 0 {
+                let mut best_d2 = BUTTON_LATCH_DIST_SQ;
+                for (idx, &(raw_x, raw_y)) in points.iter().enumerate() {
+                    if stick_idx == Some(idx) {
+                        continue;
+                    }
+                    let x = i32::from(raw_x.min(479));
+                    let y = i32::from(raw_y.min(319));
+                    let d2 = (x - bx) * (x - bx) + (y - by) * (y - by);
+                    if d2 <= best_d2 {
+                        best_d2 = d2;
+                        latched_idx = Some(idx);
+                        next_btn_last = Some((x, y));
+                        next_btn_mask = self.btn_latched_mask;
+                    }
+                }
+            }
+        }
+        if latched_idx.is_some() {
+            btns |= next_btn_mask;
+        }
+
         for (idx, &(raw_x, raw_y)) in points.iter().enumerate() {
-            if stick_idx == Some(idx) {
+            if stick_idx == Some(idx) || latched_idx == Some(idx) {
                 continue;
             }
             let x = i32::from(raw_x.min(479));
             let y = i32::from(raw_y.min(319));
 
-            if y < 52 {
-                if x >= 410 {
-                    btns |= buttons::R;
-                } else {
-                    btns |= buttons::START;
-                }
-                next_btn_last = Some((x, y));
-            } else if x < 220 {
+            if y >= 52 && x < 220 {
                 if stick_touch.is_none() {
                     stick_idx = Some(idx);
                     stick_touch = Some((x, y));
                 }
-            } else if y >= 195 {
-                if x >= 390 {
-                    btns |= buttons::A;
-                } else if x >= 305 {
-                    btns |= buttons::B;
-                } else {
-                    btns |= buttons::Z;
+            } else {
+                let zmask = Self::classify_button_zone(x, y);
+                if zmask != 0 {
+                    btns |= zmask;
+                    if next_btn_last.is_none() {
+                        next_btn_last = Some((x, y));
+                        next_btn_mask = zmask;
+                    }
                 }
-                next_btn_last = Some((x, y));
-            } else if x >= 405 {
-                btns |= buttons::C_RIGHT;
-                next_btn_last = Some((x, y));
-            } else if x >= 330 {
-                if y < 124 {
-                    btns |= buttons::C_UP;
-                } else {
-                    btns |= buttons::C_DOWN;
-                }
-                next_btn_last = Some((x, y));
-            } else if x >= 250 {
-                btns |= buttons::C_LEFT;
-                next_btn_last = Some((x, y));
             }
         }
         self.btn_last = next_btn_last;
+        self.btn_latched_mask = next_btn_mask;
 
         let (sx, sy) = match stick_touch {
             Some((tx, ty)) => {
@@ -198,6 +253,42 @@ pub fn merge_controllers(a: ControllerState, b: ControllerState) -> ControllerSt
         stick_y: sy,
         buttons: a.buttons | b.buttons,
         buttons_pressed: a.buttons_pressed | b.buttons_pressed,
+    }
+}
+
+/// Dibuja en coordenadas `240×160` las etiquetas discretas de las zonas táctiles (`A`, `B`, `Z`,
+/// `C`, `START`, `R` y base `+` del stick) cuando la entrada táctil está activa (`FIR-06`).
+///
+/// Usa únicamente [`DrawElement2D::Text`] (`< 12` glifos `8×8`, coste `< 0,1 ms`, `0 B` extra de RAM).
+pub fn emit_touch_overlay_2d(hud: &mut Hud2DList, stick_center_240x160: Option<(i16, i16)>) {
+    // Centros exactos `240×160` (`xl / 2`, `yl / 2`) de cada zona de `TouchGamepad`:
+    // START (x<205,y<26), R (x>=205,y<26), Z (110..152,y>=98), B (152..195,y>=98), A (195..240,y>=98),
+    // C< (125..165,26..98), C^ (165..202,26..62), Cv (165..202,62..98), C> (202..240,26..98).
+    const LABELS: &[(i16, i16, u8)] = &[
+        (100, 8, b'S'),
+        (220, 8, b'R'),
+        (128, 126, b'Z'),
+        (170, 126, b'B'),
+        (214, 126, b'A'),
+        (142, 58, b'<'),
+        (180, 40, b'^'),
+        (180, 76, b'V'),
+        (218, 58, b'>'),
+    ];
+    let (sx, sy) = stick_center_240x160.unwrap_or((52, 112));
+    hud.push(DrawElement2D::Text {
+        x: sx.clamp(6, 102) - 3,
+        y: sy.clamp(30, 150) - 4,
+        char_code: b'+',
+        scale: 1,
+    });
+    for &(x, y, ch) in LABELS {
+        hud.push(DrawElement2D::Text {
+            x,
+            y,
+            char_code: ch,
+            scale: 1,
+        });
     }
 }
 
@@ -268,5 +359,28 @@ mod tests {
         assert_eq!((cambio.stick_x, cambio.stick_y), (0, 0));
         assert!(cambio.just_pressed(buttons::Z));
         assert!(cambio.held(buttons::Z));
+    }
+
+    #[test]
+    fn deslizar_dedo_de_z_a_a_mantiene_z_sin_pulsar_b_ni_soltar_por_robo() {
+        let mut pad = TouchGamepad::new();
+        let c1 = pad.update(&[(280, 250)]);
+        assert_eq!(c1.buttons, buttons::Z);
+
+        // Pasa por encima de B (350, 250) y llega hasta A (420, 250): conserva Z fijado (`FIR-03`).
+        let c2 = pad.update(&[(350, 250)]);
+        assert_eq!(c2.buttons, buttons::Z);
+        let c3 = pad.update(&[(420, 250)]);
+        assert_eq!(c3.buttons, buttons::Z);
+
+        // Al levantar y apoyar de nuevo en A, sí pulsa A.
+        let _ = pad.update(&[]);
+        let c4 = pad.update(&[(420, 250)]);
+        assert_eq!(c4.buttons, buttons::A);
+
+        // Y `emit_touch_overlay_2d` dibuja las marcas de referencia de las 10 zonas (`FIR-06`).
+        let mut hud = Hud2DList::new();
+        emit_touch_overlay_2d(&mut hud, Some((55, 110)));
+        assert!(hud.as_slice().len() >= 9);
     }
 }

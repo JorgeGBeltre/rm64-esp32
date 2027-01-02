@@ -3,6 +3,7 @@ name = "rm64-math"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Aritmética de RM64: ángulos s16, vectores, matrices y LUTs trigonométricas"
 
 # ADR-020: `libm` permitido EXCLUSIVAMENTE para `sqrtf`.

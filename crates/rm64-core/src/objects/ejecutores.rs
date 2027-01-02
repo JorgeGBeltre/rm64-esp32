@@ -222,6 +222,7 @@ pub fn tiene_ejecutor_para(obj: &GameObject, fn_name: &str) -> bool {
         | "bhv_ukiki_cage_loop"
         | "bhv_ukiki_cage_star_loop"
         | "bhv_wiggler_update"
+        | "bhv_wiggler_body_part_update"
         | "bhv_eyerok_boss_loop"
         | "bhv_eyerok_hand_loop"
         | "bhv_boo_loop"
@@ -819,12 +820,57 @@ pub fn ejecutar_bucle_ext(
                 toco_script = true;
             }
             "bhv_koopa_update" => {
-                // `koopa.inc.c`: Koopa the Quick (`bparam2 >= 2`) aguarda en la salida mirando a
-                // Mario; el Koopa normal (`bparam2 <= 1`) se desliza tras perder el caparazón
-                // (`model == 0xBF`, `sc.action == 10`) y luego huye de Mario.
+                // `koopa.inc.c`: Koopa the Quick (`bparam2 >= 2`) espera en la salida (`sc.action < 2`),
+                // recorre `bob_seg7_trajectory_koopa` / `thi_seg7_trajectory_koopa` durante la carrera
+                // (`sc.action == 2`) y aguarda en la meta (`sc.action == 3`). El Koopa normal (`bparam2 <= 1`)
+                // se desliza tras perder el caparazón (`model == 0xBF`, `sc.action == 10`) y huye.
                 let a_mario = mario_pos - obj.pos;
                 if obj.bparam2() >= 2 {
-                    if a_mario.x * a_mario.x + a_mario.z * a_mario.z < 900.0 * 900.0 {
+                    if sc.action == 2 {
+                        let path_idx = usize::from(obj.bparam2() != 2);
+                        let path = rm64_assets::behaviors::RACE_PATHS[path_idx];
+                        let wp_i = sc.anim_state as usize;
+                        if let Some(&(_, wx, wy, wz)) = path.get(wp_i) {
+                            let target = Vec3f::new(f32::from(wx), f32::from(wy), f32::from(wz));
+                            let d = target - obj.pos;
+                            let dist_xz = libm::sqrtf(d.x * d.x + d.z * d.z);
+                            let speed = if path_idx == 0 { 18.5_f32 } else { 16.0_f32 };
+                            if dist_xz <= speed * 1.5 {
+                                if wp_i + 1 >= path.len() {
+                                    obj.pos.x = target.x;
+                                    obj.pos.z = target.z;
+                                    if let Some(f) = grid.find_floor(Vec3f::new(
+                                        obj.pos.x,
+                                        target.y + 120.0,
+                                        obj.pos.z,
+                                    )) {
+                                        obj.pos.y = f.height;
+                                    } else {
+                                        obj.pos.y = target.y;
+                                    }
+                                    sc.action = 3;
+                                } else {
+                                    sc.anim_state = (wp_i + 1) as u16;
+                                }
+                            } else {
+                                let yaw = atan2s(d.z, d.x);
+                                obj.move_yaw = approach_yaw(obj.move_yaw, yaw, 0x800);
+                                obj.face_angle.y = obj.move_yaw;
+                                let nx = obj.pos.x + sins(obj.move_yaw) * speed;
+                                let nz = obj.pos.z + coss(obj.move_yaw) * speed;
+                                obj.pos.x = nx;
+                                obj.pos.z = nz;
+                                let probe_y = obj.pos.y.max(target.y) + 140.0;
+                                if let Some(f) = grid.find_floor(Vec3f::new(nx, probe_y, nz)) {
+                                    obj.pos.y = f.height;
+                                } else {
+                                    obj.pos.y += (target.y - obj.pos.y).clamp(-24.0, 24.0);
+                                }
+                            }
+                        } else {
+                            sc.action = 3;
+                        }
+                    } else if a_mario.x * a_mario.x + a_mario.z * a_mario.z < 900.0 * 900.0 {
                         let h = atan2s(a_mario.z, a_mario.x);
                         obj.face_angle.y = approach_yaw(obj.face_angle.y, h, 0x200);
                         obj.move_yaw = obj.face_angle.y;
@@ -862,10 +908,71 @@ pub fn ejecutar_bucle_ext(
                 }
                 toco_script = true;
             }
+            "bhv_bully_loop" | "bhv_big_bully_with_minions_loop" => {
+                // `bully.inc.c:75-115`: tras recibir un golpe (`sc.action == 2`, `bully_act_knockback`)
+                // o mientras cae por el borde (`obj.vel.y != 0`), no camina hacia delante durante 32
+                // cuadros; en reposo patrulla y embiste a Mario dentro de `950 u` de `home`.
+                if obj.model != super::modelos::NONE {
+                    if sc.action == 2 {
+                        if sc.timer >= 32 && obj.vel.y == 0.0 {
+                            sc.action = 1;
+                        }
+                    } else if obj.vel.y == 0.0 {
+                        let a_mario = mario_pos - obj.pos;
+                        let m_home = mario_pos - obj.home;
+                        let es_grande = matches!(
+                            obj.nombre_comportamiento(),
+                            Some("bhvBigBully" | "bhvBigBullyWithMinions" | "bhvBigChillBully")
+                        );
+                        let es_chill = matches!(
+                            obj.nombre_comportamiento(),
+                            Some("bhvSmallChillBully" | "bhvBigChillBully")
+                        );
+                        let en_arena = m_home.x * m_home.x + m_home.z * m_home.z < 950.0 * 950.0
+                            && a_mario.y.abs() < 260.0;
+                        let (objetivo, turn_rate, speed) = if en_arena {
+                            let t_ciclo = sc.timer % 36;
+                            if t_ciclo < 10 {
+                                (atan2s(a_mario.z, a_mario.x), 0x800, 3.0_f32)
+                            } else {
+                                (
+                                    atan2s(a_mario.z, a_mario.x),
+                                    0x180,
+                                    if es_grande { 15.0 } else { 12.0 },
+                                )
+                            }
+                        } else {
+                            let a_casa = obj.home - obj.pos;
+                            if a_casa.x * a_casa.x + a_casa.z * a_casa.z > 520.0 * 520.0 {
+                                (atan2s(a_casa.z, a_casa.x), 0x260, 3.5)
+                            } else {
+                                (obj.move_yaw.wrapping_add(0x0120), 0x260, 3.0)
+                            }
+                        };
+                        obj.move_yaw = approach_yaw(obj.move_yaw, objetivo, turn_rate);
+                        obj.face_angle.y = obj.move_yaw;
+                        let nx = obj.pos.x + sins(obj.move_yaw) * speed;
+                        let nz = obj.pos.z + coss(obj.move_yaw) * speed;
+                        if let Some(suelo) = grid.find_floor(Vec3f::new(nx, obj.pos.y + 80.0, nz)) {
+                            let seguro = suelo.surface_type
+                                != crate::collision::SurfaceType::BURNING
+                                && (!es_chill || suelo.height >= 1_035.0)
+                                && (suelo.height - obj.pos.y).abs() < 90.0;
+                            if seguro {
+                                obj.pos.x = nx;
+                                obj.pos.z = nz;
+                                obj.pos.y = suelo.height;
+                            } else {
+                                obj.move_yaw = obj.move_yaw.wrapping_add(-0x8000_i32 as i16);
+                                obj.face_angle.y = obj.move_yaw;
+                            }
+                        }
+                    }
+                }
+                toco_script = true;
+            }
             "bhv_scuttlebug_loop"
             | "bhv_spindrift_loop"
-            | "bhv_bully_loop"
-            | "bhv_big_bully_with_minions_loop"
             | "bhv_whomp_loop"
             | "bhv_skeeter_update"
             | "bhv_chuckya_loop"
@@ -1386,8 +1493,57 @@ pub fn ejecutar_bucle_ext(
                 bhv_lll_moving_octagonal_mesh_platform_loop(obj, &mut sc, mario_en_plataforma);
                 toco_script = true;
             }
-            "bhv_horizontal_grindel_update"
-            | "bhv_wf_sliding_platform_loop"
+            "bhv_horizontal_grindel_update" => {
+                // `horizontal_grindel.inc.c:7-48`: pausa de 60 cuadros en tierra, salto pesado a
+                // `fvel = 11, vy = 70` (`g = -4` subiendo, `g = -16` bajando) y giro de 180° a `> 300 u`.
+                if sc.action == 0 {
+                    sc.action = 1;
+                    sc.prev_action = 1;
+                    sc.move_pitch = obj.move_yaw;
+                }
+                if sc.action == 1 {
+                    obj.vel = Vec3f::ZERO;
+                    obj.forward_vel = 0.0;
+                    let next_yaw = approach_yaw(obj.move_yaw, sc.move_pitch, 0x400);
+                    obj.move_yaw = next_yaw;
+                    if next_yaw != sc.move_pitch {
+                        sc.timer = 0;
+                    } else if sc.timer > 60 {
+                        let dx = obj.pos.x - obj.home.x;
+                        let dz = obj.pos.z - obj.home.z;
+                        if dx * dx + dz * dz > 300.0 * 300.0 && sc.sub_timer == 0 {
+                            sc.move_pitch = sc.move_pitch.wrapping_add(-0x8000_i32 as i16);
+                            sc.sub_timer = 1;
+                            sc.timer = 0;
+                        } else {
+                            sc.sub_timer = 0;
+                            obj.vel.y = 70.0;
+                            sc.action = 2;
+                        }
+                    }
+                } else {
+                    let grav = if obj.vel.y < 0.0 { -16.0 } else { -4.0 };
+                    obj.vel.y += grav;
+                    let nx = obj.pos.x + 11.0 * sins(obj.move_yaw);
+                    let nz = obj.pos.z + 11.0 * coss(obj.move_yaw);
+                    let ny = obj.pos.y + obj.vel.y;
+                    let floor_y = grid
+                        .find_floor(Vec3f::new(nx, obj.pos.y + 120.0, nz))
+                        .map_or(obj.home.y, |f| f.height);
+                    obj.pos.x = nx;
+                    obj.pos.z = nz;
+                    if ny <= floor_y {
+                        obj.pos.y = floor_y;
+                        obj.vel = Vec3f::ZERO;
+                        sc.action = 1;
+                    } else {
+                        obj.pos.y = ny;
+                    }
+                }
+                obj.face_angle.y = obj.move_yaw.wrapping_add(0x4000);
+                toco_script = true;
+            }
+            "bhv_wf_sliding_platform_loop"
             | "bhv_jrb_sliding_box_loop"
             | "bhv_small_bomp_loop"
             | "bhv_large_bomp_loop" => {
@@ -1570,12 +1726,80 @@ pub fn ejecutar_bucle_ext(
                 obj.face_angle.x = sc.move_pitch.wrapping_add((coss(fase) * 2_048.0) as i16);
                 toco_script = true;
             }
-            "bhv_spindel_loop" | "bhv_rolling_log_loop" => {
+            "bhv_spindel_loop" => {
                 sc.sub_timer = sc.sub_timer.wrapping_add(0x01A0);
                 obj.face_angle.x = obj.face_angle.x.wrapping_add(0x280);
                 let desp = sins(sc.sub_timer) * 240.0;
                 obj.pos.x = obj.home.x + desp * sins(obj.move_yaw);
                 obj.pos.z = obj.home.z + desp * coss(obj.move_yaw);
+                toco_script = true;
+            }
+            "bhv_rolling_log_loop" => {
+                // `rolling_log.inc.c:9-91`: `bhvTTMRollingLog` y `bhvLLLRollingLog` permanecen quietos
+                // hasta que Mario los pisa fuera del eje y regresan suavemente a `home` al bajarse.
+                let is_ttm = obj.nombre_comportamiento() == Some("bhvTTMRollingLog");
+                let (cx, cz, r_sq, init_yaw) = if is_ttm {
+                    (3_970.0_f32, 3_654.0_f32, 271_037.0_f32, 8_810_i16)
+                } else {
+                    (5_120.0_f32, 6_016.0_f32, 1_048_576.0_f32, 0x3FFF_i16)
+                };
+                if sc.action == 0 {
+                    sc.action = 1;
+                    sc.prev_action = 1;
+                    obj.move_yaw = init_yaw;
+                    obj.face_angle.y = init_yaw;
+                    obj.face_angle.x = 0;
+                    obj.angle_vel.x = 0;
+                }
+                let prev_x = obj.pos.x;
+                let prev_z = obj.pos.z;
+                if mario_en_plataforma {
+                    let sp24 = (mario_pos.z - obj.pos.z) * coss(obj.move_yaw.wrapping_neg())
+                        - (mario_pos.x - obj.pos.x) * sins(obj.move_yaw.wrapping_neg());
+                    if sp24 > 0.0 {
+                        obj.angle_vel.x = (i32::from(obj.angle_vel.x) + 0x10).min(0x200) as i16;
+                    } else {
+                        obj.angle_vel.x = (i32::from(obj.angle_vel.x) - 0x10).max(-0x200) as i16;
+                    }
+                } else {
+                    let cerca_home = (obj.pos.x - obj.home.x).abs() < 100.0
+                        && (obj.pos.y - obj.home.y).abs() < 100.0
+                        && (obj.pos.z - obj.home.z).abs() < 100.0;
+                    if cerca_home {
+                        if obj.angle_vel.x > 0 {
+                            obj.angle_vel.x -= 0x10;
+                        } else if obj.angle_vel.x < 0 {
+                            obj.angle_vel.x += 0x10;
+                        }
+                        if obj.angle_vel.x.abs() < 0x10 {
+                            obj.angle_vel.x = 0;
+                        }
+                    } else {
+                        if obj.angle_vel.x > 0x100 {
+                            obj.angle_vel.x -= 0x10;
+                        } else if obj.angle_vel.x < 0x100 {
+                            obj.angle_vel.x += 0x10;
+                        }
+                        if (0xF1..0x110).contains(&obj.angle_vel.x) {
+                            obj.angle_vel.x = 0x100;
+                        }
+                    }
+                }
+                let fvel = (i32::from(obj.angle_vel.x) / 0x40) as f32;
+                obj.vel.x = fvel * sins(obj.move_yaw);
+                obj.vel.z = fvel * coss(obj.move_yaw);
+                obj.pos.x += obj.vel.x;
+                obj.pos.z += obj.vel.z;
+                let dx = obj.pos.x - cx;
+                let dz = obj.pos.z - cz;
+                if dx * dx + dz * dz > r_sq {
+                    obj.pos.x = prev_x;
+                    obj.pos.z = prev_z;
+                    obj.vel.x = 0.0;
+                    obj.vel.z = 0.0;
+                }
+                obj.forward_vel = 0.0;
+                obj.face_angle.x = obj.face_angle.x.wrapping_add(obj.angle_vel.x);
                 toco_script = true;
             }
             "bhv_tox_box_loop" => {
@@ -1631,14 +1855,40 @@ pub fn ejecutar_bucle_ext(
                 obj.face_angle.y = obj.move_yaw;
                 toco_script = true;
             }
+            "bhv_klepto_update" => {
+                // `klepto.inc.c:125-248`: orbita a `rad = 680` en altura y desciende en picado suave
+                // hacia la cota de Mario cuando este entra en `< 1 150 u` para permitir golpearlo saltando.
+                sc.sub_timer = sc.sub_timer.wrapping_add(0x01C0);
+                let d_m = mario_pos - obj.pos;
+                let dist_m_sq = d_m.x * d_m.x + d_m.z * d_m.z;
+                if dist_m_sq < 1_150.0 * 1_150.0 {
+                    let yaw_m = atan2s(d_m.z, d_m.x);
+                    obj.move_yaw = approach_yaw(obj.move_yaw, yaw_m, 0x260);
+                    obj.pos.x += sins(obj.move_yaw) * 16.0;
+                    obj.pos.z += coss(obj.move_yaw) * 16.0;
+                    let floor_y = grid
+                        .find_floor(Vec3f::new(obj.pos.x, obj.pos.y + 120.0, obj.pos.z))
+                        .map_or(0.0, |f| f.height);
+                    let dive_wave = (sins(sc.sub_timer) + 1.0) * 0.5;
+                    let low_y = (mario_pos.y + 95.0).max(floor_y + 50.0);
+                    let target_y = low_y + (obj.home.y - low_y) * dive_wave;
+                    obj.pos.y += (target_y - obj.pos.y).clamp(-14.0, 14.0);
+                } else {
+                    obj.pos.x = obj.home.x + sins(sc.sub_timer) * 680.0;
+                    obj.pos.z = obj.home.z + coss(sc.sub_timer) * 680.0;
+                    obj.pos.y += (obj.home.y - obj.pos.y).clamp(-10.0, 10.0);
+                    obj.move_yaw = sc.sub_timer.wrapping_add(0x4000);
+                }
+                obj.face_angle.y = obj.move_yaw;
+                toco_script = true;
+            }
             "bhv_sushi_shark_loop"
-            | "bhv_klepto_update"
             | "bhv_tweester_loop"
             | "bhv_bub_loop"
             | "bhv_fish_loop"
             | "bhv_bird_update" => {
                 sc.sub_timer = sc.sub_timer.wrapping_add(0x01C0);
-                let rad = if matches!(fn_name, "bhv_klepto_update" | "bhv_sushi_shark_loop") {
+                let rad = if fn_name == "bhv_sushi_shark_loop" {
                     680.0
                 } else {
                     360.0
@@ -1654,20 +1904,23 @@ pub fn ejecutar_bucle_ext(
                 toco_script = true;
             }
             "bhv_dorrie_update" => {
-                // `dorrie.inc.c:18-60` (`ES2-06`): Dorrie nada en círculo de radio 2 000 alrededor
-                // del centro de la laguna cuando Mario no la está guiando.
+                // `dorrie.inc.c:18-60` (`ES2-06`): Dorrie nada en círculo de radio 2 000 a `5.0 u/frame`
+                // (`0x001A` rad/frame) cuando Mario no la guía, y levanta suavemente el cuello tras bajarlo.
                 let dx = mario_pos.x - obj.pos.x;
                 let dz = mario_pos.z - obj.pos.z;
-                let mario_sobre_lomo =
-                    dx * dx + dz * dz < 380.0 * 380.0 && mario_pos.y >= obj.pos.y + 120.0;
+                let mario_sobre_lomo = mario_en_plataforma
+                    || (dx * dx + dz * dz < 380.0 * 380.0 && mario_pos.y >= obj.pos.y + 120.0);
                 if !mario_sobre_lomo {
-                    sc.sub_timer = sc.sub_timer.wrapping_add(0x0050);
+                    sc.sub_timer = sc.sub_timer.wrapping_add(0x001A);
                     let cx = obj.home.x - 2_000.0;
                     let cz = obj.home.z;
                     obj.pos.x = cx + coss(sc.sub_timer) * 2_000.0;
                     obj.pos.z = cz + sins(sc.sub_timer) * 2_000.0;
                     obj.move_yaw = (-sc.sub_timer).wrapping_add(0x4000);
                     obj.face_angle.y = obj.move_yaw;
+                    if obj.face_angle.x > 0 && sc.timer > 150 {
+                        obj.face_angle.x = (i32::from(obj.face_angle.x) - 0x100).max(0) as i16;
+                    }
                 }
                 toco_script = true;
             }
@@ -1679,6 +1932,83 @@ pub fn ejecutar_bucle_ext(
                     if obj.pos.y <= obj.home.y {
                         obj.pos.y = obj.home.y;
                         obj.vel.y = 0.0;
+                    }
+                }
+                toco_script = true;
+            }
+            "bhv_eyerok_hand_loop" => {
+                // `eyerok.inc.c`: ciclo determinista de 150 cuadros por mano (desfasadas por `param`):
+                // `0..45` puño cerrado (`anim_state = 0`) embistiendo/golpeando, `45..115` ojo abierto
+                // vulnerable (`anim_state = 1`) en `home`, y `115..150` repliegue.
+                if sc.anim_state == 0 && obj.bparam2() == 1 {
+                    sc.anim_state = 75;
+                }
+                sc.anim_state = (sc.anim_state + 1) % 150;
+                let phase = sc.anim_state;
+                if phase < 28 {
+                    obj.anim_state = 0;
+                    let t = f32::from(phase) / 28.0;
+                    obj.pos.y = obj.home.y + 120.0 * t;
+                    obj.pos.z = obj.home.z + 180.0 * t;
+                } else if phase < 45 {
+                    obj.anim_state = 0;
+                    let t = f32::from(phase - 28) / 17.0;
+                    obj.pos.y = obj.home.y + 120.0 * (1.0 - t);
+                    obj.pos.z = obj.home.z + 180.0 * (1.0 - t * 0.5);
+                } else if phase < 115 {
+                    obj.anim_state = 1;
+                    obj.pos.x = obj.home.x;
+                    obj.pos.y = obj.home.y;
+                    obj.pos.z = obj.home.z;
+                } else {
+                    obj.anim_state = 0;
+                    obj.pos.x = obj.home.x;
+                    obj.pos.y = obj.home.y;
+                    obj.pos.z += (obj.home.z - obj.pos.z).clamp(-12.0, 12.0);
+                }
+                toco_script = true;
+            }
+            "bhv_racing_penguin_update" => {
+                // `racing_penguin.inc.c:59-99`: durante la carrera (`sc.action == 2`) se desliza por
+                // `ccm_seg7_trajectory_penguin_race` (`RACE_PATHS[2]`) a `60..76 u/frame` y marca
+                // `sc.action = 3` al alcanzar la meta inferior.
+                if sc.action == 2 {
+                    let path = rm64_assets::behaviors::RACE_PATHS[2];
+                    let wp_i = sc.anim_state as usize;
+                    if let Some(&(flags, wx, wy, wz)) = path.get(wp_i) {
+                        let target = Vec3f::new(f32::from(wx), f32::from(wy), f32::from(wz));
+                        let d = target - obj.pos;
+                        let dist = libm::sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+                        let min_spd = if (flags & 0xFF) >= 35 {
+                            58.0_f32
+                        } else {
+                            66.0_f32
+                        };
+                        let lead = (obj.pos.y - mario_pos.y) * 0.03;
+                        let speed = (min_spd + lead).clamp(56.0, 76.0);
+                        if dist <= speed * 1.35 {
+                            obj.pos = target;
+                            if wp_i + 1 >= path.len() {
+                                sc.action = 3;
+                                obj.forward_vel = 0.0;
+                            } else {
+                                sc.anim_state = (wp_i + 1) as u16;
+                            }
+                        } else {
+                            let inv = speed / dist.max(1.0);
+                            obj.pos.x += d.x * inv;
+                            obj.pos.y += d.y * inv;
+                            obj.pos.z += d.z * inv;
+                            obj.move_yaw = atan2s(d.z, d.x);
+                            obj.face_angle.y = obj.move_yaw;
+                        }
+                    } else {
+                        sc.action = 3;
+                    }
+                } else {
+                    let d = mario_pos - obj.pos;
+                    if d.x * d.x + d.z * d.z < 1_100.0 * 1_100.0 {
+                        obj.face_angle.y = approach_yaw(obj.face_angle.y, atan2s(d.z, d.x), 0x220);
                     }
                 }
                 toco_script = true;
@@ -1705,11 +2035,10 @@ pub fn ejecutar_bucle_ext(
             | "bhv_boo_with_cage_loop"
             | "bhv_flying_bookend_loop"
             | "bhv_wiggler_update"
+            | "bhv_wiggler_body_part_update"
             | "bhv_eyerok_boss_loop"
-            | "bhv_eyerok_hand_loop"
             | "bhv_small_penguin_loop"
             | "bhv_tuxies_mother_loop"
-            | "bhv_racing_penguin_update"
             | "bhv_sl_walking_penguin_loop"
             | "bhv_ukiki_loop"
             | "bhv_yoshi_loop" => {
@@ -1775,6 +2104,149 @@ pub fn ejecutar_bucle_ext(
                 }
                 toco_script = true;
             }
+            "bhv_ukiki_cage_loop" => {
+                // `ukiki_cage.inc.c:47-92`: espera a Ukiki (`action == 0`), gira 24 cuadros a
+                // `0x800/frame` (`action == 1`), cae al fondo de la cascada (`action == 2`) y se
+                // oculta al chocar con el suelo (`action == 3`) para que `quests_120` suelte la Estrella #2.
+                match sc.action {
+                    1 => {
+                        obj.move_yaw = obj.move_yaw.wrapping_add(0x800);
+                        obj.face_angle.y = obj.move_yaw;
+                        if sc.timer >= 24 {
+                            sc.action = 2;
+                            obj.vel.y = 0.0;
+                        }
+                    }
+                    2 => {
+                        obj.move_yaw = obj.move_yaw.wrapping_add(0x800);
+                        obj.face_angle.y = obj.move_yaw;
+                        obj.vel.y = (obj.vel.y - 4.0).max(-75.0);
+                        let ny = obj.pos.y + obj.vel.y;
+                        let floor_y = grid
+                            .find_floor(Vec3f::new(obj.pos.x, obj.pos.y + 80.0, obj.pos.z))
+                            .map_or(-1_295.0, |f| f.height);
+                        if ny <= floor_y || ny <= -1_295.0 {
+                            obj.pos.y = floor_y;
+                            obj.vel.y = 0.0;
+                            obj.model = super::modelos::NONE;
+                            sc.action = 3;
+                        } else {
+                            obj.pos.y = ny;
+                        }
+                    }
+                    _ => {}
+                }
+                toco_script = true;
+            }
+            "bhv_lll_bowser_puzzle_piece_loop" => {
+                // `bowser_puzzle_piece.inc.c:15-275`: 14 piezas con tablas exactas `sPieceActions01..14`
+                // de 26 pasos (`2` = reposo 24 cuadros; `3..6` = temblor vertical 20 cuadros + 4 cuadros
+                // desplazando `±120 u` en X o Z).
+                const PIECE_ACTIONS: [[u8; 26]; 14] = [
+                    [
+                        2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 4,
+                        2,
+                    ],
+                    [
+                        2, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 4, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 6, 2, 2, 5, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 5, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 6, 2, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 4, 2, 2, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 2, 2, 2, 2, 2, 2, 6, 2, 2, 2, 2, 2, 2, 5, 2, 2, 2, 2, 2, 2, 2, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 2, 2, 5, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 6, 2, 2, 2, 2,
+                        2,
+                    ],
+                    [2; 26],
+                    [
+                        2, 2, 2, 2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 2,
+                        2,
+                    ],
+                    [
+                        2, 2, 2, 2, 2, 2, 2, 5, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 6, 2, 2, 2, 2, 2, 2,
+                        2,
+                    ],
+                    [2; 26],
+                ];
+                if mario_en_plataforma {
+                    sc.sub_timer |= 1;
+                }
+                let p_idx = (obj.bparam2() as usize).min(13);
+                if sc.action < 2 {
+                    sc.anim_state = 0;
+                    let a0 = PIECE_ACTIONS[p_idx][0];
+                    sc.action = a0;
+                    sc.prev_action = a0;
+                    sc.timer = 0;
+                }
+                match sc.action {
+                    3..=6 => {
+                        if sc.timer < 20 {
+                            obj.pos.y = if sc.timer % 2 == 1 {
+                                obj.home.y
+                            } else {
+                                obj.home.y - 6.0
+                            };
+                        } else if sc.timer < 24 {
+                            obj.pos.y = obj.home.y;
+                            let (dx, dz) = match sc.action {
+                                3 => (-120.0, 0.0),
+                                4 => (120.0, 0.0),
+                                5 => (0.0, -120.0),
+                                _ => (0.0, 120.0),
+                            };
+                            obj.pos.x += dx;
+                            obj.pos.z += dz;
+                        }
+                    }
+                    _ => {
+                        obj.pos.y = obj.home.y;
+                    }
+                }
+                if sc.timer + 1 >= 24 {
+                    let next_step = usize::from(sc.anim_state) + 1;
+                    let wrapped = if next_step >= 26 {
+                        sc.sub_timer |= 2;
+                        0
+                    } else {
+                        next_step
+                    };
+                    sc.anim_state = wrapped as u16;
+                    let next_act = PIECE_ACTIONS[p_idx][wrapped];
+                    sc.action = next_act;
+                    sc.prev_action = next_act;
+                    // Se deja en `u16::MAX`? No: al final de `ejecutar_bucle_ext` `sc.timer` suma 1 si
+                    // `sc.action == sc.prev_action`, así que cambiando `prev_action = 0` forzamos `timer = 0` exacto.
+                    sc.prev_action = 0;
+                }
+                toco_script = true;
+            }
             "bhv_goomba_triplet_spawner_update"
             | "bhv_water_mist_2_loop"
             | "bhv_water_mist_loop"
@@ -1796,7 +2268,6 @@ pub fn ejecutar_bucle_ext(
             | "bhv_snowmans_bottom_loop"
             | "bhv_snowmans_head_loop"
             | "bhv_snowmans_body_checkpoint_loop"
-            | "bhv_ukiki_cage_loop"
             | "bhv_ukiki_cage_star_loop"
             | "bhv_haunted_bookshelf_loop"
             | "bhv_haunted_bookshelf_manager_loop"
@@ -1814,7 +2285,6 @@ pub fn ejecutar_bucle_ext(
             | "bhv_init_changing_water_level_loop"
             | "bhv_moat_grills_loop"
             | "bhv_lll_bowser_puzzle_loop"
-            | "bhv_lll_bowser_puzzle_piece_loop"
             | "bhv_lll_drawbridge_loop"
             | "bhv_lll_drawbridge_spawner_loop"
             | "bhv_wf_breakable_wall_loop"

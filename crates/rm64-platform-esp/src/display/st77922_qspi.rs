@@ -287,18 +287,30 @@ impl<'d> St77922QspiDma<'d> {
         }
     }
 
-    /// Espera a que concluya la transferencia GDMA en curso y recupera el periférico y su búfer.
-    fn cierra_envio(&mut self) {
-        if let Some(transferencia) = self.vuelo.take() {
-            let (spi, buf) = transferencia.wait();
-            self.spi = Some(spi);
-            self.deja_libre(buf);
+    /// Espera con plazo acotado (~10 ms a 240 MHz; un half-tile real tarda 0,64 ms) a que concluya
+    /// la transferencia GDMA en curso y recupera el periférico y su búfer (`FIR-10`).
+    fn cierra_envio(&mut self) -> bool {
+        let Some(transferencia) = self.vuelo.take() else {
+            return true;
+        };
+        let t0 = crate::profiler::ccount();
+        let mut a_tiempo = true;
+        while !transferencia.is_done() {
+            if crate::profiler::cycles_since(t0) > 2_400_000 {
+                a_tiempo = false;
+                break;
+            }
+            core::hint::spin_loop();
         }
+        let (spi, buf) = transferencia.wait();
+        self.spi = Some(spi);
+        self.deja_libre(buf);
+        a_tiempo
     }
 
     /// Envía un comando de registro por QSPI (`opcode = 0x02`, 1 línea) de manera síncrona.
     fn manda(&mut self, comando: u8, datos: &[u8]) -> bool {
-        self.cierra_envio();
+        let mut ok_prev = self.cierra_envio();
 
         let (Some(spi), Some(mut buf)) = (self.spi.take(), self.coge_libre()) else {
             return false;
@@ -327,12 +339,13 @@ impl<'d> St77922QspiDma<'d> {
                 let (spi, buf) = transferencia.wait();
                 self.spi = Some(spi);
                 self.deja_libre(buf);
-                true
+                ok_prev
             }
             Err((_, spi, buf)) => {
                 self.spi = Some(spi);
                 self.deja_libre(buf);
-                false
+                ok_prev = false;
+                ok_prev
             }
         }
     }
@@ -379,7 +392,7 @@ impl<'d> St77922QspiDma<'d> {
                 buf.set_length(BYTES_MITAD);
                 buf.as_mut_slice().fill(0);
 
-                self.cierra_envio();
+                bien &= self.cierra_envio();
                 bien &= self.ventana(v.x0, v.y0, v.x1, v.y1);
 
                 let Some(spi) = self.spi.take() else {
@@ -404,7 +417,7 @@ impl<'d> St77922QspiDma<'d> {
                 }
             }
         }
-        self.cierra_envio();
+        bien &= self.cierra_envio();
         bien
     }
 
@@ -463,8 +476,8 @@ impl<'d> St77922QspiDma<'d> {
         }
 
         // Cerrar la transferencia anterior solo después de haber aprovechado la CPU en IRAM.
-        self.cierra_envio();
-        let mut bien = self.ventana(v.x0, v.y0, v.x1, v.y1);
+        let mut bien = self.cierra_envio();
+        bien &= self.ventana(v.x0, v.y0, v.x1, v.y1);
 
         let Some(spi) = self.spi.take() else {
             self.deja_libre(buf);
@@ -498,7 +511,6 @@ impl<'d> St77922QspiDma<'d> {
 
     /// Espera a que termine la última transferencia QSPI GDMA en vuelo del frame actual.
     pub fn termina(&mut self) -> bool {
-        self.cierra_envio();
-        true
+        self.cierra_envio()
     }
 }

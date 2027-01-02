@@ -46,9 +46,9 @@ Reports are especially relevant to:
 - **Software Rasterizer & IRAM Kernels (`crates/rm64-render`):**
   - Span bounds verification (`inicio.saturating_add(tramo) <= TILE_WIDTH * TILE_HEIGHT`) prior to entering Xtensa `.rwtext` IRAM `loopnez` inline assembly kernels, POT texel shift/mask bounds (`w_log2`, `h_log2`), and `TmemCache` word-aligned copy bounds.
 - **Dual-Core Bare-Metal Concurrency, Stack Safety & MSPI Flash Persistence (`crates/rm64-platform-esp`):**
-  - Lock-free `Acquire` / `Release` memory ordering across `ProCpu` (Core 0) and `AppCpu` (Core 1) barriers (`FRAME_LISTO`, `BINS_LISTOS`, `NEXT_RASTER_TILE`, `TILE_READY_MASK`, `RASTER_HECHO`, `FRAME_HECHO`, `AUDIO_CMD_PENDING`, `DualCoreFrameQueue`) ensuring `&SoftwareRenderer` is strictly immutable while shared and per-tile `TILE_COLORS` slots have a single writer.
-  - Stack overflow protection via hardware-monitored `__stack_chk_guard` preservation and runtime `0xC0DE_CAFE` stack high-water mark monitoring on both cores.
-  - MSPI bus coherency (`Cache_WriteBack_All()` from `.rwtext` IRAM before `esp-storage` NOR flash reads/erases/writes) and CRC-verified 4-slot wear-leveled `FlashSave` journaling in the `savegame` partition (`0x009000`, `28,672 B`).
+  - Lock-free `Acquire` / `Release` memory ordering across `ProCpu` (Core 0) and `AppCpu` (Core 1) barriers (`FRAME_LISTO`, `BINS_LISTOS`, `NEXT_RASTER_TILE`, `TILE_READY_MASK`, `RASTER_HECHO`, `FRAME_HECHO`, `AUDIO_CMD_HEAD`/`AUDIO_CMD_TAIL`, `DualCoreFrameQueue`) ensuring `&SoftwareRenderer` is strictly immutable while shared and per-tile `TILE_COLORS` slots have a single writer, with hardware `Rwdt` (`8 s`) and safe `software_reset()` recovery on barrier timeouts.
+  - Stack overflow protection via hardware-monitored `__stack_chk_guard` preservation and runtime `0xC0DE_BEEF` stack high-water mark monitoring on both cores.
+  - MSPI bus coherency (`Cache_WriteBack_All()` from `.rwtext` IRAM before `esp-storage` NOR flash reads/erases/writes), atomic scratch-sector WAL backup prior to sector erase, and CRC-verified 4-slot wear-leveled `FlashSave` journaling in the `savegame` partition (`0x009000`, `28,672 B`).
 
 This list is not exhaustive and does not imply that the ESP32-S3 NOMMU bare-metal runtime provides virtual-memory isolation against physical JTAG/USB flash access. Report observed defects and affected commit revisions.
 

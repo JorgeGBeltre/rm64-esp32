@@ -309,8 +309,10 @@ impl HostRunner {
                             "bhvEyerokBoss" => 2,
                             "bhvHauntedBookshelfManager"
                             | "bhvGoombaTripletSpawner"
-                            | "bhvBigBullyWithMinions" => 3,
+                            | "bhvBigBullyWithMinions"
+                            | "bhvWigglerHead" => 3,
                             "bhvPyramidTop" => 4,
+                            "bhvLLLBowserPuzzle" => 14,
                             _ => 0,
                         },
                     )

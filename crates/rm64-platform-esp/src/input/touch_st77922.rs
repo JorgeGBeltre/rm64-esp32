@@ -34,6 +34,8 @@ const REG_COORDS: [u8; 2] = [0x00, 0x14];
 const SLOT_STRIDE: usize = 7;
 /// Número de puntos simultáneos leídos por frame (stick izquierdo + botón derecho).
 const MAX_SLOTS: usize = 2;
+/// Fotogramas consecutivos durante los que se retiene el último estado ante un fallo puntual de I2C (`FIR-03`).
+const MAX_I2C_HOLD_FRAMES: u8 = 3;
 
 /// Controlador táctil capacitivo `ST77922`/`ST7123` conectado a `I2C0`.
 pub struct TouchSt77922<'d> {
@@ -46,6 +48,7 @@ pub struct TouchSt77922<'d> {
     active_pts_buf: [(u16, u16); MAX_SLOTS],
     last_landscape: (u16, u16),
     touch_frames: u32,
+    i2c_error_streak: u8,
 }
 
 impl<'d> TouchSt77922<'d> {
@@ -70,7 +73,15 @@ impl<'d> TouchSt77922<'d> {
             active_pts_buf: [(0, 0); MAX_SLOTS],
             last_landscape: (0, 0),
             touch_frames: 0,
+            i2c_error_streak: 0,
         }
+    }
+
+    /// Centro activo `(xl, yl)` en `480×320` del stick flotante cuando el pulgar está apoyado.
+    #[inline]
+    #[must_use]
+    pub const fn stick_anchor(&self) -> Option<(i32, i32)> {
+        self.gamepad.stick_anchor()
     }
 
     /// Indica si el controlador táctil respondió en `0x55` al arrancar.
@@ -124,9 +135,17 @@ impl<'d> TouchSt77922<'d> {
             .write_read(TOUCH_I2C_ADDR, &REG_COORDS, &mut raw)
             .is_err()
         {
+            // `FIR-03`: repetir hasta 3 cuadros el último muestreo válido ante un error transitorio
+            // de I2C para no soltar el stick ni reinterpretarlo como `START`/`Z` al recuperarse.
+            self.i2c_error_streak = self.i2c_error_streak.saturating_add(1);
+            if self.i2c_error_streak <= MAX_I2C_HOLD_FRAMES {
+                let n = usize::from(self.active_points).min(MAX_SLOTS);
+                return self.gamepad.update(&self.active_pts_buf[..n]);
+            }
             self.active_points = 0;
             return self.gamepad.update(&[]);
         }
+        self.i2c_error_streak = 0;
 
         let mut pts = [(0_u16, 0_u16); MAX_SLOTS];
         let mut count = 0_usize;

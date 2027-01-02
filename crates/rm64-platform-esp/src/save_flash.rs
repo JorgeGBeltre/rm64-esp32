@@ -358,25 +358,45 @@ static mut SECTOR_TEMPORAL: SectorBuf = SectorBuf([0; SECTOR_SIZE]);
 #[repr(align(4))]
 struct RecordBuf([u8; RECORD_SIZE]);
 
+/// Ejecuta una operación de `esp-storage` con hasta 4 intentos para absorber fallos transitorios
+/// del bus SPI NOR (`FIR-09`).
+fn reintentar_flash<T, F: FnMut() -> Result<T, esp_storage::FlashStorageError>>(
+    mut op: F,
+) -> Result<T, esp_storage::FlashStorageError> {
+    sincronizar_dcache_psram();
+    let mut ultimo = match op() {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    for _ in 1..4 {
+        sincronizar_dcache_psram();
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) => ultimo = e,
+        }
+    }
+    Err(ultimo)
+}
+
 impl SaveStorage for FlashSave<'_> {
     type Error = esp_storage::FlashStorageError;
 
     fn read_sector(&mut self, out: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
-        sincronizar_dcache_psram();
+        let addr = self.addr;
         if (out.as_ptr() as usize).is_multiple_of(4) {
-            return self.flash.read(self.addr, out);
+            return reintentar_flash(|| self.flash.read(addr, out));
         }
         // SAFETY: `&mut self` sobre la única instancia permitida por `FLASH_TOMADA` garantiza
         // acceso exclusivo a `SECTOR_TEMPORAL` durante toda la lectura.
         let buf = unsafe { &mut (*core::ptr::addr_of_mut!(SECTOR_TEMPORAL)).0 };
-        self.flash.read(self.addr, buf)?;
+        reintentar_flash(|| self.flash.read(addr, buf))?;
         out.copy_from_slice(buf);
         Ok(())
     }
 
     fn erase_sector(&mut self) -> Result<(), Self::Error> {
-        sincronizar_dcache_psram();
-        self.flash.erase(self.addr, self.addr + SECTOR_SIZE as u32)
+        let addr = self.addr;
+        reintentar_flash(|| self.flash.erase(addr, addr + SECTOR_SIZE as u32))
     }
 
     fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Self::Error> {
@@ -397,8 +417,64 @@ impl SaveStorage for FlashSave<'_> {
         buf.0[..n].copy_from_slice(&bytes[..n]);
 
         let n = n.next_multiple_of(4);
-        sincronizar_dcache_psram();
-        self.flash.write(self.addr + offset as u32, &buf.0[..n])
+        let dst = self.addr + offset as u32;
+        reintentar_flash(|| self.flash.write(dst, &buf.0[..n]))
+    }
+
+    fn backup_before_erase(&mut self, record: &[u8; RECORD_SIZE]) -> Result<(), Self::Error> {
+        // `FIR-09`: usar el último sector libre de `savegame` (`sector 6`, `0x6000..0x7000` dentro
+        // de `28 KiB` mientras `MARIO A..D` ocupan `0..4`) como WAL atómico previo al borrado.
+        let scratch_off = self.len.saturating_sub(SECTOR_SIZE as u32);
+        if scratch_off < 4 * (SECTOR_SIZE as u32) {
+            return Ok(());
+        }
+        let scratch_addr = self.base_addr + scratch_off;
+        #[repr(align(4))]
+        struct ScratchFrame([u8; RECORD_SIZE + 4]);
+        let mut frame = ScratchFrame([0xFF; RECORD_SIZE + 4]);
+        frame.0[0] = self.slot;
+        frame.0[1] = !self.slot;
+        frame.0[2] = 0xA5;
+        frame.0[3] = 0x5A;
+        frame.0[4..4 + RECORD_SIZE].copy_from_slice(record);
+        reintentar_flash(|| {
+            self.flash
+                .erase(scratch_addr, scratch_addr + SECTOR_SIZE as u32)
+        })?;
+        reintentar_flash(|| self.flash.write(scratch_addr, &frame.0))
+    }
+
+    fn recover_from_backup(&mut self) -> Result<Option<[u8; RECORD_SIZE]>, Self::Error> {
+        let scratch_off = self.len.saturating_sub(SECTOR_SIZE as u32);
+        if scratch_off < 4 * (SECTOR_SIZE as u32) {
+            return Ok(None);
+        }
+        let scratch_addr = self.base_addr + scratch_off;
+        #[repr(align(4))]
+        struct ScratchFrame([u8; RECORD_SIZE + 4]);
+        let mut frame = ScratchFrame([0xFF; RECORD_SIZE + 4]);
+        reintentar_flash(|| self.flash.read(scratch_addr, &mut frame.0))?;
+        if frame.0[0] == self.slot
+            && frame.0[1] == !self.slot
+            && frame.0[2] == 0xA5
+            && frame.0[3] == 0x5A
+        {
+            let mut rec = [0_u8; RECORD_SIZE];
+            rec.copy_from_slice(&frame.0[4..4 + RECORD_SIZE]);
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn clear_backup(&mut self) -> Result<(), Self::Error> {
+        let scratch_off = self.len.saturating_sub(SECTOR_SIZE as u32);
+        if scratch_off < 4 * (SECTOR_SIZE as u32) {
+            return Ok(());
+        }
+        let scratch_addr = self.base_addr + scratch_off;
+        let zero_hdr = [0_u8; 4];
+        reintentar_flash(|| self.flash.write(scratch_addr, &zero_hdr))
     }
 }
 

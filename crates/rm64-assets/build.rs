@@ -149,6 +149,7 @@ fn main() {
             &[],
             &core::array::from_fn(|_| Vec::new()),
             &core::array::from_fn(|_| Vec::new()),
+            &core::array::from_fn(|_| Vec::new()),
         );
         emitir_colisiones(&[]);
         emitir_avisos(&[], &[], &[], &[], &ExtrasScript::default());
@@ -190,8 +191,15 @@ fn main() {
         );
     }
 
-    let (track_paths, unagi_paths) = extraer_trayectorias(Path::new(&decomp));
-    emitir_comportamientos(&scripts, saltados, &col_objeto, &track_paths, &unagi_paths);
+    let (track_paths, unagi_paths, race_paths) = extraer_trayectorias(Path::new(&decomp));
+    emitir_comportamientos(
+        &scripts,
+        saltados,
+        &col_objeto,
+        &track_paths,
+        &unagi_paths,
+        &race_paths,
+    );
 
     let dir_niveles = PathBuf::from(&decomp).join("levels");
     println!("cargo:rerun-if-changed={}", dir_niveles.display());
@@ -888,7 +896,9 @@ fn parse_entero_con_signo(t: &str) -> i32 {
 
 type WaypointList = Vec<(i16, i16, i16, i16)>;
 
-fn extraer_trayectorias(decomp: &Path) -> ([WaypointList; 9], [WaypointList; 2]) {
+fn extraer_trayectorias(
+    decomp: &Path,
+) -> ([WaypointList; 9], [WaypointList; 2], [WaypointList; 3]) {
     const TRACK_SYMS: [(&str, &str); 9] = [
         (
             "levels/rr/areas/1/trajectory.inc.c",
@@ -937,6 +947,20 @@ fn extraer_trayectorias(decomp: &Path) -> ([WaypointList; 9], [WaypointList; 2])
             "jrb_seg7_trajectory_unagi_2",
         ),
     ];
+    const RACE_SYMS: [(&str, &str); 3] = [
+        (
+            "levels/bob/areas/1/trajectory.inc.c",
+            "bob_seg7_trajectory_koopa",
+        ),
+        (
+            "levels/thi/areas/1/trajectory.inc.c",
+            "thi_seg7_trajectory_koopa",
+        ),
+        (
+            "levels/ccm/areas/2/trajectory.inc.c",
+            "ccm_seg7_trajectory_penguin_race",
+        ),
+    ];
 
     let track = core::array::from_fn(|i| {
         let (rel, sym) = TRACK_SYMS[i];
@@ -946,7 +970,11 @@ fn extraer_trayectorias(decomp: &Path) -> ([WaypointList; 9], [WaypointList; 2])
         let (rel, sym) = UNAGI_SYMS[i];
         parsear_trayectoria(&decomp.join(rel), sym)
     });
-    (track, unagi)
+    let races = core::array::from_fn(|i| {
+        let (rel, sym) = RACE_SYMS[i];
+        parsear_trayectoria(&decomp.join(rel), sym)
+    });
+    (track, unagi, races)
 }
 
 fn parsear_trayectoria(path: &Path, sym: &str) -> WaypointList {
@@ -1009,6 +1037,7 @@ fn emitir_comportamientos(
     colisiones: &[ObjetoCollision],
     track_paths: &[WaypointList; 9],
     unagi_paths: &[WaypointList; 2],
+    race_paths: &[WaypointList; 3],
 ) {
     // El índice de cada malla por nombre. Los comportamientos guardan la POSICIÓN, no el
     // nombre: buscar por cadena en el motor costaría una comparación por objeto y por frame,
@@ -1104,7 +1133,7 @@ fn emitir_comportamientos(
     );
 
     emitir_tabla_de_colisiones(&mut src, colisiones);
-    emitir_tablas_de_trayectorias(&mut src, track_paths, unagi_paths);
+    emitir_tablas_de_trayectorias(&mut src, track_paths, unagi_paths, race_paths);
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("behaviors.rs");
     fs::write(&out, src).expect("no se pudo escribir la tabla de comportamientos");
@@ -1114,6 +1143,7 @@ fn emitir_tablas_de_trayectorias(
     src: &mut String,
     track_paths: &[WaypointList; 9],
     unagi_paths: &[WaypointList; 2],
+    race_paths: &[WaypointList; 3],
 ) {
     let _ = writeln!(
         src,
@@ -1143,6 +1173,20 @@ fn emitir_tablas_de_trayectorias(
     );
     let _ = writeln!(src, "pub static UNAGI_PATHS: [&[WaypointRow]; 2] = [");
     for wp in unagi_paths {
+        let items: Vec<String> = wp
+            .iter()
+            .map(|&(id, x, y, z)| format!("({id},{x},{y},{z})"))
+            .collect();
+        let _ = writeln!(src, "    &[{}],", items.join(","));
+    }
+    src.push_str("];\n");
+
+    let _ = writeln!(
+        src,
+        "/// Las 3 trayectorias de carrera `[BoB Koopa, THI Koopa, CCM Penguin]` (`koopa.inc.c`, `racing_penguin.inc.c`)."
+    );
+    let _ = writeln!(src, "pub static RACE_PATHS: [&[WaypointRow]; 3] = [");
+    for wp in race_paths {
         let items: Vec<String> = wp
             .iter()
             .map(|&(id, x, y, z)| format!("({id},{x},{y},{z})"))
